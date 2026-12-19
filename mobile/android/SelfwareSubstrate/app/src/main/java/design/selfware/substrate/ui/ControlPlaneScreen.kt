@@ -59,6 +59,7 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -72,6 +73,7 @@ import androidx.compose.ui.unit.dp
 import design.selfware.substrate.bridge.AirGapTransferPolicyController
 import design.selfware.substrate.bridge.HardwareApprovalAssertion
 import design.selfware.substrate.bridge.MeshRemoteApprovalCard
+import design.selfware.substrate.bridge.MeshWireValidator
 import design.selfware.substrate.bridge.SelfwareJsonParser
 import design.selfware.substrate.bridge.SovereignLanChannelValidator
 import design.selfware.substrate.bridge.StrongBoxKeystoreManager
@@ -135,7 +137,8 @@ data class PdvrTraceCardModel(
     val plan: String,
     val action: String,
     val verify: String,
-    val reflect: String
+    val reflect: String,
+    val isPreviewFixture: Boolean = false
 )
 
 data class MobilePendingApproval(
@@ -149,8 +152,17 @@ data class MobilePendingApproval(
     val biometricChallengeNonce: String = serverNonce,
     val createdAtMs: Long = 0L,
     val expiresAtMs: Long = System.currentTimeMillis() + DEFAULT_APPROVAL_TTL_MS,
-    val isLocalPreview: Boolean = false
+    val isLocalPreview: Boolean = false,
+    val isPreviewFixture: Boolean = isLocalPreview,
+    val hubId: String = "",
+    val toctouMode: String = "none",
+    val desktopPublicKeyHex: String = "",
+    val cardTranscriptSha256: String = "",
+    val desktopSignatureHex: String = ""
 ) {
+    val isFixtureOrPreview: Boolean
+        get() = isPreviewFixture || isLocalPreview
+
     val expiresAtUnixMs: Long
         get() = expiresAtMs
 
@@ -182,25 +194,42 @@ data class MobilePendingApproval(
         payloadSha256 = payloadSha256,
         biometricChallengeNonce = biometricChallengeNonce.ifBlank { serverNonce },
         createdAtMs = createdAtMs,
-        expiresAtMs = expiresAtMs
+        expiresAtMs = expiresAtMs,
+        hubId = hubId,
+        toctouMode = toctouMode,
+        desktopPublicKeyHex = desktopPublicKeyHex,
+        cardTranscriptSha256 = cardTranscriptSha256,
+        desktopSignatureHex = desktopSignatureHex,
+        isPreviewFixture = isFixtureOrPreview
     )
 
     companion object {
         const val DEFAULT_APPROVAL_TTL_MS: Long = 300_000L
 
-        fun fromRemoteCard(card: MeshRemoteApprovalCard): MobilePendingApproval = MobilePendingApproval(
-            approvalId = card.approvalId,
-            toolName = card.toolName,
-            riskLabel = card.riskLabel,
-            summary = card.summary,
-            diffOrPreview = card.diffOrPreview,
-            payloadSha256 = card.payloadSha256,
-            serverNonce = card.biometricChallengeNonce,
-            biometricChallengeNonce = card.biometricChallengeNonce,
-            createdAtMs = card.createdAtMs,
-            expiresAtMs = card.expiresAtMs,
-            isLocalPreview = false
-        )
+        fun fromRemoteCard(card: MeshRemoteApprovalCard): MobilePendingApproval {
+            require(!card.isPreviewFixture) {
+                "Preview/demo fixture cards cannot be hydrated as live remote approvals."
+            }
+            return MobilePendingApproval(
+                approvalId = card.approvalId,
+                toolName = card.toolName,
+                riskLabel = card.riskLabel,
+                summary = card.summary,
+                diffOrPreview = card.diffOrPreview,
+                payloadSha256 = card.payloadSha256,
+                serverNonce = card.biometricChallengeNonce,
+                biometricChallengeNonce = card.biometricChallengeNonce,
+                createdAtMs = card.createdAtMs,
+                expiresAtMs = card.expiresAtMs,
+                isLocalPreview = false,
+                isPreviewFixture = false,
+                hubId = card.hubId,
+                toctouMode = card.toctouMode,
+                desktopPublicKeyHex = card.desktopPublicKeyHex,
+                cardTranscriptSha256 = card.cardTranscriptSha256,
+                desktopSignatureHex = card.desktopSignatureHex
+            )
+        }
     }
 }
 
@@ -327,7 +356,11 @@ class SovereignLanControlClient(
     fun fetchVerifiedPendingApprovals(
         pairedEndpoint: String,
         sessionKey: ByteArray,
-        requestNonce: String = generateFreshNonceHex()
+        requestNonce: String = generateFreshNonceHex(),
+        expectedDesktopPubkeyHex: String? = null,
+        expectedDeviceId: String? = null,
+        expectedRequestTimestampMs: Long? = null,
+        requireDesktopSignatures: Boolean = true
     ): List<MobilePendingApproval> {
         val base = pairedEndpoint.trim().trimEnd('/')
         val resp = SovereignLanChannelValidator.executeAuthenticatedLanRequest(
@@ -343,7 +376,13 @@ class SovereignLanControlClient(
         if (!resp.is2xx) {
             throw SecurityException("LAN approvals poll failed with HTTP ${resp.statusCode}.")
         }
-        return parseAndVerifyRemoteApprovalsJson(resp.bodyUtf8)
+        return parseAndVerifyRemoteApprovalsJson(
+            rawJson = resp.bodyUtf8,
+            expectedDesktopPubkeyHex = expectedDesktopPubkeyHex,
+            expectedDeviceId = expectedDeviceId,
+            expectedRequestTimestampMs = expectedRequestTimestampMs,
+            requireDesktopSignatures = requireDesktopSignatures
+        )
     }
 
     fun submitSignedApprovalDecision(
@@ -354,6 +393,11 @@ class SovereignLanControlClient(
         assertion: HardwareApprovalAssertion,
         modifyNote: String? = null
     ): VerifiedLanHttpResponse {
+        if (approval.isFixtureOrPreview) {
+            throw SecurityException(
+                "BLOCKED: Preview/demo fixture card '${approval.approvalId}' rejected at live /decide transport boundary."
+            )
+        }
         val base = pairedEndpoint.trim().trimEnd('/')
         val nonce = approval.effectiveNonce.trim()
         val bodyJson = JSONObject().apply {
@@ -390,13 +434,21 @@ class SovereignLanControlClient(
             return bytes.joinToString("") { b -> String.format(Locale.US, "%02x", b.toInt() and 0xFF) }
         }
 
-        fun parseAndVerifyRemoteApprovalsJson(rawJson: String): List<MobilePendingApproval> {
+        fun parseAndVerifyRemoteApprovalsJson(
+            rawJson: String,
+            expectedDesktopPubkeyHex: String? = null,
+            expectedDeviceId: String? = null,
+            expectedRequestTimestampMs: Long? = null,
+            requireDesktopSignatures: Boolean = true
+        ): List<MobilePendingApproval> {
             val trimmed = rawJson.trim()
+            var rootObj: JSONObject? = null
             val arr: JSONArray = try {
                 when {
                     trimmed.startsWith("[") -> JSONArray(trimmed)
                     trimmed.startsWith("{") -> {
                         val root = JSONObject(trimmed)
+                        rootObj = root
                         root.optJSONArray("approvals") ?: JSONArray()
                     }
                     else -> throw SecurityException("Malformed remote approvals JSON payload.")
@@ -406,17 +458,44 @@ class SovereignLanControlClient(
             } catch (err: Exception) {
                 throw SecurityException("Malformed remote approvals JSON payload: ${err.message}", err)
             }
+
+            val expectedDesktopPkBytes = expectedDesktopPubkeyHex?.trim()?.takeIf { it.isNotEmpty() }?.let { hex ->
+                MeshWireValidator.decodeHexOrNull(hex, 32)
+                    ?: throw SecurityException("Malformed pinned expectedDesktopPubkeyHex.")
+            }
+            val envelopeHubId = rootObj?.optString("hub_id", rootObj?.optString("hubId", ""))?.trim().orEmpty()
+            val envelopeDesktopPkHex = rootObj
+                ?.optString("desktop_public_key_hex", rootObj?.optString("desktopPublicKeyHex", ""))
+                ?.trim()
+                ?.lowercase(Locale.US)
+                .orEmpty()
+            val envelopeTxSha = rootObj
+                ?.optString("approvals_transcript_sha256", rootObj?.optString("approvalsTranscriptSha256", ""))
+                ?.trim()
+                ?.lowercase(Locale.US)
+                .orEmpty()
+            val envelopeSigHex = rootObj
+                ?.optString("desktop_signature_hex", rootObj?.optString("desktopSignatureHex", ""))
+                ?.trim()
+                ?.lowercase(Locale.US)
+                .orEmpty()
+
+            val computedCardTxShas = ArrayList<String>(arr.length())
             val verified = mutableListOf<MobilePendingApproval>()
             for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i)
                     ?: throw SecurityException("Malformed approval object at index $i.")
-                if (obj.optBoolean("is_local_preview", false) || obj.optBoolean("isLocalPreview", false)) {
-                    throw SecurityException("Remote LAN channel attempted to inject isLocalPreview=true card.")
+                if (obj.optBoolean("is_local_preview", false) ||
+                    obj.optBoolean("isLocalPreview", false) ||
+                    obj.optBoolean("is_preview_fixture", false) ||
+                    obj.optBoolean("isPreviewFixture", false)
+                ) {
+                    throw SecurityException("Remote LAN channel attempted to inject isLocalPreview/isPreviewFixture=true card.")
                 }
                 val approvalId = obj.optString("approval_id", obj.optString("approvalId", "")).trim()
                 val toolName = obj.optString("tool_name", obj.optString("toolName", "")).trim()
                 val riskLabel = obj.optString("risk_label", obj.optString("riskLabel", "[remote tool]")).trim()
-                val summary = obj.optString("summary", "").trim()
+                val summary = if (obj.has("summary") && !obj.isNull("summary")) obj.optString("summary", "") else ""
                 val diff = if (obj.has("diff_or_preview")) {
                     obj.optString("diff_or_preview", "")
                 } else {
@@ -437,13 +516,91 @@ class SovereignLanControlClient(
                     obj.has("createdAtMs") -> obj.optLong("createdAtMs", 0L)
                     else -> 0L
                 }
-                val expiresAtMs = when {
+                val hasWireExpiresAt = obj.has("expires_at_ms") ||
+                    obj.has("expires_at_unix_ms") ||
+                    obj.has("expiresAtMs") ||
+                    obj.has("expiresAtUnixMs")
+                val wireExpiresAtMs = when {
                     obj.has("expires_at_ms") -> obj.optLong("expires_at_ms", 0L)
                     obj.has("expires_at_unix_ms") -> obj.optLong("expires_at_unix_ms", 0L)
                     obj.has("expiresAtMs") -> obj.optLong("expiresAtMs", 0L)
                     obj.has("expiresAtUnixMs") -> obj.optLong("expiresAtUnixMs", 0L)
-                    else -> System.currentTimeMillis() + MobilePendingApproval.DEFAULT_APPROVAL_TTL_MS
+                    else -> 0L
                 }
+                val expiresAtMs = if (hasWireExpiresAt) {
+                    wireExpiresAtMs
+                } else {
+                    System.currentTimeMillis() + MobilePendingApproval.DEFAULT_APPROVAL_TTL_MS
+                }
+                val toctouMode = obj.optString("toctou_mode", obj.optString("toctouMode", "none")).trim()
+                    .ifEmpty { "none" }
+                val cardHubId = obj.optString("hub_id", obj.optString("hubId", "")).trim()
+                    .ifEmpty { envelopeHubId }
+                val cardDesktopPkHex = obj.optString("desktop_public_key_hex", obj.optString("desktopPublicKeyHex", ""))
+                    .trim()
+                    .lowercase(Locale.US)
+                    .ifEmpty { envelopeDesktopPkHex }
+                val cardTxSha = obj.optString("card_transcript_sha256", obj.optString("cardTranscriptSha256", ""))
+                    .trim()
+                    .lowercase(Locale.US)
+                val cardSigHex = obj.optString("desktop_signature_hex", obj.optString("desktopSignatureHex", ""))
+                    .trim()
+                    .lowercase(Locale.US)
+
+                val cardTx = MeshWireValidator.buildApprovalCardTranscriptV1(
+                    hubId = cardHubId,
+                    approvalId = approvalId,
+                    toolName = toolName,
+                    riskLabel = riskLabel,
+                    summary = summary,
+                    diffOrPreview = diff,
+                    payloadSha256 = sha,
+                    biometricChallengeNonce = nonce,
+                    toctouMode = toctouMode,
+                    createdAtMs = createdAtMs,
+                    expiresAtMs = if (hasWireExpiresAt) wireExpiresAtMs else 0L
+                )
+                val expectedCardTxSha = MeshWireValidator.sha256Hex(cardTx.toByteArray(java.nio.charset.StandardCharsets.UTF_8))
+                computedCardTxShas.add(expectedCardTxSha)
+
+                val shouldVerifyCardSig = requireDesktopSignatures ||
+                    expectedDesktopPkBytes != null ||
+                    cardSigHex.isNotEmpty() ||
+                    cardDesktopPkHex.isNotEmpty() ||
+                    cardTxSha.isNotEmpty()
+
+                if (shouldVerifyCardSig) {
+                    if (cardHubId.isEmpty()) {
+                        throw SecurityException("Remote approval '$approvalId' rejected: missing hub_id for desktop v1 signature.")
+                    }
+                    if (!hasWireExpiresAt) {
+                        throw SecurityException("Remote approval '$approvalId' rejected: missing signed expires_at_ms.")
+                    }
+                    val cardPkBytes = MeshWireValidator.decodeHexOrNull(cardDesktopPkHex, 32)
+                        ?: throw SecurityException("Remote approval '$approvalId' rejected: missing or malformed desktop_public_key_hex.")
+                    if (expectedDesktopPkBytes != null &&
+                        !MeshWireValidator.constantTimeEquals(cardPkBytes, expectedDesktopPkBytes)
+                    ) {
+                        throw SecurityException("Remote approval '$approvalId' rejected: desktop_public_key_hex mismatch against enrolled key.")
+                    }
+                    if (cardTxSha.isNotEmpty() &&
+                        !MeshWireValidator.constantTimeHexEquals(cardTxSha, expectedCardTxSha)
+                    ) {
+                        throw SecurityException("Remote approval '$approvalId' rejected: card_transcript_sha256 mismatch.")
+                    }
+                    val sigBytes = MeshWireValidator.decodeHexOrNull(cardSigHex, 64)
+                        ?: throw SecurityException("Remote approval '$approvalId' rejected: missing or malformed desktop_signature_hex.")
+                    val verifyKey = expectedDesktopPkBytes ?: cardPkBytes
+                    if (!MeshWireValidator.verifyEd25519Signature(
+                            publicKey32 = verifyKey,
+                            messageUtf8 = cardTx.toByteArray(java.nio.charset.StandardCharsets.UTF_8),
+                            signature64 = sigBytes
+                        )
+                    ) {
+                        throw SecurityException("Remote approval '$approvalId' rejected: desktop Ed25519 v1 signature verification failed.")
+                    }
+                }
+
                 val candidate = MobilePendingApproval(
                     approvalId = approvalId,
                     toolName = toolName,
@@ -455,7 +612,13 @@ class SovereignLanControlClient(
                     biometricChallengeNonce = nonce,
                     createdAtMs = createdAtMs,
                     expiresAtMs = expiresAtMs,
-                    isLocalPreview = false
+                    isLocalPreview = false,
+                    isPreviewFixture = false,
+                    hubId = cardHubId,
+                    toctouMode = toctouMode,
+                    desktopPublicKeyHex = cardDesktopPkHex,
+                    cardTranscriptSha256 = expectedCardTxSha,
+                    desktopSignatureHex = cardSigHex
                 )
                 if (!candidate.hasValidNonce()) {
                     throw SecurityException("Remote approval '$approvalId' rejected: missing or short server_nonce (<16 chars).")
@@ -465,6 +628,58 @@ class SovereignLanControlClient(
                 }
                 verified.add(candidate)
             }
+
+            val shouldVerifyEnvelopeSig = (expectedDesktopPkBytes != null &&
+                !expectedDeviceId.isNullOrBlank() &&
+                expectedRequestTimestampMs != null) ||
+                envelopeSigHex.isNotEmpty() ||
+                envelopeTxSha.isNotEmpty()
+
+            if (shouldVerifyEnvelopeSig) {
+                if (envelopeHubId.isEmpty()) {
+                    throw SecurityException("Remote approvals envelope rejected: missing hub_id.")
+                }
+                val envPkBytes = MeshWireValidator.decodeHexOrNull(envelopeDesktopPkHex, 32)
+                    ?: throw SecurityException("Remote approvals envelope rejected: missing or malformed desktop_public_key_hex.")
+                if (expectedDesktopPkBytes != null &&
+                    !MeshWireValidator.constantTimeEquals(envPkBytes, expectedDesktopPkBytes)
+                ) {
+                    throw SecurityException("Remote approvals envelope rejected: desktop_public_key_hex mismatch against enrolled key.")
+                }
+                val devId = expectedDeviceId?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: rootObj?.optString("device_id", rootObj?.optString("deviceId", ""))?.trim().orEmpty()
+                if (devId.isEmpty()) {
+                    throw SecurityException("Remote approvals envelope rejected: missing device_id.")
+                }
+                val reqTs = expectedRequestTimestampMs
+                    ?: rootObj?.takeIf { it.has("request_timestamp_ms") }?.optLong("request_timestamp_ms", -1L)?.takeIf { it >= 0L }
+                    ?: throw SecurityException("Remote approvals envelope rejected: missing requestTimestampMs.")
+                val cardsDigestLower = MeshWireValidator.computeApprovalCardsDigestSha256(computedCardTxShas)
+                val listTx = MeshWireValidator.buildPollApprovalsListTranscriptV1(
+                    hubId = envelopeHubId,
+                    deviceId = devId,
+                    requestTimestampMs = reqTs,
+                    cardsDigestSha256 = cardsDigestLower
+                )
+                val expectedListTxSha = MeshWireValidator.sha256Hex(listTx.toByteArray(java.nio.charset.StandardCharsets.UTF_8))
+                if (envelopeTxSha.isNotEmpty() &&
+                    !MeshWireValidator.constantTimeHexEquals(envelopeTxSha, expectedListTxSha)
+                ) {
+                    throw SecurityException("Remote approvals envelope rejected: approvals_transcript_sha256 mismatch.")
+                }
+                val envSigBytes = MeshWireValidator.decodeHexOrNull(envelopeSigHex, 64)
+                    ?: throw SecurityException("Remote approvals envelope rejected: missing or malformed desktop_signature_hex.")
+                val verifyKey = expectedDesktopPkBytes ?: envPkBytes
+                if (!MeshWireValidator.verifyEd25519Signature(
+                        publicKey32 = verifyKey,
+                        messageUtf8 = listTx.toByteArray(java.nio.charset.StandardCharsets.UTF_8),
+                        signature64 = envSigBytes
+                    )
+                ) {
+                    throw SecurityException("Remote approvals envelope rejected: desktop Ed25519 v1 signature verification failed.")
+                }
+            }
+
             return verified
         }
     }
@@ -480,10 +695,10 @@ class RemoteApprovalTransactionCoordinator(
     private val policyController: AirGapTransferPolicyController = AirGapTransferPolicyController.global
 ) {
     val previewApprovals: MutableList<MobilePendingApproval> =
-        initialPreviewApprovals.filter { it.isLocalPreview }.toMutableList()
+        initialPreviewApprovals.filter { it.isFixtureOrPreview }.toMutableList()
 
     val livePendingApprovals: MutableList<MobilePendingApproval> =
-        initialLiveApprovals.filter { !it.isLocalPreview }.toMutableList()
+        initialLiveApprovals.filter { !it.isFixtureOrPreview }.toMutableList()
 
     private val lifecycleStates = mutableMapOf<String, LiveApprovalLifecycleState>().apply {
         livePendingApprovals.forEach { put(it.approvalId, LiveApprovalLifecycleState.PENDING) }
@@ -509,7 +724,7 @@ class RemoteApprovalTransactionCoordinator(
 
     fun enqueueVerifiedLiveApprovals(approvals: List<MobilePendingApproval>) {
         for (item in approvals) {
-            require(!item.isLocalPreview) { "Preview cards must never enter livePendingApprovals." }
+            require(!item.isFixtureOrPreview) { "Preview fixture cards must never enter livePendingApprovals." }
             if (!item.hasValidNonce() || !item.matchesCanonicalPayloadSha256()) {
                 guardrailTrippedCount += 1
                 blockedBanner = "$BLOCKED_RECEIPT_PREFIX (invalid server nonce or payload SHA-256)"
@@ -534,23 +749,13 @@ class RemoteApprovalTransactionCoordinator(
         onSubmitRemoteDecision: ((MobilePendingApproval, String, HardwareApprovalAssertion, String?) -> VerifiedLanHttpResponse?)? = null,
         onGuardrailHaptic: () -> Unit = {},
         onVerifiedHaptic: () -> Unit = {},
-        nowUnixMs: Long = System.currentTimeMillis()
+        nowUnixMs: Long = System.currentTimeMillis(),
+        expectedDesktopPubkeyHex: String? = null,
+        expectedDeviceId: String? = null,
+        requireDesktopSignature: Boolean = true,
+        rejectPreviewFixtureAtLiveBoundary: Boolean = false
     ): ApprovalTransactionOutcome {
         val cleanDecision = decision.trim().lowercase(Locale.US)
-
-        if (approval.isLocalPreview) {
-            val detail = if (cleanDecision == "modify" && !modifyNote.isNullOrBlank()) {
-                "$cleanDecision (${modifyNote.trim()})"
-            } else {
-                cleanDecision
-            }
-            val msg = "[PREVIEW SANDBOX] Simulated '$detail' on ${approval.toolName} — NO REMOTE MUTATION"
-            previewSandboxBanner = msg
-            return ApprovalTransactionOutcome.PreviewSandboxSimulated(
-                approvalId = approval.approvalId,
-                sandboxMessage = msg
-            )
-        }
 
         fun failClosed(detail: String): ApprovalTransactionOutcome.BlockedFailClosed {
             lifecycleStates[approval.approvalId] = LiveApprovalLifecycleState.PENDING
@@ -561,6 +766,23 @@ class RemoteApprovalTransactionCoordinator(
             return ApprovalTransactionOutcome.BlockedFailClosed(
                 approvalId = approval.approvalId,
                 reason = message
+            )
+        }
+
+        if (approval.isFixtureOrPreview) {
+            if (rejectPreviewFixtureAtLiveBoundary) {
+                return failClosed("preview fixture card '${approval.approvalId}' hard-rejected at live decision boundary")
+            }
+            val detail = if (cleanDecision == "modify" && !modifyNote.isNullOrBlank()) {
+                "$cleanDecision (${modifyNote.trim()})"
+            } else {
+                cleanDecision
+            }
+            val msg = "[PREVIEW SANDBOX] Simulated '$detail' on ${approval.toolName} — NO REMOTE MUTATION"
+            previewSandboxBanner = msg
+            return ApprovalTransactionOutcome.PreviewSandboxSimulated(
+                approvalId = approval.approvalId,
+                sandboxMessage = msg
             )
         }
 
@@ -638,7 +860,12 @@ class RemoteApprovalTransactionCoordinator(
                 requestedDecision = cleanDecision,
                 approvalExpiresAtUnixMs = approval.expiresAtUnixMs,
                 approvalCreatedAtUnixMs = approval.createdAtMs.takeIf { it > 0L },
-                nowUnixMs = nowUnixMs
+                nowUnixMs = nowUnixMs,
+                expectedDesktopPubkeyHex = expectedDesktopPubkeyHex
+                    ?: approval.desktopPublicKeyHex.takeIf { it.isNotBlank() },
+                expectedDeviceId = expectedDeviceId,
+                expectedChallengeNonce = approval.effectiveNonce,
+                requireDesktopSignature = requireDesktopSignature
             )
         } catch (err: Throwable) {
             return failClosed("desktop MeshDecideAckEnvelope verification failed: ${err.message ?: err.javaClass.simpleName}")
@@ -691,7 +918,8 @@ internal val PreviewApprovalCard = MobilePendingApproval(
     payloadSha256 = SovereignLanChannelValidator.computeApprovalPayloadSha256("file_edit", PREVIEW_DIFF_TEXT),
     serverNonce = "",
     biometricChallengeNonce = "preview_demo_nonce_0001",
-    isLocalPreview = true
+    isLocalPreview = true,
+    isPreviewFixture = true
 )
 
 internal val PreviewPdvrCards = listOf(
@@ -707,7 +935,8 @@ internal val PreviewPdvrCards = listOf(
         plan = "Verify all text/surface pairs hit WCAG AA >= 4.5:1 and enforce 48dp minimums.",
         action = "Upgraded to elevated #0D1117/#161B22/#1C232D surfaces and #8B98A8 muted text.",
         verify = "ControlPlaneP0P1SecurityUnitTest & DesignSystemAccessibilityTest passed all contrast checks.",
-        reflect = "Zero pure-black voids; muted labels clear 5.39:1 (>= 4.8:1 AA) on elevated panels."
+        reflect = "Zero pure-black voids; muted labels clear 5.39:1 (>= 4.8:1 AA) on elevated panels.",
+        isPreviewFixture = true
     ),
     PdvrTraceCardModel(
         id = "pdvr-2",
@@ -721,7 +950,8 @@ internal val PreviewPdvrCards = listOf(
         plan = "Require serverNonce >= 16, payloadSha256 match, hardware StrongBox/TEE signature, and verified 2xx receipt.",
         action = "Awaiting hardware-signed human gate approval before committing edit to desktop workspace.",
         verify = "Pending verified 2xx authenticated server receipt (Ask-First mode).",
-        reflect = "Preview demo cards isolated strictly inside LOCAL PREVIEW SANDBOX."
+        reflect = "Preview demo cards isolated strictly inside LOCAL PREVIEW SANDBOX.",
+        isPreviewFixture = true
     ),
     PdvrTraceCardModel(
         id = "pdvr-3",
@@ -735,7 +965,8 @@ internal val PreviewPdvrCards = listOf(
         plan = "Run JUnit P0/P1 security suite against DNS rebinding, 3xx redirects, IMDS, and MAC/Ed25519 checks.",
         action = "Executing unit verification across bridge, theme, models, privacy, and renderer.",
         verify = "Zero cloud egress observed in Rust + Android TrafficStats.",
-        reflect = "Preserve all existing Compose testTags."
+        reflect = "Preserve all existing Compose testTags.",
+        isPreviewFixture = true
     ),
     PdvrTraceCardModel(
         id = "pdvr-4",
@@ -749,7 +980,8 @@ internal val PreviewPdvrCards = listOf(
         plan = "Apply AGENTS.md Rule 3 & Rule 5 across Control, Privacy, Models, and Renderer.",
         action = "Added fail-closed decoding and (opGeneration, appId, expectedVersion) optimistic widget fencing.",
         verify = "Stale completions dropped; failed dispatches roll back optimistic widget overrides.",
-        reflect = "Single-column flow keeps primary controls in 48dp thumb reach."
+        reflect = "Single-column flow keeps primary controls in 48dp thumb reach.",
+        isPreviewFixture = true
     )
 )
 
@@ -788,8 +1020,8 @@ class ControlPlaneCoordinator(
     var previewSandboxMode: Boolean = initialPreviewSandboxMode
         private set
 
-    private val _liveApprovals = initialLiveApprovals.filter { !it.isLocalPreview }.toMutableList()
-    private val _livePdvrCards = initialLivePdvrCards.toMutableList()
+    private val _liveApprovals = initialLiveApprovals.filter { !it.isFixtureOrPreview }.toMutableList()
+    private val _livePdvrCards = initialLivePdvrCards.filter { !it.isPreviewFixture }.toMutableList()
     private val _liveCheckpoints = initialLiveCheckpoints.toMutableList()
     var liveBudget: ControlPlaneBudgetTelemetry = initialLiveBudget
 
@@ -852,11 +1084,11 @@ class ControlPlaneCoordinator(
     ) {
         if (approvals != null) {
             _liveApprovals.clear()
-            _liveApprovals.addAll(approvals.filter { !it.isLocalPreview })
+            _liveApprovals.addAll(approvals.filter { !it.isFixtureOrPreview })
         }
         if (pdvrCards != null) {
             _livePdvrCards.clear()
-            _livePdvrCards.addAll(pdvrCards)
+            _livePdvrCards.addAll(pdvrCards.filter { !it.isPreviewFixture })
         }
         if (checkpoints != null) {
             _liveCheckpoints.clear()
@@ -896,7 +1128,7 @@ class ControlPlaneCoordinator(
         val polled = onPollLiveApprovals()
         polled.onSuccess { cards ->
             _liveApprovals.clear()
-            _liveApprovals.addAll(cards.filter { !it.isLocalPreview })
+            _liveApprovals.addAll(cards.filter { !it.isFixtureOrPreview })
             liveStatusNote = "Synced ${_liveApprovals.size} pending approval(s) from $pairedEndpoint."
         }.onFailure { err ->
             liveErrorNote = err.message ?: "Failed polling /api/mesh/approvals."
@@ -906,7 +1138,8 @@ class ControlPlaneCoordinator(
     /**
      * Executes an approval decision (`"once"` or `"deny"`) (`P0 #2`).
      * Requires a verified desktop [MeshDecideAckEnvelope] (`toctouVerified == true`, valid expiry & skew windows);
-     * NO legacy nonblank-receipt string fallback is permitted.
+     * NO legacy nonblank-receipt string fallback is permitted, and preview/demo fixture cards are hard-rejected
+     * at the live decision boundary when `previewSandboxMode == false`.
      */
     suspend fun decideApproval(
         approval: MobilePendingApproval,
@@ -915,10 +1148,16 @@ class ControlPlaneCoordinator(
         nowUnixMs: Long = clockMs()
     ): Boolean {
         val canonical = decision.trim().lowercase(Locale.US)
-        if (previewSandboxMode || approval.isLocalPreview) {
+        if (previewSandboxMode) {
             _previewApprovals.removeAll { it.approvalId == approval.approvalId }
             previewLastReceipt = "PREVIEW SANDBOX ONLY (${canonical.uppercase(Locale.US)}): ${approval.toolName}"
             return true
+        }
+        if (approval.isFixtureOrPreview) {
+            liveLastReceipt = null
+            liveErrorNote =
+                "BLOCKED: Preview/demo fixture card '${approval.approvalId}' rejected at live decision callback boundary."
+            return false
         }
 
         liveErrorNote = null
@@ -1064,12 +1303,16 @@ fun ControlPlaneModalOverlay(
     onClose: () -> Unit,
     pairedEndpoint: String? = null,
     lanSessionKey: ByteArray? = null,
+    expectedDesktopPubkeyHex: String? = null,
+    expectedDeviceId: String? = null,
     initialPreviewSandboxMode: Boolean = false,
     initialLiveApprovals: List<MobilePendingApproval> = emptyList(),
-    livePdvrCards: List<PdvrTraceCardModel> = PreviewPdvrCards,
+    livePdvrCards: List<PdvrTraceCardModel> = emptyList(),
     liveCheckpoints: List<FrostCheckpointEntry> = emptyList(),
     liveBudget: ControlPlaneBudgetTelemetry = ControlPlaneBudgetTelemetry(),
-    showLocalPreviewSandbox: Boolean = true,
+    showLocalPreviewSandbox: Boolean = false,
+    selectedExecutionMode: ExecutionMode = ExecutionMode.ASK_FIRST,
+    onExecutionModeChanged: ((ExecutionMode) -> Unit)? = null,
     onPollLiveApprovals: (suspend () -> Result<List<MobilePendingApproval>>)? = null,
     onDecideLiveApproval: (suspend (MobilePendingApproval, String) -> TransactionalDecisionOutcome)? = null,
     onAbortActiveOperation: (() -> Int)? = null,
@@ -1122,7 +1365,11 @@ fun ControlPlaneModalOverlay(
                     liveCheckpoints = liveCheckpoints,
                     liveBudget = liveBudget,
                     showLocalPreviewSandbox = showLocalPreviewSandbox,
+                    selectedExecutionMode = selectedExecutionMode,
+                    onExecutionModeChanged = onExecutionModeChanged,
                     lanSessionKey = lanSessionKey,
+                    expectedDesktopPubkeyHex = expectedDesktopPubkeyHex,
+                    expectedDeviceId = expectedDeviceId,
                     onPollLiveApprovals = onPollLiveApprovals,
                     onDecideLiveApproval = onDecideLiveApproval,
                     onAbortActiveOperation = onAbortActiveOperation,
@@ -1146,8 +1393,12 @@ fun ControlPlaneScreen(
     livePdvrCards: List<PdvrTraceCardModel> = emptyList(),
     liveCheckpoints: List<FrostCheckpointEntry> = emptyList(),
     liveBudget: ControlPlaneBudgetTelemetry = ControlPlaneBudgetTelemetry(),
-    showLocalPreviewSandbox: Boolean = true,
+    showLocalPreviewSandbox: Boolean = false,
+    selectedExecutionMode: ExecutionMode = ExecutionMode.ASK_FIRST,
+    onExecutionModeChanged: ((ExecutionMode) -> Unit)? = null,
     lanSessionKey: ByteArray? = null,
+    expectedDesktopPubkeyHex: String? = null,
+    expectedDeviceId: String? = null,
     onPollLiveApprovals: (suspend () -> Result<List<MobilePendingApproval>>)? = null,
     onDecideLiveApproval: (suspend (MobilePendingApproval, String) -> TransactionalDecisionOutcome)? = null,
     onAbortActiveOperation: (() -> Int)? = null,
@@ -1195,19 +1446,27 @@ fun ControlPlaneScreen(
         @Suppress("UNUSED_EXPRESSION")
         uiTick
 
-        var executionMode by remember { mutableStateOf(ExecutionMode.ASK_FIRST) }
+        var executionModeName by rememberSaveable(selectedExecutionMode.name) {
+            mutableStateOf(selectedExecutionMode.name)
+        }
+        val executionMode = remember(executionModeName) {
+            runCatching { ExecutionMode.valueOf(executionModeName) }.getOrDefault(selectedExecutionMode)
+        }
         var modeMenuExpanded by remember { mutableStateOf(false) }
-        var selectedRole by remember { mutableStateOf(SwarmWorkerRole.ALL) }
+        var selectedRoleName by rememberSaveable { mutableStateOf(SwarmWorkerRole.ALL.name) }
+        val selectedRole = remember(selectedRoleName) {
+            runCatching { SwarmWorkerRole.valueOf(selectedRoleName) }.getOrDefault(SwarmWorkerRole.ALL)
+        }
         var activeSheetApproval by remember { mutableStateOf<MobilePendingApproval?>(null) }
         var isSubmittingDecision by remember { mutableStateOf(false) }
         var blockedBanner by remember { mutableStateOf<String?>(null) }
         var previewSandboxBanner by remember { mutableStateOf<String?>(null) }
         var expandedCards by remember { mutableStateOf(setOf("pdvr-2")) }
-        var showCheckpoints by remember { mutableStateOf(false) }
+        var showCheckpoints by rememberSaveable { mutableStateOf(false) }
 
         val liveLifecycleStates = remember {
             mutableStateMapOf<String, LiveApprovalLifecycleState>().apply {
-                effectiveInitialLive.filter { !it.isLocalPreview }.forEach {
+                effectiveInitialLive.filter { !it.isFixtureOrPreview }.forEach {
                     put(it.approvalId, LiveApprovalLifecycleState.PENDING)
                 }
             }
@@ -1216,7 +1475,7 @@ fun ControlPlaneScreen(
         val previewMode = coordinator.previewSandboxMode
         val isPaired = !airGapHardLock && !pairedEndpoint.isNullOrBlank() && isSovereignLanEndpoint(pairedEndpoint)
         val displayedApprovals = coordinator.displayedApprovals
-        val displayedLiveApprovals = displayedApprovals.filter { !it.isLocalPreview }
+        val displayedLiveApprovals = displayedApprovals.filter { !it.isFixtureOrPreview }
         val displayedPdvr = coordinator.displayedPdvrCards
         val displayedCheckpoints = coordinator.displayedCheckpoints
         val budget = coordinator.displayedBudget
@@ -1233,7 +1492,7 @@ fun ControlPlaneScreen(
             modifyNote: String? = null
         ): Boolean {
             val cleanDecision = decision.trim().lowercase(Locale.US)
-            if (previewMode || approval.isLocalPreview) {
+            if (previewMode || (showLocalPreviewSandbox && approval.isFixtureOrPreview)) {
                 val detail = if (cleanDecision == "modify" && !modifyNote.isNullOrBlank()) {
                     "modify (${modifyNote.trim()})"
                 } else {
@@ -1249,6 +1508,12 @@ fun ControlPlaneScreen(
                 previewSandboxBanner =
                     "[PREVIEW SANDBOX] Simulated '$detail' on ${approval.toolName} — NO REMOTE MUTATION"
                 return true
+            }
+
+            if (approval.isFixtureOrPreview) {
+                blockedBanner =
+                    "BLOCKED: Preview/demo fixture card '${approval.approvalId}' rejected at live decision boundary."
+                return false
             }
 
             if (onDecideLiveApproval != null && isPaired) {
@@ -1282,6 +1547,10 @@ fun ControlPlaneScreen(
                     decision = cleanDecision,
                     airGapHardLock = airGapHardLock,
                     modifyNote = modifyNote,
+                    expectedDesktopPubkeyHex = expectedDesktopPubkeyHex,
+                    expectedDeviceId = expectedDeviceId,
+                    requireDesktopSignature = true,
+                    rejectPreviewFixtureAtLiveBoundary = true,
                     onSignHardwareApproval = onSignHardwareApproval,
                     onSubmitRemoteDecision = if (!pairedEndpoint.isNullOrBlank() && lanSessionKey != null) {
                         { item, dec, assertion, note ->
@@ -1421,7 +1690,8 @@ fun ControlPlaneScreen(
                                         },
                                         onClick = {
                                             SelfwareHaptics.selection(view)
-                                            executionMode = mode
+                                            executionModeName = mode.name
+                                            onExecutionModeChanged?.invoke(mode)
                                             modeMenuExpanded = false
                                         }
                                     )
@@ -1532,7 +1802,10 @@ fun ControlPlaneScreen(
                                             withContext(ioDispatcher) {
                                                 lanControlClient.fetchVerifiedPendingApprovals(
                                                     pairedEndpoint = pairedEndpoint,
-                                                    sessionKey = lanSessionKey
+                                                    sessionKey = lanSessionKey,
+                                                    expectedDesktopPubkeyHex = expectedDesktopPubkeyHex,
+                                                    expectedDeviceId = expectedDeviceId,
+                                                    requireDesktopSignatures = true
                                                 )
                                             }
                                         }
@@ -1846,7 +2119,7 @@ fun ControlPlaneScreen(
                         selected = selected,
                         onClick = {
                             SelfwareHaptics.selection(view)
-                            selectedRole = role
+                            selectedRoleName = role.name
                         },
                         label = { Text(role.label, style = SelfwareTypography.MonoBadge) },
                         colors = FilterChipDefaults.filterChipColors(
@@ -1867,8 +2140,27 @@ fun ControlPlaneScreen(
                 }
             }
 
-            // 5. Collapsible PDVR Trace Cards
-            Text("PDVR TRACE", style = SelfwareTypography.SectionLabel, color = SelfwareColors.OledTextMuted)
+            // 5. Collapsible PDVR Trace Cards (Defaults strictly to empty / UNMEASURED in production)
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text("PDVR TRACE", style = SelfwareTypography.SectionLabel, color = SelfwareColors.OledTextMuted)
+                Spacer(Modifier.weight(1f))
+                HonestStatusBadge(
+                    label = when {
+                        previewMode -> "PREVIEW · DEMO"
+                        filteredCards.isEmpty() -> "UNMEASURED"
+                        else -> "${filteredCards.size} LIVE"
+                    },
+                    level = when {
+                        previewMode -> HonestStatusLevel.INFO
+                        filteredCards.isEmpty() -> HonestStatusLevel.PARTIAL
+                        else -> HonestStatusLevel.INFO
+                    }
+                )
+            }
             if (filteredCards.isEmpty()) {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = SelfwareColors.Surface),
@@ -1879,7 +2171,7 @@ fun ControlPlaneScreen(
                         .testTag("control_empty_pdvr_card")
                 ) {
                     Text(
-                        text = "No live PDVR trace steps recorded in this session.",
+                        text = "UNMEASURED · No live PDVR trace steps recorded in this session.",
                         style = MaterialTheme.typography.bodyLarge,
                         color = SelfwareColors.OledTextSecondary,
                         modifier = Modifier.padding(SelfwareMetrics.CardPadding)
@@ -2048,7 +2340,7 @@ fun ControlPlaneScreen(
             var showModifyInput by remember(approval.approvalId) { mutableStateOf(false) }
             var modifyNote by remember(approval.approvalId) { mutableStateOf("") }
             var sheetError by remember(approval.approvalId) { mutableStateOf<String?>(null) }
-            val isPreviewCard = previewMode || approval.isLocalPreview
+            val isPreviewCard = previewMode || approval.isFixtureOrPreview
 
             ModalBottomSheet(
                 onDismissRequest = { if (!isSubmittingDecision) activeSheetApproval = null },

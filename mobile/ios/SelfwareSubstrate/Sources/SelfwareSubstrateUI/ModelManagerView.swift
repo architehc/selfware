@@ -3,6 +3,9 @@ import Darwin
 import Foundation
 import SelfwareCoreBridge
 import SwiftUI
+#if canImport(UniformTypeIdentifiers)
+import UniformTypeIdentifiers
+#endif
 #if canImport(UIKit)
 import UIKit
 #endif
@@ -219,6 +222,7 @@ public enum DeviceJetsamTier: String, Sendable, Equatable {
 public enum ModelInstallState: Equatable, Sendable {
     case notInstalled
     case downloading(progress: Double, resumable: Bool)
+    case paused(progress: Double, resumable: Bool)
     case verifyingSha256
     case installed(sha256Hex: String, matchesExpected: Bool)
     case failed(reason: String)
@@ -310,9 +314,70 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
     private let enforcesTransferPolicyGate: Bool
     private var hardLockObserverId: UUID?
     private var resumeDataByModelId: [String: Data] = [:]
+    private var lastProgressByModelId: [String: Double] = [:]
     private var activeTasks: [String: URLSessionTask] = [:]
     private var activeTransferTokens: [String: UUID] = [:]
     private var pausedByUserModelIds: Set<String> = []
+
+    private nonisolated static func resumeDataFileURL(in modelsDirectory: URL, modelId: String) -> URL {
+        let safeId = modelId.replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "..", with: "_")
+        return modelsDirectory
+            .appendingPathComponent(".resume", isDirectory: true)
+            .appendingPathComponent("\(safeId).resumedata", isDirectory: false)
+    }
+
+    public func hasPersistedResumeData(forModelId modelId: String) -> Bool {
+        if resumeDataByModelId[modelId] != nil {
+            return true
+        }
+        let url = Self.resumeDataFileURL(in: modelsDirectory, modelId: modelId)
+        guard !Self.isSymbolicLink(at: url.deletingLastPathComponent()),
+              !Self.isSymbolicLink(at: url)
+        else {
+            return false
+        }
+        return FileManager.default.fileExists(atPath: url.path)
+    }
+
+    public func persistResumeDataForTesting(_ data: Data, forModelId modelId: String) {
+        resumeDataByModelId[modelId] = data
+        persistResumeDataToDisk(data, forModelId: modelId)
+    }
+
+    private func persistResumeDataToDisk(_ data: Data, forModelId modelId: String) {
+        let fileURL = Self.resumeDataFileURL(in: modelsDirectory, modelId: modelId)
+        let dirURL = fileURL.deletingLastPathComponent()
+        guard !Self.isSymbolicLink(at: modelsDirectory),
+              !Self.isSymbolicLink(at: dirURL),
+              !Self.isSymbolicLink(at: fileURL)
+        else {
+            return
+        }
+        try? FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
+        guard !Self.isSymbolicLink(at: dirURL) else { return }
+        try? data.write(to: fileURL, options: .atomic)
+    }
+
+    private func loadAndConsumePersistedResumeData(forModelId modelId: String) -> Data? {
+        let inMem = resumeDataByModelId.removeValue(forKey: modelId)
+        let fileURL = Self.resumeDataFileURL(in: modelsDirectory, modelId: modelId)
+        defer { Self.deleteRegularFileNoFollow(at: fileURL) }
+        if let inMem {
+            return inMem
+        }
+        guard !Self.isSymbolicLink(at: fileURL.deletingLastPathComponent()),
+              !Self.isSymbolicLink(at: fileURL)
+        else {
+            return nil
+        }
+        return try? Data(contentsOf: fileURL)
+    }
+
+    private func clearPersistedResumeData(forModelId modelId: String) {
+        resumeDataByModelId.removeValue(forKey: modelId)
+        let fileURL = Self.resumeDataFileURL(in: modelsDirectory, modelId: modelId)
+        Self.deleteRegularFileNoFollow(at: fileURL)
+    }
 
     public init(modelsDirectory: URL) {
         self.modelsDirectory = modelsDirectory
@@ -479,7 +544,8 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
             return
         }
         pausedByUserModelIds.remove(modelId)
-        let resumeData = resumeDataByModelId.removeValue(forKey: modelId)
+        let resumeData = loadAndConsumePersistedResumeData(forModelId: modelId)
+        let initialProgress = resumeData != nil ? (lastProgressByModelId[modelId] ?? 0.0) : 0.0
         networkController.setHardLocked(false)
         let streamingPartURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("sw-stream-\(modelId)-\(UUID().uuidString).gguf.part")
@@ -493,32 +559,38 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
                     if self.enforcesTransferPolicyGate && self.transferPolicy.airGapHardLocked {
                         return
                     }
-                    self.setState(.downloading(progress: min(max(progress, 0.0), 1.0), resumable: true), forModelId: modelId)
+                    let clamped = min(max(progress, 0.0), 1.0)
+                    self.lastProgressByModelId[modelId] = clamped
+                    self.setState(.downloading(progress: clamped, resumable: true), forModelId: modelId)
                 }
             },
             onFinishedFile: { [weak self] location, _ in
-                Task { @MainActor [weak self] in
+                Task { [weak self] in
                     let stageResult: Result<URL, Error> = await ModelInstallWriteCoordinator.shared.runSerialized(key: modelId) {
-                        let partURL = FileManager.default.temporaryDirectory.appendingPathComponent("\(modelId).gguf.part")
-                        do {
-                            try Self.stageIncomingDownload(from: location, to: partURL)
-                            Self.deleteRegularFileNoFollow(at: location)
-                            return .success(partURL)
-                        } catch {
-                            Self.deleteRegularFileNoFollow(at: location)
-                            return .failure(error)
-                        }
+                        await Task.detached(priority: .userInitiated) {
+                            let partURL = FileManager.default.temporaryDirectory.appendingPathComponent("\(modelId).gguf.part")
+                            do {
+                                try Self.stageIncomingDownload(from: location, to: partURL)
+                                Self.deleteRegularFileNoFollow(at: location)
+                                return .success(partURL)
+                            } catch {
+                                Self.deleteRegularFileNoFollow(at: location)
+                                return .failure(error)
+                            }
+                        }.value
                     }
-                    guard let self else { return }
-                    self.activeTasks.removeValue(forKey: modelId)
-                    switch stageResult {
-                    case .success(let partURL):
-                        self.handleCompletedDownload(for: item, tempLocation: partURL)
-                    case .failure(let error):
-                        if let token = self.activeTransferTokens.removeValue(forKey: modelId) {
-                            self.transferPolicy.completeTransfer(token)
+                    await MainActor.run { [weak self] in
+                        guard let self else { return }
+                        self.activeTasks.removeValue(forKey: modelId)
+                        switch stageResult {
+                        case .success(let partURL):
+                            self.handleCompletedDownload(for: item, tempLocation: partURL)
+                        case .failure(let error):
+                            if let token = self.activeTransferTokens.removeValue(forKey: modelId) {
+                                self.transferPolicy.completeTransfer(token)
+                            }
+                            self.setState(.failed(reason: "Staging download failed: \(error.localizedDescription)"), forModelId: modelId)
                         }
-                        self.setState(.failed(reason: "Staging download failed: \(error.localizedDescription)"), forModelId: modelId)
                     }
                 }
             },
@@ -531,6 +603,7 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
                     }
                     if let resumeBytes {
                         self.resumeDataByModelId[modelId] = resumeBytes
+                        self.persistResumeDataToDisk(resumeBytes, forModelId: modelId)
                     }
                     if cancelledByHardLock {
                         self.pausedByUserModelIds.remove(modelId)
@@ -574,7 +647,7 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
                 activeTransferTokens[modelId] = token
             }
             activeTasks[modelId] = task
-            setState(.downloading(progress: 0.0, resumable: true), forModelId: modelId)
+            setState(.downloading(progress: initialProgress, resumable: true), forModelId: modelId)
         } catch {
             setState(.failed(reason: error.localizedDescription), forModelId: modelId)
         }
@@ -586,19 +659,165 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
         }
         guard let task = activeTasks.removeValue(forKey: modelId) else { return }
         pausedByUserModelIds.insert(modelId)
-        if let dlTask = task as? URLSessionDownloadTask {
-            dlTask.cancel { [weak self] resumeData in
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    if let resumeData {
-                        self.resumeDataByModelId[modelId] = resumeData
-                    }
-                    self.setState(.downloading(progress: 0.0, resumable: resumeData != nil), forModelId: modelId)
-                }
+        let savedProgress = lastProgressByModelId[modelId] ?? 0.0
+        let controller = networkController
+        Task { @MainActor [weak self] in
+            let resumeData = await controller.pauseModelDownload(task)
+            guard let self else { return }
+            if let resumeData {
+                self.resumeDataByModelId[modelId] = resumeData
+                self.persistResumeDataToDisk(resumeData, forModelId: modelId)
             }
-        } else {
+            let resumable = self.hasPersistedResumeData(forModelId: modelId)
+            self.setState(.paused(progress: savedProgress, resumable: resumable), forModelId: modelId)
+        }
+    }
+
+    public func cancelDownload(modelId: String) {
+        if let token = activeTransferTokens.removeValue(forKey: modelId) {
+            transferPolicy.completeTransfer(token)
+        }
+        pausedByUserModelIds.remove(modelId)
+        lastProgressByModelId.removeValue(forKey: modelId)
+        clearPersistedResumeData(forModelId: modelId)
+        if let task = activeTasks.removeValue(forKey: modelId) {
             task.cancel()
-            setState(.downloading(progress: 0.0, resumable: false), forModelId: modelId)
+        }
+        setState(.notInstalled, forModelId: modelId)
+    }
+
+    /// Validates an on-disk GGUF container header (`O_NOFOLLOW | O_RDONLY`, 4-byte `GGUF` magic `0x47,0x47,0x55,0x46`,
+    /// little-endian version `2` or `3`, non-empty regular file).
+    public nonisolated static func validateGgufHeader(
+        at fileURL: URL,
+        expectedSizeBytes: UInt64 = 0
+    ) -> Result<UInt32, Error> {
+        guard !isSymbolicLink(at: fileURL) else {
+            return .failure(NSError(
+                domain: NSCocoaErrorDomain,
+                code: NSFileReadInvalidFileNameError,
+                userInfo: [NSLocalizedDescriptionKey: "Refusing symbolic link for imported GGUF file."]
+            ))
+        }
+        let fd = Darwin.open(fileURL.path, O_RDONLY | O_NOFOLLOW)
+        guard fd >= 0 else {
+            return .failure(NSError(
+                domain: NSPOSIXErrorDomain,
+                code: Int(errno),
+                userInfo: [NSLocalizedDescriptionKey: "Unable to open GGUF file (errno=\(errno))."]
+            ))
+        }
+        defer { _ = Darwin.close(fd) }
+
+        var st = Darwin.stat()
+        guard Darwin.fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+            return .failure(NSError(
+                domain: NSCocoaErrorDomain,
+                code: NSFileReadCorruptFileError,
+                userInfo: [NSLocalizedDescriptionKey: "Imported GGUF path is not a regular file."]
+            ))
+        }
+        let fileBytes = UInt64(max(0, st.st_size))
+        guard fileBytes >= 24 else {
+            return .failure(NSError(
+                domain: NSCocoaErrorDomain,
+                code: NSFileReadCorruptFileError,
+                userInfo: [NSLocalizedDescriptionKey: "Imported file is too small (\(fileBytes) B) to be a valid GGUF container."]
+            ))
+        }
+        if expectedSizeBytes > 0 && fileBytes != expectedSizeBytes {
+            return .failure(NSError(
+                domain: NSCocoaErrorDomain,
+                code: NSFileReadCorruptFileError,
+                userInfo: [NSLocalizedDescriptionKey: "Imported GGUF byte size (\(fileBytes) B) does not match pinned catalog size (\(expectedSizeBytes) B)."]
+            ))
+        }
+        var header = [UInt8](repeating: 0, count: 8)
+        let n = header.withUnsafeMutableBytes { rawBuf -> Int in
+            guard let base = rawBuf.baseAddress else { return -1 }
+            return Darwin.read(fd, base, 8)
+        }
+        guard n == 8,
+              header[0] == 0x47,
+              header[1] == 0x47,
+              header[2] == 0x55,
+              header[3] == 0x46
+        else {
+            return .failure(NSError(
+                domain: NSCocoaErrorDomain,
+                code: NSFileReadCorruptFileError,
+                userInfo: [NSLocalizedDescriptionKey: "Invalid GGUF magic header (expected 'GGUF')."]
+            ))
+        }
+        let version = UInt32(header[4])
+            | (UInt32(header[5]) << 8)
+            | (UInt32(header[6]) << 16)
+            | (UInt32(header[7]) << 24)
+        guard version == 2 || version == 3 else {
+            return .failure(NSError(
+                domain: NSCocoaErrorDomain,
+                code: NSFileReadCorruptFileError,
+                userInfo: [NSLocalizedDescriptionKey: "Unsupported GGUF container version \(version) (expected v2 or v3)."]
+            ))
+        }
+        return .success(version)
+    }
+
+    /// Imports and verifies a local `.gguf` document (`0 B` network egress) completely off `@MainActor`,
+    /// validating `GGUF` container magic/version, byte size, and pinned SHA-256 digest before atomic installation.
+    @discardableResult
+    public func importLocalGgufDocument(
+        from sourceURL: URL,
+        for item: MobileModelCatalogItem
+    ) async -> ModelInstallState {
+        let modelId = item.id
+        setState(.verifyingSha256, forModelId: modelId)
+        let scoped = sourceURL.startAccessingSecurityScopedResource()
+        defer {
+            if scoped {
+                sourceURL.stopAccessingSecurityScopedResource()
+            }
+        }
+
+        let stagedResult: Result<URL, Error> = await Task.detached(priority: .userInitiated) {
+            guard sourceURL.pathExtension.lowercased() == "gguf" else {
+                return .failure(NSError(
+                    domain: NSCocoaErrorDomain,
+                    code: NSFileReadInvalidFileNameError,
+                    userInfo: [NSLocalizedDescriptionKey: "Imported document must have a .gguf extension."]
+                ))
+            }
+            switch Self.validateGgufHeader(at: sourceURL, expectedSizeBytes: item.expectedSizeBytes) {
+            case .failure(let err):
+                return .failure(err)
+            case .success:
+                break
+            }
+            let stagingURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("sw-import-\(modelId)-\(UUID().uuidString).gguf.part")
+            do {
+                try Self.stageIncomingDownload(from: sourceURL, to: stagingURL)
+                return .success(stagingURL)
+            } catch {
+                Self.deleteRegularFileNoFollow(at: stagingURL)
+                return .failure(error)
+            }
+        }.value
+
+        switch stagedResult {
+        case .failure(let error):
+            let failedState: ModelInstallState = .failed(reason: error.localizedDescription)
+            setState(failedState, forModelId: modelId)
+            return failedState
+        case .success(let stagingURL):
+            let outcome = await verifyAndInstallDownloadedFileSerialized(for: item, tempLocation: stagingURL)
+            clearPersistedResumeData(forModelId: modelId)
+            setState(outcome, forModelId: modelId)
+            if case .installed(_, true) = outcome {
+                onModelInstalled?(modelId)
+                SelfwareVoiceOverAnnouncer.announce("Imported and verified local GGUF model \(item.displayName).")
+            }
+            return outcome
         }
     }
 
@@ -950,6 +1169,24 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
         promoteStagedItem: (URL, URL) throws -> Void,
         fsyncModelsDirectory: (URL) throws -> Void
     ) -> ModelInstallState {
+        Self.performVerifiedFileInstallation(
+            modelsDirectory: modelsDirectory,
+            for: item,
+            tempLocation: tempLocation,
+            fsyncStagedFile: fsyncStagedFile,
+            promoteStagedItem: promoteStagedItem,
+            fsyncModelsDirectory: fsyncModelsDirectory
+        )
+    }
+
+    private nonisolated static func performVerifiedFileInstallation(
+        modelsDirectory: URL,
+        for item: MobileModelCatalogItem,
+        tempLocation: URL,
+        fsyncStagedFile: (URL) throws -> Void,
+        promoteStagedItem: (URL, URL) throws -> Void,
+        fsyncModelsDirectory: (URL) throws -> Void
+    ) -> ModelInstallState {
         let destURL = modelsDirectory.appendingPathComponent(item.filename)
         return ModelWriterLockTable.withExclusivePathLock(for: destURL) {
             let backupURL = destURL.appendingPathExtension("bak")
@@ -1087,16 +1324,25 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
         }
     }
 
-    /// Serialized async wrapper around `verifyAndInstallDownloadedFile` gated through `ModelInstallWriteCoordinator`.
+    /// Serialized async wrapper around `verifyAndInstallDownloadedFile` gated through `ModelInstallWriteCoordinator`,
+    /// offloading synchronous SHA-256 streaming and `fsync` work completely off `@MainActor`.
     public func verifyAndInstallDownloadedFileSerialized(
         for item: MobileModelCatalogItem,
         tempLocation: URL
     ) async -> ModelInstallState {
-        let destKey = modelsDirectory.appendingPathComponent(item.filename).standardizedFileURL.path
-        return await ModelInstallWriteCoordinator.shared.runSerialized(key: destKey) { [self] in
-            await MainActor.run {
-                self.verifyAndInstallDownloadedFile(for: item, tempLocation: tempLocation)
-            }
+        let targetModelsDir = modelsDirectory
+        let destKey = targetModelsDir.appendingPathComponent(item.filename).standardizedFileURL.path
+        return await ModelInstallWriteCoordinator.shared.runSerialized(key: destKey) {
+            await Task.detached(priority: .userInitiated) {
+                Self.performVerifiedFileInstallation(
+                    modelsDirectory: targetModelsDir,
+                    for: item,
+                    tempLocation: tempLocation,
+                    fsyncStagedFile: Self.fsyncRegularFile(at:),
+                    promoteStagedItem: Self.atomicRenameRegularFile(from:to:),
+                    fsyncModelsDirectory: Self.fsyncDirectory(at:)
+                )
+            }.value
         }
     }
 
@@ -1176,10 +1422,16 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
             return
         }
         setState(.verifyingSha256, forModelId: modelId)
-        let outcome = verifyAndInstallDownloadedFile(for: item, tempLocation: tempLocation)
-        setState(outcome, forModelId: modelId)
-        if case .installed(_, true) = outcome {
-            onModelInstalled?(modelId)
+        Task { [weak self] in
+            guard let self else { return }
+            let outcome = await self.verifyAndInstallDownloadedFileSerialized(for: item, tempLocation: tempLocation)
+            self.clearPersistedResumeData(forModelId: modelId)
+            self.lastProgressByModelId.removeValue(forKey: modelId)
+            self.setState(outcome, forModelId: modelId)
+            if case .installed(_, true) = outcome {
+                self.onModelInstalled?(modelId)
+                SelfwareVoiceOverAnnouncer.announce("Installed and verified GGUF model \(item.displayName).")
+            }
         }
     }
 }
@@ -1279,6 +1531,9 @@ public struct ModelManagerView: View {
     @State private var pairingStatusMessage: String? = nil
     @State private var pairingVerifiedSuccess: Bool = false
     @State private var isPairingInFlight: Bool = false
+    @State private var cachedStorageCapacity: (availableMb: UInt64, totalMb: UInt64)? = nil
+    @State private var pendingImportCatalogItem: MobileModelCatalogItem? = nil
+    @State private var isShowingGgufFileImporter: Bool = false
 
     public init(
         installer: LocalModelInstaller,
@@ -1331,7 +1586,32 @@ public struct ModelManagerView: View {
         }
         .onAppear {
             onEvaluateCompatibility?()
+            Task.detached(priority: .utility) {
+                let probed = ApplePeripheralBridge.probeLocalStorageCapacityMb()
+                await MainActor.run {
+                    cachedStorageCapacity = probed
+                }
+            }
         }
+        #if canImport(UniformTypeIdentifiers)
+        .fileImporter(
+            isPresented: $isShowingGgufFileImporter,
+            allowedContentTypes: [.data, .item],
+            allowsMultipleSelection: false
+        ) { result in
+            guard let targetItem = pendingImportCatalogItem else { return }
+            pendingImportCatalogItem = nil
+            switch result {
+            case .success(let urls):
+                guard let selectedURL = urls.first else { return }
+                Task {
+                    _ = await installer.importLocalGgufDocument(from: selectedURL, for: targetItem)
+                }
+            case .failure(let error):
+                SelfwareVoiceOverAnnouncer.announce("Local GGUF import cancelled or failed: \(error.localizedDescription)")
+            }
+        }
+        #endif
         .sheet(isPresented: $showLanPairingSheet) {
             lanPairingSheet
                 .selfwareResponsiveSheetPresentation(horizontalSizeClass: horizontalSizeClass)
@@ -1591,28 +1871,38 @@ public struct ModelManagerView: View {
                         }
                     }
                 } else {
-                    guard Self.extractAndValidatePairingEndpoint(from: pairingUriInput) != nil else {
-                        SelfwareHaptics.milestoneGuardrail()
-                        pairingVerifiedSuccess = false
-                        pairingStatusMessage = "Blocked: pairing URI is malformed or resolves outside private RFC-1918 / loopback / Tailscale LAN."
-                        return
-                    }
-                    if let onPairDesktopUri {
-                        switch onPairDesktopUri(pairingUriInput) {
-                        case .success(let summary):
-                            SelfwareHaptics.milestoneVerified()
-                            pairingVerifiedSuccess = true
-                            pairingStatusMessage = summary
-                            showLanPairingSheet = false
-                        case .failure(let err):
-                            SelfwareHaptics.milestoneGuardrail()
-                            pairingVerifiedSuccess = false
-                            pairingStatusMessage = err.localizedDescription
+                    isPairingInFlight = true
+                    let uriSnapshot = pairingUriInput
+                    Task {
+                        let resolvedEndpoint = await Task.detached(priority: .userInitiated) {
+                            Self.extractAndValidatePairingEndpoint(from: uriSnapshot)
+                        }.value
+                        await MainActor.run {
+                            isPairingInFlight = false
+                            guard resolvedEndpoint != nil else {
+                                SelfwareHaptics.milestoneGuardrail()
+                                pairingVerifiedSuccess = false
+                                pairingStatusMessage = "Blocked: pairing URI is malformed or resolves outside private RFC-1918 / loopback / Tailscale LAN."
+                                return
+                            }
+                            if let onPairDesktopUri {
+                                switch onPairDesktopUri(uriSnapshot) {
+                                case .success(let summary):
+                                    SelfwareHaptics.milestoneVerified()
+                                    pairingVerifiedSuccess = true
+                                    pairingStatusMessage = summary
+                                    showLanPairingSheet = false
+                                case .failure(let err):
+                                    SelfwareHaptics.milestoneGuardrail()
+                                    pairingVerifiedSuccess = false
+                                    pairingStatusMessage = err.localizedDescription
+                                }
+                            } else {
+                                SelfwareHaptics.milestoneGuardrail()
+                                pairingVerifiedSuccess = false
+                                pairingStatusMessage = "Authenticated LAN pairing transport not connected — local URI construction alone never marks pairing complete."
+                            }
                         }
-                    } else {
-                        SelfwareHaptics.milestoneGuardrail()
-                        pairingVerifiedSuccess = false
-                        pairingStatusMessage = "Authenticated LAN pairing transport not connected — local URI construction alone never marks pairing complete."
                     }
                 }
             } label: {
@@ -1641,7 +1931,7 @@ public struct ModelManagerView: View {
 
     /// Parses a `selfware://mesh/pair?...` URI and verifies its `endpoint=` target through
     /// `SovereignLanPinningValidator` (every resolved DNS address must be strictly private LAN/loopback/Tailscale).
-    public static func extractAndValidatePairingEndpoint(from rawUri: String) -> URL? {
+    public nonisolated static func extractAndValidatePairingEndpoint(from rawUri: String) -> URL? {
         let trimmed = rawUri.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let outer = URLComponents(string: trimmed),
               outer.scheme?.lowercased() == "selfware",
@@ -1696,7 +1986,7 @@ public struct ModelManagerView: View {
     }
 
     private var compatibilityCheckerCard: some View {
-        let storage = ApplePeripheralBridge.probeLocalStorageCapacityMb()
+        let storage = cachedStorageCapacity
         let thermal = ApplePeripheralBridge.currentThermalStateLabel()
         let metrics = compatibilityReport?.deviceMetrics
         let isSim = metrics?.platform == "ios_simulator"
@@ -1744,7 +2034,10 @@ public struct ModelManagerView: View {
                 )
                 compatibilityRow("MedGemma Residency", value: metrics.medgemmaResidencyTier)
             } else {
-                compatibilityRow("Free Storage", value: "\(storage.availableMb) MiB / \(storage.totalMb) MiB")
+                compatibilityRow(
+                    "Free Storage",
+                    value: storage.map { "\($0.availableMb) MiB / \($0.totalMb) MiB" } ?? "Measuring…"
+                )
                 compatibilityRow("Thermal State", value: thermal)
                 Text("Tap Re-evaluate Compatibility to probe all 10 pinned 4 GB & MedGemma 2 E4B models.")
                     .font(.caption)
@@ -1846,22 +2139,44 @@ public struct ModelManagerView: View {
 
             switch state {
             case .notInstalled:
-                Button {
-                    SelfwareHaptics.tap()
-                    installer.startOrResumeDownload(item: item, airGapLocked: airGapHardLock)
-                } label: {
-                    Label(
-                        isIncompatible
-                            ? "Incompatible on This Device"
-                            : (airGapHardLock ? "Air-Gap Locked (Unlock to Download)" : "Download & Verify SHA-256"),
-                        systemImage: (airGapHardLock || isIncompatible) ? "lock.fill" : "arrow.down.circle.fill"
-                    )
-                    .font(SelfwareTypography.body.weight(.semibold))
-                    .frame(maxWidth: .infinity, minHeight: SelfwareMetrics.minTouchTarget - 4)
-                    .foregroundStyle(resolvedFg)
+                VStack(alignment: .leading, spacing: 8) {
+                    Button {
+                        SelfwareHaptics.tap()
+                        installer.startOrResumeDownload(item: item, airGapLocked: airGapHardLock)
+                    } label: {
+                        Label(
+                            isIncompatible
+                                ? "Incompatible on This Device"
+                                : (airGapHardLock
+                                    ? "Air-Gap Locked (Unlock to Download)"
+                                    : (installer.hasPersistedResumeData(forModelId: item.id)
+                                        ? "Resume Download & Verify SHA-256"
+                                        : "Download & Verify SHA-256")),
+                            systemImage: (airGapHardLock || isIncompatible) ? "lock.fill" : "arrow.down.circle.fill"
+                        )
+                        .font(SelfwareTypography.body.weight(.semibold))
+                        .frame(maxWidth: .infinity, minHeight: SelfwareMetrics.minTouchTarget - 4)
+                        .foregroundStyle(resolvedFg)
+                    }
+                    .selfwareProminentButton(tint: resolvedTint)
+                    .disabled(buttonDisabled)
+
+                    #if canImport(UniformTypeIdentifiers)
+                    Button {
+                        SelfwareHaptics.tap()
+                        pendingImportCatalogItem = item
+                        isShowingGgufFileImporter = true
+                    } label: {
+                        Label("Import Local .gguf File (0 B Cloud)…", systemImage: "folder.badge.plus")
+                            .font(SelfwareTypography.bodySecondary.weight(.semibold))
+                            .frame(maxWidth: .infinity, minHeight: SelfwareMetrics.minTouchTarget - 6)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(SelfwarePalette.chromeAccentInk)
+                    .disabled(buttonDisabled)
+                    .accessibilityLabel("Import local GGUF file for \(item.displayName)")
+                    #endif
                 }
-                .selfwareProminentButton(tint: resolvedTint)
-                .disabled(buttonDisabled)
 
             case .downloading(let progress, _):
                 VStack(alignment: .leading, spacing: 8) {
@@ -1884,6 +2199,55 @@ public struct ModelManagerView: View {
                         }
                         .buttonStyle(.plain)
                         .foregroundStyle(SelfwarePalette.chromeAccentInk)
+
+                        Button {
+                            SelfwareHaptics.tap()
+                            installer.cancelDownload(modelId: item.id)
+                        } label: {
+                            Text("Cancel")
+                                .font(SelfwareTypography.monoBadge)
+                                .padding(.horizontal, 10)
+                                .higTouchTarget()
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(SelfwarePalette.statusBlockedInk)
+                    }
+                }
+
+            case .paused(let progress, let resumable):
+                VStack(alignment: .leading, spacing: 8) {
+                    ProgressView(value: progress)
+                        .tint(SelfwarePalette.statusPartial)
+                    HStack {
+                        Text(String(format: "Paused %.0f%%%@", progress * 100, resumable ? " (Resume Saved)" : ""))
+                            .font(SelfwareTypography.monoCode)
+                            .monospacedDigit()
+                            .foregroundStyle(SelfwarePalette.textSecondary)
+                        Spacer()
+                        Button {
+                            SelfwareHaptics.tap()
+                            installer.startOrResumeDownload(item: item, airGapLocked: airGapHardLock)
+                        } label: {
+                            Text("Resume")
+                                .font(SelfwareTypography.monoBadge)
+                                .padding(.horizontal, 12)
+                                .higTouchTarget()
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(SelfwarePalette.chromeAccentInk)
+                        .disabled(buttonDisabled)
+
+                        Button {
+                            SelfwareHaptics.tap()
+                            installer.cancelDownload(modelId: item.id)
+                        } label: {
+                            Text("Cancel")
+                                .font(SelfwareTypography.monoBadge)
+                                .padding(.horizontal, 10)
+                                .higTouchTarget()
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(SelfwarePalette.statusBlockedInk)
                     }
                 }
 
@@ -1927,6 +2291,20 @@ public struct ModelManagerView: View {
                     .buttonStyle(.bordered)
                     .tint(SelfwarePalette.chromeAccentInk)
                     .disabled(buttonDisabled)
+                    #if canImport(UniformTypeIdentifiers)
+                    Button {
+                        SelfwareHaptics.tap()
+                        pendingImportCatalogItem = item
+                        isShowingGgufFileImporter = true
+                    } label: {
+                        Label("Import Local .gguf File (0 B Cloud)…", systemImage: "folder.badge.plus")
+                            .font(SelfwareTypography.bodySecondary.weight(.semibold))
+                            .frame(maxWidth: .infinity, minHeight: SelfwareMetrics.minTouchTarget - 6)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(SelfwarePalette.chromeAccentInk)
+                    .disabled(buttonDisabled)
+                    #endif
                 }
             }
         }
@@ -1936,6 +2314,6 @@ public struct ModelManagerView: View {
 
 internal extension AirGapTransferPolicyController {
     var airGapHardLockBlockedForLan: Bool {
-        airGapHardLocked || (!lanControlExplicitlyUnlocked && !downloadWindowExplicitlyUnlocked)
+        airGapHardLocked || !lanControlExplicitlyUnlocked
     }
 }

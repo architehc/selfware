@@ -359,8 +359,23 @@ async function refreshAgents() {
     const data = await apiRequest('/api/phi/agents');
     state.agentsData = data;
     const badge = $('fleet-summary-badge');
+    const fleetHealth = data.health || data.signal_state || 'observed_signals';
+    const warningRows = Number(data.warning_rows) || 0;
+    const degradedRows = Number(data.degraded_rows) || 0;
     if (badge) {
-        badge.textContent = `${data.total} runs (${data.active} active · ${data.caveated} caveated)`;
+        const fleetTone = (fleetHealth === 'degraded' || degradedRows > 0)
+            ? 'danger'
+            : (fleetHealth === 'warning' || warningRows > 0)
+                ? 'warn'
+                : (Number(data.total) > 0 ? 'ok' : 'neutral');
+        badge.className = `status-badge ${fleetTone}`;
+        const summaryParts = [`${data.active} active`, `${data.caveated} caveated`];
+        if (warningRows > 0) summaryParts.push(`${warningRows} warning`);
+        if (degradedRows > 0) summaryParts.push(`${degradedRows} degraded`);
+        if (fleetHealth === 'warning' || fleetHealth === 'degraded') {
+            summaryParts.push(fleetHealth);
+        }
+        badge.textContent = `${data.total} runs (${summaryParts.join(' · ')})`;
     }
     const list = $('agent-fleet-list');
     if (!list) return;
@@ -381,8 +396,22 @@ async function refreshAgents() {
         const title = document.createElement('strong');
         title.textContent = `${ag.id} · ${ag.role} (${ag.tier || 'auto'})`;
         const stBadge = document.createElement('span');
-        stBadge.className = `status-badge ${ag.status === 'completed' ? 'ok' : ag.status === 'completed_with_caveat' ? 'warn' : ag.status === 'failed' ? 'danger' : 'neutral'}`;
-        stBadge.textContent = ag.status;
+        const baseTone = ag.status === 'completed'
+            ? 'ok'
+            : ag.status === 'completed_with_caveat'
+                ? 'warn'
+                : (ag.status === 'failed' || ag.status === 'aborted')
+                    ? 'danger'
+                    : 'neutral';
+        const memberTone = ag.signal_state === 'degraded'
+            ? 'danger'
+            : ag.signal_state === 'warning'
+                ? (baseTone === 'danger' ? 'danger' : 'warn')
+                : baseTone;
+        stBadge.className = `status-badge ${memberTone}`;
+        stBadge.textContent = (ag.signal_state === 'warning' || ag.signal_state === 'degraded')
+            ? `${ag.status} · ${ag.signal_state}`
+            : ag.status;
         head.append(title, stBadge);
 
         const meta = document.createElement('div');

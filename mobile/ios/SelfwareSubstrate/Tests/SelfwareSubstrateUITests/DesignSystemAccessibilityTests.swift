@@ -707,6 +707,7 @@ final class DesignSystemAccessibilityTests: XCTestCase {
             dnsResolver: { _ in ["192.168.1.42"] },
             nativeClient: spy
         )
+        controller.setLanControlAllowed(true)
         let store = ControlPlaneStore(
             arguments: [],
             networkController: controller,
@@ -794,33 +795,44 @@ final class DesignSystemAccessibilityTests: XCTestCase {
         XCTAssertTrue(store.isPairedOverLan)
         XCTAssertTrue(store.hasVerifiedQrPinnedSession)
 
-        // 4. Signed GET /api/mesh/approvals attaches x-selfware-mesh-{device,ts,sig} and decodes { approvals, count }
-        let shaHex = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-        let challengeNonce = "nonce_server_challenge_9876543210"
+        // 4. Signed GET /api/mesh/approvals attaches x-selfware-mesh-{device,ts,sig} and verifies desktop Ed25519 v1 signatures
+        let shaHex = MobilePendingApproval.computeCanonicalPayloadSha256(
+            toolName: "shell_exec",
+            diffOrPreview: "cargo test --lib"
+        )
+        let challengeNonce = "9876543210fedcba9876543210fedcba"
         let pollNowMs = UInt64(Date().timeIntervalSince1970 * 1000)
+        let mockHubId = store.qrPinnedMeshSession?.hubId ?? "hub_0123456789abcdef0123456789abcdef"
         MockAirGapURLProtocol.install { req in
-            XCTAssertNotNil(req.value(forHTTPHeaderField: "x-selfware-mesh-device"))
-            XCTAssertNotNil(req.value(forHTTPHeaderField: "x-selfware-mesh-ts"))
+            let reqDev = try XCTUnwrap(req.value(forHTTPHeaderField: "x-selfware-mesh-device"))
+            let reqTsStr = try XCTUnwrap(req.value(forHTTPHeaderField: "x-selfware-mesh-ts"))
+            let reqTs = try XCTUnwrap(UInt64(reqTsStr))
             let sigHex = req.value(forHTTPHeaderField: "x-selfware-mesh-sig") ?? ""
             XCTAssertEqual(sigHex.count, 128)
-            let pollPayload: [String: Any] = [
-                "approvals": [
-                    [
-                        "approval_id": "appr_live_01",
-                        "tool_name": "shell_exec",
-                        "risk_label": "[executes command]",
-                        "summary": "Run cargo test --lib",
-                        "diff_or_preview": "cargo test --lib",
-                        "payload_sha256": shaHex,
-                        "biometric_challenge_nonce": challengeNonce,
-                        "created_at_ms": pollNowMs - 1_000,
-                        "expires_at_ms": pollNowMs + 300_000,
-                    ],
-                ],
-                "count": 1,
-                "cloud_bytes_sent": 0,
-            ]
-            let data = try JSONSerialization.data(withJSONObject: pollPayload)
+            let unsignedCard = MobilePendingApproval(
+                approvalId: "appr_live_01",
+                toolName: "shell_exec",
+                riskLabel: "[executes command]",
+                summary: "Run cargo test --lib",
+                diffOrPreview: "cargo test --lib",
+                payloadSha256: shaHex,
+                biometricChallengeNonce: challengeNonce,
+                createdAtMs: pollNowMs - 1_000,
+                expiresAtMs: pollNowMs + 300_000,
+                isLocalPreview: false
+            )
+            let signedCard = try unsignedCard.signedByDesktopHub(
+                hubId: mockHubId,
+                desktopPrivateKey: spy.desktopKey
+            )
+            let signedEnvelope = try MeshApprovalsPollEnvelope.signedByDesktopHub(
+                hubId: mockHubId,
+                deviceId: reqDev,
+                requestTimestampMs: reqTs,
+                cards: [signedCard],
+                desktopPrivateKey: spy.desktopKey
+            )
+            let data = try JSONEncoder().encode(signedEnvelope)
             let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
             return (resp, data, false)
         }
@@ -924,25 +936,33 @@ final class DesignSystemAccessibilityTests: XCTestCase {
         XCTAssertEqual(store.pendingApprovals.count, 1)
         XCTAssertNil(store.lastDecisionReceipt)
 
-        // 5f. Verified HTTP 200 + toctou_verified == true + hardware_attestation_verified == true commits and removes approval
+        // 5f. Verified HTTP 200 + toctou_verified == true + hardware_attestation_verified == true + desktop Ed25519 v1 signature commits and removes approval
         MockAirGapURLProtocol.install { req in
             let bodyObj = (try? JSONSerialization.jsonObject(with: req.httpBody ?? Data()) as? [String: Any]) ?? [:]
             XCTAssertEqual(bodyObj["biometric_challenge_nonce"] as? String, challengeNonce)
             XCTAssertNotNil(bodyObj["biometric_p256_sig_der_hex"])
-            let verifiedAck: [String: Any] = [
-                "status": "decided",
-                "approval_id": liveApproval.approvalId,
-                "decision": "once",
-                "permission_answer": "once",
-                "payload_sha256": shaHex,
-                "toctou_verified": true,
-                "biometric_key_signature_valid": true,
-                "hardware_attestation_verified": true,
-                "biometric_verified": true,
-                "decided_at_ms": UInt64(Date().timeIntervalSince1970 * 1000),
-                "cloud_bytes_sent": 0,
-            ]
-            let data = try JSONSerialization.data(withJSONObject: verifiedAck)
+            let reqDeviceId = (bodyObj["device_id"] as? String) ?? "ios-selfware-mobile"
+            let commitNow = UInt64(Date().timeIntervalSince1970 * 1000)
+            let signedAck = try MeshDecideAckEnvelope(
+                status: "decided",
+                approvalId: liveApproval.approvalId,
+                decision: "once",
+                permissionAnswer: "once",
+                payloadSha256: shaHex,
+                toctouVerified: true,
+                biometricKeySignatureValid: true,
+                hardwareAttestationVerified: true,
+                biometricVerified: true,
+                decidedAtUnixMs: commitNow,
+                cloudBytesSent: 0
+            ).signedByDesktopHub(
+                hubId: mockHubId,
+                deviceId: reqDeviceId,
+                biometricChallengeNonce: challengeNonce,
+                serverCommitTimestampMs: commitNow,
+                desktopPrivateKey: spy.desktopKey
+            )
+            let data = try JSONEncoder().encode(signedAck)
             let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
             return (resp, data, false)
         }
@@ -1052,6 +1072,7 @@ final class DesignSystemAccessibilityTests: XCTestCase {
             },
             nativeClient: spy
         )
+        rebindController.setLanControlAllowed(true)
 
         XCTAssertThrowsError(try rebindController.resolveAndPinMeshUrl(URL(string: "http://rebind.local:7777/api/mesh/approvals")!)) { err in
             XCTAssertEqual(err as? AirGapNetworkError, .disallowedResolvedIp(host: "rebind.local", ip: "8.8.8.8"))

@@ -6,40 +6,91 @@
 
 ## Installation
 
-### Prebuilt binary (recommended for Day-0)
+### From crates.io via Cargo (verified live today)
 
-The Day-0 installers download the release archive for your OS/architecture,
-cryptographically verify its SHA-256 checksum and Sigstore `cosign` keyless OIDC
-signature before extracting, and keep the bundled `bin/llama-server` runtime and
-`models/` GGUF weights co-located with `selfware` so offline `selfware boot` and
-`selfware guide` work immediately.
+Install the published crate with locked dependencies (requires Rust and native build packages; on Debian/Ubuntu, install `pkg-config libssl-dev cmake libdbus-1-dev libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev libxcb-composite0-dev`):
+
+```bash
+cargo install selfware --locked
+```
+
+### Signed prebuilt binary (`v0.9.23+` GitHub Releases)
+
+Starting in `v0.9.23`, the Day-0 release installers download the release archive for
+your OS/architecture, cryptographically verify its SHA-256 checksum (`SHA256SUMS`) and
+Sigstore `cosign` keyless OIDC signature before extracting, and keep the bundled
+`bin/llama-server` runtime and `models/` GGUF weights co-located with `selfware` so
+offline `selfware boot` and `selfware guide` work immediately.
 
 **Linux & macOS** (requires `curl`, `tar`/`unzip`, `sha256sum` or `shasum`, and Sigstore `cosign` v2+ for keyless OIDC signature verification — or pair an explicit `--sha256 <64-hex>` with `--allow-unverified-cosign`):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/architehc/selfware/main/scripts/install.sh | bash
+# Tag-pinned download + SHA256SUMS + cosign verification for v0.9.23+:
+TAG="v0.9.23"
+BASE="https://github.com/architehc/selfware/releases/download/${TAG}"
+curl -fsSLO "${BASE}/install.sh" \
+     -fsSLO "${BASE}/SHA256SUMS" \
+     -fsSLO "${BASE}/SHA256SUMS.sig" \
+     -fsSLO "${BASE}/SHA256SUMS.pem"
+cosign verify-blob \
+  --signature SHA256SUMS.sig \
+  --certificate SHA256SUMS.pem \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-identity-regexp "^https://github\.com/architehc/selfware/\.github/workflows/release\.yml@refs/tags/${TAG}$" \
+  SHA256SUMS
+grep "  install.sh$" SHA256SUMS | (sha256sum -c - 2>/dev/null || shasum -a 256 -c -)
+less install.sh   # inspect before running
+bash install.sh --version "${TAG}"
+
+# Or download from the latest published v0.9.23+ release, inspect, then execute:
+curl -fsSLo install.sh https://github.com/architehc/selfware/releases/latest/download/install.sh
+less install.sh   # inspect before running
+bash install.sh
 ```
 
-Pinned, SHA-256-verified, or custom-directory options:
+Pinned SHA-256, custom-directory, or dry-run options:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/architehc/selfware/main/scripts/install.sh | bash -s -- \
-  --version v0.9.22 \
+curl -fsSLo install.sh https://github.com/architehc/selfware/releases/latest/download/install.sh
+bash install.sh \
+  --version v0.9.23 \
   --sha256 <64-hex-sha256> \
   --install-dir "$HOME/.local/share/selfware" \
   --dry-run
 ```
 
+> **Note:** Standalone `install.sh` / `install.ps1` assets and signed `SHA256SUMS` manifests are attached to GitHub Releases starting in `v0.9.23`. `/releases/latest/download/install.sh` (`install.ps1`) only resolves when the latest published GitHub Release is `v0.9.23` or newer (older pre-`v0.9.23` source-only releases do not attach standalone installer scripts, and `/releases/download/v0.9.23/...` resolves once tag `v0.9.23` is published). Before `v0.9.23` is published — or when targeting older tags — use `cargo install selfware --locked` above, compile from source below, or install a locally built bundle with `--from-archive` / `-FromArchive`.
+
 **Windows (PowerShell, x86_64)** (requires Windows 10/11 or Windows Server 2019+ `x86_64`, Windows PowerShell 5.1+ or PowerShell 7+ `pwsh`, TLS 1.2 outbound HTTPS to GitHub Releases, built-in `Get-FileHash` & `Expand-Archive` from `Microsoft.PowerShell.Utility` / `Microsoft.PowerShell.Archive`, and Sigstore `cosign.exe` v2+ on `PATH` — or pair an explicit `-Sha256 <64-hex>` with `-AllowUnverifiedCosign`, or use `-AllowUnverified` for air-gapped `-FromArchive` installs without reachable manifests):
 
 ```powershell
-irm https://raw.githubusercontent.com/architehc/selfware/main/scripts/install.ps1 | iex
+# Tag-pinned v0.9.23+ download + SHA256SUMS + cosign verification:
+$Tag = "v0.9.23"
+$Base = "https://github.com/architehc/selfware/releases/download/$Tag"
+foreach ($Asset in @("install.ps1", "SHA256SUMS", "SHA256SUMS.sig", "SHA256SUMS.pem")) {
+  Invoke-WebRequest -Uri "$Base/$Asset" -OutFile $Asset
+}
+cosign.exe verify-blob `
+  --signature SHA256SUMS.sig `
+  --certificate SHA256SUMS.pem `
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com `
+  --certificate-identity-regexp "^https://github\.com/architehc/selfware/\.github/workflows/release\.yml@refs/tags/$Tag$" `
+  SHA256SUMS
+$Expected = (Select-String -Path .\SHA256SUMS -Pattern "  install\.ps1$").Line.Split(" ")[0]
+if ((Get-FileHash .\install.ps1 -Algorithm SHA256).Hash.ToLower() -ne $Expected.ToLower()) { throw "install.ps1 SHA-256 mismatch" }
+Get-Content .\install.ps1 | Out-Host -Paging   # inspect before running
+.\install.ps1 -Version $Tag
+
+# Or download from the latest published v0.9.23+ release:
+Invoke-WebRequest -Uri https://github.com/architehc/selfware/releases/latest/download/install.ps1 -OutFile install.ps1
+Get-Content .\install.ps1 | Out-Host -Paging   # inspect before running
+.\install.ps1 -Version v0.9.23
 ```
 
 Or run locally with explicit parameters (add `-AllowUnverifiedCosign` when `cosign.exe` v2+ is not installed on `PATH`):
 
 ```powershell
-.\scripts\install.ps1 -Version v0.9.22 -Sha256 <64-hex-sha256> -InstallDir "$env:LOCALAPPDATA\selfware" -DryRun
+.\install.ps1 -Version v0.9.23 -Sha256 <64-hex-sha256> -InstallDir "$env:LOCALAPPDATA\selfware" -DryRun
 ```
 
 ### Compile from source
@@ -75,13 +126,13 @@ selfware --version
 
 ### Run doctor first
 
-Before doing anything else, run the system doctor to verify core dependencies are available:
+Before doing anything else, run the system doctor to verify core dependencies and local configuration:
 
 ```bash
 selfware doctor
 ```
 
-This checks core tools (rustc, cargo, git), optional language runtimes, browser automation, and computer control. Run `selfware llm-doctor` separately if you want backend/model diagnostics.
+This checks core tools (`rustc`, `cargo`, `git`), optional language runtimes, browser automation, computer control, and local configuration files — and only probes an explicitly configured endpoint or local server (it never contacts the unconfigured compiled-in hosted cloud endpoint on a fresh install or under `--offline`; pass `--report-only` for informational exit-0 checks). Run `selfware llm-doctor` separately for deep LLM backend/model capability diagnostics.
 
 ## First Run
 
@@ -126,7 +177,7 @@ Selfware looks for configuration in this order:
 3. `selfware.toml` in the current directory
 4. `~/.config/selfware/config.toml`
 
-If no config file is found, `Config::default()` compiles in `endpoint = "https://llm.selfware.design/v1"` and `model = "deepseek-v4.1-flash"`. For OpenRouter or a local loopback backend, write a config file (or run `selfware boot` / `selfware init`) pointing at it; pass `--offline` (or `SELFWARE_OFFLINE=1`) to enforce strict loopback-only zero internet egress. For recommended settings on supported models, see
+If no config file is found, `Config::default()` compiles in `endpoint = "https://llm.selfware.design/v1"` and `model = "deepseek-v4.1-flash"`. For OpenRouter or a local loopback backend, write a config file (or run `selfware boot` / `selfware init`) pointing at it; pass `--offline` (or `SELFWARE_OFFLINE=1`) to enforce cooperative loopback-only zero-egress across built-in HTTP/LLM/browser/package/doctor/boot/container/URL and known-launcher gates, and pair `--offline` with `--sandbox` when OS network-namespace (`connect()`) containment of arbitrary native executables or MCP servers is required. For recommended settings on supported models, see
 [Built-in Model Profiles](../README.md#built-in-model-profiles).
 
 ### Create your config
@@ -200,8 +251,8 @@ Set the API key securely (do not put it in the config file):
 # Option 1: Environment variable (recommended)
 export SELFWARE_API_KEY="sk-..."
 
-# Option 2: OS keyring
-selfware config set-key "sk-..."
+# Option 2: OS keyring (via stdin or interactive prompt so secrets never appear in `ps` argv)
+printf '%s\n' "$SELFWARE_API_KEY" | selfware config set-key --api-key-stdin
 ```
 
 Selfware also reads from the OS keyring if a key is already stored there; `selfware config set-key` writes to it (prompting for the key when the argument is omitted).

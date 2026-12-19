@@ -3223,6 +3223,86 @@ theorem checkpoint_resume_invalidates_changed_inputs_or_upstream
     shouldResumeSkipStepEffective hasCp wfInMatch effFpMatch true st = false := by
   cases hasCp <;> cases wfInMatch <;> cases effFpMatch <;> cases upInv <;> cases st <;> decide
 
+/-- Composite child-step digest check for `Condition` (`then_steps`/`else_steps`),
+    `Loop` (`do_steps`), and `Until` (`do_steps`) blocks in
+    `step_effective_resume_fingerprint` (`src/orchestration/workflows/checkpoint.rs`). -/
+def compositeChildDigestsMatch (childPairs : List (Nat × Nat)) : Bool :=
+  childPairs.all (fun pair => pair.1 == pair.2)
+
+/-- DAG step invalidation rule in `try_skip_resumed_step` (`src/orchestration/workflows.rs`):
+    an uncompleted step (`!inCheckpointCompleted`), a step whose own or composite-child
+    fingerprint changed (`!localMatch`), or a step depending on any `dep ∈ inv` enters `inv`. -/
+def dagTransitiveInvalidated
+    (inv : List Nat) (inCheckpointCompleted localMatch : Bool) (deps : List Nat) : Bool :=
+  !inCheckpointCompleted || !localMatch || deps.any (fun d => inv.contains d)
+
+/-- Topological accumulation of `progress.invalidated_steps` in `try_skip_resumed_step`:
+    whenever a DAG step is uncompleted, locally modified, or has an invalidated upstream
+    dependency, its `stepId` is recorded in `inv` so downstream dependents re-run. -/
+def pa36StepDagInvalidation
+    (inv : List Nat) (stepId : Nat) (inCheckpointCompleted localMatch : Bool) (deps : List Nat) : List Nat :=
+  if dagTransitiveInvalidated inv inCheckpointCompleted localMatch deps then
+    if inv.contains stepId then inv else inv ++ [stepId]
+  else
+    inv
+
+theorem pa36_compositeChildDigestsMatch_false_of_mem
+    (childPairs : List (Nat × Nat)) (savedFp curFp : Nat)
+    (hmem : (savedFp, curFp) ∈ childPairs) (hne : savedFp ≠ curFp) :
+    compositeChildDigestsMatch childPairs = false := by
+  unfold compositeChildDigestsMatch
+  apply Bool.eq_false_iff.mpr
+  intro hall
+  have hpair := List.all_eq_true.mp hall (savedFp, curFp) hmem
+  exact hne (beq_iff_eq.mp hpair)
+
+theorem pa36_composite_child_edit_invalidates_resume
+    (hasCp wfIn upInv : Bool) (st : WorkflowStepStatusKind)
+    (childPairs : List (Nat × Nat)) (savedFp curFp : Nat)
+    (hmem : (savedFp, curFp) ∈ childPairs) (hne : savedFp ≠ curFp) :
+    shouldResumeSkipStepEffective
+      hasCp wfIn (compositeChildDigestsMatch childPairs) upInv st = false := by
+  have hcm : compositeChildDigestsMatch childPairs = false :=
+    pa36_compositeChildDigestsMatch_false_of_mem childPairs savedFp curFp hmem hne
+  unfold shouldResumeSkipStepEffective shouldResumeSkipStep
+  simp [hcm]
+
+theorem pa36StepDagInvalidation_contains_of_invalidated
+    (inv : List Nat) (stepId : Nat) (inCp localM : Bool) (deps : List Nat)
+    (hinv : dagTransitiveInvalidated inv inCp localM deps = true) :
+    (pa36StepDagInvalidation inv stepId inCp localM deps).contains stepId = true := by
+  unfold pa36StepDagInvalidation
+  simp [hinv]
+  split
+  · assumption
+  · simp
+
+theorem pa36_uncompleted_upstream_marks_dag_invalidated
+    (hasCp wfIn effFp upLocal : Bool)
+    (inv upDeps downDeps : List Nat) (upId downId : Nat)
+    (hdep : upId ∈ downDeps) :
+    let invAfterUp := pa36StepDagInvalidation inv upId false upLocal upDeps
+    invAfterUp.contains upId = true ∧
+    dagTransitiveInvalidated invAfterUp true true downDeps = true ∧
+    (pa36StepDagInvalidation invAfterUp downId true true downDeps).contains downId = true ∧
+    shouldResumeSkipStepEffective
+      hasCp wfIn effFp (dagTransitiveInvalidated invAfterUp true true downDeps) .completed = false := by
+  dsimp only
+  have hup_inv : (pa36StepDagInvalidation inv upId false upLocal upDeps).contains upId = true :=
+    pa36StepDagInvalidation_contains_of_invalidated inv upId false upLocal upDeps (by
+      unfold dagTransitiveInvalidated
+      simp)
+  have hdown_hit :
+      dagTransitiveInvalidated
+        (pa36StepDagInvalidation inv upId false upLocal upDeps) true true downDeps = true := by
+    unfold dagTransitiveInvalidated
+    simp only [Bool.not_true, Bool.false_or]
+    exact List.any_eq_true.mpr ⟨upId, hdep, hup_inv⟩
+  refine ⟨hup_inv, hdown_hit, ?_, ?_⟩
+  · exact pa36StepDagInvalidation_contains_of_invalidated _ downId true true downDeps hdown_hit
+  · unfold shouldResumeSkipStepEffective shouldResumeSkipStep
+    simp [hdown_hit]
+
 /-! ## PA37: `agent::verification_scope` & `agent::preexisting_failure` Completion Gate & Failure Attribution Lattice (`src/agent/verification_scope.rs`, `src/agent/preexisting_failure.rs`) -/
 
 /-- Scope relevance classification mirroring `Relevance` in `src/agent/verification_scope.rs`. -/
@@ -5515,7 +5595,7 @@ theorem output_reserve_le_quarter_context (ctx maxOut : Nat) :
 
 def measureTierTokensModel
     (rustCodeTokens rustInlineTestTokens rustCompactTokens rustSkeletonTokens
-     nonRustCodeTokens nonRustCompactTokens testNodeTokens : Nat)
+     nonRustCodeTokens nonRustCompactTokens testNodeTokens mapTokens : Nat)
     (mode : EvolveContextMode) : Nat :=
   let rustCodeOnly := rustCodeTokens - rustInlineTestTokens
   match mode with
@@ -5523,22 +5603,25 @@ def measureTierTokensModel
   | .full | .custom => rustCodeOnly + nonRustCodeTokens
   | .compact => rustCompactTokens + nonRustCompactTokens
   | .lite => rustSkeletonTokens + nonRustCodeTokens
-  | .mapMode => 71
+  | .mapMode => mapTokens
 
 theorem tier_measurement_ordering
-    (rc rit rcomp rsk nrc nrcomp tst : Nat)
+    (rc rit rcomp rsk nrc nrcomp tst mapTok : Nat)
+    (hMap : mapTok ≤ rsk + nrc)
     (hRit : rit ≤ rc)
     (hSk : rsk ≤ rc - rit) :
-    measureTierTokensModel rc rit rcomp rsk nrc nrcomp tst .lite ≤
-      measureTierTokensModel rc rit rcomp rsk nrc nrcomp tst .full ∧
-    measureTierTokensModel rc rit rcomp rsk nrc nrcomp tst .full ≤
-      measureTierTokensModel rc rit rcomp rsk nrc nrcomp tst .fullExtended := by
+    measureTierTokensModel rc rit rcomp rsk nrc nrcomp tst mapTok .mapMode ≤
+      measureTierTokensModel rc rit rcomp rsk nrc nrcomp tst mapTok .lite ∧
+    measureTierTokensModel rc rit rcomp rsk nrc nrcomp tst mapTok .lite ≤
+      measureTierTokensModel rc rit rcomp rsk nrc nrcomp tst mapTok .full ∧
+    measureTierTokensModel rc rit rcomp rsk nrc nrcomp tst mapTok .full ≤
+      measureTierTokensModel rc rit rcomp rsk nrc nrcomp tst mapTok .fullExtended := by
   unfold measureTierTokensModel
   dsimp
   omega
 
-theorem lite_preserves_non_rust_verbatim (rc rit rcomp rsk nrc nrcomp tst : Nat) :
-    measureTierTokensModel rc rit rcomp rsk nrc nrcomp tst .lite = rsk + nrc := by
+theorem lite_preserves_non_rust_verbatim (rc rit rcomp rsk nrc nrcomp tst mapTok : Nat) :
+    measureTierTokensModel rc rit rcomp rsk nrc nrcomp tst mapTok .lite = rsk + nrc := by
   rfl
 
 def selectCascadingTier
@@ -8093,9 +8176,22 @@ def toolResultIndicatesSuccessModel
     (explicitSuccessFalse explicitPassedFalse timedOut truthyError nonZeroExit : Bool) : Bool :=
   !explicitSuccessFalse && !explicitPassedFalse && !truthyError && !timedOut && !nonZeroExit
 
-/-- Mirrors `agent::task_runner::RunBudgets::from_config` filtering `0` as unset (`none`). -/
-def filterPositiveBudget (raw : Nat) : Option Nat :=
-  if raw > 0 then some raw else none
+/-- Mirrors `agent::task_runner::RunBudgets::from_config` (`CT-3`):
+    `none` remains uncapped (`none`), explicit zero (`some 0`) is preserved
+    fail-closed as an immediate zero budget (`some 0`), and positive caps
+    (`some (n + 1)`) are preserved verbatim. -/
+def normalizeBudgetCap : Option Nat → Option Nat
+  | none => none
+  | some 0 => some 0
+  | some (n + 1) => some (n + 1)
+
+/-- Hard budget exhaustion predicate for an `Option`-preserving cap:
+    `none` is never exhausted, whereas `some limit` is exhausted whenever `limit ≤ used`
+    (so `some 0` fails closed immediately at `used = 0`). -/
+def budgetCapExhausted (cap : Option Nat) (used : Nat) : Bool :=
+  match cap with
+  | none => false
+  | some limit => decide (limit ≤ used)
 
 theorem envelope_ordinary_code_untouched_and_control_tokens_neutralized :
     envelopeNeutralizes .ordinaryCode = false ∧
@@ -8141,10 +8237,19 @@ theorem tool_result_explicit_false_flags_fail :
     toolResultIndicatesSuccessModel false true false false false = false := by
   decide
 
-theorem run_budgets_filter_zero_as_unset :
-    filterPositiveBudget 0 = none ∧
-    filterPositiveBudget 120 = some 120 := by
-  decide
+theorem run_budgets_preserve_none_and_fail_closed_zero (used : Nat) :
+    normalizeBudgetCap none = none ∧
+    normalizeBudgetCap (some 120) = some 120 ∧
+    normalizeBudgetCap (some 0) = some 0 ∧
+    budgetCapExhausted (normalizeBudgetCap (some 0)) 0 = true ∧
+    budgetCapExhausted (normalizeBudgetCap (some 0)) used = true ∧
+    budgetCapExhausted (normalizeBudgetCap none) used = false := by
+  simp [normalizeBudgetCap, budgetCapExhausted]
+
+theorem normalize_budget_cap_never_widens_some_to_uncapped (n : Nat) :
+    normalizeBudgetCap (some n) ≠ none ∧
+    (∀ used, budgetCapExhausted (normalizeBudgetCap (some (n + 1))) used = true ↔ n + 1 ≤ used) := by
+  cases n <;> simp [normalizeBudgetCap, budgetCapExhausted]
 
 -- ============================================================================
 -- Section PA77: RSI Doctor, Multimodal Rejection & Exit Code Lattice
@@ -9157,9 +9262,14 @@ def exportTablePart1 : List String :=
       let b5 := retryBackoffSecs 5 true 5
       let bLin := retryBackoffSecs 5 false 4
       s!"[\"workflow_lattice:retry_backoff_exponential_and_ceiling_60s\",\"delay=5,exp_attempts_1_2_3_5_and_linear_4\",\"b1={b1}:b2={b2}:b3={b3}:b5={b5}:lin4={bLin}\"]"
-    , let resMatch := shouldResumeSkipStep true true .completed
-      let resChanged := shouldResumeSkipStep true false .completed
-      let resFailed := shouldResumeSkipStep true true .failed
+    , let invAfterUp := pa36StepDagInvalidation [] 1 false true []
+      let resMatch :=
+        shouldResumeSkipStepEffective true true (compositeChildDigestsMatch [(10, 10)]) false .completed
+      let resChanged :=
+        shouldResumeSkipStepEffective true true (compositeChildDigestsMatch [(10, 10), (20, 99)]) false .completed ||
+        shouldResumeSkipStepEffective true false true false .completed ||
+        shouldResumeSkipStepEffective true true true (dagTransitiveInvalidated invAfterUp true true [1]) .completed
+      let resFailed := shouldResumeSkipStepEffective true true true false .failed
       s!"[\"workflow_lattice:checkpoint_fingerprint_resume_invalidation\",\"match_completed_vs_fp_changed_vs_failed\",\"match={resMatch}:fp_changed={resChanged}:prev_failed={resFailed}\"]"
     ]
 
@@ -9605,11 +9715,11 @@ def exportTablePart1 : List String :=
       let r2 := fitBudgetOutputReserve 100000 50000
       let u2 := fitBudgetUsable 100000 50000 85
       s!"[\"evolve_context_envelope:fit_budget_output_reserve_cap_and_usable_ratio\",\"output_reserve_capped_at_quarter_context_and_usable_scaled_by_fit_ratio\",\"b1_reserve={r1}:b1_usable={u1}:b2_reserve={r2}:b2_usable={u2}\"]"
-    , let tFe := measureTierTokensModel 1000 200 656 144 500 410 300 .fullExtended
-      let tFull := measureTierTokensModel 1000 200 656 144 500 410 300 .full
-      let tComp := measureTierTokensModel 1000 200 656 144 500 410 300 .compact
-      let tLite := measureTierTokensModel 1000 200 656 144 500 410 300 .lite
-      let tMap := measureTierTokensModel 1000 200 656 144 500 410 300 .mapMode
+    , let tFe := measureTierTokensModel 1000 200 656 144 500 410 300 64 .fullExtended
+      let tFull := measureTierTokensModel 1000 200 656 144 500 410 300 64 .full
+      let tComp := measureTierTokensModel 1000 200 656 144 500 410 300 64 .compact
+      let tLite := measureTierTokensModel 1000 200 656 144 500 410 300 64 .lite
+      let tMap := measureTierTokensModel 1000 200 656 144 500 410 300 64 .mapMode
       s!"[\"evolve_context_envelope:tier_measurer_non_rust_verbatim_and_fallback\",\"full_ext_includes_tests_full_subtracts_inline_and_lite_keeps_non_rust_verbatim\",\"full_ext={tFe}:full={tFull}:compact={tComp}:lite={tLite}:map={tMap}\"]"
     , let (s1, m1, f1) := selectCascadingTierWithFallback 1800 1300 1066 644 0 2000 false false true true false
       let (s2, m2, f2) := selectCascadingTierWithFallback 1800 1300 1066 644 0 1500 false false true true false
@@ -10302,9 +10412,10 @@ def wave18Rows : List String :=
       let nzEx := toolResultIndicatesSuccessModel false false false false true
       let tmOut := toolResultIndicatesSuccessModel false false true false false
       s!"[\"agent_exec_envelope:spill_filename_sanitization_and_result_truthiness_verdict\",\"strips_path_separators_hashes_call_id_and_rejects_falsy_success_or_truthy_error\",\"safe_chars=true:prefix_ok=true:distinct_hash=true:ok_null_err={okNull}:truthy_err={trErr}:nonzero_exit={nzEx}:timed_out={tmOut}:halt_notes=true:mutation_cls=false,true,false\"]"
-    , let b0 := (filterPositiveBudget 0).map toString |>.getD "none"
-      let b120 := (filterPositiveBudget 120).map toString |>.getD "none"
-      s!"[\"agent_exec_envelope:requirements_audit_status_run_budgets_and_exit_command_lattice\",\"formats_audit_ledger_counts_filters_zero_budgets_and_recognizes_exit_commands\",\"perf_open=0:not_perf=true:closed_open=0:closed_lbl=true:open_cnt=2:open_lbl=true:budgets={b0},{b120},none:exit_cmds=true,true,false\"]"
+    , let maxBudgetTokens := (normalizeBudgetCap none).map toString |>.getD "none"
+      let maxWallSecs := (normalizeBudgetCap (some 120)).map toString |>.getD "none"
+      let maxCostUsdCents := (normalizeBudgetCap (some 0)).map toString |>.getD "none"
+      s!"[\"agent_exec_envelope:requirements_audit_status_run_budgets_and_exit_command_lattice\",\"formats_audit_ledger_counts_preserves_none_uncapped_and_fail_closed_zero_budgets_and_recognizes_exit_commands\",\"perf_open=0:not_perf=true:closed_open=0:closed_lbl=true:open_cnt=2:open_lbl=true:budgets={maxBudgetTokens},{maxWallSecs},{maxCostUsdCents}:exit_cmds=true,true,false\"]"
     ]
 
 -- 77. PA77 rows (Wave 19: RSI Doctor, Multimodal Rejection & Exit Code Lattice)

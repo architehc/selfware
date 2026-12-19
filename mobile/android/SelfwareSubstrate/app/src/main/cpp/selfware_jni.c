@@ -12,6 +12,7 @@
 
 #include <jni.h>
 #include <limits.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -2001,7 +2002,7 @@ Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeSocialStripImageMeta
     );
     (*env)->ReleaseByteArrayElements(env, image_bytes, in_elems, JNI_ABORT);
     if (stripped < 0 || out_ptr == NULL || out_len == 0 || out_len > (size_t)INT32_MAX) {
-        if (out_ptr != NULL && out_len > 0) {
+        if (out_ptr != NULL) {
             sw_mobile_free_bytes(out_ptr, out_len);
         }
         return NULL;
@@ -2870,20 +2871,32 @@ Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeRunOpenClComputeSmok
     if (ctx && pRelCtx) pRelCtx(ctx);
 
     size_t pos = 0;
-    pos += (size_t)snprintf(
-        out + pos, sizeof(out) - pos,
-        "{\"ok\":true,\"available\":true,\"passed\":%s,\"cl_err\":%d,\"elements\":%d,"
-        "\"elapsed_ms\":%.2f,\"max_abs_err\":%.6f,\"library\":\"%s\",\"platform_name\":\"",
-        passed ? "true" : "false", (int)err, (int)N_ELEMS, elapsed_ms, (double)max_err, loaded_lib
-    );
+    {
+        size_t rem = sizeof(out) - pos;
+        int n = snprintf(
+            out + pos, rem,
+            "{\"ok\":true,\"available\":true,\"passed\":%s,\"cl_err\":%d,\"elements\":%d,"
+            "\"elapsed_ms\":%.2f,\"max_abs_err\":%.6f,\"library\":\"%s\",\"platform_name\":\"",
+            passed ? "true" : "false", (int)err, (int)N_ELEMS, elapsed_ms, (double)max_err, loaded_lib
+        );
+        if (n > 0 && rem > 0) pos += ((size_t)n < rem) ? (size_t)n : (rem - 1);
+    }
     for (const char *p = plat_name; *p && pos + 8 < sizeof(out); ++p) {
         out[pos++] = (*p == '"' || *p == '\\') ? ' ' : *p;
     }
-    pos += (size_t)snprintf(out + pos, sizeof(out) - pos, "\",\"device_name\":\"");
+    {
+        size_t rem = sizeof(out) - pos;
+        int n = snprintf(out + pos, rem, "\",\"device_name\":\"");
+        if (n > 0 && rem > 0) pos += ((size_t)n < rem) ? (size_t)n : (rem - 1);
+    }
     for (const char *p = dev_name; *p && pos + 8 < sizeof(out); ++p) {
         out[pos++] = (*p == '"' || *p == '\\') ? ' ' : *p;
     }
-    snprintf(out + pos, sizeof(out) - pos, "\"}");
+    if (pos < sizeof(out)) {
+        size_t rem = sizeof(out) - pos;
+        int n = snprintf(out + pos, rem, "\"}");
+        if (n > 0 && rem > 0) pos += ((size_t)n < rem) ? (size_t)n : (rem - 1);
+    }
     return new_jstring_from_utf8(env, out);
 }
 
@@ -2899,6 +2912,27 @@ Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeDestroy(
 }
 
 /* --- Live Hardware, CPU ISA, Vulkan, NNAPI & Dynamic Library Probe --- */
+
+static void append_snprintf_clamped(char *buf, size_t cap, size_t *used, const char *fmt, ...)
+    __attribute__((format(printf, 4, 5)));
+
+static void append_snprintf_clamped(char *buf, size_t cap, size_t *used, const char *fmt, ...) {
+    if (!buf || !used || *used >= cap) {
+        return;
+    }
+    size_t rem = cap - *used;
+    if (rem <= 1) {
+        buf[cap - 1] = '\0';
+        return;
+    }
+    va_list args;
+    va_start(args, fmt);
+    int n = vsnprintf(buf + *used, rem, fmt, args);
+    va_end(args);
+    if (n > 0) {
+        *used += ((size_t)n < rem) ? (size_t)n : (rem - 1);
+    }
+}
 
 static void append_json_escaped(char *buf, size_t cap, size_t *pos, const char *s) {
     if (!s || *pos + 2 >= cap) return;
@@ -3036,8 +3070,8 @@ Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeProbeRuntimeLibrarie
     bool has_bf16    = (hwcap2 & (1UL << 14)) != 0;
     bool has_sme     = (hwcap2 & (1UL << 23)) != 0;
 
-    pos += (size_t)snprintf(
-        out + pos, cap - pos,
+    append_snprintf_clamped(
+        out, cap, &pos,
         "{\"page_size_bytes\":%ld,\"hwcap_hex\":\"0x%lx\",\"hwcap2_hex\":\"0x%lx\","
         "\"arm64_isa\":{\"asimd\":%s,\"fp16\":%s,\"dotprod\":%s,\"fp16_fml\":%s,"
         "\"i8mm\":%s,\"bf16\":%s,\"sve\":%s,\"sve2\":%s,\"sme\":%s,"
@@ -3081,13 +3115,13 @@ Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeProbeRuntimeLibrarie
         void *h = already ? already : dlopen(kLibs[i], RTLD_NOW | RTLD_LOCAL);
         const char *err = h ? NULL : dlerror();
 
-        pos += (size_t)snprintf(out + pos, cap - pos, "\"");
+        append_snprintf_clamped(out, cap, &pos, "\"");
         append_json_escaped(out, cap, &pos, kLibs[i]);
-        pos += (size_t)snprintf(out + pos, cap - pos, "\":{\"loaded\":%s", h ? "true" : "false");
+        append_snprintf_clamped(out, cap, &pos, "\":{\"loaded\":%s", h ? "true" : "false");
         if (!h && err) {
-            pos += (size_t)snprintf(out + pos, cap - pos, ",\"error\":\"");
+            append_snprintf_clamped(out, cap, &pos, ",\"error\":\"");
             append_json_escaped(out, cap, &pos, err);
-            pos += (size_t)snprintf(out + pos, cap - pos, "\"");
+            append_snprintf_clamped(out, cap, &pos, "\"");
         }
         if (pos + 2 < cap) out[pos++] = '}';
 
@@ -3209,8 +3243,8 @@ Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeProbeRuntimeLibrarie
         }
     }
 
-    pos += (size_t)snprintf(
-        out + pos, cap - pos,
+    append_snprintf_clamped(
+        out, cap, &pos,
         "},\"vulkan\":{\"instance_version\":\"%u.%u.%u\",\"device_api_version\":\"%u.%u.%u\","
         "\"vendor_id_hex\":\"0x%x\",\"driver_version\":%u,\"device_type\":%u,"
         "\"subgroup_size\":%u,\"device_local_vram_mb\":%llu,\"extension_count\":%u,"
@@ -3229,8 +3263,8 @@ Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeProbeRuntimeLibrarie
         vk_ext_subgroup_ext ? "true" : "false"
     );
     append_json_escaped(out, cap, &pos, vk_dev_name);
-    pos += (size_t)snprintf(
-        out + pos, cap - pos,
+    append_snprintf_clamped(
+        out, cap, &pos,
         "\"},\"nnapi_runtime_feature_level\":%lld,\"opencl_platforms\":%u}",
         (long long)nnapi_feature_level, opencl_platforms
     );

@@ -17,6 +17,7 @@ import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTextReplacement
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import design.selfware.substrate.bridge.BiometricApprovalProofModel
 import design.selfware.substrate.bridge.CalibrationProfile
 import design.selfware.substrate.bridge.HealthCalibrationCatalog
 import design.selfware.substrate.bridge.HealthInferenceMode
@@ -26,11 +27,15 @@ import design.selfware.substrate.bridge.PrivacyMode
 import design.selfware.substrate.bridge.SelfwareCoreJni
 import design.selfware.substrate.bridge.SelfwareSubstrateClient
 import design.selfware.substrate.bridge.StrongBoxKeystoreManager
+import design.selfware.substrate.ui.AndroidBiometricAvailability
+import design.selfware.substrate.ui.BiometricGateAuthenticating
+import design.selfware.substrate.ui.BiometricGateResult
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -51,6 +56,35 @@ class HealthDiagnosticsInstrumentedTest {
 
     @get:Rule
     val composeTestRule = createAndroidComposeRule<MainActivity>()
+
+    @Before
+    fun installTestBiometricGateDoubleForHeadlessEmulator() {
+        // §2.6: Production whole-vault cryptographic wipe requires Class 3 BiometricGateAuthenticating;
+        // headless CI emulators inject an explicit deterministic Class 3 hardware proof double.
+        composeTestRule.activityRule.scenario.onActivity { activity ->
+            activity.biometricGateOverrideForTest = object : BiometricGateAuthenticating {
+                override fun probeAvailability(): AndroidBiometricAvailability =
+                    AndroidBiometricAvailability.READY
+
+                override fun hardwarePostureLabel(): String = "tee"
+
+                override suspend fun authenticate(
+                    nonce: String,
+                    intentSummary: String,
+                    title: String,
+                    subtitle: String
+                ): BiometricGateResult = BiometricGateResult.Approved(
+                    BiometricApprovalProofModel(
+                        challengeNonce = nonce,
+                        intentSha256 = "a".repeat(64),
+                        hsmPosture = "tee",
+                        attestationPayload = "b".repeat(128),
+                        verifiedAtUnix = System.currentTimeMillis() / 1000L
+                    )
+                )
+            }
+        }
+    }
 
     @Test
     fun jniHealthLifecycleFailClosedLowRamBurnDeterminismPqAndStrongBoxWipe() {

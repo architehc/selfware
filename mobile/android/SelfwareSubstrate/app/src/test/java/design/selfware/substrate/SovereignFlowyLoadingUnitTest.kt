@@ -1,5 +1,9 @@
 package design.selfware.substrate
 
+import design.selfware.substrate.bridge.DeviceMeshHubClient
+import design.selfware.substrate.bridge.KvPrecision
+import design.selfware.substrate.bridge.PrivacyLedger
+import design.selfware.substrate.bridge.PrivacyMode
 import design.selfware.substrate.ui.FreshStylesMaterialKit
 import design.selfware.substrate.ui.SovereignFlowyMath
 import design.selfware.substrate.ui.SovereignFlowyPoint
@@ -96,7 +100,16 @@ class SovereignFlowyLoadingUnitTest {
         assertFalse(indeterminate.hasMeasuredByteProgress)
         assertNull(indeterminate.clampedProgressFraction)
         assertTrue(indeterminate.honestProgressSummary.contains("indeterminate"))
-        assertTrue(indeterminate.egressBadgeText.contains("0 B"))
+        assertFalse(indeterminate.zeroEgressVerified)
+        assertTrue(indeterminate.egressBadgeText.contains("Unmeasured"))
+        assertFalse(indeterminate.egressBadgeText.contains("0 B"))
+
+        val measuredZero = SovereignWaitingContext.preset(
+            SovereignLoadingCanvasStyle.INK_SUMI_BLOOM,
+            zeroEgressVerified = true
+        )
+        assertTrue(measuredZero.zeroEgressVerified)
+        assertEquals("Measured 0 B · Local", measuredZero.egressBadgeText)
 
         val withElapsed = SovereignWaitingContext.preset(
             SovereignLoadingCanvasStyle.CELESTIAL_ORRERY,
@@ -242,11 +255,20 @@ class SovereignFlowyLoadingUnitTest {
         assertFalse(voiceCtx.hasMeasuredByteProgress)
         assertTrue(voiceCtx.isCancellable)
 
-        // 3. PQ ML-DSA-65 signing / vault export sealing -> MOLTEN_WAX_POUR
-        val pqCtx = SovereignLoadingRouter.resolveActiveContext(isPqSigningOrExporting = true)
-        assertNotNull(pqCtx)
-        assertEquals(SovereignLoadingCanvasStyle.MOLTEN_WAX_POUR, pqCtx!!.style)
-        assertTrue(pqCtx.zeroEgressVerified)
+        // 3. PQ ML-DSA-65 signing / vault export sealing -> MOLTEN_WAX_POUR (Unmeasured until receipt passed)
+        val pqUnprobedCtx = SovereignLoadingRouter.resolveActiveContext(isPqSigningOrExporting = true)
+        assertNotNull(pqUnprobedCtx)
+        assertEquals(SovereignLoadingCanvasStyle.MOLTEN_WAX_POUR, pqUnprobedCtx!!.style)
+        assertFalse(pqUnprobedCtx.zeroEgressVerified)
+        assertEquals("Unmeasured · Unverified", pqUnprobedCtx.egressBadgeText)
+
+        val pqMeasuredCtx = SovereignLoadingRouter.resolveActiveContext(
+            isPqSigningOrExporting = true,
+            zeroEgressVerified = true
+        )
+        assertNotNull(pqMeasuredCtx)
+        assertTrue(pqMeasuredCtx!!.zeroEgressVerified)
+        assertEquals("Measured 0 B · Local", pqMeasuredCtx.egressBadgeText)
 
         // 4. Lean 4 formal / privacy airlock check -> CELESTIAL_ORRERY
         val airlockCtx = SovereignLoadingRouter.resolveActiveContext(
@@ -301,7 +323,11 @@ class SovereignFlowyLoadingUnitTest {
         assertEquals(SovereignLoadingCanvasStyle.entries.toSet(), gallery.map { it.style }.toSet())
         for (item in gallery) {
             assertFalse("Gallery defaults must remain honestly indeterminate", item.hasMeasuredByteProgress)
-            assertTrue(item.zeroEgressVerified)
+            assertFalse("Unprobed gallery defaults must remain Unmeasured", item.zeroEgressVerified)
+            assertEquals("Unmeasured · Unverified", item.egressBadgeText)
+        }
+        for (item in SovereignLoadingRouter.galleryContexts(zeroEgressVerified = true)) {
+            assertEquals("Measured 0 B · Local", item.egressBadgeText)
         }
 
         // MainActivity intent-extra preview route verification
@@ -326,5 +352,63 @@ class SovereignFlowyLoadingUnitTest {
         } finally {
             tmpDir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun an1PairingTransportPolicyAndMeasuredZeroVsUnmeasuredBadges() {
+        val cleanLedger = PrivacyLedger(
+            privacyMode = PrivacyMode.SOVEREIGN_DEVICE_ONLY,
+            airGapLocked = true,
+            cloudBytesSent = 0L,
+            lanBytesSent = 0L,
+            kvPrecision = KvPrecision.ROTATED_Q4_0,
+            kvCacheBytes = 0L,
+            kvCompressionRatio = 3.56,
+            vaultEncrypted = true,
+            activeModels = emptyList()
+        )
+        // Unprobed state (ledgerMeasuredFromCore == false) must NEVER report Measured 0 B
+        assertFalse(
+            MainActivity.isMeasuredZeroCloudEgress(
+                airGapHardLock = true,
+                ledgerMeasuredFromCore = false,
+                ledger = cleanLedger
+            )
+        )
+        // Active native ledger receipt measured at 0 B reports Measured 0 B
+        assertTrue(
+            MainActivity.isMeasuredZeroCloudEgress(
+                airGapHardLock = true,
+                ledgerMeasuredFromCore = true,
+                ledger = cleanLedger
+            )
+        )
+        // Non-zero cloud bytes must fail closed
+        assertFalse(
+            MainActivity.isMeasuredZeroCloudEgress(
+                airGapHardLock = true,
+                ledgerMeasuredFromCore = true,
+                ledger = cleanLedger.copy(cloudBytesSent = 1L)
+            )
+        )
+
+        // AN-1: https:// LAN & http://127.0.0.1 / 10.0.2.2 loopback permitted; plain http:// LAN rejected
+        assertEquals(
+            "https://192.168.1.42:8443",
+            DeviceMeshHubClient.validateAndroidPairingEndpointTransportOrThrow("https://192.168.1.42:8443")
+        )
+        assertEquals(
+            "http://127.0.0.1:7777",
+            DeviceMeshHubClient.validateAndroidPairingEndpointTransportOrThrow("http://127.0.0.1:7777")
+        )
+        assertEquals(
+            "http://10.0.2.2:7777",
+            DeviceMeshHubClient.validateAndroidPairingEndpointTransportOrThrow("http://10.0.2.2:7777")
+        )
+        val lanHttpErr = runCatching {
+            DeviceMeshHubClient.validateAndroidPairingEndpointTransportOrThrow("http://192.168.1.42:7777")
+        }.exceptionOrNull()
+        assertNotNull("Plain http:// LAN pairing must fail closed under AN-1", lanHttpErr)
+        assertTrue(lanHttpErr!!.message.orEmpty().contains("https://"))
     }
 }

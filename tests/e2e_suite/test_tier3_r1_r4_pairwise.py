@@ -685,7 +685,7 @@ class TestTier3R1R4Pairwise(unittest.TestCase):
     @r1_r4_meta(tier=3, req="R1,R3", feature_id="F1,F5,F6", test_id="T3-R1R4-08")
     def test_t3_08_container_sandbox_runtime_with_offline_model_search_and_upgrade_guards(self) -> None:
         with IsolatedEnv("t3_r1r4_08") as env:
-            with MockCanaryOpenAIServer(model_id="mock-r1-model", mode="valid_completion") as srv:
+            with MockCanaryOpenAIServer(model_id="mock-r1-model", mode="valid_tool_call") as srv:
                 with FakeContainerRuntimeBin(
                     present_bins=("podman", "podman-compose"),
                     root_dir=env.root,

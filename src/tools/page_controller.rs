@@ -43,6 +43,30 @@ const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 /// Maximum `file://` document size served from a checked descriptor (10 MiB).
 const MAX_FILE_URL_BYTES: u64 = crate::tools::file::MAX_SOURCE_READ_SIZE;
 
+/// Pinned Playwright package version used when explicit bridge installation opt-in is enabled (`A-P1-3`).
+const PINNED_PLAYWRIGHT_VERSION: &str = "1.52.0";
+/// Bounded async timeout for explicit opt-in Playwright dependency bootstrap (`A-P1-3`).
+const PLAYWRIGHT_INSTALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+/// Cap on captured installer stdout/stderr (512 KiB).
+const MAX_PLAYWRIGHT_INSTALL_OUTPUT_BYTES: usize = 512 * 1024;
+
+fn pinned_bridge_package_json() -> String {
+    format!(
+        "{{\n  \"name\": \"selfware-playwright-bridge\",\n  \"private\": true,\n  \"dependencies\": {{ \"playwright\": \"{PINNED_PLAYWRIGHT_VERSION}\" }}\n}}\n"
+    )
+}
+
+fn playwright_auto_install_opted_in() -> bool {
+    std::env::var("SELFWARE_ALLOW_PLAYWRIGHT_INSTALL")
+        .ok()
+        .is_some_and(|raw| {
+            matches!(
+                raw.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on" | "enabled"
+            )
+        })
+}
+
 #[cfg(unix)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FileDescriptorIdentity {
@@ -387,14 +411,15 @@ impl PlaywrightBridge {
     /// metadata and downloads dependencies, so it must not inherit host
     /// credentials (see `safety::process_env`). No package install here is
     /// credential-mediated, so nothing is preserved.
-    fn bridge_installer_command(program: &str, dir: &std::path::Path) -> std::process::Command {
+    fn bridge_installer_command(program: &str, dir: &std::path::Path) -> Command {
         let bin = if cfg!(windows) && matches!(program, "npm" | "npx" | "yarn") {
             format!("{program}.cmd")
         } else {
             program.to_string()
         };
-        let mut cmd = std::process::Command::new(bin);
-        crate::safety::process_env::sanitize_std_command_env_preserve(&mut cmd, &[]);
+        let mut cmd = Command::new(bin);
+        crate::safety::process_env::sanitize_command_env(&mut cmd);
+        crate::tools::apply_offline_child_env(&mut cmd);
         cmd.current_dir(dir);
         cmd
     }
@@ -402,9 +427,9 @@ impl PlaywrightBridge {
     /// Spawn the playwright-bridge.js process.
     async fn spawn() -> Result<Self> {
         let bridge_script = Self::find_bridge_script()?;
-        Self::ensure_bridge_dependencies(&bridge_script)?;
-        let allow_private =
-            std::env::var("SELFWARE_ALLOW_PRIVATE_NETWORK").unwrap_or_default() == "1";
+        Self::ensure_bridge_dependencies(&bridge_script).await?;
+        let allow_private = !crate::boot::offline_fallback::is_process_offline_mode()
+            && std::env::var("SELFWARE_ALLOW_PRIVATE_NETWORK").unwrap_or_default() == "1";
         let proxy = GuardedProxy::start(allow_private, None).await?;
         Self::spawn_with_script_and_proxy(&bridge_script, &[], Some(proxy)).await
     }
@@ -472,6 +497,7 @@ impl PlaywrightBridge {
         // page content, so it must not carry the agent's secrets. The specific
         // SELFWARE_* vars the bridge needs are re-added explicitly below.
         crate::safety::process_env::sanitize_command_env(&mut cmd);
+        crate::tools::apply_offline_child_env(&mut cmd);
 
         // Run the bridge in its own process group so teardown can kill the
         // ENTIRE tree (Node + the Chromium children it spawns), not just the
@@ -482,9 +508,11 @@ impl PlaywrightBridge {
         #[cfg(unix)]
         cmd.process_group(0);
 
-        // Forward the private-network env var
-        if let Ok(val) = std::env::var("SELFWARE_ALLOW_PRIVATE_NETWORK") {
-            cmd.env("SELFWARE_ALLOW_PRIVATE_NETWORK", val);
+        // Forward the private-network env var (suppressed under `--offline`).
+        if !crate::boot::offline_fallback::is_process_offline_mode() {
+            if let Ok(val) = std::env::var("SELFWARE_ALLOW_PRIVATE_NETWORK") {
+                cmd.env("SELFWARE_ALLOW_PRIVATE_NETWORK", val);
+            }
         }
         if let Ok(val) = std::env::var("SELFWARE_PLAYWRIGHT_NODE_PATH") {
             let merged = match std::env::var("NODE_PATH") {
@@ -1029,10 +1057,14 @@ impl PlaywrightBridge {
             )
             .with_context(|| format!("writing bridge to {}", script.display()))?;
         }
-        // Drop a package.json so `npm install` in this dir pulls Playwright.
+        // Drop a pinned package.json (never unpinned `"*"` — `A-P1-3`).
         let pkg = dir.join("package.json");
-        if !pkg.exists() {
-            let pkg_json = "{\n  \"name\": \"selfware-playwright-bridge\",\n  \"private\": true,\n  \"dependencies\": { \"playwright\": \"*\" }\n}\n";
+        let pkg_json = pinned_bridge_package_json();
+        let needs_pkg_write = match std::fs::read_to_string(&pkg) {
+            Ok(existing) => existing.contains("\"*\""),
+            Err(_) => true,
+        };
+        if needs_pkg_write {
             let _ = crate::session::checkpoint::write_bytes_atomically(
                 &pkg,
                 pkg_json.as_bytes(),
@@ -1042,15 +1074,24 @@ impl PlaywrightBridge {
         Ok(script)
     }
 
-    /// Ensure the extracted bridge's Node dependencies (Playwright) are present.
-    /// On the first run the bridge dir has a package.json but no node_modules, so
-    /// `require('playwright')` fails; run `npm install` (and fetch the Chromium
-    /// browser) once. Skipped when the operator configured an existing install
-    /// via SELFWARE_PLAYWRIGHT_NODE_PATH, or when playwright is already present.
-    fn ensure_bridge_dependencies(bridge_script: &std::path::Path) -> Result<()> {
-        // Operator pointed us at an existing Playwright install — trust it.
-        if std::env::var_os("SELFWARE_PLAYWRIGHT_NODE_PATH").is_some() {
-            return Ok(());
+    /// Ensure the extracted bridge's Node dependencies (Playwright) are present (`P2 #1`, `A-P1-3`).
+    ///
+    /// - Succeeds immediately with zero network activity when `SELFWARE_PLAYWRIGHT_NODE_PATH`
+    ///   points to an existing directory or `node_modules/playwright` is already present.
+    /// - Under `--offline` / `SELFWARE_OFFLINE=1` (`is_process_offline_mode()`), fails closed
+    ///   immediately with a typed [`crate::boot::offline_fallback::OfflineEgressBlockedError`]
+    ///   before spawning `npm` or `npx`.
+    /// - When online and Playwright is missing, refuses unprompted automatic installation unless
+    ///   the operator explicitly opted in via `SELFWARE_ALLOW_PLAYWRIGHT_INSTALL=1`, in which
+    ///   case pinned `playwright` + Chromium are installed asynchronously via
+    ///   `run_command_bounded`.
+    async fn ensure_bridge_dependencies(bridge_script: &std::path::Path) -> Result<()> {
+        if let Some(node_path_os) =
+            std::env::var_os("SELFWARE_PLAYWRIGHT_NODE_PATH").filter(|v| !v.is_empty())
+        {
+            if Path::new(&node_path_os).exists() {
+                return Ok(());
+            }
         }
         let dir = bridge_script
             .parent()
@@ -1058,29 +1099,87 @@ impl PlaywrightBridge {
         if dir.join("node_modules").join("playwright").exists() {
             return Ok(());
         }
+
+        if crate::boot::offline_fallback::is_process_offline_mode() {
+            return Err(anyhow::Error::new(
+                crate::boot::offline_fallback::OfflineEgressBlockedError::new(
+                    "page_control.ensure_bridge_dependencies",
+                    format!("npm install playwright@{PINNED_PLAYWRIGHT_VERSION}"),
+                    format!(
+                        "Playwright bridge dependencies are missing in `{}` and automatic `npm`/`npx` downloads are forbidden in `--offline` mode; pre-install Playwright locally or point `SELFWARE_PLAYWRIGHT_NODE_PATH` to an existing local `node_modules` directory",
+                        dir.display()
+                    ),
+                ),
+            ));
+        }
+
+        if !playwright_auto_install_opted_in() {
+            bail!(
+                "Playwright bridge dependencies are not installed in `{}`. Refusing unprompted \
+                 automatic `npm install`. Pre-install `playwright@{PINNED_PLAYWRIGHT_VERSION}` \
+                 and set `SELFWARE_PLAYWRIGHT_NODE_PATH=/path/to/node_modules`, or explicitly opt \
+                 in with `SELFWARE_ALLOW_PLAYWRIGHT_INSTALL=1`.",
+                dir.display()
+            );
+        }
+
+        let pkg = dir.join("package.json");
+        let pkg_json = pinned_bridge_package_json();
+        crate::session::checkpoint::write_bytes_atomically(&pkg, pkg_json.as_bytes(), 0o600)
+            .with_context(|| {
+                format!(
+                    "writing pinned Playwright package.json in {}",
+                    dir.display()
+                )
+            })?;
+
         eprintln!(
-            "Installing Playwright bridge dependencies in {} (first run — may take a minute)...",
+            "Installing pinned Playwright bridge dependency (playwright@{PINNED_PLAYWRIGHT_VERSION}) in {}...",
             dir.display()
         );
-        let status = Self::bridge_installer_command("npm", dir)
-            .arg("install")
-            .status()
-            .with_context(|| {
-                "running `npm install` for the Playwright bridge (is Node.js + npm installed?)"
-                    .to_string()
-            })?;
-        if !status.success() {
+        let mut npm_cmd = Self::bridge_installer_command("npm", dir);
+        npm_cmd.args(["install", "--no-audit", "--no-fund"]);
+        let npm_out = crate::tools::process_guard::run_command_bounded(
+            npm_cmd,
+            PLAYWRIGHT_INSTALL_TIMEOUT,
+            MAX_PLAYWRIGHT_INSTALL_OUTPUT_BYTES,
+        )
+        .await
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "running bounded `npm install` for the Playwright bridge in {}: {e}",
+                dir.display()
+            )
+        })?;
+        if !npm_out.status.success() {
             bail!(
                 "`npm install` failed in {} — install Node.js + npm, or set \
                  SELFWARE_PLAYWRIGHT_NODE_PATH to an existing Playwright install",
                 dir.display()
             );
         }
-        // Fetch the Chromium browser binary too (best-effort; the agent gets a
-        // clear runtime error from the bridge if it is still missing).
-        let _ = Self::bridge_installer_command("npx", dir)
-            .args(["playwright", "install", "chromium"])
-            .status();
+
+        let mut npx_cmd = Self::bridge_installer_command("npx", dir);
+        npx_cmd.args(["--no-install", "playwright", "install", "chromium"]);
+        let npx_out = crate::tools::process_guard::run_command_bounded(
+            npx_cmd,
+            PLAYWRIGHT_INSTALL_TIMEOUT,
+            MAX_PLAYWRIGHT_INSTALL_OUTPUT_BYTES,
+        )
+        .await
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "running bounded `npx playwright install chromium` in {}: {e}",
+                dir.display()
+            )
+        })?;
+        if !npx_out.status.success() {
+            bail!(
+                "`npx playwright install chromium` failed in {} — pre-install Chromium or set \
+                 SELFWARE_PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH",
+                dir.display()
+            );
+        }
         Ok(())
     }
 }
@@ -1145,10 +1244,9 @@ fn kill_bridge_group_while_unreaped(child: &Child, process_group: Option<u32>) {
 /// Allows workspace-local file:// URLs and localhost, while still blocking
 /// arbitrary private-network targets unless explicitly overridden.
 fn validate_url(url: &str) -> Result<()> {
-    validate_url_with_allow_private(
-        url,
-        std::env::var("SELFWARE_ALLOW_PRIVATE_NETWORK").unwrap_or_default() == "1",
-    )
+    let allow_private = !crate::boot::offline_fallback::is_process_offline_mode()
+        && std::env::var("SELFWARE_ALLOW_PRIVATE_NETWORK").unwrap_or_default() == "1";
+    validate_url_with_allow_private(url, allow_private)
 }
 
 fn validate_url_with_allow_private(url: &str, allow_private: bool) -> Result<()> {
@@ -1184,6 +1282,9 @@ where
             parsed.scheme()
         );
     }
+
+    crate::tools::enforce_offline_loopback_url(url, "page_control")?;
+    let allow_private = !crate::boot::offline_fallback::is_process_offline_mode() && allow_private;
 
     // Delegate http/https validation to the shared net_policy module.
     // The shared function handles localhost detection, private-IP blocking,
@@ -1614,6 +1715,20 @@ impl PageController {
         allow_private: bool,
         mut prepared_file: Option<PreparedFileNavigation>,
     ) -> Result<Value> {
+        let allow_private =
+            !crate::boot::offline_fallback::is_process_offline_mode() && allow_private;
+        // Pre-check `goto` / `new_tab` URL under `--offline` before launching Node/Playwright.
+        if matches!(
+            command.get("action").and_then(Value::as_str),
+            Some("goto" | "new_tab")
+        ) {
+            if let Some(raw_url) = command.get("url").and_then(Value::as_str) {
+                let parsed = url::Url::parse(raw_url).context("Invalid URL")?;
+                if parsed.scheme() != "file" {
+                    crate::tools::enforce_offline_loopback_url(raw_url, "page_control")?;
+                }
+            }
+        }
         self.ensure_bridge().await?;
         let mut bridge_guard = self.bridge.lock().await;
 
@@ -2100,10 +2215,28 @@ impl Tool for PageControlTool {
             }
         }
 
+        let requested_path = args.get("path").and_then(|v| v.as_str()).map(str::to_owned);
+        let mut staged_capture: Option<(tempfile::TempDir, std::path::PathBuf)> = None;
         if matches!(action, "screenshot" | "pdf") {
-            if let Some(path) = args.get("path").and_then(|v| v.as_str()) {
+            if let Some(ref path) = requested_path {
                 validate_page_output_path(path, self.name())?;
-                ensure_page_output_parent(std::path::Path::new(path)).await?;
+                let stage_root = std::env::var_os("HOME")
+                    .map(std::path::PathBuf::from)
+                    .map(|h| h.join(".selfware").join("browser-output"));
+                let stage_dir = match stage_root {
+                    Some(ref root) => {
+                        let _ = tokio::fs::create_dir_all(root).await;
+                        tempfile::Builder::new()
+                            .prefix("page-capture-")
+                            .tempdir_in(root)
+                            .or_else(|_| tempfile::tempdir())
+                    }
+                    None => tempfile::tempdir(),
+                }
+                .context("Failed to create staging directory for page_control capture")?;
+                let ext = if action == "pdf" { "pdf" } else { "png" };
+                let staged_file = stage_dir.path().join(format!("capture.{ext}"));
+                staged_capture = Some((stage_dir, staged_file));
             }
         }
 
@@ -2113,10 +2246,15 @@ impl Tool for PageControlTool {
         // Ensure action is present (it always is, but be safe)
         if let Some(obj) = command.as_object_mut() {
             obj.insert("action".to_string(), json!(action));
+            if let Some((_, ref staged_file)) = staged_capture {
+                obj.insert(
+                    "path".to_string(),
+                    Value::String(staged_file.to_string_lossy().into_owned()),
+                );
+            }
         }
 
         // Send to bridge and get result
-        let requested_path = args.get("path").and_then(|v| v.as_str()).map(str::to_owned);
         let result = self
             .controller
             .send_command_with_prepared_file(command, timeout_ms, prepared_file)
@@ -2125,6 +2263,64 @@ impl Tool for PageControlTool {
         match result {
             Ok(mut value) => {
                 sanitize_page_control_result_urls(&mut value);
+                if let (Some(ref final_path), Some((_stage_guard, ref staged_file))) =
+                    (&requested_path, &staged_capture)
+                {
+                    let staged_clone = staged_file.clone();
+                    let fallback_b64 = value
+                        .get("base64")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    let read_res: Result<Vec<u8>> =
+                        crate::tools::workspace_root::spawn_blocking(move || {
+                            if staged_clone.exists() {
+                                crate::tools::file::read_regular_single_link_bytes_capped(
+                                    &staged_clone,
+                                    crate::tools::file::MAX_READ_SIZE,
+                                )
+                            } else if let Some(b64) = fallback_b64 {
+                                use base64::Engine as _;
+                                base64::engine::general_purpose::STANDARD
+                                    .decode(b64.trim())
+                                    .context("Invalid base64 capture payload")
+                            } else {
+                                bail!(
+                                    "Staged capture file was not written by Playwright bridge: {}",
+                                    staged_clone.display()
+                                )
+                            }
+                        })
+                        .await?;
+                    let captured_bytes = match read_res {
+                        Ok(bytes) => bytes,
+                        Err(e) => {
+                            return Ok(json!({
+                                "success": false,
+                                "action": action,
+                                "error": crate::api::usage::redact_and_bound_preview(&format!("{e:#}"), 512)
+                            }));
+                        }
+                    };
+                    let safety = crate::tools::file::resolve_safety_config(None);
+                    if let Err(e) = crate::tools::file::write_bytes_atomic_checked(
+                        Path::new(final_path),
+                        &captured_bytes,
+                        &safety,
+                    )
+                    .await
+                    {
+                        return Ok(json!({
+                            "success": false,
+                            "action": action,
+                            "error": crate::api::usage::redact_and_bound_preview(&format!("{e:#}"), 512)
+                        }));
+                    }
+                    if let Some(obj) = value.as_object_mut() {
+                        obj.insert("path".to_string(), Value::String(final_path.clone()));
+                        obj.insert("size".to_string(), json!(captured_bytes.len()));
+                    }
+                }
+                drop(staged_capture);
                 let verify_action = action.to_string();
                 let verify_val = value.clone();
                 let verified = crate::tools::workspace_root::spawn_blocking(move || {
@@ -2220,17 +2416,8 @@ fn anchor_page_output_args(args: Value) -> Value {
 
 fn validate_page_output_path(output_path: &str, tool_name: &str) -> Result<()> {
     let safety = crate::tools::file::resolve_safety_config(None);
-    crate::tools::file::validate_tool_path(output_path, &safety)
+    crate::tools::file::validate_tool_path_for_write(output_path, &safety)
         .with_context(|| format!("{tool_name} output path validation failed"))
-}
-
-async fn ensure_page_output_parent(output_path: &std::path::Path) -> Result<()> {
-    if let Some(parent) = output_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .with_context(|| format!("Failed to create page output dir {}", parent.display()))?;
-    }
-    Ok(())
 }
 
 // ============================================================================
@@ -2838,6 +3025,143 @@ rl.on('line', async (line) => {{
                 !blocked_str.contains(leaked),
                 "PageControlTool navigation error leaked `{leaked}`: {blocked_str}"
             );
+        }
+    }
+
+    #[test]
+    fn t2_validate_page_output_path_uses_validate_for_write() {
+        let _lock = crate::test_support::state_lock();
+        crate::tools::file::reset_safety_config_for_tests();
+        let ws = tempfile::tempdir().unwrap();
+        let ws_canon = ws.path().canonicalize().unwrap();
+        let safety = crate::config::SafetyConfig {
+            allowed_paths: vec![format!("{}/**", ws_canon.display())],
+            denied_paths: Vec::new(),
+            ..Default::default()
+        };
+        crate::tools::file::init_safety_config(&safety);
+
+        let spill_dir = ws_canon.join(".selfware").join("tool_results");
+        std::fs::create_dir_all(&spill_dir).unwrap();
+        let forged_spill = spill_dir.join("forged.pdf");
+
+        let res = crate::tools::workspace_root::sync_scope(
+            crate::tools::workspace_root::WorkspaceRoot::fixed(ws_canon),
+            || validate_page_output_path(&forged_spill.to_string_lossy(), "page_control"),
+        );
+        assert!(
+            res.is_err(),
+            "validate_page_output_path must reject .selfware/tool_results via validate_for_write"
+        );
+        crate::tools::file::reset_safety_config_for_tests();
+    }
+
+    #[tokio::test]
+    async fn offline_playwright_bridge_fails_closed_without_npm_and_injects_offline_child_env() {
+        let _env_guard = crate::test_support::EnvGuard::clear_selfware_env();
+        struct ExtraBridgeEnvReset {
+            saved_allow_install: Option<std::ffi::OsString>,
+            saved_allow_private: Option<std::ffi::OsString>,
+        }
+        impl Drop for ExtraBridgeEnvReset {
+            fn drop(&mut self) {
+                match self.saved_allow_install.take() {
+                    Some(v) => std::env::set_var("SELFWARE_ALLOW_PLAYWRIGHT_INSTALL", v),
+                    None => std::env::remove_var("SELFWARE_ALLOW_PLAYWRIGHT_INSTALL"),
+                }
+                match self.saved_allow_private.take() {
+                    Some(v) => std::env::set_var("SELFWARE_ALLOW_PRIVATE_NETWORK", v),
+                    None => std::env::remove_var("SELFWARE_ALLOW_PRIVATE_NETWORK"),
+                }
+            }
+        }
+        let _extra_env_reset = ExtraBridgeEnvReset {
+            saved_allow_install: std::env::var_os("SELFWARE_ALLOW_PLAYWRIGHT_INSTALL"),
+            saved_allow_private: std::env::var_os("SELFWARE_ALLOW_PRIVATE_NETWORK"),
+        };
+        std::env::remove_var("SELFWARE_ALLOW_PLAYWRIGHT_INSTALL");
+        std::env::remove_var("SELFWARE_ALLOW_PRIVATE_NETWORK");
+        let tmp = tempfile::tempdir().unwrap();
+        let bridge_script = tmp.path().join("playwright-bridge.js");
+        std::fs::write(&bridge_script, "// stub\n").unwrap();
+
+        // 1. Pinned package.json never uses unpinned `"*"` (`A-P1-3`).
+        let manifest = pinned_bridge_package_json();
+        assert!(!manifest.contains("\"*\""), "{manifest}");
+        assert!(manifest.contains(PINNED_PLAYWRIGHT_VERSION), "{manifest}");
+
+        // 2. When online and Playwright is missing, auto-install is refused without explicit opt-in (`A-P1-3`).
+        let online_err = PlaywrightBridge::ensure_bridge_dependencies(&bridge_script)
+            .await
+            .expect_err("unprompted npm install must be refused without SELFWARE_ALLOW_PLAYWRIGHT_INSTALL=1");
+        assert!(
+            online_err
+                .to_string()
+                .contains("SELFWARE_ALLOW_PLAYWRIGHT_INSTALL=1"),
+            "expected opt-in instructions, got: {online_err:#}"
+        );
+
+        // 3. Under `--offline` (`SELFWARE_OFFLINE=1`), missing Playwright fails closed with typed
+        //    `OfflineEgressBlockedError` even if `SELFWARE_ALLOW_PLAYWRIGHT_INSTALL=1` is set (`P2 #1`).
+        std::env::set_var("SELFWARE_ALLOW_PLAYWRIGHT_INSTALL", "1");
+        std::env::set_var("SELFWARE_OFFLINE", "1");
+        {
+            let offline_err = PlaywrightBridge::ensure_bridge_dependencies(&bridge_script)
+                .await
+                .expect_err("offline mode must block missing Playwright dependency download");
+            let typed = offline_err
+                .downcast_ref::<crate::boot::offline_fallback::OfflineEgressBlockedError>()
+                .expect("expected typed OfflineEgressBlockedError");
+            assert_eq!(typed.operation, "page_control.ensure_bridge_dependencies");
+
+            // Pre-installed local `node_modules/playwright` succeeds offline with zero spawns.
+            std::fs::create_dir_all(tmp.path().join("node_modules").join("playwright")).unwrap();
+            PlaywrightBridge::ensure_bridge_dependencies(&bridge_script)
+                .await
+                .expect("pre-installed local Playwright must pass offline check");
+
+            // 4. Child processes spawned by `PlaywrightBridge` under `--offline` receive `OFFLINE_CHILD_ENV_VARS`
+            //    and never inherit `SELFWARE_ALLOW_PRIVATE_NETWORK=1`.
+            #[cfg(unix)]
+            {
+                std::env::set_var("SELFWARE_ALLOW_PRIVATE_NETWORK", "1");
+                let env_dump = tmp.path().join("child_env.txt");
+                let script = format!(
+                    "printf 'HF=%s\\nNPM=%s\\nCARGO=%s\\nPRIV=%s\\n' \"$HF_HUB_OFFLINE\" \"$NPM_CONFIG_OFFLINE\" \"$CARGO_NET_OFFLINE\" \"$SELFWARE_ALLOW_PRIVATE_NETWORK\" > '{}'; read -r line",
+                    env_dump.display()
+                );
+                let bridge = PlaywrightBridge::spawn_program("sh", &["-c", &script])
+                    .await
+                    .expect("spawn stub bridge under offline mode");
+                for _ in 0..50 {
+                    if env_dump.exists()
+                        && std::fs::read_to_string(&env_dump)
+                            .map(|s| s.contains("PRIV="))
+                            .unwrap_or(false)
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                let captured = std::fs::read_to_string(&env_dump).expect("read child env dump");
+                assert!(
+                    captured.contains("HF=1\n"),
+                    "missing HF_HUB_OFFLINE: {captured}"
+                );
+                assert!(
+                    captured.contains("NPM=true\n"),
+                    "missing NPM_CONFIG_OFFLINE: {captured}"
+                );
+                assert!(
+                    captured.contains("CARGO=true\n"),
+                    "missing CARGO_NET_OFFLINE: {captured}"
+                );
+                assert!(
+                    captured.contains("PRIV=\n"),
+                    "SELFWARE_ALLOW_PRIVATE_NETWORK must be suppressed offline: {captured}"
+                );
+                drop(bridge);
+            }
         }
     }
 }

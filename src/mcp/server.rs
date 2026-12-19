@@ -211,6 +211,10 @@ pub struct McpServer {
     /// protocol) could invoke any registered tool, including shell_exec/
     /// file_delete/git_push, with none of the checks in src/safety/ applied.
     safety: SafetyChecker,
+    /// Shared subagent supervisor wired into `SubagentTool` (`P0-C`).
+    run_supervisor: Arc<crate::supervision::RunSupervisor>,
+    /// Live monotonic session taint shared bidirectionally with `SubagentTool` (`P0-C`).
+    session_taint: Arc<std::sync::RwLock<crate::safety::taint_airlock::SessionTaintState>>,
     /// Optional explicit config path override (from `--config` CLI flag).
     config_path: Option<String>,
     /// Kept so `with_project_root` doesn't need to recompute the env cwd.
@@ -223,25 +227,53 @@ impl Default for McpServer {
     }
 }
 
-/// Load the safety and computer configs for the MCP server. Falls back to defaults
-/// if no config file is found or it fails to parse, rather than refusing to start
-/// the server entirely.
-fn load_mcp_configs(
-    config_path: Option<&str>,
-) -> (crate::config::SafetyConfig, crate::config::ComputerConfig) {
+/// Load the full Selfware config for the MCP server (preserving `offline_mode`,
+/// `safety.denied_paths`, `agent.max_subagent_depth`, and `computer`). Falls back
+/// to defaults if no config file is found or it fails to parse, rather than refusing
+/// to start the server entirely.
+fn load_mcp_full_config(config_path: Option<&str>) -> crate::config::Config {
     match crate::config::Config::load(config_path) {
-        Ok(config) => (config.safety, config.computer),
+        Ok(config) => config,
         Err(e) => {
             tracing::warn!(
                 "MCP server: failed to load selfware config ({}), using default safety settings",
                 crate::api::usage::redact_and_bound_preview(&e.to_string(), 300)
             );
-            (
-                crate::config::SafetyConfig::default(),
-                crate::config::ComputerConfig::default(),
-            )
+            crate::config::Config::default()
         }
     }
+}
+
+fn build_mcp_registry_and_taint(
+    config: crate::config::Config,
+) -> (
+    Arc<RwLock<ToolRegistry>>,
+    Arc<crate::supervision::RunSupervisor>,
+    Arc<std::sync::RwLock<crate::safety::taint_airlock::SessionTaintState>>,
+) {
+    let run_supervisor = Arc::new(crate::supervision::RunSupervisor::new());
+    let initial_taint =
+        crate::supervision::run_supervisor::current_inherited_subagent_taint().unwrap_or_default();
+    let session_taint = Arc::new(std::sync::RwLock::new(initial_taint));
+    let (depth, max_depth) =
+        match crate::supervision::run_supervisor::current_inherited_subagent_depth() {
+            Some((cur, inherited_max)) => (cur, inherited_max.min(config.agent.max_subagent_depth)),
+            None => (0, config.agent.max_subagent_depth),
+        };
+    let mut registry = ToolRegistry::with_configs(Some(&config.safety), Some(&config.computer));
+    registry.configure_subagent_tool_with_taint(
+        Arc::clone(&run_supervisor),
+        config,
+        depth,
+        max_depth,
+        None,
+        Some(Arc::clone(&session_taint)),
+    );
+    (
+        Arc::new(RwLock::new(registry)),
+        run_supervisor,
+        session_taint,
+    )
 }
 
 /// Whether write-capable tools may execute over MCP. Off by default: the MCP
@@ -403,15 +435,16 @@ impl McpServer {
     /// Create a new MCP server with a custom project root.
     pub fn with_project_root(project_root: PathBuf) -> Self {
         let project_root_env = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let (safety_config, computer_config) = load_mcp_configs(None);
+        let config = load_mcp_full_config(None);
+        let safety_config = config.safety.clone();
+        let (registry, run_supervisor, session_taint) = build_mcp_registry_and_taint(config);
         Self {
-            registry: Arc::new(RwLock::new(ToolRegistry::with_configs(
-                Some(&safety_config),
-                Some(&computer_config),
-            ))),
+            registry,
             project_root: project_root.clone(),
             initialized: Arc::new(AtomicBool::new(false)),
             safety: SafetyChecker::with_working_dir(&safety_config, project_root),
+            run_supervisor,
+            session_taint,
             config_path: None,
             _project_root_env: project_root_env,
         }
@@ -424,15 +457,16 @@ impl McpServer {
     /// of the application.
     pub fn with_config(config_path: Option<String>) -> Self {
         let project_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let (safety_config, computer_config) = load_mcp_configs(config_path.as_deref());
+        let config = load_mcp_full_config(config_path.as_deref());
+        let safety_config = config.safety.clone();
+        let (registry, run_supervisor, session_taint) = build_mcp_registry_and_taint(config);
         Self {
-            registry: Arc::new(RwLock::new(ToolRegistry::with_configs(
-                Some(&safety_config),
-                Some(&computer_config),
-            ))),
+            registry,
             project_root: project_root.clone(),
             initialized: Arc::new(AtomicBool::new(false)),
             safety: SafetyChecker::with_working_dir(&safety_config, project_root),
+            run_supervisor,
+            session_taint,
             config_path,
             _project_root_env: PathBuf::from("."),
         }
@@ -444,11 +478,18 @@ impl McpServer {
     /// same on every machine regardless of local `denied_paths`.
     pub fn with_explicit_safety_config(safety: crate::config::SafetyConfig) -> Self {
         let project_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let config = crate::config::Config {
+            safety: safety.clone(),
+            ..crate::config::Config::default()
+        };
+        let (registry, run_supervisor, session_taint) = build_mcp_registry_and_taint(config);
         Self {
-            registry: Arc::new(RwLock::new(ToolRegistry::with_safety_config(Some(&safety)))),
+            registry,
             project_root: project_root.clone(),
             initialized: Arc::new(AtomicBool::new(false)),
             safety: SafetyChecker::with_working_dir(&safety, project_root),
+            run_supervisor,
+            session_taint,
             config_path: None,
             _project_root_env: PathBuf::from("."),
         }
@@ -460,14 +501,54 @@ impl McpServer {
         safety: crate::config::SafetyConfig,
     ) -> Self {
         let project_root_env = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let config = crate::config::Config {
+            safety: safety.clone(),
+            ..crate::config::Config::default()
+        };
+        let (registry, run_supervisor, session_taint) = build_mcp_registry_and_taint(config);
         Self {
-            registry: Arc::new(RwLock::new(ToolRegistry::with_safety_config(Some(&safety)))),
+            registry,
             project_root: project_root.clone(),
             initialized: Arc::new(AtomicBool::new(false)),
             safety: SafetyChecker::with_working_dir(&safety, project_root),
+            run_supervisor,
+            session_taint,
             config_path: None,
             _project_root_env: project_root_env,
         }
+    }
+
+    /// Snapshot the active monotonic `SessionTaintState` on this MCP server.
+    pub fn session_taint(&self) -> crate::safety::taint_airlock::SessionTaintState {
+        let mut taint = self
+            .session_taint
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        taint.merge(&self.run_supervisor.recorded_session_taint());
+        if let Some(inherited) =
+            crate::supervision::run_supervisor::current_inherited_subagent_taint()
+        {
+            taint.merge(&inherited);
+        }
+        taint
+    }
+
+    /// Shared [`crate::supervision::RunSupervisor`] bound to this MCP server's `SubagentTool`.
+    pub fn run_supervisor(&self) -> &Arc<crate::supervision::RunSupervisor> {
+        &self.run_supervisor
+    }
+
+    /// Monotonically seed initial `SessionTaintState` onto this MCP server.
+    pub fn with_session_taint(
+        self,
+        taint: crate::safety::taint_airlock::SessionTaintState,
+    ) -> Self {
+        self.session_taint
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .merge(&taint);
+        self
     }
 
     /// Handle a parsed JSON-RPC request and return a response (or `None` for notifications).
@@ -728,29 +809,60 @@ impl McpServer {
             }
         }
 
+        let args_str = arguments.to_string();
         let fake_call = crate::api::types::ToolCall {
             id: "mcp".to_string(),
             call_type: "function".to_string(),
             function: crate::api::types::ToolFunction {
                 name: tool_name.to_string(),
-                arguments: arguments.to_string(),
+                arguments: args_str.clone(),
             },
         };
-        if let Err(e) = self.safety.check_tool_call(&fake_call) {
-            let response = serde_json::json!({
-                "content": [
-                    {
-                        "type": "text",
-                        "text": format!(
-                            "Blocked by safety checker: {}",
-                            crate::api::usage::redact_and_bound_preview(&e.to_string(), 400)
-                        )
-                    }
-                ],
-                "isError": true
-            });
-            return (Some(response), None);
-        }
+        let current_taint = self.session_taint();
+        let tool_meta = {
+            let registry = self.registry.read().await;
+            match crate::safety::taint_airlock::evaluate_pre_tool_policy(
+                &self.safety,
+                &registry,
+                &current_taint,
+                &fake_call,
+            ) {
+                Ok(meta) => meta,
+                Err(crate::safety::taint_airlock::PreToolPolicyDenial::Safety(e)) => {
+                    let response = serde_json::json!({
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": format!(
+                                    "Blocked by safety checker: {}",
+                                    crate::api::usage::redact_and_bound_preview(&e.to_string(), 400)
+                                )
+                            }
+                        ],
+                        "isError": true
+                    });
+                    return (Some(response), None);
+                }
+                Err(crate::safety::taint_airlock::PreToolPolicyDenial::TaintAirlock {
+                    reason,
+                    ..
+                }) => {
+                    let response = serde_json::json!({
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": format!(
+                                    "Blocked by session taint airlock: {}",
+                                    crate::api::usage::redact_and_bound_preview(&reason, 400)
+                                )
+                            }
+                        ],
+                        "isError": true
+                    });
+                    return (Some(response), None);
+                }
+            }
+        };
 
         // MCP has no interactive confirmation channel: a connected client
         // can be ANY external AI tool, and the agent loop's destructive-op
@@ -819,6 +931,48 @@ impl McpServer {
             let registry = self.registry.read().await;
             registry.execute(tool_name, arguments).await
         };
+
+        {
+            let ws_root = crate::safety::taint_airlock::derive_effective_taint_workspace_root(
+                &self.project_root,
+                self.safety.safety_config(),
+            );
+            let post_outcome = match &result {
+                Ok(val) => {
+                    let raw_ok =
+                        crate::agent::tool_dispatch::tool_result_value_indicates_success(val)
+                            || crate::safety::taint_airlock::tool_result_carries_read_content(
+                                tool_name, val,
+                            );
+                    crate::safety::taint_airlock::PostToolOutcome::ExecutedCompleted {
+                        raw_success: raw_ok,
+                        effective_success: raw_ok,
+                    }
+                }
+                Err(err) => crate::safety::taint_airlock::PostToolOutcome::ExecutedFailed(
+                    crate::safety::taint_airlock::ExecutedFailureKind::from_anyhow_error(err),
+                ),
+            };
+            let sup_recorded = self.run_supervisor.recorded_session_taint();
+            let mut guard = self
+                .session_taint
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if sup_recorded.is_tainted() {
+                guard.merge(&sup_recorded);
+            }
+            crate::safety::taint_airlock::record_post_tool_taint_outcome(
+                &mut guard,
+                tool_name,
+                &args_str,
+                &ws_root,
+                &tool_meta,
+                post_outcome,
+            );
+            if guard.is_tainted() {
+                crate::supervision::run_supervisor::record_current_subagent_taint(&guard);
+            }
+        }
 
         match result {
             Ok(result) => {
@@ -2233,5 +2387,69 @@ mod server_redaction_tests {
         let resp_json = serde_json::to_string(&resp).unwrap();
         assert!(!resp_json.contains("schema_leak_secret_999"), "{resp_json}");
         assert!(!resp_json.contains("schema_hdr_888"), "{resp_json}");
+    }
+
+    #[tokio::test]
+    async fn mcp_server_wires_subagent_tool_supervisor_config_and_bidirectional_taint() {
+        use crate::safety::taint_airlock::{SessionTaintState, TaintKind};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_file = tmp.path().join("config.toml");
+        std::fs::write(
+            &cfg_file,
+            "[agent]\nmax_subagent_depth = 1\n[continuous_work]\noffline_mode = true\n[safety]\ndenied_paths = [\"**/mcp_secret_denied/**\"]\n",
+        )
+        .unwrap();
+
+        let srv = McpServer::with_config(Some(cfg_file.to_string_lossy().to_string()));
+        srv.initialized.store(true, Ordering::SeqCst);
+
+        // Seed a settled tainted child in `srv.run_supervisor()` and inspect via `subagent` `status` over MCP.
+        let child_id = srv
+            .run_supervisor()
+            .spawn("mcp-subagent-child".to_string(), async { Ok(()) })
+            .await;
+        srv.run_supervisor()
+            .wait_result(&child_id, Some(std::time::Duration::from_secs(2)))
+            .await
+            .unwrap();
+        let mut child_taint = SessionTaintState::default();
+        child_taint.mark(
+            TaintKind::UntrustedExternalIngested,
+            "http_request(https://mcp-child.example)",
+        );
+        assert!(srv
+            .run_supervisor()
+            .merge_taint_into_run(&child_id, &child_taint));
+
+        // Verify `subagent` tool inside `srv.registry` shares `srv.session_taint` and loaded `Config`.
+        {
+            let reg = srv.registry.read().await;
+            assert!(
+                reg.subagent_taint_handle_for(srv.run_supervisor()).is_some(),
+                "McpServer ToolRegistry must bind SubagentTool to McpServer's shared supervisor and taint handle"
+            );
+        }
+
+        // Execute `subagent` (`action: "status"`, read-only action? Note `subagent` metadata is write-capable,
+        // so test direct registry execution after activation to avoid mutating global `SELFWARE_MCP_ALLOW_DESTRUCTIVE` env).
+        {
+            let mut reg = srv.registry.write().await;
+            reg.activate("subagent");
+        }
+        let status_val = {
+            let reg = srv.registry.read().await;
+            reg.execute(
+                "subagent",
+                serde_json::json!({"action": "status", "id": child_id.0}),
+            )
+            .await
+            .unwrap()
+        };
+        assert_eq!(status_val["tainted"], serde_json::json!(true));
+        assert!(
+            srv.session_taint().untrusted_external_ingested,
+            "tainted subagent status must propagate into McpServer session_taint"
+        );
     }
 }

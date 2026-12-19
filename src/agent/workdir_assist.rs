@@ -160,6 +160,9 @@ impl WorkdirMismatch {
                 "deny".to_string(),
             ],
             created_at: Utc::now(),
+            canonical_args_sha256: None,
+            workspace_state_sha256: None,
+            target_snapshots: Vec::new(),
         }
     }
 }

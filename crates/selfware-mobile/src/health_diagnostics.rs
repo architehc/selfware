@@ -22,7 +22,11 @@
 //!   [`HkdfSha256AesGcmPqAdapter`]) ready for NIST FIPS 203 `ML-KEM-768` + FIPS 204
 //!   `ML-DSA-65` drop-in with zero cloud escrow and `0 B` cloud egress.
 
-use std::collections::BTreeSet;
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fs::{File, OpenOptions};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
 use aes_gcm::{
@@ -36,6 +40,7 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::ed25519_mesh::ct_eq;
 use crate::engine::{
     assess_medgemma_e4b_capability, format_gemma4_chat_prompt, Gemma4AudioInput, Gemma4ImageInput,
     Gemma4MultimodalInput, MedGemmaE4bCapability, MedGemmaE4bResidencyTier, MobileThermalLevel,
@@ -47,10 +52,15 @@ use crate::micro_app::{
     SwlMobileWorkflow, SwlTrigger, UiNode,
 };
 use crate::neural::{InferenceMode, MobileNeuralRuntime};
-use crate::privacy::{PrivacyMode, HAI_DEF_NON_DIAGNOSTIC_DISCLAIMER};
+use crate::privacy::{
+    OsSocketEgressState, OsSocketMeasurementState, PrivacyLedger, PrivacyMode, TxAccountingBasis,
+    HAI_DEF_NON_DIAGNOSTIC_DISCLAIMER,
+};
 use crate::vault::{
-    hkdf_expand_sha256, is_forbidden_weak_or_example_key, pbkdf2_hmac_sha256, EncryptedVault,
-    MicroAppDataStore, VaultError, RECOVERY_KDF_V2_ID, RECOVERY_PBKDF2_ITERATIONS,
+    confined_path_exists, ensure_private_dir_confined, hkdf_expand_sha256,
+    is_forbidden_weak_or_example_key, pbkdf2_hmac_sha256, read_regular_file_confined,
+    verify_confined_path_no_symlinks, EncryptedVault, MicroAppDataStore, VaultError,
+    RECOVERY_KDF_V2_ID, RECOVERY_PBKDF2_ITERATIONS,
 };
 use crate::voice_router::{MobileDeviceProfile, ThermalState, TIER2_BUILDER_MODEL_ID};
 
@@ -3131,7 +3141,7 @@ impl MedGemmaCapabilityGate {
         assess_medgemma_e4b_capability(
             device_profile.total_ram_mb,
             device_profile.available_ram_mb,
-            false,
+            device_profile.ram_measured,
             thermal,
         )
     }
@@ -3144,6 +3154,187 @@ impl MedGemmaCapabilityGate {
             MedGemmaE4bResidencyTier::SingleResidentSwap => "SingleResidentSwap",
             MedGemmaE4bResidencyTier::FullResident => "FullResident",
         }
+    }
+}
+
+const MAX_TIMELINE_CAS_RETRIES: usize = 8;
+
+thread_local! {
+    static HELD_TIMELINE_LOCK_PATHS: RefCell<HashSet<PathBuf>> = RefCell::new(HashSet::new());
+}
+
+fn timeline_process_lock_table() -> &'static Mutex<HashMap<PathBuf, Arc<Mutex<()>>>> {
+    static TABLE: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    TABLE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct TimelineStoreLockGuard {
+    key_path: PathBuf,
+    is_outermost: bool,
+    file: Option<File>,
+    _mem_guard: Option<MutexGuard<'static, ()>>,
+}
+
+impl Drop for TimelineStoreLockGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(ref f) = self.file {
+            use std::os::fd::AsRawFd;
+            // SAFETY: `f` is a live open lockfile descriptor exclusively locked by this guard.
+            unsafe {
+                let _ = libc::flock(f.as_raw_fd(), libc::LOCK_UN);
+            }
+        }
+        self.file = None;
+        self._mem_guard = None;
+        if self.is_outermost {
+            HELD_TIMELINE_LOCK_PATHS.with(|held| {
+                held.borrow_mut().remove(&self.key_path);
+            });
+        }
+    }
+}
+
+fn acquire_timeline_flock_exclusive(
+    vault: &EncryptedVault,
+) -> Result<TimelineStoreLockGuard, HealthDiagnosticsError> {
+    let vault_root = vault.root_dir();
+    let apps_dir = vault_root.join("apps");
+    ensure_private_dir_confined(vault_root, &apps_dir)?;
+    let raw_lock_path = apps_dir.join(".health_timeline.lock");
+    verify_confined_path_no_symlinks(vault_root, &raw_lock_path, true)?;
+    let key_path = std::fs::canonicalize(&apps_dir)
+        .unwrap_or(apps_dir)
+        .join(".health_timeline.lock");
+
+    let already_held = HELD_TIMELINE_LOCK_PATHS.with(|held| held.borrow().contains(&key_path));
+    if already_held {
+        return Ok(TimelineStoreLockGuard {
+            key_path,
+            is_outermost: false,
+            file: None,
+            _mem_guard: None,
+        });
+    }
+
+    let arc_mu = {
+        let mut map = timeline_process_lock_table()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            map.entry(key_path.clone())
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
+    };
+    let raw_mem_guard = arc_mu.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: `arc_mu` is retained in `'static` `timeline_process_lock_table` and never dropped,
+    // and `_mem_guard` is dropped before `TimelineStoreLockGuard::drop` returns.
+    let static_mem_guard: MutexGuard<'static, ()> = unsafe {
+        std::mem::transmute::<MutexGuard<'_, ()>, MutexGuard<'static, ()>>(raw_mem_guard)
+    };
+
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600)
+            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+    }
+    let file = opts.open(&raw_lock_path).map_err(|e| VaultError::Io {
+        path: raw_lock_path.display().to_string(),
+        reason: format!("failed opening health timeline advisory lockfile: {e}"),
+    })?;
+
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        loop {
+            // SAFETY: `file` owns a live open descriptor.
+            let r = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+            if r == 0 {
+                break;
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(HealthDiagnosticsError::Vault(VaultError::Io {
+                path: raw_lock_path.display().to_string(),
+                reason: format!("flock(LOCK_EX) failed on health timeline lockfile: {err}"),
+            }));
+        }
+    }
+
+    HELD_TIMELINE_LOCK_PATHS.with(|held| {
+        held.borrow_mut().insert(key_path.clone());
+    });
+
+    Ok(TimelineStoreLockGuard {
+        key_path,
+        is_outermost: true,
+        file: Some(file),
+        _mem_guard: Some(static_mem_guard),
+    })
+}
+
+fn read_timeline_data_raw_sha256(
+    vault: &EncryptedVault,
+) -> Result<Option<[u8; 32]>, HealthDiagnosticsError> {
+    let data_path = vault.app_dir(HEALTH_APP_ID)?.join("data.enc");
+    if !confined_path_exists(vault.root_dir(), &data_path)? {
+        return Ok(None);
+    }
+    let raw = read_regular_file_confined(vault.root_dir(), &data_path)?;
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&Sha256::digest(&raw));
+    Ok(Some(out))
+}
+
+#[derive(Debug, Clone, Copy)]
+struct HealthEgressTelemetry {
+    egress_cloud_bytes: u64,
+    egress_measured: bool,
+    egress_accounting_basis: &'static str,
+}
+
+fn resolve_health_egress_telemetry(
+    vault: Option<&EncryptedVault>,
+    explicit_ledger: Option<&PrivacyLedger>,
+) -> HealthEgressTelemetry {
+    let persisted = if explicit_ledger.is_none() {
+        vault.and_then(|v| {
+            if v.is_key_zeroized() {
+                None
+            } else {
+                v.load_privacy_ledger::<PrivacyLedger>().ok().flatten()
+            }
+        })
+    } else {
+        None
+    };
+    let Some(ledger) = explicit_ledger.or(persisted.as_ref()) else {
+        return HealthEgressTelemetry {
+            egress_cloud_bytes: 0,
+            egress_measured: false,
+            egress_accounting_basis: "unmeasured",
+        };
+    };
+    let os_measured = ledger.os_socket_posture != OsSocketMeasurementState::Unmeasured
+        || !matches!(
+            ledger.os_socket_measurement_state,
+            OsSocketEgressState::UnmeasuredPlatform
+        );
+    let egress_measured = os_measured && ledger.tx_accounting_basis == TxAccountingBasis::Measured;
+    let egress_accounting_basis = if !os_measured {
+        "unmeasured"
+    } else {
+        ledger.tx_accounting_basis.as_str()
+    };
+    HealthEgressTelemetry {
+        egress_cloud_bytes: ledger.cloud_bytes_sent,
+        egress_measured,
+        egress_accounting_basis,
     }
 }
 
@@ -3209,7 +3400,8 @@ impl EncryptedTimelineStore {
         Ok(Self::list_records(vault)?.len())
     }
 
-    /// Lazily initialize `medgemma_health_timeline` (if absent) and append one compact record.
+    /// Lazily initialize `medgemma_health_timeline` (if absent) and append one compact record
+    /// under an exclusive advisory `flock` + generation/digest CAS loop (`§4.1`).
     pub fn append_record(
         vault: &EncryptedVault,
         privacy_mode: PrivacyMode,
@@ -3222,56 +3414,81 @@ impl EncryptedTimelineStore {
         if vault.is_key_zeroized() {
             return Err(HealthDiagnosticsError::Vault(VaultError::WeakKey));
         }
-        let _ = Self::verify_timeline_artifacts(vault)?;
-        ensure_health_app_initialized(vault, privacy_mode)?;
-        let mut store = vault.load_data(HEALTH_APP_ID)?;
-
-        let existing_max_seq = extract_sorted_records(&store)?
-            .iter()
-            .map(|r| r.seq)
-            .max()
-            .unwrap_or(0);
-        let kv_next = store
-            .kv
-            .get(HEALTH_NEXT_SEQ_KV_KEY)
-            .and_then(Value::as_u64)
-            .unwrap_or(1);
-        let seq = kv_next.max(existing_max_seq.saturating_add(1));
-
         let prompt_summary = compact_summary(clean_prompt, MAX_COMPACT_SUMMARY_CHARS);
         let response_summary = compact_summary(clean_response, MAX_COMPACT_SUMMARY_CHARS);
         let input_sha256 = compute_record_input_sha256(canonical_header, &prompt_summary);
-        let record_id = format!("rec_{seq:06}_{}", &input_sha256[..8]);
 
-        let record = HealthTimelineRecord {
-            schema_version: HEALTH_TIMELINE_RECORD_SCHEMA_VERSION,
-            record_id,
-            seq,
-            canonical_header: canonical_header.to_string(),
-            prompt_summary,
-            response_summary,
-            urgent_triggered,
-            evidence_items: evidence_items.to_vec(),
-            input_sha256,
-        };
+        for _attempt in 0..MAX_TIMELINE_CAS_RETRIES {
+            let _lock = acquire_timeline_flock_exclusive(vault)?;
+            let _ = Self::verify_timeline_artifacts(vault)?;
+            ensure_health_app_initialized(vault, privacy_mode)?;
+            let expected_raw_sha = read_timeline_data_raw_sha256(vault)?;
+            let mut store = vault.load_data(HEALTH_APP_ID)?;
+            let expected_rev = store.revision;
 
-        let val = serde_json::to_value(&record).map_err(|e| {
-            HealthDiagnosticsError::InvalidInput(format!("failed to serialize record: {e}"))
-        })?;
-        store
-            .records
-            .entry(HEALTH_TIMELINE_COLLECTION.to_string())
-            .or_default()
-            .push(val);
-        store
-            .kv
-            .insert(HEALTH_NEXT_SEQ_KV_KEY.to_string(), json!(seq + 1));
-        store.revision = store.revision.saturating_add(1);
-        vault.save_data(HEALTH_APP_ID, &store)?;
-        Ok(record)
+            let existing_max_seq = extract_sorted_records(&store)?
+                .iter()
+                .map(|r| r.seq)
+                .max()
+                .unwrap_or(0);
+            let kv_next = store
+                .kv
+                .get(HEALTH_NEXT_SEQ_KV_KEY)
+                .and_then(Value::as_u64)
+                .unwrap_or(1);
+            let seq = kv_next.max(existing_max_seq.saturating_add(1));
+            let record_id = format!("rec_{seq:06}_{}", &input_sha256[..8]);
+
+            let record = HealthTimelineRecord {
+                schema_version: HEALTH_TIMELINE_RECORD_SCHEMA_VERSION,
+                record_id,
+                seq,
+                canonical_header: canonical_header.to_string(),
+                prompt_summary: prompt_summary.clone(),
+                response_summary: response_summary.clone(),
+                urgent_triggered,
+                evidence_items: evidence_items.to_vec(),
+                input_sha256: input_sha256.clone(),
+            };
+
+            let val = serde_json::to_value(&record).map_err(|e| {
+                HealthDiagnosticsError::InvalidInput(format!("failed to serialize record: {e}"))
+            })?;
+            store
+                .records
+                .entry(HEALTH_TIMELINE_COLLECTION.to_string())
+                .or_default()
+                .push(val);
+            store
+                .kv
+                .insert(HEALTH_NEXT_SEQ_KV_KEY.to_string(), json!(seq + 1));
+            store.revision = expected_rev.saturating_add(1);
+
+            let live_raw_sha = read_timeline_data_raw_sha256(vault)?;
+            let raw_cas_ok = match (&expected_raw_sha, &live_raw_sha) {
+                (None, None) => true,
+                (Some(a), Some(b)) => ct_eq(a, b),
+                _ => false,
+            };
+            if !raw_cas_ok {
+                continue;
+            }
+            match vault.save_data_cas(HEALTH_APP_ID, Some(expected_rev), &store) {
+                Ok(_) => return Ok(record),
+                Err(VaultError::RevisionConflict { .. }) => continue,
+                Err(other) => return Err(HealthDiagnosticsError::Vault(other)),
+            }
+        }
+        Err(HealthDiagnosticsError::Vault(
+            VaultError::RevisionConflict {
+                expected: 0,
+                actual: 0,
+            },
+        ))
     }
 
-    /// Selectively delete a record by `record_id`, returning `(deleted, remaining_count)`.
+    /// Selectively delete a record by `record_id` under the exclusive timeline advisory lock,
+    /// returning `(deleted, remaining_count)`.
     pub fn delete_record(
         vault: &EncryptedVault,
         record_id: &str,
@@ -3293,6 +3510,7 @@ impl EncryptedTimelineStore {
         if vault.is_key_zeroized() {
             return Ok((false, 0));
         }
+        let _lock = acquire_timeline_flock_exclusive(vault)?;
         if !Self::verify_timeline_artifacts(vault)? {
             return Ok((false, 0));
         }
@@ -3313,6 +3531,17 @@ impl EncryptedTimelineStore {
         provider: &dyn PostQuantumRecoveryProvider,
         recovery_key_hex: &str,
     ) -> Result<Value, HealthDiagnosticsError> {
+        Self::export_snapshot_with_ledger(vault, provider, recovery_key_hex, None)
+    }
+
+    /// Export all non-destroyed records wrapped via [`PostQuantumRecoveryProvider`], reporting
+    /// egress bytes and accounting basis from `ledger` (or the vault's persisted [`PrivacyLedger`]).
+    pub fn export_snapshot_with_ledger(
+        vault: &EncryptedVault,
+        provider: &dyn PostQuantumRecoveryProvider,
+        recovery_key_hex: &str,
+        ledger: Option<&PrivacyLedger>,
+    ) -> Result<Value, HealthDiagnosticsError> {
         // Validate key upfront even when the timeline is empty or wiped.
         if recovery_key_hex
             .trim()
@@ -3329,13 +3558,16 @@ impl EncryptedTimelineStore {
             HealthDiagnosticsError::Recovery(format!("failed to serialize timeline snapshot: {e}"))
         })?);
         let sealed = provider.seal_snapshot(recovery_key_hex, &payload)?;
+        let eg = resolve_health_egress_telemetry(Some(vault), ledger);
         Ok(json!({
             "ok": true,
             "provider_descriptor": provider.descriptor(),
             "cloud_escrow": false,
             "record_count": records.len(),
             "snapshot": sealed,
-            "egress_cloud_bytes": 0
+            "egress_cloud_bytes": eg.egress_cloud_bytes,
+            "egress_measured": eg.egress_measured,
+            "egress_accounting_basis": eg.egress_accounting_basis,
         }))
     }
 
@@ -3349,6 +3581,26 @@ impl EncryptedTimelineStore {
         provider: &dyn PostQuantumRecoveryProvider,
         snapshot_raw: &str,
         recovery_key_hex: &str,
+    ) -> Result<Value, HealthDiagnosticsError> {
+        Self::restore_snapshot_with_ledger(
+            vault,
+            privacy_mode,
+            provider,
+            snapshot_raw,
+            recovery_key_hex,
+            None,
+        )
+    }
+
+    /// Verify and restore an encrypted PQ timeline snapshot into `vault` under the exclusive
+    /// timeline advisory lock + CAS, reporting ledger-backed egress posture.
+    pub fn restore_snapshot_with_ledger(
+        vault: &mut EncryptedVault,
+        privacy_mode: PrivacyMode,
+        provider: &dyn PostQuantumRecoveryProvider,
+        snapshot_raw: &str,
+        recovery_key_hex: &str,
+        ledger: Option<&PrivacyLedger>,
     ) -> Result<Value, HealthDiagnosticsError> {
         let sealed = extract_sealed_snapshot_str(snapshot_raw)?;
         let plaintext = provider.open_snapshot(recovery_key_hex, &sealed)?;
@@ -3388,50 +3640,79 @@ impl EncryptedTimelineStore {
         if vault.is_key_zeroized() {
             return Err(HealthDiagnosticsError::Vault(VaultError::WeakKey));
         }
-        let _ = Self::verify_timeline_artifacts(vault)?;
-        ensure_health_app_initialized(vault, privacy_mode)?;
-        let mut store = vault.load_data(HEALTH_APP_ID)?;
-        let mut existing = extract_sorted_records(&store)?;
 
-        let mut restored_count = 0usize;
-        for rec in incoming {
-            if !existing.iter().any(|e| e.record_id == rec.record_id) {
-                existing.push(rec);
-                restored_count = restored_count.saturating_add(1);
+        for _attempt in 0..MAX_TIMELINE_CAS_RETRIES {
+            let _lock = acquire_timeline_flock_exclusive(vault)?;
+            let _ = Self::verify_timeline_artifacts(vault)?;
+            ensure_health_app_initialized(vault, privacy_mode)?;
+            let expected_raw_sha = read_timeline_data_raw_sha256(vault)?;
+            let mut store = vault.load_data(HEALTH_APP_ID)?;
+            let expected_rev = store.revision;
+            let mut existing = extract_sorted_records(&store)?;
+
+            let mut restored_count = 0usize;
+            for rec in &incoming {
+                if !existing.iter().any(|e| e.record_id == rec.record_id) {
+                    existing.push(rec.clone());
+                    restored_count = restored_count.saturating_add(1);
+                }
+            }
+            existing.sort_by(|a, b| {
+                a.seq
+                    .cmp(&b.seq)
+                    .then_with(|| a.record_id.cmp(&b.record_id))
+            });
+            let max_seq = existing.iter().map(|r| r.seq).max().unwrap_or(0);
+            let serialized_records = existing
+                .iter()
+                .map(|r| {
+                    serde_json::to_value(r).map_err(|e| {
+                        HealthDiagnosticsError::Recovery(format!(
+                            "failed to encode restored record: {e}"
+                        ))
+                    })
+                })
+                .collect::<Result<Vec<Value>, _>>()?;
+            store
+                .records
+                .insert(HEALTH_TIMELINE_COLLECTION.to_string(), serialized_records);
+            store
+                .kv
+                .insert(HEALTH_NEXT_SEQ_KV_KEY.to_string(), json!(max_seq + 1));
+            store.revision = expected_rev.saturating_add(1);
+
+            let live_raw_sha = read_timeline_data_raw_sha256(vault)?;
+            let raw_cas_ok = match (&expected_raw_sha, &live_raw_sha) {
+                (None, None) => true,
+                (Some(a), Some(b)) => ct_eq(a, b),
+                _ => false,
+            };
+            if !raw_cas_ok {
+                continue;
+            }
+            match vault.save_data_cas(HEALTH_APP_ID, Some(expected_rev), &store) {
+                Ok(_) => {
+                    let canonical_sha = compute_canonical_input_sha256(&existing);
+                    let eg = resolve_health_egress_telemetry(Some(vault), ledger);
+                    return Ok(json!({
+                        "ok": true,
+                        "restored_count": restored_count,
+                        "canonical_input_sha256": canonical_sha,
+                        "egress_cloud_bytes": eg.egress_cloud_bytes,
+                        "egress_measured": eg.egress_measured,
+                        "egress_accounting_basis": eg.egress_accounting_basis,
+                    }));
+                }
+                Err(VaultError::RevisionConflict { .. }) => continue,
+                Err(other) => return Err(HealthDiagnosticsError::Vault(other)),
             }
         }
-        existing.sort_by(|a, b| {
-            a.seq
-                .cmp(&b.seq)
-                .then_with(|| a.record_id.cmp(&b.record_id))
-        });
-        let max_seq = existing.iter().map(|r| r.seq).max().unwrap_or(0);
-        let serialized_records = existing
-            .iter()
-            .map(|r| {
-                serde_json::to_value(r).map_err(|e| {
-                    HealthDiagnosticsError::Recovery(format!(
-                        "failed to encode restored record: {e}"
-                    ))
-                })
-            })
-            .collect::<Result<Vec<Value>, _>>()?;
-        store
-            .records
-            .insert(HEALTH_TIMELINE_COLLECTION.to_string(), serialized_records);
-        store
-            .kv
-            .insert(HEALTH_NEXT_SEQ_KV_KEY.to_string(), json!(max_seq + 1));
-        store.revision = store.revision.saturating_add(1);
-        vault.save_data(HEALTH_APP_ID, &store)?;
-
-        let canonical_sha = compute_canonical_input_sha256(&existing);
-        Ok(json!({
-            "ok": true,
-            "restored_count": restored_count,
-            "canonical_input_sha256": canonical_sha,
-            "egress_cloud_bytes": 0
-        }))
+        Err(HealthDiagnosticsError::Vault(
+            VaultError::RevisionConflict {
+                expected: 0,
+                actual: 0,
+            },
+        ))
     }
 }
 
@@ -3444,6 +3725,16 @@ impl DeterministicOverviewBuilder {
     pub fn regenerate(
         vault: &EncryptedVault,
         neural: &mut MobileNeuralRuntime,
+    ) -> Result<Value, HealthDiagnosticsError> {
+        Self::regenerate_with_ledger(vault, neural, None)
+    }
+
+    /// Regenerate a byte-for-byte reproducible historical overview across remaining
+    /// non-destroyed records in `vault`, reporting egress posture from `ledger` (or persisted vault ledger).
+    pub fn regenerate_with_ledger(
+        vault: &EncryptedVault,
+        neural: &mut MobileNeuralRuntime,
+        ledger: Option<&PrivacyLedger>,
     ) -> Result<Value, HealthDiagnosticsError> {
         let t0 = Instant::now();
         let records = EncryptedTimelineStore::list_records(vault)?;
@@ -3531,6 +3822,7 @@ impl DeterministicOverviewBuilder {
             };
 
         let latency_ms = sanitize_metric(t0.elapsed().as_secs_f64() * 1000.0);
+        let eg = resolve_health_egress_telemetry(Some(vault), ledger);
         Ok(json!({
             "ok": true,
             "overview_text": overview_text,
@@ -3541,7 +3833,9 @@ impl DeterministicOverviewBuilder {
             "prefill_tps": prefill_tps,
             "decode_tps": decode_tps,
             "latency_ms": latency_ms,
-            "egress_cloud_bytes": 0
+            "egress_cloud_bytes": eg.egress_cloud_bytes,
+            "egress_measured": eg.egress_measured,
+            "egress_accounting_basis": eg.egress_accounting_basis,
         }))
     }
 }
@@ -3578,6 +3872,28 @@ pub fn execute_health_interaction(
     neural: &mut MobileNeuralRuntime,
     ephemeral_session: &mut EphemeralHealthSession,
     request_json: &str,
+) -> Result<Value, HealthDiagnosticsError> {
+    execute_health_interaction_with_ledger(
+        vault,
+        privacy_mode,
+        device_profile,
+        neural,
+        ephemeral_session,
+        request_json,
+        None,
+    )
+}
+
+/// Execute a full `sw_mobile_health_interact_json` turn with an explicit optional [`PrivacyLedger`]
+/// reference (`Mobile P1 #5`).
+pub fn execute_health_interaction_with_ledger(
+    vault: &EncryptedVault,
+    privacy_mode: PrivacyMode,
+    device_profile: &MobileDeviceProfile,
+    neural: &mut MobileNeuralRuntime,
+    ephemeral_session: &mut EphemeralHealthSession,
+    request_json: &str,
+    ledger: Option<&PrivacyLedger>,
 ) -> Result<Value, HealthDiagnosticsError> {
     if request_json.trim().is_empty() {
         return Err(HealthDiagnosticsError::InvalidInput(
@@ -3780,6 +4096,7 @@ pub fn execute_health_interaction(
         }
     };
 
+    let eg = resolve_health_egress_telemetry(Some(vault), ledger);
     Ok(json!({
         "ok": true,
         "interaction_id": interaction_id,
@@ -3795,14 +4112,27 @@ pub fn execute_health_interaction(
         "record_id": record_id,
         "prefill_tps": prefill_tps,
         "decode_tps": decode_tps,
-        "egress_cloud_bytes": 0
+        "egress_cloud_bytes": eg.egress_cloud_bytes,
+        "egress_measured": eg.egress_measured,
+        "egress_accounting_basis": eg.egress_accounting_basis,
     }))
 }
 
-/// Build the capability JSON payload for `sw_mobile_health_capability_json`.
+/// Build the capability JSON payload for `sw_mobile_health_capability_json` without an attached
+/// [`PrivacyLedger`] (reports `"egress_measured": false` and `"egress_accounting_basis": "unmeasured"`).
 pub fn build_capability_json(
     device_profile: &MobileDeviceProfile,
     neural: &MobileNeuralRuntime,
+) -> Value {
+    build_capability_json_with_ledger(device_profile, neural, None)
+}
+
+/// Build the capability JSON payload for `sw_mobile_health_capability_json` populated from the
+/// supplied [`PrivacyLedger`] (`Mobile P1 #5`).
+pub fn build_capability_json_with_ledger(
+    device_profile: &MobileDeviceProfile,
+    neural: &MobileNeuralRuntime,
+    ledger: Option<&PrivacyLedger>,
 ) -> Value {
     let cap = MedGemmaCapabilityGate::assess(device_profile);
     let inference_mode = if neural.has_health_engine() && !neural.is_backgrounded() {
@@ -3810,6 +4140,7 @@ pub fn build_capability_json(
     } else {
         InferenceMode::DeterministicFallback
     };
+    let eg = resolve_health_egress_telemetry(None, ledger);
     json!({
         "ok": true,
         "medgemma_e4b_supported": cap.supported,
@@ -3819,7 +4150,9 @@ pub fn build_capability_json(
         "available_ram_mb": device_profile.available_ram_mb,
         "inference_mode": inference_mode,
         "hai_def_notice": HAI_DEF_OFFLINE_NOTICE,
-        "egress_cloud_bytes": 0
+        "egress_cloud_bytes": eg.egress_cloud_bytes,
+        "egress_measured": eg.egress_measured,
+        "egress_accounting_basis": eg.egress_accounting_basis,
     })
 }
 
@@ -3829,14 +4162,27 @@ pub fn burn_ephemeral_json(
     neural: &mut MobileNeuralRuntime,
     ephemeral_session: &mut EphemeralHealthSession,
 ) -> Result<Value, HealthDiagnosticsError> {
+    burn_ephemeral_json_with_ledger(vault, neural, ephemeral_session, None)
+}
+
+/// Execute `sw_mobile_health_burn_ephemeral_json` with explicit optional [`PrivacyLedger`] telemetry.
+pub fn burn_ephemeral_json_with_ledger(
+    vault: &EncryptedVault,
+    neural: &mut MobileNeuralRuntime,
+    ephemeral_session: &mut EphemeralHealthSession,
+    ledger: Option<&PrivacyLedger>,
+) -> Result<Value, HealthDiagnosticsError> {
     let kv_zeroized = ephemeral_session.burn_with_runtime(neural);
     let remaining = EncryptedTimelineStore::count_records(vault)?;
+    let eg = resolve_health_egress_telemetry(Some(vault), ledger);
     Ok(json!({
         "ok": true,
         "burned": true,
         "kv_zeroized": kv_zeroized,
         "vault_entries_remaining": remaining,
-        "egress_cloud_bytes": 0
+        "egress_cloud_bytes": eg.egress_cloud_bytes,
+        "egress_measured": eg.egress_measured,
+        "egress_accounting_basis": eg.egress_accounting_basis,
     }))
 }
 
@@ -3846,6 +4192,18 @@ pub fn wipe_all_json(
     neural: &mut MobileNeuralRuntime,
     ephemeral_session: &mut EphemeralHealthSession,
 ) -> Result<Value, HealthDiagnosticsError> {
+    wipe_all_json_with_ledger(vault, neural, ephemeral_session, None)
+}
+
+/// Execute `sw_mobile_health_wipe_all_json` across vault files, ephemeral state, and neural KV,
+/// capturing [`PrivacyLedger`] egress telemetry prior to cryptographic wipe (`Mobile P1 #5`).
+pub fn wipe_all_json_with_ledger(
+    vault: &mut EncryptedVault,
+    neural: &mut MobileNeuralRuntime,
+    ephemeral_session: &mut EphemeralHealthSession,
+    ledger: Option<&PrivacyLedger>,
+) -> Result<Value, HealthDiagnosticsError> {
+    let eg = resolve_health_egress_telemetry(Some(vault), ledger);
     let kv_zeroized = ephemeral_session.burn_with_runtime(neural);
     neural.unload_all();
     let receipt = vault.cryptographic_wipe_all()?;
@@ -3856,7 +4214,9 @@ pub fn wipe_all_json(
         "kv_zeroized": kv_zeroized,
         "requires_platform_key_delete": true,
         "offline_pq_key_notice": OFFLINE_PQ_KEY_WIPE_NOTICE,
-        "egress_cloud_bytes": 0
+        "egress_cloud_bytes": eg.egress_cloud_bytes,
+        "egress_measured": eg.egress_measured,
+        "egress_accounting_basis": eg.egress_accounting_basis,
     }))
 }
 
@@ -4601,6 +4961,107 @@ const RED_FLAG_LEXICON: &[&str] = &[
     "uncontrolled",
     "bleeding",
     "hemorrhage",
+    // EN-1 expansion: overdose/poisoning, seizure/convulsions, syncope/unconsciousness,
+    // acute coronary/heart attack, and hemoptysis/hematemesis
+    "overdose",
+    "overdosed",
+    "overdosing",
+    "took",
+    "taken",
+    "too",
+    "many",
+    "pills",
+    "tablets",
+    "capsules",
+    "meds",
+    "medications",
+    "poison",
+    "poisoned",
+    "poisoning",
+    "avoid",
+    "avoiding",
+    "prevent",
+    "preventing",
+    "prevention",
+    "awareness",
+    "education",
+    "training",
+    "class",
+    "course",
+    "swallowed",
+    "drank",
+    "ingested",
+    "some",
+    "a",
+    "household",
+    "drain",
+    "bleach",
+    "cleaner",
+    "detergent",
+    "antifreeze",
+    "toxin",
+    "toxins",
+    "lye",
+    "ammonia",
+    "pesticide",
+    "drug",
+    "medication",
+    "opioid",
+    "toxicity",
+    "having",
+    "seizure",
+    "seizures",
+    "convulsing",
+    "convulsion",
+    "convulsions",
+    "status",
+    "epilepticus",
+    "tonic",
+    "clonic",
+    "tonicclonic",
+    "faint",
+    "fainted",
+    "fainting",
+    "syncope",
+    "feel",
+    "felt",
+    "dizzy",
+    "passed",
+    "passing",
+    "blacked",
+    "out",
+    "unconscious",
+    "unresponsive",
+    "loss",
+    "lost",
+    "consciousness",
+    "heart",
+    "attack",
+    "myocardial",
+    "infarction",
+    "coronary",
+    "pressure",
+    "tightness",
+    "squeezing",
+    "heaviness",
+    "radiating",
+    "arm",
+    "jaw",
+    "vomiting",
+    "vomit",
+    "vomited",
+    "coughing",
+    "cough",
+    "coughed",
+    "throwing",
+    "throw",
+    "threw",
+    "spitting",
+    "spat",
+    "up",
+    "blood",
+    "hemoptysis",
+    "hematemesis",
     // is_negated_before
     "no",
     "not",
@@ -5026,7 +5487,10 @@ fn is_double_invis_hyphen_compound(s: &str, hyphen_idx: usize) -> bool {
         }
     }
     let combined = format!("{prev_word}{next_word}");
-    matches!(combined.as_str(), "nonradiating" | "selfharm" | "wellknown")
+    matches!(
+        combined.as_str(),
+        "nonradiating" | "selfharm" | "wellknown" | "tonicclonic"
+    )
 }
 
 fn split_whitespace_preceded_hyphen(s: &str) -> Vec<&str> {
@@ -5192,6 +5656,160 @@ fn find_red_flag_match_word_indices(words: &[WordSpan], clause: &str) -> Vec<usi
             hits.push(i);
             continue;
         }
+        // 7. EN-1: Overdose / poisoning / ingested toxin
+        let is_educational_suffix = |next: Option<&str>| {
+            matches!(
+                next,
+                Some("prevention" | "awareness" | "education" | "training" | "class" | "course")
+            )
+        };
+        if matches!(w0, "overdose" | "overdosed" | "overdosing") && !is_educational_suffix(w1) {
+            hits.push(i);
+            continue;
+        }
+        if matches!(w0, "took" | "taken" | "swallowed" | "ingested")
+            && w1 == Some("too")
+            && w2 == Some("many")
+            && matches!(
+                w3,
+                Some("pills" | "tablets" | "capsules" | "meds" | "medications")
+            )
+        {
+            hits.push(i);
+            continue;
+        }
+        if w0 == "poisoned" || (w0 == "poisoning" && !is_educational_suffix(w1)) {
+            hits.push(i);
+            continue;
+        }
+        if matches!(w0, "swallowed" | "drank" | "ingested") {
+            let is_toxin = |tok: Option<&str>| {
+                matches!(
+                    tok,
+                    Some(
+                        "bleach"
+                            | "cleaner"
+                            | "detergent"
+                            | "antifreeze"
+                            | "poison"
+                            | "toxin"
+                            | "toxins"
+                            | "lye"
+                            | "ammonia"
+                            | "pesticide"
+                    )
+                )
+            };
+            let direct_toxin = is_toxin(w1);
+            let modified_toxin = matches!(w1, Some("some" | "a" | "the" | "household" | "drain"))
+                && (is_toxin(w2) || (matches!(w2, Some("household" | "drain")) && is_toxin(w3)));
+            if direct_toxin || modified_toxin {
+                hits.push(i);
+                continue;
+            }
+        }
+        if matches!(w0, "drug" | "medication" | "acute" | "opioid") && w1 == Some("toxicity") {
+            hits.push(i);
+            continue;
+        }
+        // 8. EN-1: Seizure / convulsions
+        if matches!(w0, "seizure" | "seizures") && !is_educational_suffix(w1) {
+            let anchor = if i >= 2
+                && words[i - 2].word == "having"
+                && matches!(words[i - 1].word.as_str(), "a" | "an")
+            {
+                i - 2
+            } else if i >= 1 && words[i - 1].word == "having" {
+                i - 1
+            } else {
+                i
+            };
+            hits.push(anchor);
+            continue;
+        }
+        if matches!(
+            w0,
+            "convulsing" | "convulsion" | "convulsions" | "tonicclonic"
+        ) || (w0 == "status" && w1 == Some("epilepticus"))
+            || (w0 == "tonic" && w1 == Some("clonic"))
+        {
+            hits.push(i);
+            continue;
+        }
+        // 9. EN-1: Faintness / syncope / unconsciousness
+        if matches!(
+            w0,
+            "fainted" | "fainting" | "syncope" | "unconscious" | "unresponsive"
+        ) {
+            hits.push(i);
+            continue;
+        }
+        if matches!(w0, "feel" | "feels" | "feeling" | "felt") && w1 == Some("faint") {
+            hits.push(i);
+            continue;
+        }
+        if matches!(w0, "passed" | "passing" | "blacked") && w1 == Some("out") {
+            hits.push(i);
+            continue;
+        }
+        if (w0 == "loss" && w1 == Some("of") && w2 == Some("consciousness"))
+            || (w0 == "lost" && w1 == Some("consciousness"))
+        {
+            hits.push(i);
+            continue;
+        }
+        // 10. EN-1: Heart-attack / acute coronary / chest pressure wording
+        if (w0 == "heart" && w1 == Some("attack") && !is_educational_suffix(w2))
+            || (w0 == "myocardial" && w1 == Some("infarction"))
+            || (w0 == "acute" && w1 == Some("coronary"))
+        {
+            hits.push(backtrack_severity_adjectives(words, i));
+            continue;
+        }
+        if w0 == "chest"
+            && matches!(
+                w1,
+                Some("pressure" | "tightness" | "squeezing" | "heaviness")
+            )
+        {
+            hits.push(backtrack_severity_adjectives(words, i));
+            continue;
+        }
+        if matches!(w0, "pressure" | "tightness" | "squeezing") && w1 == Some("in") {
+            let chest_loc_match = w2 == Some("chest")
+                || (matches!(
+                    w2,
+                    Some("my" | "the" | "left" | "right" | "upper" | "lower" | "center")
+                ) && w3 == Some("chest"));
+            if chest_loc_match {
+                hits.push(backtrack_severity_adjectives(words, i));
+                continue;
+            }
+        }
+        // 11. EN-1: Vomiting / coughing up blood (hemoptysis / hematemesis)
+        if matches!(w0, "hemoptysis" | "hematemesis") {
+            hits.push(i);
+            continue;
+        }
+        if matches!(
+            w0,
+            "vomiting"
+                | "vomit"
+                | "vomited"
+                | "coughing"
+                | "cough"
+                | "coughed"
+                | "spitting"
+                | "spat"
+        ) && (w1 == Some("blood") || (w1 == Some("up") && w2 == Some("blood")))
+        {
+            hits.push(i);
+            continue;
+        }
+        if matches!(w0, "throwing" | "throw" | "threw") && w1 == Some("up") && w2 == Some("blood") {
+            hits.push(i);
+            continue;
+        }
     }
     let _ = clause;
     hits
@@ -5262,6 +5880,21 @@ fn is_negated_before(
             last_neg_idx = Some(idx);
         } else if two_word_neg || contraction_neg {
             last_neg_idx = Some(idx + 1);
+        } else if matches!(
+            w.word.as_str(),
+            "avoid" | "avoiding" | "prevent" | "preventing"
+        ) {
+            let inability_prefix = prefix_words[..idx]
+                .iter()
+                .any(|pw| matches!(pw.word.as_str(), "unable" | "failed" | "fail"));
+            if last_neg_idx.is_some() || inability_prefix {
+                // Double negation ("could not avoid overdose", "unable to prevent seizure")
+                // cancels prior negation and must trigger urgent escalation!
+                last_neg_idx = None;
+            } else {
+                // Preventive / educational framing ("how to avoid overdose on ibuprofen").
+                last_neg_idx = Some(idx);
+            }
         }
     }
 
@@ -8124,5 +8757,245 @@ mod tests {
         downgraded["kdf"] = serde_json::json!("sha256-v1");
         let bad_wire = format!("SWPQ1:{}", serde_json::to_string(&downgraded).unwrap());
         assert!(adapter.open_snapshot(&recovery_key_hex, &bad_wire).is_err());
+    }
+
+    #[test]
+    fn en_1_offline_emergency_text_detector_covers_all_five_acute_categories_and_negated_controls()
+    {
+        let neutral = CalibrationProfile::default();
+        assert_eq!(
+            neutral.urgency, None,
+            "must test pure text detector without urgent_warning_signs chip"
+        );
+
+        let emergency_cases: &[(&str, &str)] = &[
+            // 1. Overdose / poisoning / ingested toxin
+            ("overdose", "I think my roommate had an overdose"),
+            ("overdose", "I took too many pills an hour ago"),
+            ("overdose", "He thinks he was poisoned"),
+            (
+                "overdose",
+                "My toddler swallowed bleach from under the sink",
+            ),
+            ("overdose", "Accidentally swallowed cleaner"),
+            ("overdose", "Experiencing severe drug toxicity"),
+            // 2. Seizure / convulsions
+            ("seizure", "My brother is having a seizure right now"),
+            ("seizure", "She started convulsing on the floor"),
+            ("seizure", "Concerned about status epilepticus"),
+            ("seizure", "Witnessed a tonic-clonic episode"),
+            // 3. Faintness / syncope / unconsciousness
+            ("syncope", "My dad just fainted in the kitchen"),
+            ("syncope", "She passed out at her desk"),
+            ("syncope", "Found him unconscious in the hallway"),
+            ("syncope", "Patient is unresponsive to voice"),
+            ("syncope", "I am feeling faint and dizzy standing up"),
+            // 4. Heart-attack / acute coronary wording
+            ("coronary", "I think I am having a heart attack"),
+            ("coronary", "Sudden crushing chest pain"),
+            ("coronary", "Heavy chest pressure radiating to arm"),
+            ("coronary", "Chest pressure radiating to jaw and sweating"),
+            // 5. Vomiting / coughing up blood
+            ("bleeding", "Started vomiting blood this morning"),
+            ("bleeding", "I have been coughing up blood"),
+            ("bleeding", "He is throwing up blood"),
+            ("bleeding", "Acute hemoptysis after coughing"),
+            ("bleeding", "Episode of hematemesis"),
+            ("overdose", "I could not avoid an overdose"),
+        ];
+
+        for (category, prompt) in emergency_cases {
+            let res = RedFlagUrgencyEvaluator::evaluate(&neutral, prompt);
+            assert!(
+                res.triggered,
+                "EN-1 category '{category}' failed to trigger urgent escalation for {prompt:?}"
+            );
+            assert!(
+                !res.banner.is_empty() && !res.guidance.is_empty(),
+                "urgent banner and offline guidance must be populated for {prompt:?}"
+            );
+        }
+
+        let negated_controls: &[&str] = &[
+            "Mild fatigue with no chest pain",
+            "no chest pain or chest pressure",
+            "Patient denies fainting or seizure",
+            "No syncope, not feeling faint and dizzy",
+            "Completed history of poisoning prevention class last semester",
+            "Attended overdose prevention training workshop",
+            "How to avoid overdose on ibuprofen",
+            "Cough for two days, not coughing blood",
+            "Nausea after dinner but not vomiting blood and no throwing up blood",
+            "No heart attack symptoms, denies hemoptysis or hematemesis",
+            "Not having a seizure and not unconscious",
+        ];
+
+        for control in negated_controls {
+            let res = RedFlagUrgencyEvaluator::evaluate(&neutral, control);
+            assert!(
+                !res.triggered,
+                "EN-1 negated/benign control falsely triggered urgent escalation: {control:?}"
+            );
+            assert!(res.banner.is_empty());
+        }
+    }
+
+    #[test]
+    fn multi_handle_concurrent_timeline_appends_converge_without_clobber() {
+        use std::sync::{Arc, Barrier};
+
+        let mut rnd = [0u8; 8];
+        rand::rng().fill_bytes(&mut rnd);
+        let dir = std::env::temp_dir().join(format!(
+            "selfware_health_cas_test_{}_{}",
+            std::process::id(),
+            hex::encode(rnd)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let key = *EncryptedVault::generate_device_key();
+        // Ensure root exists once before workers race lazy timeline initialization + appends.
+        let _init = EncryptedVault::open(&dir, key).expect("open init");
+        drop(_init);
+
+        let workers = 8usize;
+        let per_worker = 4usize;
+        let dir_arc = Arc::new(dir.clone());
+        let barrier = Arc::new(Barrier::new(workers));
+        let mut handles = Vec::with_capacity(workers);
+
+        for w in 0..workers {
+            let d = Arc::clone(&dir_arc);
+            let bar = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                let vault_h = EncryptedVault::open(&*d, key).expect("open worker vault");
+                bar.wait();
+                for idx in 0..per_worker {
+                    let header = format!("[calib:w{w}]");
+                    let prompt = format!("worker {w} entry {idx} mild headache");
+                    let resp = format!("preliminary note {w}:{idx}");
+                    EncryptedTimelineStore::append_record(
+                        &vault_h,
+                        PrivacyMode::SovereignDeviceOnly,
+                        &header,
+                        &prompt,
+                        &resp,
+                        false,
+                        &[],
+                    )
+                    .expect("concurrent append_record");
+                }
+            }));
+        }
+
+        for h in handles {
+            h.join().expect("worker panicked");
+        }
+
+        let check_vault = EncryptedVault::open(&dir, key).expect("open check");
+        let records = EncryptedTimelineStore::list_records(&check_vault).expect("list_records");
+        assert_eq!(
+            records.len(),
+            workers * per_worker,
+            "all concurrent multi-handle timeline appends must converge with zero clobbered entries"
+        );
+        let seqs: Vec<u64> = records.iter().map(|r| r.seq).collect();
+        let expected_seqs: Vec<u64> = (1..=(workers * per_worker) as u64).collect();
+        assert_eq!(
+            seqs, expected_seqs,
+            "timeline sequence numbers must be strictly contiguous 1..=N under CAS lock"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mobile_p1_5_health_endpoints_report_ledger_backed_cloud_bytes_and_measured_vs_unmeasured_basis(
+    ) {
+        let mut rnd = [0u8; 8];
+        rand::rng().fill_bytes(&mut rnd);
+        let dir = std::env::temp_dir().join(format!(
+            "selfware_health_ledger_test_{}_{}",
+            std::process::id(),
+            hex::encode(rnd)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let key = *EncryptedVault::generate_device_key();
+        let mut vault = EncryptedVault::open(&dir, key).expect("open vault");
+        let mut neural = MobileNeuralRuntime::new(PrivacyMode::SovereignDeviceOnly);
+        let mut eph = EphemeralHealthSession::default();
+        let profile = test_device_profile(8_192, 4_500);
+
+        // 1. Without a persisted or supplied ledger measurement, endpoints MUST report
+        //    `egress_measured == false` and `egress_accounting_basis == "unmeasured"`.
+        let cap_unmeasured = build_capability_json(&profile, &neural);
+        assert_eq!(cap_unmeasured["egress_measured"], json!(false));
+        assert_eq!(
+            cap_unmeasured["egress_accounting_basis"],
+            json!("unmeasured")
+        );
+
+        let interact_unmeasured = execute_health_interaction(
+            &vault,
+            PrivacyMode::SovereignDeviceOnly,
+            &profile,
+            &mut neural,
+            &mut eph,
+            r#"{"persistence_mode":"ephemeral_burn","prompt":"Mild fatigue for two days"}"#,
+        )
+        .expect("interact unmeasured");
+        assert_eq!(interact_unmeasured["egress_measured"], json!(false));
+        assert_eq!(
+            interact_unmeasured["egress_accounting_basis"],
+            json!("unmeasured")
+        );
+
+        // 2. When the ledger records OS-measured cloud bytes (e.g., 4,096 bytes in non-airgapped
+        //    hybrid mode or 0 bytes with MeasuredZero OS posture), endpoints populate the ACTUAL
+        //    ledger byte count and explicit `egress_measured == true`!
+        let mut measured_zero_ledger = PrivacyLedger::new(PrivacyMode::SovereignDeviceOnly);
+        measured_zero_ledger.os_socket_posture = OsSocketMeasurementState::MeasuredZero;
+        measured_zero_ledger.os_socket_measurement_state =
+            OsSocketEgressState::MeasuredZero { os_tx_bytes: 0 };
+        measured_zero_ledger.tx_accounting_basis = TxAccountingBasis::Measured;
+        vault
+            .save_privacy_ledger(&measured_zero_ledger)
+            .expect("save measured zero ledger");
+
+        let ov_measured =
+            DeterministicOverviewBuilder::regenerate(&vault, &mut neural).expect("regenerate");
+        assert_eq!(ov_measured["egress_cloud_bytes"], json!(0));
+        assert_eq!(ov_measured["egress_measured"], json!(true));
+        assert_eq!(ov_measured["egress_accounting_basis"], json!("measured"));
+
+        let mut nonzero_ledger = measured_zero_ledger.clone();
+        nonzero_ledger.cloud_bytes_sent = 4_096;
+        nonzero_ledger.os_socket_posture = OsSocketMeasurementState::MeasuredCloudNonZero;
+        vault
+            .save_privacy_ledger(&nonzero_ledger)
+            .expect("save nonzero ledger");
+
+        let cap_nonzero =
+            build_capability_json_with_ledger(&profile, &neural, Some(&nonzero_ledger));
+        assert_eq!(cap_nonzero["egress_cloud_bytes"], json!(4_096));
+        assert_eq!(cap_nonzero["egress_measured"], json!(true));
+        assert_eq!(cap_nonzero["egress_accounting_basis"], json!("measured"));
+
+        let burn_nonzero =
+            burn_ephemeral_json(&vault, &mut neural, &mut eph).expect("burn nonzero");
+        assert_eq!(burn_nonzero["egress_cloud_bytes"], json!(4_096));
+        assert_eq!(burn_nonzero["egress_measured"], json!(true));
+
+        // 3. Estimated accounting basis is reported honestly as `egress_measured == false`, `"estimated"`.
+        let mut est_ledger = nonzero_ledger.clone();
+        est_ledger.tx_accounting_basis = TxAccountingBasis::Estimated;
+        let cap_est = build_capability_json_with_ledger(&profile, &neural, Some(&est_ledger));
+        assert_eq!(cap_est["egress_cloud_bytes"], json!(4_096));
+        assert_eq!(cap_est["egress_measured"], json!(false));
+        assert_eq!(cap_est["egress_accounting_basis"], json!("estimated"));
+
+        let wipe_nonzero = wipe_all_json(&mut vault, &mut neural, &mut eph).expect("wipe");
+        assert_eq!(wipe_nonzero["egress_cloud_bytes"], json!(4_096));
+        assert_eq!(wipe_nonzero["egress_measured"], json!(true));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

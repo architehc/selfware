@@ -173,8 +173,14 @@ async fn test_workspace_bootstraps_session_and_grounded_capabilities() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(json["name"], "selfware");
     assert!(json["root"].as_str().unwrap().ends_with("/selfware"));
-    assert_eq!(json["session_token"], server.session_token());
-    assert!(!json["session_token"].as_str().unwrap().is_empty());
+    assert!(
+        json.get("session_token").is_none() || json["session_token"].is_null(),
+        "OR-4: unauthenticated GET /api/workspace must never disclose session_token: {json}"
+    );
+    let (auth_status, auth_json) = get_json_auth(&server, "/api/workspace").await;
+    assert_eq!(auth_status, StatusCode::OK);
+    assert_eq!(auth_json["session_token"], server.session_token());
+    assert!(!auth_json["session_token"].as_str().unwrap().is_empty());
     assert!(json["model"].is_string());
     assert!(json["endpoint_host"].is_string());
     assert_eq!(json["graph"]["nodes"], 2);
@@ -223,8 +229,14 @@ async fn assert_workspace_without_git_head(initialize_git: bool) {
     let server = EvolveServer::for_project(Graph::default(), root.path()).unwrap();
     let (status, json) = get_json(&server, "/api/workspace").await;
     assert_eq!(status, StatusCode::OK, "{json}");
-    assert_eq!(json["session_token"], server.session_token());
-    assert!(!json["session_token"].as_str().unwrap().is_empty());
+    assert!(
+        json.get("session_token").is_none() || json["session_token"].is_null(),
+        "OR-4: unauthenticated GET /api/workspace must never disclose session_token: {json}"
+    );
+    let (auth_status, auth_json) = get_json_auth(&server, "/api/workspace").await;
+    assert_eq!(auth_status, StatusCode::OK);
+    assert_eq!(auth_json["session_token"], server.session_token());
+    assert!(!auth_json["session_token"].as_str().unwrap().is_empty());
     assert_eq!(
         json["root"],
         std::fs::canonicalize(root.path())

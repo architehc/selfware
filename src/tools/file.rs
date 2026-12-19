@@ -24,6 +24,12 @@ use tempfile::NamedTempFile;
 /// a per-instance config. New tools should always use `with_safety_config()`.
 pub(super) static SAFETY_CONFIG: OnceLock<RwLock<SafetyConfig>> = OnceLock::new();
 
+#[cfg(test)]
+thread_local! {
+    static TEST_THREAD_SAFETY_CONFIG: std::cell::RefCell<Option<SafetyConfig>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Register the runtime-loaded safety configuration for tool path validation.
 ///
 /// This should be called once during agent initialization (before any file tools
@@ -34,9 +40,18 @@ pub(super) static SAFETY_CONFIG: OnceLock<RwLock<SafetyConfig>> = OnceLock::new(
 /// each tool struct instead. This global initializer will be removed once all
 /// call sites are migrated to per-instance configs.
 pub fn init_safety_config(config: &SafetyConfig) {
-    let lock = SAFETY_CONFIG.get_or_init(|| RwLock::new(config.clone()));
-    if let Ok(mut guard) = lock.write() {
-        *guard = config.clone();
+    #[cfg(test)]
+    {
+        TEST_THREAD_SAFETY_CONFIG.with(|slot| {
+            *slot.borrow_mut() = Some(config.clone());
+        });
+    }
+    #[cfg(not(test))]
+    {
+        let lock = SAFETY_CONFIG.get_or_init(|| RwLock::new(config.clone()));
+        if let Ok(mut guard) = lock.write() {
+            *guard = config.clone();
+        }
     }
 }
 
@@ -46,6 +61,9 @@ pub fn init_safety_config(config: &SafetyConfig) {
 /// inheriting a permissive config left behind in `SAFETY_CONFIG`.
 #[cfg(test)]
 pub(crate) fn reset_safety_config_for_tests() {
+    TEST_THREAD_SAFETY_CONFIG.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
     let lock = SAFETY_CONFIG.get_or_init(|| RwLock::new(SafetyConfig::default()));
     if let Ok(mut guard) = lock.write() {
         *guard = SafetyConfig::default();
@@ -1758,7 +1776,8 @@ impl Tool for DirectoryTree {
             "type": "object",
             "properties": {
                 "path": {"type": "string"},
-                "max_depth": {"type": "integer", "default": 3},
+                "max_depth": {"type": "integer", "default": 8, "maximum": 32},
+                "max_entries": {"type": "integer", "default": 10000, "maximum": 10000},
                 "include_hidden": {"type": "boolean", "default": false}
             },
             "required": ["path"]
@@ -1770,8 +1789,10 @@ impl Tool for DirectoryTree {
         struct Args {
             #[serde(alias = "file_path", alias = "file", alias = "filepath")]
             path: String,
-            #[serde(default = "default_three")]
+            #[serde(default = "default_directory_tree_max_depth")]
             max_depth: usize,
+            #[serde(default = "default_directory_tree_max_entries")]
+            max_entries: usize,
             #[serde(default)]
             include_hidden: bool,
         }
@@ -1786,344 +1807,379 @@ impl Tool for DirectoryTree {
         validate_tool_path(&args.path, &safety)?;
 
         let walk_path = args.path.clone();
-        let max_depth = args.max_depth;
+        let max_depth = args.max_depth.min(MAX_DIRECTORY_TREE_DEPTH);
+        let max_entries = args.max_entries.min(MAX_DIRECTORY_TREE_ENTRIES);
         let include_hidden = args.include_hidden;
 
-        let (tree, omitted_subdirs, walk_errors, root_refused): (TreeNode, usize, usize, bool) =
-            crate::tools::workspace_root::spawn_blocking(move || {
-                // Use filter_entry (not filter_map) so hidden directories are not descended into.
-                // filter_map would skip the hidden entry from output but still walk its children.
-                /// Directories to never descend into — build artifacts, caches, VCS internals.
-                const SKIP_DIRS: &[&str] = &[
-                    "target",
-                    "node_modules",
-                    "dist",
-                    "build",
-                    "__pycache__",
-                    ".worktrees",
-                    "vendor",
-                    "pkg",
-                    "out",
-                    "cmake-build-debug",
-                ];
+        let (mut entries, omitted_subdirs, walk_errors, root_refused, mut entries_omitted): (
+            Vec<DirectoryTreeEntryInfo>,
+            usize,
+            usize,
+            bool,
+            usize,
+        ) = crate::tools::workspace_root::spawn_blocking(move || {
+            // Use filter_entry (not filter_map) so hidden directories are not descended into.
+            // filter_map would skip the hidden entry from output but still walk its children.
+            /// Directories to never descend into — build artifacts, caches, VCS internals.
+            const SKIP_DIRS: &[&str] = &[
+                "target",
+                "node_modules",
+                "dist",
+                "build",
+                "__pycache__",
+                ".worktrees",
+                "vendor",
+                "pkg",
+                "out",
+                "cmake-build-debug",
+            ];
 
-                let walk_root = Path::new(&walk_path);
-                let root_refused =
-                    crate::safety::source_context::discovery_root_is_private(walk_root);
+            let walk_root = Path::new(&walk_path);
+            let root_refused = crate::safety::source_context::discovery_root_is_private(walk_root);
 
-                #[derive(Clone, Copy, PartialEq, Eq)]
-                enum TreeEntryAction {
-                    PruneQuietly,
-                    OmitWithWalkError,
-                    EmitSymlinkDirectory { size: u64 },
-                    EmitFile { size: u64 },
-                    EmitDirectory,
+            #[derive(Clone, Copy, PartialEq, Eq)]
+            enum TreeEntryAction {
+                PruneQuietly,
+                OmitWithWalkError,
+                EmitSymlinkDirectory { size: u64 },
+                EmitFile { size: u64 },
+                EmitDirectory,
+            }
+
+            let classify_entry = |e: &walkdir::DirEntry| -> TreeEntryAction {
+                let Some((name, path_str)) = strict_tree_entry_utf8(e.file_name(), e.path()) else {
+                    return TreeEntryAction::OmitWithWalkError;
+                };
+                let ft = e.file_type();
+                let is_symlink = ft.is_symlink() || e.path_is_symlink();
+
+                if ft.is_dir()
+                    && !is_symlink
+                    && (crate::evolve::graph::is_excluded_repository_directory(e.file_name())
+                        || e.path().join("pyvenv.cfg").is_file())
+                {
+                    return TreeEntryAction::PruneQuietly;
                 }
 
-                let classify_entry = |e: &walkdir::DirEntry| -> TreeEntryAction {
-                    let Some((name, path_str)) = strict_tree_entry_utf8(e.file_name(), e.path())
-                    else {
+                if !include_hidden && (name.starts_with('.') || SKIP_DIRS.contains(&name)) {
+                    return TreeEntryAction::PruneQuietly;
+                }
+
+                if is_symlink {
+                    if validate_tool_path(path_str, &safety).is_err() {
+                        return TreeEntryAction::OmitWithWalkError;
+                    }
+                    let Ok(target_meta) = std::fs::metadata(e.path()) else {
                         return TreeEntryAction::OmitWithWalkError;
                     };
-                    let ft = e.file_type();
-                    let is_symlink = ft.is_symlink() || e.path_is_symlink();
-
-                    if ft.is_dir()
-                        && !is_symlink
-                        && (crate::evolve::graph::is_excluded_repository_directory(e.file_name())
-                            || e.path().join("pyvenv.cfg").is_file())
-                    {
-                        return TreeEntryAction::PruneQuietly;
-                    }
-
-                    if !include_hidden && (name.starts_with('.') || SKIP_DIRS.contains(&name)) {
-                        return TreeEntryAction::PruneQuietly;
-                    }
-
-                    if is_symlink {
-                        if validate_tool_path(path_str, &safety).is_err() {
-                            return TreeEntryAction::OmitWithWalkError;
-                        }
-                        let Ok(target_meta) = std::fs::metadata(e.path()) else {
-                            return TreeEntryAction::OmitWithWalkError;
+                    if target_meta.is_dir() {
+                        return TreeEntryAction::EmitSymlinkDirectory {
+                            size: target_meta.len(),
                         };
-                        if target_meta.is_dir() {
-                            return TreeEntryAction::EmitSymlinkDirectory {
+                    }
+                    if target_meta.is_file() {
+                        let target_safe = std::fs::File::open(e.path())
+                            .and_then(|f| {
+                                crate::safety::source_context::validate_broad_discovery_file_handle(
+                                    &f,
+                                )
+                            })
+                            .is_ok();
+                        if target_safe {
+                            return TreeEntryAction::EmitFile {
                                 size: target_meta.len(),
                             };
                         }
-                        if target_meta.is_file() {
-                            let target_safe = std::fs::File::open(e.path())
-                                .and_then(|f| {
-                                    crate::safety::source_context::validate_broad_discovery_file_handle(&f)
-                                })
-                                .is_ok();
-                            if target_safe {
-                                return TreeEntryAction::EmitFile {
-                                    size: target_meta.len(),
-                                };
-                            }
-                        }
-                        return TreeEntryAction::OmitWithWalkError;
                     }
-
-                    if let Err(err) = validate_tool_path(path_str, &safety) {
-                        let is_io_failure = err
-                            .downcast_ref::<crate::errors::SelfwareError>()
-                            .is_some_and(|se| {
-                                matches!(
-                                    se,
-                                    crate::errors::SelfwareError::Safety(
-                                        crate::errors::SafetyError::PathCanonicalizationFailed { .. }
-                                    )
-                                )
-                            });
-                        return if is_io_failure {
-                            TreeEntryAction::OmitWithWalkError
-                        } else {
-                            TreeEntryAction::PruneQuietly
-                        };
-                    }
-
-                    if ft.is_dir() {
-                        return TreeEntryAction::EmitDirectory;
-                    }
-
-                    if ft.is_file() {
-                        match crate::safety::source_context::open_broad_discovery_regular_in_root(
-                            walk_root,
-                            e.path(),
-                        ) {
-                            Ok(file) => match file.metadata() {
-                                Ok(meta) => TreeEntryAction::EmitFile { size: meta.len() },
-                                Err(_) => TreeEntryAction::OmitWithWalkError,
-                            },
-                            Err(_) => TreeEntryAction::OmitWithWalkError,
-                        }
-                    } else {
-                        TreeEntryAction::OmitWithWalkError
-                    }
-                };
-
-                let filter_walk_errors = std::cell::Cell::new(0usize);
-                let walker = walkdir::WalkDir::new(&walk_path)
-                    .follow_links(false)
-                    .max_depth(max_depth)
-                    .into_iter()
-                    .filter_entry(|e| {
-                        if e.depth() == 0 {
-                            return !root_refused;
-                        }
-                        if e.file_type().is_dir() && !e.path_is_symlink() {
-                            match classify_entry(e) {
-                                TreeEntryAction::EmitDirectory => true,
-                                TreeEntryAction::PruneQuietly => false,
-                                TreeEntryAction::OmitWithWalkError
-                                | TreeEntryAction::EmitSymlinkDirectory { .. }
-                                | TreeEntryAction::EmitFile { .. } => {
-                                    filter_walk_errors
-                                        .set(filter_walk_errors.get().saturating_add(1));
-                                    false
-                                }
-                            }
-                        } else {
-                            true
-                        }
-                    });
-
-                #[derive(Serialize)]
-                struct EntryInfo {
-                    path: PathBuf,
-                    type_: &'static str,
-                    size: u64,
+                    return TreeEntryAction::OmitWithWalkError;
                 }
 
-                let mut entries: Vec<EntryInfo> = Vec::new();
-                let mut omitted_subdirs: usize = 0;
-                let mut walk_errors: usize = usize::from(root_refused);
+                if let Err(err) = validate_tool_path(path_str, &safety) {
+                    let is_io_failure = err
+                        .downcast_ref::<crate::errors::SelfwareError>()
+                        .is_some_and(|se| {
+                            matches!(
+                                se,
+                                crate::errors::SelfwareError::Safety(
+                                    crate::errors::SafetyError::PathCanonicalizationFailed { .. }
+                                )
+                            )
+                        });
+                    return if is_io_failure {
+                        TreeEntryAction::OmitWithWalkError
+                    } else {
+                        TreeEntryAction::PruneQuietly
+                    };
+                }
 
-                for entry_res in walker {
-                    let entry = match entry_res {
-                        Ok(e) => e,
+                if ft.is_dir() {
+                    return TreeEntryAction::EmitDirectory;
+                }
+
+                if ft.is_file() {
+                    match crate::safety::source_context::open_broad_discovery_regular_in_root(
+                        walk_root,
+                        e.path(),
+                    ) {
+                        Ok(file) => match file.metadata() {
+                            Ok(meta) => TreeEntryAction::EmitFile { size: meta.len() },
+                            Err(_) => TreeEntryAction::OmitWithWalkError,
+                        },
+                        Err(_) => TreeEntryAction::OmitWithWalkError,
+                    }
+                } else {
+                    TreeEntryAction::OmitWithWalkError
+                }
+            };
+
+            let filter_walk_errors = std::cell::Cell::new(0usize);
+            let walker = walkdir::WalkDir::new(&walk_path)
+                .follow_links(false)
+                .max_depth(max_depth)
+                .into_iter()
+                .filter_entry(|e| {
+                    if e.depth() == 0 {
+                        return !root_refused;
+                    }
+                    if e.file_type().is_dir() && !e.path_is_symlink() {
+                        match classify_entry(e) {
+                            TreeEntryAction::EmitDirectory => true,
+                            TreeEntryAction::PruneQuietly => false,
+                            TreeEntryAction::OmitWithWalkError
+                            | TreeEntryAction::EmitSymlinkDirectory { .. }
+                            | TreeEntryAction::EmitFile { .. } => {
+                                filter_walk_errors.set(filter_walk_errors.get().saturating_add(1));
+                                false
+                            }
+                        }
+                    } else {
+                        true
+                    }
+                });
+
+            let mut entries: Vec<DirectoryTreeEntryInfo> = Vec::new();
+            let mut omitted_subdirs: usize = 0;
+            let mut entries_omitted: usize = 0;
+            let mut walk_errors: usize = usize::from(root_refused);
+            const MAX_OMITTED_SCAN_TAIL: usize = 100_000;
+
+            for entry_res in walker {
+                let entry = match entry_res {
+                    Ok(e) => e,
+                    Err(_) => {
+                        walk_errors += 1;
+                        continue;
+                    }
+                };
+                let path = entry.path();
+
+                if entry.depth() == 0 {
+                    if entry.file_type().is_symlink() || entry.path_is_symlink() {
+                        match std::fs::metadata(path) {
+                            Ok(m) if m.is_dir() => {
+                                omitted_subdirs += 1;
+                            }
+                            _ => {
+                                walk_errors += 1;
+                            }
+                        }
+                        continue;
+                    }
+                    let metadata = match entry.metadata() {
+                        Ok(m) => m,
                         Err(_) => {
                             walk_errors += 1;
                             continue;
                         }
                     };
-                    let path = entry.path();
-
-                    if entry.depth() == 0 {
-                        if entry.file_type().is_symlink() || entry.path_is_symlink() {
-                            match std::fs::metadata(path) {
-                                Ok(m) if m.is_dir() => {
-                                    omitted_subdirs += 1;
-                                }
-                                _ => {
+                    if metadata.is_dir() && max_depth == 0 {
+                        let mut has_visible_child = false;
+                        for child_res in walkdir::WalkDir::new(path)
+                            .follow_links(false)
+                            .min_depth(1)
+                            .max_depth(1)
+                        {
+                            match child_res {
+                                Ok(child) => match classify_entry(&child) {
+                                    TreeEntryAction::PruneQuietly => {}
+                                    TreeEntryAction::OmitWithWalkError => {
+                                        walk_errors += 1;
+                                    }
+                                    TreeEntryAction::EmitDirectory
+                                    | TreeEntryAction::EmitSymlinkDirectory { .. }
+                                    | TreeEntryAction::EmitFile { .. } => {
+                                        has_visible_child = true;
+                                        break;
+                                    }
+                                },
+                                Err(_) => {
                                     walk_errors += 1;
                                 }
                             }
+                        }
+                        if has_visible_child {
+                            omitted_subdirs += 1;
+                        }
+                    } else if metadata.is_file()
+                        && crate::safety::source_context::open_broad_discovery_regular(path)
+                            .is_err()
+                    {
+                        walk_errors += 1;
+                    }
+                    continue;
+                }
+
+                if entry.file_type().is_dir() && !entry.path_is_symlink() {
+                    let metadata = match entry.metadata() {
+                        Ok(m) => m,
+                        Err(_) => {
+                            walk_errors += 1;
                             continue;
                         }
-                        let metadata = match entry.metadata() {
-                            Ok(m) => m,
-                            Err(_) => {
-                                walk_errors += 1;
-                                continue;
-                            }
-                        };
-                        if metadata.is_dir() && max_depth == 0 {
-                            let mut has_visible_child = false;
-                            for child_res in walkdir::WalkDir::new(path)
-                                .follow_links(false)
-                                .min_depth(1)
-                                .max_depth(1)
-                            {
-                                match child_res {
-                                    Ok(child) => match classify_entry(&child) {
-                                        TreeEntryAction::PruneQuietly => {}
-                                        TreeEntryAction::OmitWithWalkError => {
-                                            walk_errors += 1;
-                                        }
-                                        TreeEntryAction::EmitDirectory
-                                        | TreeEntryAction::EmitSymlinkDirectory { .. }
-                                        | TreeEntryAction::EmitFile { .. } => {
-                                            has_visible_child = true;
-                                            break;
-                                        }
-                                    },
-                                    Err(_) => {
-                                        walk_errors += 1;
-                                    }
-                                }
-                            }
-                            if has_visible_child {
-                                omitted_subdirs += 1;
-                            }
-                        } else if metadata.is_file()
-                            && crate::safety::source_context::open_broad_discovery_regular(path)
-                                .is_err()
+                    };
+                    if entry.depth() == max_depth {
+                        let mut has_visible_child = false;
+                        for child_res in walkdir::WalkDir::new(path)
+                            .follow_links(false)
+                            .min_depth(1)
+                            .max_depth(1)
                         {
-                            walk_errors += 1;
-                        }
-                        continue;
-                    }
-
-                    if entry.file_type().is_dir() && !entry.path_is_symlink() {
-                        let metadata = match entry.metadata() {
-                            Ok(m) => m,
-                            Err(_) => {
-                                walk_errors += 1;
-                                continue;
-                            }
-                        };
-                        if entry.depth() == max_depth {
-                            let mut has_visible_child = false;
-                            for child_res in walkdir::WalkDir::new(path)
-                                .follow_links(false)
-                                .min_depth(1)
-                                .max_depth(1)
-                            {
-                                match child_res {
-                                    Ok(child) => match classify_entry(&child) {
-                                        TreeEntryAction::PruneQuietly => {}
-                                        TreeEntryAction::OmitWithWalkError => {
-                                            walk_errors += 1;
-                                        }
-                                        TreeEntryAction::EmitDirectory
-                                        | TreeEntryAction::EmitSymlinkDirectory { .. }
-                                        | TreeEntryAction::EmitFile { .. } => {
-                                            has_visible_child = true;
-                                            break;
-                                        }
-                                    },
-                                    Err(_) => {
+                            match child_res {
+                                Ok(child) => match classify_entry(&child) {
+                                    TreeEntryAction::PruneQuietly => {}
+                                    TreeEntryAction::OmitWithWalkError => {
                                         walk_errors += 1;
                                     }
+                                    TreeEntryAction::EmitDirectory
+                                    | TreeEntryAction::EmitSymlinkDirectory { .. }
+                                    | TreeEntryAction::EmitFile { .. } => {
+                                        has_visible_child = true;
+                                        break;
+                                    }
+                                },
+                                Err(_) => {
+                                    walk_errors += 1;
                                 }
                             }
-                            if has_visible_child {
-                                omitted_subdirs += 1;
-                            }
                         }
-                        entries.push(EntryInfo {
+                        if has_visible_child {
+                            omitted_subdirs += 1;
+                        }
+                    }
+                    if entries.len() >= max_entries {
+                        entries_omitted += 1;
+                        if entries_omitted >= MAX_OMITTED_SCAN_TAIL {
+                            break;
+                        }
+                    } else {
+                        entries.push(DirectoryTreeEntryInfo {
                             path: path.to_path_buf(),
                             type_: "directory",
                             size: metadata.len(),
                         });
-                        continue;
                     }
+                    continue;
+                }
 
-                    match classify_entry(&entry) {
-                        TreeEntryAction::PruneQuietly => {}
-                        TreeEntryAction::OmitWithWalkError => {
-                            walk_errors += 1;
-                        }
-                        TreeEntryAction::EmitSymlinkDirectory { size } => {
-                            omitted_subdirs += 1;
-                            entries.push(EntryInfo {
+                match classify_entry(&entry) {
+                    TreeEntryAction::PruneQuietly => {}
+                    TreeEntryAction::OmitWithWalkError => {
+                        walk_errors += 1;
+                    }
+                    TreeEntryAction::EmitSymlinkDirectory { size } => {
+                        omitted_subdirs += 1;
+                        if entries.len() >= max_entries {
+                            entries_omitted += 1;
+                            if entries_omitted >= MAX_OMITTED_SCAN_TAIL {
+                                break;
+                            }
+                        } else {
+                            entries.push(DirectoryTreeEntryInfo {
                                 path: path.to_path_buf(),
                                 type_: "directory",
                                 size,
                             });
                         }
-                        TreeEntryAction::EmitFile { size } => {
-                            entries.push(EntryInfo {
+                    }
+                    TreeEntryAction::EmitFile { size } => {
+                        if entries.len() >= max_entries {
+                            entries_omitted += 1;
+                            if entries_omitted >= MAX_OMITTED_SCAN_TAIL {
+                                break;
+                            }
+                        } else {
+                            entries.push(DirectoryTreeEntryInfo {
                                 path: path.to_path_buf(),
                                 type_: "file",
                                 size,
                             });
                         }
-                        TreeEntryAction::EmitDirectory => {}
                     }
+                    TreeEntryAction::EmitDirectory => {}
                 }
-                walk_errors = walk_errors.saturating_add(filter_walk_errors.get());
+            }
+            walk_errors = walk_errors.saturating_add(filter_walk_errors.get());
+            entries.sort_by(|a, b| a.path.cmp(&b.path));
+            (
+                entries,
+                omitted_subdirs,
+                walk_errors,
+                root_refused,
+                entries_omitted,
+            )
+        })
+        .await?;
 
-                let root_name = Path::new(&walk_path)
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| walk_path.clone());
+        let build_response = |slice: &[DirectoryTreeEntryInfo], omitted_entries: usize| -> Value {
+            let tree = build_sorted_directory_tree(&args.path, slice);
+            let total = count_tree_nodes(&tree);
+            let incomplete_corpus = walk_errors > 0 || root_refused;
+            let truncated = omitted_subdirs > 0 || omitted_entries > 0 || incomplete_corpus;
+            let mut resp = serde_json::json!({
+                "root": args.path,
+                "tree": tree,
+                "total": total,
+                "max_depth": max_depth,
+                "max_entries": max_entries,
+                "omitted_subdirs": omitted_subdirs,
+                "entries_omitted": omitted_entries,
+                "walk_errors": walk_errors,
+                "incomplete_corpus": incomplete_corpus,
+                "truncated": truncated
+            });
+            if root_refused {
+                resp["reason"] = serde_json::Value::String(
+                    "directory_tree root is inside a private discovery directory and was omitted"
+                        .to_string(),
+                );
+            }
+            resp
+        };
 
-                let mut root = TreeNode {
-                    name: root_name,
-                    type_: "directory".to_string(),
-                    size: None,
-                    children: Vec::new(),
-                };
-
-                let walk_path_buf = PathBuf::from(&walk_path);
-                for entry in entries {
-                    let relative = match entry.path.strip_prefix(&walk_path_buf) {
-                        Ok(r) if !r.as_os_str().is_empty() => r,
-                        _ => continue,
-                    };
-                    insert_tree_entry(&mut root, relative, entry.type_, entry.size);
+        let mut response = build_response(&entries, entries_omitted);
+        if serde_json::to_vec(&response)
+            .map(|b| b.len() > MAX_DIRECTORY_TREE_OUTPUT_BYTES)
+            .unwrap_or(false)
+        {
+            let mut lo = 0usize;
+            let mut hi = entries.len();
+            while lo < hi {
+                let mid = (lo + hi).div_ceil(2);
+                let extra_omitted = entries.len() - mid;
+                let cand = build_response(&entries[..mid], entries_omitted + extra_omitted);
+                let fits = serde_json::to_vec(&cand)
+                    .map(|b| b.len() <= MAX_DIRECTORY_TREE_OUTPUT_BYTES)
+                    .unwrap_or(false);
+                if fits {
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
                 }
-
-                sort_tree_node(&mut root);
-                (root, omitted_subdirs, walk_errors, root_refused)
-            })
-            .await?;
-
-        let total = count_tree_nodes(&tree);
-        let incomplete_corpus = walk_errors > 0 || root_refused;
-        let truncated = omitted_subdirs > 0 || incomplete_corpus;
-
-        let mut response = serde_json::json!({
-            "root": args.path,
-            "tree": tree,
-            "total": total,
-            "max_depth": max_depth,
-            "omitted_subdirs": omitted_subdirs,
-            "walk_errors": walk_errors,
-            "incomplete_corpus": incomplete_corpus,
-            "truncated": truncated
-        });
-        if root_refused {
-            response["reason"] = serde_json::Value::String(
-                "directory_tree root is inside a private discovery directory and was omitted"
-                    .to_string(),
-            );
+            }
+            let dropped = entries.len() - lo;
+            entries.truncate(lo);
+            entries_omitted = entries_omitted.saturating_add(dropped);
+            response = build_response(&entries, entries_omitted);
         }
         Ok(response)
     }
@@ -2133,8 +2189,56 @@ impl Tool for DirectoryTree {
     }
 }
 
+pub(crate) const DEFAULT_DIRECTORY_TREE_MAX_DEPTH: usize = 8;
+pub(crate) const MAX_DIRECTORY_TREE_DEPTH: usize = 32;
+pub(crate) const DEFAULT_DIRECTORY_TREE_MAX_ENTRIES: usize = 10_000;
+pub(crate) const MAX_DIRECTORY_TREE_ENTRIES: usize = 10_000;
+pub(crate) const MAX_DIRECTORY_TREE_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
+
+struct DirectoryTreeEntryInfo {
+    path: PathBuf,
+    type_: &'static str,
+    size: u64,
+}
+
+fn default_directory_tree_max_depth() -> usize {
+    DEFAULT_DIRECTORY_TREE_MAX_DEPTH
+}
+
+fn default_directory_tree_max_entries() -> usize {
+    DEFAULT_DIRECTORY_TREE_MAX_ENTRIES
+}
+
+#[cfg(test)]
 fn default_three() -> usize {
     3
+}
+
+fn build_sorted_directory_tree(walk_path: &str, entries: &[DirectoryTreeEntryInfo]) -> TreeNode {
+    let root_name = Path::new(walk_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_owned)
+        .unwrap_or_else(|| walk_path.to_string());
+
+    let mut root = TreeNode {
+        name: root_name,
+        type_: "directory".to_string(),
+        size: None,
+        children: Vec::new(),
+    };
+
+    let walk_path_buf = PathBuf::from(walk_path);
+    for entry in entries {
+        let relative = match entry.path.strip_prefix(&walk_path_buf) {
+            Ok(r) if !r.as_os_str().is_empty() => r,
+            _ => continue,
+        };
+        insert_tree_entry(&mut root, relative, entry.type_, entry.size);
+    }
+
+    sort_tree_node(&mut root);
+    root
 }
 
 /// Resolve which `SafetyConfig` to use for path validation.
@@ -2146,6 +2250,10 @@ fn default_three() -> usize {
 pub(crate) fn resolve_safety_config(instance_config: Option<&SafetyConfig>) -> SafetyConfig {
     if let Some(cfg) = instance_config {
         return cfg.clone();
+    }
+    #[cfg(test)]
+    if let Some(thread_cfg) = TEST_THREAD_SAFETY_CONFIG.with(|slot| slot.borrow().clone()) {
+        return thread_cfg;
     }
     SAFETY_CONFIG
         .get()
@@ -2211,12 +2319,13 @@ fn validate_rust_source_if_needed(path: &Path, content: &str) -> Result<()> {
     })
 }
 
+/// Maximum bytes allowed on a single newline-free line during `file_read` `line_range` streaming.
+pub(crate) const MAX_LINE_SLICE_SINGLE_LINE_BYTES: u64 = 10 * 1024 * 1024;
+
 /// Read only lines `start..=end` (1-based, inclusive) by streaming the file, so
-/// a large file can be sliced without loading it all into memory. Bytes are
-/// decoded as UTF-8 lossily (adequate for a line slice of source/text files).
-/// Returns the joined slice, the number of lines scanned (== the true total
-/// only when the scan reached EOF), and whether any returned line contained
-/// invalid UTF-8 (i.e. the returned text is lossy rather than exact).
+/// a large file can be sliced without loading it all into memory, subject to
+/// [`MAX_READ_SIZE`] (`50 MiB`) total scanned bytes and [`MAX_LINE_SLICE_SINGLE_LINE_BYTES`]
+/// per line (`T-1`).
 ///
 /// Takes the descriptor-checked handle from [`open_checked_regular`] — never
 /// a path — so the slice is read from exactly the object that was validated.
@@ -2226,7 +2335,25 @@ async fn read_line_slice(
     start: usize,
     end: usize,
 ) -> Result<(Vec<String>, usize, bool, bool, Option<Vec<u8>>)> {
-    use tokio::io::{AsyncBufReadExt, BufReader};
+    read_line_slice_with_caps(
+        file,
+        start,
+        end,
+        MAX_READ_SIZE,
+        MAX_LINE_SLICE_SINGLE_LINE_BYTES,
+    )
+    .await
+}
+
+#[allow(clippy::type_complexity)]
+pub(crate) async fn read_line_slice_with_caps(
+    file: std::fs::File,
+    start: usize,
+    end: usize,
+    max_total_scanned_bytes: u64,
+    max_single_line_bytes: u64,
+) -> Result<(Vec<String>, usize, bool, bool, Option<Vec<u8>>)> {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
     // Preserve the legacy contract that an inverted range (end < start) yields
     // the single line at `start`.
     let effective_end = end.max(start);
@@ -2238,14 +2365,46 @@ async fn read_line_slice(
     let mut reached_eof = false;
     let mut raw_full_bytes: Option<Vec<u8>> = Some(Vec::new());
     let mut buf: Vec<u8> = Vec::new();
+    let mut total_scanned_bytes: u64 = 0;
     let mut key_state = crate::safety::redact::KeyBlockState::default();
     loop {
         buf.clear();
-        let n = reader.read_until(b'\n', &mut buf).await?;
+        let remaining_budget = max_total_scanned_bytes.saturating_sub(total_scanned_bytes);
+        if remaining_budget == 0 {
+            if reader.fill_buf().await?.is_empty() {
+                reached_eof = true;
+                break;
+            }
+            bail!(
+                "file_read line_range exceeded the {} byte scanned-byte budget before reaching line {}",
+                max_total_scanned_bytes,
+                effective_end
+            );
+        }
+        let line_cap = max_single_line_bytes.min(remaining_budget);
+        let n = (&mut reader)
+            .take(line_cap.saturating_add(1))
+            .read_until(b'\n', &mut buf)
+            .await?;
         if n == 0 {
             reached_eof = true;
             break;
         }
+        if total_scanned_bytes.saturating_add(n as u64) > max_total_scanned_bytes {
+            bail!(
+                "file_read line_range exceeded the {} byte scanned-byte budget at line {}",
+                max_total_scanned_bytes,
+                lineno + 1
+            );
+        }
+        if (n as u64) > max_single_line_bytes && !buf.ends_with(b"\n") {
+            bail!(
+                "file_read line_range refused oversized single line {} (> {} bytes without a newline)",
+                lineno + 1,
+                max_single_line_bytes
+            );
+        }
+        total_scanned_bytes = total_scanned_bytes.saturating_add(n as u64);
         lineno += 1;
         if start > 1 && lineno == 1 {
             raw_full_bytes = None;
@@ -2513,6 +2672,35 @@ pub(crate) async fn write_all_atomic_checked(
     .await?
 }
 
+/// Binary counterpart of [`write_atomic_checked`] for verified artifact outputs
+/// (`browser_screenshot`, `browser_pdf`, `page_control` screenshot/pdf) (`T-2`).
+///
+/// Uses the same pinned-parent-fd `openat(O_CREAT|O_EXCL|O_NOFOLLOW)` + `renameat`
+/// path and `validate_for_write` policy check so symlinks are never followed on write.
+pub(crate) async fn write_bytes_atomic_checked(
+    path: &Path,
+    bytes: &[u8],
+    config: &SafetyConfig,
+) -> Result<()> {
+    let path_owned = path.to_path_buf();
+    let bytes_owned = bytes.to_vec();
+    let config = config.clone();
+    crate::tools::workspace_root::spawn_blocking(move || {
+        write_all_bytes_blocking(&[(path_owned, bytes_owned)], Some(&config))
+    })
+    .await?
+}
+
+/// Synchronous counterpart of [`write_bytes_atomic_checked`] for callers already
+/// running inside a `spawn_blocking` worker (`screen_capture` / `computer_screen`).
+pub(crate) fn write_bytes_atomic_checked_blocking(
+    path: &Path,
+    bytes: &[u8],
+    config: &SafetyConfig,
+) -> Result<()> {
+    write_all_bytes_blocking(&[(path.to_path_buf(), bytes.to_vec())], Some(config))
+}
+
 /// Delete a file through its pinned, re-validated parent directory
 /// (`unlinkat`), so a directory swapped after validation cannot redirect the
 /// unlink outside the workspace. Non-Unix: path-based `remove_file`.
@@ -2752,6 +2940,18 @@ fn restore_pre_image(target: &PinnedTarget) {
 
 #[cfg(unix)]
 fn write_all_blocking(files: &[(PathBuf, String)], config: Option<&SafetyConfig>) -> Result<()> {
+    let byte_files: Vec<(PathBuf, Vec<u8>)> = files
+        .iter()
+        .map(|(p, s)| (p.clone(), s.as_bytes().to_vec()))
+        .collect();
+    write_all_bytes_blocking(&byte_files, config)
+}
+
+#[cfg(unix)]
+fn write_all_bytes_blocking(
+    files: &[(PathBuf, Vec<u8>)],
+    config: Option<&SafetyConfig>,
+) -> Result<()> {
     use std::os::unix::ffi::OsStrExt;
     let validator = config.map(tool_path_validator);
 
@@ -2780,9 +2980,9 @@ fn write_all_blocking(files: &[(PathBuf, String)], config: Option<&SafetyConfig>
 
     // Phase 1: stage every replacement in a temp file in its pinned dir.
     let mut staged: Vec<std::ffi::CString> = Vec::with_capacity(files.len());
-    for (target, (_, content)) in targets.iter().zip(files) {
+    for (target, (_, content_bytes)) in targets.iter().zip(files) {
         let tmp = temp_name();
-        if let Err(e) = stage_temp(&target.dir, &tmp, content.as_bytes(), target.mode) {
+        if let Err(e) = stage_temp(&target.dir, &tmp, content_bytes, target.mode) {
             for (t, s) in targets.iter().zip(&staged) {
                 unlink_at(&t.dir, s);
             }
@@ -2842,6 +3042,18 @@ fn write_all_portable_blocking_with_cap(
     files: &[(PathBuf, String)],
     pre_image_limit: u64,
 ) -> Result<()> {
+    let byte_files: Vec<(PathBuf, Vec<u8>)> = files
+        .iter()
+        .map(|(p, s)| (p.clone(), s.as_bytes().to_vec()))
+        .collect();
+    write_all_bytes_portable_blocking_with_cap(&byte_files, pre_image_limit)
+}
+
+#[cfg(any(not(unix), test))]
+fn write_all_bytes_portable_blocking_with_cap(
+    files: &[(PathBuf, Vec<u8>)],
+    pre_image_limit: u64,
+) -> Result<()> {
     // Capture pre-images up front so a mid-batch persist failure can roll back.
     // Distinguish genuine `NotFound` from any existing file whose pre-image
     // cannot be read (symlink/reparse point, `nlink != 1`, oversize, or
@@ -2876,13 +3088,13 @@ fn write_all_portable_blocking_with_cap(
 
     // Phase 1: stage every replacement in a temp file in the target dir.
     let mut staged: Vec<(NamedTempFile, PathBuf)> = Vec::with_capacity(files.len());
-    for (path, content) in files {
+    for (path, content_bytes) in files {
         let parent = path
             .parent()
             .ok_or_else(|| anyhow::anyhow!("Invalid file path (no parent)"))?;
         std::fs::create_dir_all(parent)?;
         let mut temp = NamedTempFile::new_in(parent)?;
-        temp.write_all(content.as_bytes())?;
+        temp.write_all(content_bytes)?;
         staged.push((temp, path.clone()));
     }
 
@@ -2918,6 +3130,19 @@ fn write_all_blocking(files: &[(PathBuf, String)], _config: Option<&SafetyConfig
     write_all_portable_blocking_with_cap(files, MAX_READ_SIZE)
 }
 
+#[cfg(not(unix))]
+fn write_all_bytes_blocking(
+    files: &[(PathBuf, Vec<u8>)],
+    config: Option<&SafetyConfig>,
+) -> Result<()> {
+    if let Some(cfg) = config {
+        for (path, _) in files {
+            validate_tool_path_for_write(&path.to_string_lossy(), cfg)?;
+        }
+    }
+    write_all_bytes_portable_blocking_with_cap(files, MAX_READ_SIZE)
+}
+
 /// Refuse to rewrite a file whose bytes are not valid UTF-8.
 ///
 /// The edit pipeline decodes via `String::from_utf8_lossy`; writing the lossy
@@ -2937,6 +3162,82 @@ fn ensure_valid_utf8(bytes: &[u8], path: &str, tool: &str) -> Result<()> {
         .into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod shard_r2_t1_t6_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn t1_read_line_slice_bounds_single_line_and_total_scanned_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Oversized newline-free file on `line_range: [1, 1]` fails fast at `max_single_line_bytes`.
+        let no_nl = dir.path().join("no_newline.bin");
+        std::fs::write(&no_nl, vec![b'a'; 128 * 1024]).unwrap();
+        let f1 = std::fs::File::open(&no_nl).unwrap();
+        let err_single = read_line_slice_with_caps(f1, 1, 1, 1024 * 1024, 32 * 1024)
+            .await
+            .expect_err(
+                "oversized newline-free line must fail closed without buffering whole file",
+            );
+        assert!(
+            err_single.to_string().contains("oversized single line"),
+            "{err_single}"
+        );
+
+        // 2. Total scanned-byte budget stops before scanning past `max_total_scanned_bytes`.
+        let many_lines = dir.path().join("many_lines.txt");
+        let chunk = format!("{}\n", "x".repeat(1023)); // 1024 bytes/line
+        std::fs::write(&many_lines, chunk.repeat(100)).unwrap(); // 100 KiB total
+        let f2 = std::fs::File::open(&many_lines).unwrap();
+        let err_budget = read_line_slice_with_caps(f2, 90, 95, 32 * 1024, 16 * 1024)
+            .await
+            .expect_err("line_range exceeding total scan budget must fail closed");
+        assert!(
+            err_budget.to_string().contains("scanned-byte budget"),
+            "{err_budget}"
+        );
+
+        // 3. Early slice `[1, 5]` within budget succeeds and reports `reached_eof == false`.
+        let f3 = std::fs::File::open(&many_lines).unwrap();
+        let (selected, scanned, _lossy, reached_eof, _) =
+            read_line_slice_with_caps(f3, 1, 5, 32 * 1024, 16 * 1024)
+                .await
+                .expect("bounded early slice must succeed");
+        assert_eq!(selected.len(), 5);
+        assert_eq!(scanned, 5);
+        assert!(!reached_eof);
+    }
+
+    #[tokio::test]
+    async fn t6_directory_tree_enforces_depth_and_entry_caps_and_reports_entries_omitted() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for idx in 0..12 {
+            std::fs::write(root.join(format!("f_{idx:02}.txt")), "ok").unwrap();
+        }
+        let safety = SafetyConfig {
+            allowed_paths: vec![format!("{}/**", root.display())],
+            denied_paths: Vec::new(),
+            ..Default::default()
+        };
+        let tool = DirectoryTree::with_safety_config(safety);
+
+        let capped = tool
+            .execute(serde_json::json!({
+                "path": root.to_string_lossy(),
+                "max_depth": 999,
+                "max_entries": 5
+            }))
+            .await
+            .expect("directory_tree must succeed");
+        assert_eq!(capped["max_depth"], MAX_DIRECTORY_TREE_DEPTH);
+        assert_eq!(capped["max_entries"], 5);
+        assert_eq!(capped["truncated"], true);
+        assert_eq!(capped["entries_omitted"], 7);
+        assert_eq!(capped["total"], 6); // root + 5 kept entries
+    }
 }
 
 #[cfg(test)]

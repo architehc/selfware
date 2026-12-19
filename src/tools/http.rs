@@ -117,11 +117,14 @@ impl Tool for HttpRequest {
             );
         }
 
+        // Enforce `--offline` loopback-only zero internet egress before any DNS lookup.
+        crate::tools::enforce_offline_loopback_url(&args.url, "http_request")?;
+
         // Validate URL
         let url = reqwest::Url::parse(&args.url).context("Invalid URL")?;
 
-        let allow_private =
-            std::env::var("SELFWARE_ALLOW_PRIVATE_NETWORK").unwrap_or_default() == "1";
+        let allow_private = !crate::boot::offline_fallback::is_process_offline_mode()
+            && std::env::var("SELFWARE_ALLOW_PRIVATE_NETWORK").unwrap_or_default() == "1";
         let policy = validate_http_request_target(&url, allow_private)?;
 
         // Outbound-content secret policy — enforced HERE at request
@@ -144,12 +147,15 @@ impl Tool for HttpRequest {
         // attacks where a hostname resolves to a public IP during validation but
         // to a private IP (e.g., 169.254.169.254) during the actual connection.
 
-        let builder = Client::builder()
+        let mut builder = Client::builder()
             .timeout(Duration::from_secs(args.timeout_secs))
             .dns_resolver(Arc::new(PinnedDnsResolver::with_localhost(
                 policy.allow_private,
                 policy.allow_localhost,
             )));
+        if crate::boot::offline_fallback::is_process_offline_mode() {
+            builder = builder.no_proxy();
+        }
 
         if let Some(host) = url.host_str() {
             if net_policy::is_private_network_host(host)
@@ -168,6 +174,12 @@ impl Tool for HttpRequest {
                 reqwest::redirect::Policy::custom(move |attempt| {
                     if attempt.previous().len() > 10 {
                         return attempt.error("Too many redirects");
+                    }
+                    if let Err(err) = crate::tools::enforce_offline_loopback_url(
+                        attempt.url().as_str(),
+                        "http_request",
+                    ) {
+                        return attempt.error(err);
                     }
                     // Re-evaluate every hop. Localhost is accepted only when
                     // the request itself started at an explicit local target;
@@ -218,39 +230,101 @@ impl Tool for HttpRequest {
         let status = response.status().as_u16();
         let status_text = response.status().canonical_reason().unwrap_or("Unknown");
 
-        // Collect response headers
-        let response_headers: HashMap<String, String> = response
+        let content_type = response
             .headers()
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
-            .collect();
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        let content_length_header = response
+            .headers()
+            .get(reqwest::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok());
+        let has_non_identity_encoding = response
+            .headers()
+            .get(reqwest::header::CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|enc| {
+                let e = enc.trim().to_ascii_lowercase();
+                !e.is_empty() && e != "identity"
+            });
+        let content_length_hint = response.content_length().or_else(|| {
+            (!has_non_identity_encoding)
+                .then_some(content_length_header)
+                .flatten()
+        });
 
-        // Get response body
-        let content_type = response_headers
-            .get("content-type")
-            .cloned()
-            .unwrap_or_default();
+        // Collect and redact response headers at the tool boundary so leaked
+        // tokens, cookies, API keys, or secret-shaped values never reach the
+        // model or tool logs (§3.6).
+        let response_headers = redact_response_headers(response.headers());
 
         // Stream the body into a bounded buffer. Display truncation is 50K
-        // chars, but the ALLOCATION must be capped too (review finding: a
-        // large in-timeout response could exhaust memory before the truncate
-        // ran). Read chunks until the cap + overflow marker, then stop; the
-        // connection drops with the response.
+        // chars / 50 KB, and the in-memory capture buffer is capped at 50 KiB
+        // so a large in-timeout response cannot exhaust memory. When the stream
+        // exceeds `BODY_CAP`, drain and count remaining bytes up to a bounded
+        // 4 MiB / 2s budget (combined with `Content-Length` when present) so
+        // `total_bytes` and `omitted_bytes` are strictly truthful (§3.6).
         const BODY_CAP: usize = 51_200; // 50 KiB
+        const DISPLAY_CHAR_CAP: usize = 50_000;
+        const DISPLAY_BYTE_CAP: usize = 50_000;
+        const MAX_DRAIN_ACCOUNTING_BYTES: u64 = 4 * 1024 * 1024;
+        const DRAIN_ACCOUNTING_TIMEOUT: Duration = Duration::from_secs(2);
+
         let mut buf: Vec<u8> = Vec::new();
+        let mut streamed_bytes_read: u64 = 0;
         let mut hit_cap = false;
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .context("Failed to read response body")?
-        {
-            if buf.len() + chunk.len() > BODY_CAP {
-                buf.extend_from_slice(&chunk[..BODY_CAP - buf.len()]);
-                hit_cap = true;
-                break;
+        let mut reached_eof = false;
+        loop {
+            match response
+                .chunk()
+                .await
+                .context("Failed to read response body")?
+            {
+                None => {
+                    reached_eof = true;
+                    break;
+                }
+                Some(chunk) => {
+                    streamed_bytes_read = streamed_bytes_read.saturating_add(chunk.len() as u64);
+                    let remaining_cap = BODY_CAP.saturating_sub(buf.len());
+                    if chunk.len() > remaining_cap {
+                        if remaining_cap > 0 {
+                            buf.extend_from_slice(&chunk[..remaining_cap]);
+                        }
+                        hit_cap = true;
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk);
+                }
             }
-            buf.extend_from_slice(&chunk);
         }
+        if hit_cap && !reached_eof && streamed_bytes_read < MAX_DRAIN_ACCOUNTING_BYTES {
+            let drain_budget =
+                DRAIN_ACCOUNTING_TIMEOUT.min(Duration::from_secs(args.timeout_secs.max(1)));
+            let drain_deadline = tokio::time::Instant::now() + drain_budget;
+            while streamed_bytes_read < MAX_DRAIN_ACCOUNTING_BYTES {
+                let rem = drain_deadline.saturating_duration_since(tokio::time::Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                match tokio::time::timeout(rem, response.chunk()).await {
+                    Ok(Ok(Some(chunk))) => {
+                        streamed_bytes_read =
+                            streamed_bytes_read.saturating_add(chunk.len() as u64);
+                    }
+                    Ok(Ok(None)) => {
+                        reached_eof = true;
+                        break;
+                    }
+                    Ok(Err(_)) | Err(_) => {
+                        break;
+                    }
+                }
+            }
+        }
+
         let decoded_slice: &[u8] = if hit_cap {
             match std::str::from_utf8(&buf) {
                 Ok(_) => &buf,
@@ -262,31 +336,59 @@ impl Tool for HttpRequest {
         };
         let raw_body = String::from_utf8_lossy(decoded_slice).into_owned();
 
-        // Truncate body if too large; parse JSON before appending any truncation
-        // marker and only when the response body was captured completely.
-        let truncated = hit_cap || raw_body.len() > 50000;
+        // Redact before truncating so secrets split across the 50K boundary are
+        // sanitized cleanly; parse JSON only when the response was captured completely.
+        let raw_captured_bytes = decoded_slice.len();
+        let raw_total_chars = raw_body.chars().count();
+        let truncated =
+            hit_cap || raw_total_chars > DISPLAY_CHAR_CAP || raw_captured_bytes > DISPLAY_BYTE_CAP;
+        let known_total_bytes: u64 = if hit_cap {
+            streamed_bytes_read.max(content_length_hint.unwrap_or(0))
+        } else {
+            streamed_bytes_read
+        };
+        let total_bytes_exact = !hit_cap
+            || reached_eof
+            || content_length_hint.is_some_and(|cl| cl >= streamed_bytes_read);
+
+        let redacted_body =
+            crate::safety::redact::redact_stream_before_truncation(&raw_body, truncated);
         let body_json: Option<Value> = if !truncated && content_type.contains("application/json") {
-            serde_json::from_str(&raw_body).ok()
+            serde_json::from_str(&redacted_body).ok()
         } else {
             None
         };
 
-        let (body, bytes_returned) = if truncated {
-            let safe_truncate: String = raw_body.chars().take(50000).collect();
+        let (body, bytes_returned, omitted_bytes) = if truncated {
+            let raw_kept_bytes =
+                capped_utf8_prefix_len(&raw_body, DISPLAY_CHAR_CAP, DISPLAY_BYTE_CAP) as u64;
+            let redacted_cut =
+                capped_utf8_prefix_len(&redacted_body, DISPLAY_CHAR_CAP, DISPLAY_BYTE_CAP);
+            let mut safe_truncate = redacted_body[..redacted_cut].to_string();
+            if let Some(open_idx) = safe_truncate.rfind("[REDACTED") {
+                if !safe_truncate[open_idx..].contains(']') {
+                    if let Some(close_rel) = redacted_body[open_idx..].find(']') {
+                        let end = (open_idx + close_rel + 1).min(redacted_body.len());
+                        safe_truncate = redacted_body[..end].to_string();
+                    }
+                }
+            }
+            let kept_chars = safe_truncate.chars().count();
             let returned = safe_truncate.len();
-            let formatted = if hit_cap {
-                format!("{safe_truncate}...[truncated at 50 KiB cap]")
+            let omitted = known_total_bytes.saturating_sub(raw_kept_bytes);
+            let formatted = if total_bytes_exact {
+                format!(
+                    "{safe_truncate}\n... [truncated, {omitted} omitted of {known_total_bytes} total bytes ({kept_chars} chars returned)] ..."
+                )
             } else {
                 format!(
-                    "{}...[truncated, {} bytes total]",
-                    safe_truncate,
-                    raw_body.len()
+                    "{safe_truncate}\n... [truncated, at least {omitted} omitted of >= {known_total_bytes} total bytes ({kept_chars} chars returned)] ..."
                 )
             };
-            (formatted, returned)
+            (formatted, returned, omitted)
         } else {
-            let returned = raw_body.len();
-            (raw_body, returned)
+            let returned = redacted_body.len();
+            (redacted_body, returned, 0)
         };
 
         Ok(serde_json::json!({
@@ -297,10 +399,120 @@ impl Tool for HttpRequest {
             "body_json": body_json,
             "duration_ms": duration_ms,
             "bytes_returned": bytes_returned,
+            "total_bytes": known_total_bytes,
+            "total_bytes_exact": total_bytes_exact,
+            "omitted_bytes": omitted_bytes,
+            "omitted_bytes_at_least": omitted_bytes,
             "cap_bytes": BODY_CAP,
             "truncated": truncated
         }))
     }
+}
+
+/// Return the byte index of the longest UTF-8 prefix of `s` with at most
+/// `max_chars` characters and at most `max_bytes` UTF-8 bytes.
+fn capped_utf8_prefix_len(s: &str, max_chars: usize, max_bytes: usize) -> usize {
+    let mut end = 0usize;
+    for (chars_seen, (idx, ch)) in s.char_indices().enumerate() {
+        let next_end = idx + ch.len_utf8();
+        if chars_seen >= max_chars || next_end > max_bytes {
+            break;
+        }
+        end = next_end;
+    }
+    end
+}
+
+/// Returns `true` when an HTTP response header name inherently carries
+/// credentials, session cookies, or authentication tokens that must never be
+/// exposed unredacted to the model or logs (§3.6).
+fn is_sensitive_response_header_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "authorization"
+            | "proxy-authorization"
+            | "cookie"
+            | "set-cookie"
+            | "set-cookie2"
+            | "x-api-key"
+            | "api-key"
+            | "apikey"
+            | "x-api-token"
+            | "x-auth-token"
+            | "x-access-token"
+            | "x-refresh-token"
+            | "x-session-token"
+            | "x-csrf-token"
+            | "x-xsrf-token"
+            | "x-amz-security-token"
+            | "x-goog-api-key"
+            | "x-secret-key"
+            | "x-client-secret"
+    ) || lower.contains("cookie")
+        || lower.ends_with("-api-key")
+        || lower.ends_with("_api_key")
+        || lower.ends_with("-auth-token")
+        || lower.ends_with("_auth_token")
+        || lower.ends_with("-access-token")
+        || lower.ends_with("-refresh-token")
+        || lower.ends_with("-session-token")
+        || lower.ends_with("-secret")
+        || lower.ends_with("-secret-key")
+}
+
+fn redact_single_response_header_value(name: &str, raw_value: &str) -> String {
+    if is_sensitive_response_header_name(name) {
+        return "[REDACTED]".to_string();
+    }
+    let trimmed = raw_value.trim_start();
+    let lower_trimmed = trimmed.to_ascii_lowercase();
+    for scheme in ["bearer ", "basic ", "digest "] {
+        if lower_trimmed.starts_with(scheme) && trimmed.len() > scheme.len() {
+            let rest = trimmed[scheme.len()..].trim();
+            // Redact raw auth credentials in custom headers (e.g. `X-Upstream-Auth: Bearer <tok>`),
+            // while preserving RFC 6750 / RFC 7235 challenge parameters (`Bearer realm="api"`,
+            // `Bearer error="invalid_token"`, etc.); any embedded secret value still passes
+            // through `redact_stream_before_truncation` + `redact_secrets` below.
+            let is_challenge_param = rest.find('=').is_some_and(|eq| {
+                crate::safety::redact::is_bearer_challenge_param(&rest[..eq], &rest[eq..])
+            });
+            if !rest.is_empty() && !is_challenge_param {
+                return "[REDACTED]".to_string();
+            }
+        }
+    }
+    let model_scrubbed = crate::safety::redact::redact_stream_before_truncation(raw_value, false);
+    crate::safety::redact::redact_secrets(&model_scrubbed).into_owned()
+}
+
+/// Redact all response headers at the HTTP tool boundary (§3.6):
+/// - Sensitive header names (`Set-Cookie`, `Cookie`, `Authorization`, `Proxy-Authorization`,
+///   `X-Api-Key`, `X-Auth-Token`, etc.) are unconditionally replaced with `"[REDACTED]"`.
+/// - All other header names and values pass through `redact_stream_before_truncation`
+///   and `redact_secrets` (plus scheme-prefixed `Bearer` / `Basic` token scrubbing).
+fn redact_response_headers(headers: &reqwest::header::HeaderMap) -> HashMap<String, String> {
+    let mut out: HashMap<String, String> = HashMap::with_capacity(headers.keys_len());
+    for (k, v) in headers.iter() {
+        let raw_name = k.as_str();
+        let safe_name = crate::safety::redact::redact_secrets(raw_name).into_owned();
+        let raw_val = String::from_utf8_lossy(v.as_bytes());
+        let safe_val = redact_single_response_header_value(raw_name, &raw_val);
+        match out.get_mut(&safe_name) {
+            Some(existing) => {
+                if is_sensitive_response_header_name(raw_name) {
+                    *existing = "[REDACTED]".to_string();
+                } else {
+                    existing.push_str(", ");
+                    existing.push_str(&safe_val);
+                }
+            }
+            None => {
+                out.insert(safe_name, safe_val);
+            }
+        }
+    }
+    out
 }
 
 /// Validate the target of an HTTP request, delegating to the shared
@@ -350,6 +562,60 @@ fn reject_outbound_credential_shapes(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod shard_m1_http_redaction_and_marker_tests {
+    use super::*;
+    use serde_json::json;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn p1_2_p3_http_request_redacts_before_truncation_uses_shared_marker_and_ignores_proxy_offline(
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+
+        let mut payload = "a".repeat(49_985);
+        payload.push_str("\nAPI_SECRET=\"HttpSplitBoundarySecret9876543210\"\n");
+        payload.push_str(&"b".repeat(2_000));
+
+        let srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut req = [0u8; 1024];
+                let _ = sock.read(&mut req).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let _offline = crate::boot::offline_fallback::ScopedProcessOfflineMode::enter(true);
+        let res = HttpRequest
+            .execute(json!({
+                "url": format!("http://127.0.0.1:{}/secret", addr.port()),
+                "timeout_secs": 5
+            }))
+            .await
+            .expect("loopback http_request must succeed in offline mode");
+
+        assert_eq!(res["truncated"], true);
+        let body = res["body"].as_str().expect("string body");
+        assert!(
+            body.contains("\n... [truncated, "),
+            "http_request must emit shared `... [truncated, ...` marker: {body}"
+        );
+        assert!(
+            !body.contains("HttpSplitBoundarySecret") && !body.contains("Secret9876543210"),
+            "http_request leaked secret across 50K truncation boundary: {body}"
+        );
+        srv.abort();
+    }
 }
 
 #[cfg(test)]

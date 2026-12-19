@@ -132,8 +132,8 @@ impl Agent {
         let attempts_complete = !attempts.is_empty()
             && attempts
                 .iter()
-                .all(|a| a.estimated_usage.is_none() && a.reported_fields.is_complete());
-        if attempts_complete && meta.has_complete_provider_token_usage(usage) {
+                .all(crate::api::usage::UsageAttempt::usage_complete);
+        if attempts_complete && meta.is_w5_cap_complete_metadata(usage) {
             let total = (usage.total_tokens as u64).max(prompt.saturating_add(completion));
             self.emit_event(AgentEvent::TokenUsageWithTotal {
                 prompt_tokens: prompt,
@@ -289,18 +289,11 @@ impl Agent {
         } else {
             0
         };
-        let provider_usage_complete = chat_metadata.is_some_and(|meta| {
-            meta.accounted_usage
-                .as_ref()
-                .is_some_and(|u| meta.has_complete_provider_token_usage(u))
-        });
-        if estimated_input > 0
-            || estimated_output > 0
-            || missing_total > 0
-            || (already_accounted
-                && !provider_usage_complete
-                && (input_tokens > 0 || output_tokens > 0))
-        {
+        // Only latch `mark_agent_task_estimated_fallback` when local tokenizer
+        // fallback tokens were actually added (`estimated_input > 0 || estimated_output > 0`),
+        // keeping unreported wire `total_tokens` distinct (`usage_complete == false`,
+        // `"partial provider token accounting — total_tokens unreported"`).
+        if estimated_input > 0 || estimated_output > 0 {
             super::session_usage::mark_agent_task_estimated_fallback(std::sync::Arc::as_ptr(
                 &self.esc_paused,
             ) as usize);
@@ -342,7 +335,7 @@ impl Agent {
                 if let Some(ref accounted) = meta.accounted_usage {
                     let prompt = accounted.prompt_tokens as u64;
                     let completion = accounted.completion_tokens as u64;
-                    if meta.has_complete_provider_token_usage(accounted) {
+                    if meta.is_w5_cap_complete_metadata(accounted) {
                         let total =
                             (accounted.total_tokens as u64).max(prompt.saturating_add(completion));
                         self.emit_event(AgentEvent::TokenUsageWithTotal {

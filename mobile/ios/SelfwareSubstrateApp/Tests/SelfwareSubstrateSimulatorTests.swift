@@ -1533,12 +1533,33 @@ final class SelfwareSubstrateSimulatorTests: XCTestCase {
             appId: "sim_bp_log"
         )
         XCTAssertEqual(budget.cloudEgressBytes, 0)
+        XCTAssertTrue(
+            ["tier0_constrained_4gb", "tier1_balanced_8gb", "tier2_flagship_12gb_plus"].contains(budget.tier),
+            "Unexpected capability tier: \(budget.tier)"
+        )
+        XCTAssertTrue(
+            [KvPrecision.rotatedQ4_0, KvPrecision.turboQuantK3V2].contains(budget.kvPrecision),
+            "Unexpected tier KV precision: \(budget.kvPrecision)"
+        )
         XCTAssertGreaterThan(budget.maxContextTokens, 0)
         XCTAssertGreaterThan(budget.maxBuilderTokens, 0)
         XCTAssertGreaterThan(budget.maxWidgets, 0)
         XCTAssertTrue(budget.routerSystemPrompt.contains("0 B cloud egress"))
         XCTAssertTrue(budget.routerSystemPrompt.contains("Active app_id=sim_bp_log."))
-        XCTAssertTrue(budget.builderSystemPrompt.contains("CoreNFC"))
+        if budget.tier == "tier0_constrained_4gb" {
+            // Under tight CI runner free-RAM / thermal throttling, Tier 0 emits the compact single-line
+            // builder prompt while `buildDevicePrompt` always emits the full iOS peripheral baseline.
+            XCTAssertTrue(budget.builderSystemPrompt.contains("compact Tier 0"))
+            XCTAssertTrue(budget.builderSystemPrompt.contains("ForbidNetworkEgress"))
+        } else {
+            XCTAssertTrue(budget.builderSystemPrompt.contains("CoreNFC"))
+        }
+        let devicePrompt = try client.buildDevicePrompt(
+            capabilityMapJson: iosSimMap,
+            appId: "sim_bp_log"
+        )
+        XCTAssertEqual(devicePrompt.cloudEgressBytes, 0)
+        XCTAssertTrue(devicePrompt.prompt.contains("CoreNFC"))
 
         // 4. Verify 0 B cloud egress invariant after full probe + KV switch + prompt build.
         let ledger = try client.privacyLedger()

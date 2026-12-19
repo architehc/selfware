@@ -80,6 +80,7 @@ pub const ALLOWED_BIOMETRIC_MODALITIES: &[&str] = &[
     "touch_id",
     "optic_id",
     "biometric_strong",
+    "strongbox_biometric",
     "fingerprint",
     "fingerprint_strongbox",
     "seed_vault_biometric",
@@ -631,6 +632,280 @@ pub fn build_biometric_assertion_transcript(
     )
 }
 
+/// Build the canonical colon-delimited transcript signed by the desktop hub's Ed25519 identity
+/// key over every security-relevant field of a staged [`PendingApprovalCard`] (`CM-1`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_approval_card_transcript(
+    hub_id: &str,
+    approval_id: &str,
+    tool_name: &str,
+    risk_label: &str,
+    summary: &str,
+    diff_or_preview: &str,
+    payload_sha256: &str,
+    biometric_challenge_nonce: &str,
+    toctou_mode: ApprovalToctouMode,
+    created_at_ms: u64,
+    expires_at_ms: u64,
+) -> String {
+    let summary_sha = sha256_hex(summary.as_bytes());
+    let preview_sha = sha256_hex(diff_or_preview.as_bytes());
+    let payload_digest = payload_sha256.trim().to_ascii_lowercase();
+    let nonce = biometric_challenge_nonce.trim().to_ascii_lowercase();
+    format!(
+        "selfware-mesh-approval-card:v1:{}:{}:{}:{}:{summary_sha}:{preview_sha}:{payload_digest}:{nonce}:{}:{created_at_ms}:{expires_at_ms}",
+        hub_id.trim(),
+        approval_id.trim(),
+        tool_name.trim(),
+        risk_label.trim(),
+        toctou_mode.as_str(),
+    )
+}
+
+/// Build the canonical colon-delimited transcript signed by the desktop hub's Ed25519 identity
+/// key over the `GET /api/mesh/approvals` poll response envelope (`CM-1`).
+pub fn build_poll_approvals_response_transcript(
+    hub_id: &str,
+    device_id: &str,
+    request_timestamp_ms: u64,
+    cards_digest_sha256: &str,
+) -> String {
+    let digest = cards_digest_sha256.trim().to_ascii_lowercase();
+    format!(
+        "selfware-mesh-approvals-list:v1:{}:{}:{request_timestamp_ms}:{digest}",
+        hub_id.trim(),
+        device_id.trim(),
+    )
+}
+
+/// Build the canonical colon-delimited transcript signed by the desktop hub's Ed25519 identity
+/// key in `POST /api/mesh/approvals/:id/decide` acknowledgement responses (`CM-1`).
+pub fn build_approval_decide_ack_transcript(
+    hub_id: &str,
+    approval_id: &str,
+    device_id: &str,
+    decision: &str,
+    payload_sha256: &str,
+    biometric_challenge_nonce: &str,
+    server_commit_timestamp_ms: u64,
+) -> String {
+    let dec_lower = decision.trim().to_ascii_lowercase();
+    let dec = match dec_lower.as_str() {
+        "once" | "approve_once" => "once",
+        "deny" | "reject" => "deny",
+        other => other,
+    };
+    let digest = payload_sha256.trim().to_ascii_lowercase();
+    let nonce = biometric_challenge_nonce.trim().to_ascii_lowercase();
+    format!(
+        "selfware-mesh-approval-decide-ack:v1:{}:{}:{}:{dec}:{digest}:{nonce}:{server_commit_timestamp_ms}",
+        hub_id.trim(),
+        approval_id.trim(),
+        device_id.trim(),
+    )
+}
+
+/// Build the canonical colon-delimited transcript signed by the desktop hub's Ed25519 identity
+/// key over `/decide` TOCTOU mode and verification flags (`Mobile P2 #5`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_approval_decide_ack_toctou_transcript(
+    hub_id: &str,
+    approval_id: &str,
+    device_id: &str,
+    decision: &str,
+    payload_sha256: &str,
+    biometric_challenge_nonce: &str,
+    toctou_mode: ApprovalToctouMode,
+    toctou_verified: bool,
+    workspace_toctou_verified: bool,
+    closure_toctou_verified: bool,
+    biometric_verified: bool,
+    server_commit_timestamp_ms: u64,
+) -> String {
+    let dec_lower = decision.trim().to_ascii_lowercase();
+    let dec = match dec_lower.as_str() {
+        "once" | "approve_once" => "once",
+        "deny" | "reject" => "deny",
+        other => other,
+    };
+    let digest = payload_sha256.trim().to_ascii_lowercase();
+    let nonce = biometric_challenge_nonce.trim().to_ascii_lowercase();
+    format!(
+        "selfware-mesh-approval-decide-ack-toctou:v1:{}:{}:{}:{dec}:{digest}:{nonce}:{}:{toctou_verified}:{workspace_toctou_verified}:{closure_toctou_verified}:{biometric_verified}:{server_commit_timestamp_ms}",
+        hub_id.trim(),
+        approval_id.trim(),
+        device_id.trim(),
+        toctou_mode.as_str(),
+    )
+}
+
+/// Verify the desktop hub's Ed25519 signature and `card_transcript_sha256` on a serialized
+/// approval card JSON object returned by `GET /api/mesh/approvals` (`CM-1`).
+pub fn verify_signed_approval_card_json(
+    card_json: &Value,
+    expected_desktop_pubkey: &[u8; 32],
+) -> bool {
+    let Some(obj) = card_json.as_object() else {
+        return false;
+    };
+    let Some(hub_id) = obj.get("hub_id").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some(pk_hex) = obj.get("desktop_public_key_hex").and_then(Value::as_str) else {
+        return false;
+    };
+    let Ok(card_pk) = hex_decode_exact::<32>(pk_hex) else {
+        return false;
+    };
+    if !ct_eq(&card_pk, expected_desktop_pubkey) {
+        return false;
+    }
+    let Some(supplied_tx_sha) = obj.get("card_transcript_sha256").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some(sig_hex) = obj.get("desktop_signature_hex").and_then(Value::as_str) else {
+        return false;
+    };
+    let Ok(sig) = hex_decode_exact::<64>(sig_hex) else {
+        return false;
+    };
+    let Ok(card) = serde_json::from_value::<PendingApprovalCard>(card_json.clone()) else {
+        return false;
+    };
+    let transcript = build_approval_card_transcript(
+        hub_id,
+        &card.approval_id,
+        &card.tool_name,
+        &card.risk_label,
+        &card.summary,
+        &card.diff_or_preview,
+        &card.payload_sha256,
+        &card.biometric_challenge_nonce,
+        card.toctou_mode,
+        card.created_at_ms,
+        card.expires_at_ms,
+    );
+    let expected_tx_sha = sha256_hex(transcript.as_bytes());
+    ct_eq(
+        supplied_tx_sha.trim().to_ascii_lowercase().as_bytes(),
+        expected_tx_sha.as_bytes(),
+    ) && ed25519_verify(expected_desktop_pubkey, transcript.as_bytes(), &sig)
+}
+
+/// Verify the desktop hub's Ed25519 signature and `ack_transcript_sha256` on a
+/// `POST /api/mesh/approvals/:id/decide` response JSON object (`CM-1`).
+pub fn verify_signed_decide_ack_json(ack_json: &Value, expected_desktop_pubkey: &[u8; 32]) -> bool {
+    let Some(obj) = ack_json.as_object() else {
+        return false;
+    };
+    let Some(hub_id) = obj.get("hub_id").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some(pk_hex) = obj.get("desktop_public_key_hex").and_then(Value::as_str) else {
+        return false;
+    };
+    let Ok(ack_pk) = hex_decode_exact::<32>(pk_hex) else {
+        return false;
+    };
+    if !ct_eq(&ack_pk, expected_desktop_pubkey) {
+        return false;
+    }
+    let Some(approval_id) = obj.get("approval_id").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some(device_id) = obj.get("decided_by_device_id").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some(decision) = obj.get("decision").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some(payload_sha256) = obj.get("payload_sha256").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some(nonce) = obj.get("biometric_challenge_nonce").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some(commit_ts) = obj
+        .get("server_commit_timestamp_ms")
+        .and_then(Value::as_u64)
+    else {
+        return false;
+    };
+    let Some(supplied_tx_sha) = obj.get("ack_transcript_sha256").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some(sig_hex) = obj.get("desktop_signature_hex").and_then(Value::as_str) else {
+        return false;
+    };
+    let Ok(sig) = hex_decode_exact::<64>(sig_hex) else {
+        return false;
+    };
+    let transcript = build_approval_decide_ack_transcript(
+        hub_id,
+        approval_id,
+        device_id,
+        decision,
+        payload_sha256,
+        nonce,
+        commit_ts,
+    );
+    let expected_tx_sha = sha256_hex(transcript.as_bytes());
+    let base_ok = ct_eq(
+        supplied_tx_sha.trim().to_ascii_lowercase().as_bytes(),
+        expected_tx_sha.as_bytes(),
+    ) && ed25519_verify(expected_desktop_pubkey, transcript.as_bytes(), &sig);
+    if !base_ok {
+        return false;
+    }
+    if let Some(toctou_sig_hex) = obj
+        .get("desktop_toctou_signature_hex")
+        .and_then(Value::as_str)
+    {
+        let Ok(toctou_sig) = hex_decode_exact::<64>(toctou_sig_hex) else {
+            return false;
+        };
+        let mode = match obj.get("toctou_mode").and_then(Value::as_str) {
+            Some("workspace_files") => ApprovalToctouMode::WorkspaceFiles,
+            Some("closure") => ApprovalToctouMode::Closure,
+            Some("none") => ApprovalToctouMode::None,
+            _ => return false,
+        };
+        let Some(toctou_verified) = obj.get("toctou_verified").and_then(Value::as_bool) else {
+            return false;
+        };
+        let ws_verified = obj
+            .get("workspace_toctou_verified")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let cl_verified = obj
+            .get("closure_toctou_verified")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let bio_verified = obj
+            .get("biometric_verified")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let toctou_tx = build_approval_decide_ack_toctou_transcript(
+            hub_id,
+            approval_id,
+            device_id,
+            decision,
+            payload_sha256,
+            nonce,
+            mode,
+            toctou_verified,
+            ws_verified,
+            cl_verified,
+            bio_verified,
+            commit_ts,
+        );
+        if !ed25519_verify(expected_desktop_pubkey, toctou_tx.as_bytes(), &toctou_sig) {
+            return false;
+        }
+    }
+    true
+}
+
 const MASK51: u64 = (1u64 << 51) - 1;
 
 #[derive(Clone, Copy)]
@@ -1170,7 +1445,9 @@ pub fn is_valid_ed25519_public_key(pk: &[u8; 32]) -> bool {
     }
 }
 
-/// Verify an RFC 8032 Ed25519 64-byte signature `sig` on `msg` against 32-byte public key `pk`.
+/// Verify an RFC 8032 Ed25519 64-byte signature `sig` on `msg` against 32-byte public key `pk`
+/// using strict cofactorless verification (`[S]B == R + [k]A`, rejecting small-order `A`/`R` and
+/// torsion-shifted signatures).
 pub fn ed25519_verify(pk: &[u8; 32], msg: &[u8], sig: &[u8; 64]) -> bool {
     let mut r_bytes = [0u8; 32];
     let mut s_bytes = [0u8; 32];
@@ -1189,6 +1466,9 @@ pub fn ed25519_verify(pk: &[u8; 32], msg: &[u8], sig: &[u8; 64]) -> bool {
     let Some(r_point) = point_decompress(&r_bytes) else {
         return false;
     };
+    if point_is_identity(point_mul8(r_point)) {
+        return false;
+    }
 
     let mut k_hasher = Sha512::new();
     k_hasher.update(r_bytes);
@@ -1198,8 +1478,8 @@ pub fn ed25519_verify(pk: &[u8; 32], msg: &[u8], sig: &[u8; 64]) -> bool {
     k_wide.copy_from_slice(&k_hasher.finalize());
     let k_scalar = sc_reduce_512(&k_wide);
 
-    let lhs = point_mul8(scalar_mul_ct(&s_bytes, ExtPoint::BASE));
-    let rhs = point_mul8(point_add(r_point, scalar_mul_ct(&k_scalar, a_point)));
+    let lhs = scalar_mul_ct(&s_bytes, ExtPoint::BASE);
+    let rhs = point_add(r_point, scalar_mul_ct(&k_scalar, a_point));
     point_eq(lhs, rhs)
 }
 
@@ -3603,17 +3883,16 @@ fn verify_x509_chain_against_policy(
         }
     }
 
-    let anchor = if policy.require_enrolled_root {
-        effective_anchor.ok_or_else(|| {
-            "X.509 attestation root is not enrolled in DeviceMeshHub trusted attestation roots"
-                .to_string()
-        })?
-    } else {
-        if chain.len() < 2 && effective_anchor.is_none() {
-            return Err("X.509 attestation chain requires at least leaf + issuer CA".to_string());
-        }
-        effective_anchor.unwrap_or_else(|| top.clone())
-    };
+    if !policy.require_enrolled_root {
+        return Err(
+            "unverified_ephemeral_test: X.509 attestation verification requires require_enrolled_root == true"
+                .to_string(),
+        );
+    }
+    let anchor = effective_anchor.ok_or_else(|| {
+        "X.509 attestation root is not enrolled in DeviceMeshHub trusted attestation roots"
+            .to_string()
+    })?;
 
     if ct_eq(&chain[0].spki_raw, &anchor.spki_raw) {
         return Err("self-signed leaf SPKI matching root SPKI rejected".to_string());
@@ -4093,21 +4372,25 @@ impl HardwareBiometricAttestationEnvelope {
                 }
                 let root_spki_der = p256_spki_der_from_uncompressed(&root_uncompressed);
                 let root_spki_sha = sha256_bytes(&root_spki_der);
-                if policy.require_enrolled_root {
-                    let trusted = policy
-                        .trusted_roots_p256
+                if !policy.require_enrolled_root {
+                    return Err(
+                        "unverified_ephemeral_test: hardware attestation verification requires require_enrolled_root == true"
+                            .to_string(),
+                    );
+                }
+                let trusted = policy
+                    .trusted_roots_p256
+                    .iter()
+                    .any(|r| ct_eq(r, &root_uncompressed))
+                    || policy
+                        .trusted_roots_spki_sha256
                         .iter()
-                        .any(|r| ct_eq(r, &root_uncompressed))
-                        || policy
-                            .trusted_roots_spki_sha256
-                            .iter()
-                            .any(|pin| ct_eq(pin, &root_spki_sha));
-                    if !trusted {
-                        return Err(
-                            "attestation_root_pubkey_hex is not enrolled in DeviceMeshHub trusted hardware attestation roots"
-                                .to_string(),
-                        );
-                    }
+                        .any(|pin| ct_eq(pin, &root_spki_sha));
+                if !trusted {
+                    return Err(
+                        "attestation_root_pubkey_hex is not enrolled in DeviceMeshHub trusted hardware attestation roots"
+                            .to_string(),
+                    );
                 }
 
                 let cert_sig = hex::decode(self.attestation_cert_signature_hex.trim())
@@ -4346,13 +4629,17 @@ impl HardwareBiometricAttestationEnvelope {
                 if ct_eq(rp_id_hash, &[0u8; 32]) {
                     return Err("Apple App Attest authData rpIdHash is all zeros".to_string());
                 }
-                if let Some(ref expected_rp) = policy.expected_apple_rp_id_hash {
-                    if !ct_eq(rp_id_hash, expected_rp) {
-                        return Err(
-                            "Apple App Attest authData rpIdHash mismatches expected bundle/app ID hash"
-                                .to_string(),
-                        );
-                    }
+                let Some(ref expected_rp) = policy.expected_apple_rp_id_hash else {
+                    return Err(
+                        "Apple App Attest verification requires expected_apple_rp_id_hash to be configured"
+                            .to_string(),
+                    );
+                };
+                if !ct_eq(rp_id_hash, expected_rp) {
+                    return Err(
+                        "Apple App Attest authData rpIdHash mismatches expected bundle/app ID hash"
+                            .to_string(),
+                    );
                 }
                 let sign_count = u32::from_be_bytes([
                     parsed_cbor.auth_data[33],
@@ -4538,39 +4825,17 @@ impl HardwareBiometricAttestationEnvelope {
         }
     }
 
-    /// Cryptographically verify this attestation envelope for `(device_id, platform)`,
-    /// returning `(normalized_bio_p256_65b, root_p256_or_spki_tag_65b, canonical_provenance)`.
+    /// Refuses unpinned attestation verification without enrolled trust roots; callers must supply
+    /// enrolled roots via [`Self::verify_for_device_with_policy`].
     pub fn verify_for_device(
         &self,
-        device_id: &str,
-        platform: &str,
+        _device_id: &str,
+        _platform: &str,
     ) -> Result<([u8; 65], [u8; 65], &'static str), String> {
-        let empty_revoked = BTreeSet::new();
-        let policy = AttestationVerificationPolicy {
-            now_unix_secs: (now_unix_ms() / 1000) as i64,
-            trusted_roots_p256: &[],
-            trusted_roots_spki_sha256: &[],
-            trusted_root_certs_der: &[],
-            require_enrolled_root: false,
-            revoked_serials: &empty_revoked,
-            expected_apple_rp_id_hash: None,
-        };
-        let verified = self.verify_for_device_with_policy(device_id, platform, &policy)?;
-        let root_repr = match verified.root_p256_uncompressed {
-            Some(pk65) => pk65,
-            None => {
-                let mut tagged = [0u8; 65];
-                tagged[0] = 0x00;
-                tagged[1..33].copy_from_slice(&verified.root_spki_sha256);
-                tagged[33..65].copy_from_slice(&verified.root_spki_sha256);
-                tagged
-            }
-        };
-        Ok((
-            verified.biometric_p256_uncompressed,
-            root_repr,
-            verified.canonical_provenance,
-        ))
+        Err(
+            "unverified_ephemeral_test: hardware biometric attestation requires enrolled trust roots via verify_for_device_with_policy"
+                .to_string(),
+        )
     }
 }
 
@@ -5249,6 +5514,58 @@ impl ApprovedExecutionLease {
         &self.lease.approval_id
     }
 
+    /// Return the exact tool name bound to this execution lease.
+    pub fn tool_name(&self) -> &str {
+        &self.lease.tool_name
+    }
+
+    /// Return the canonical JSON arguments SHA-256 bound to this execution lease.
+    pub fn canonical_args_sha256(&self) -> &str {
+        &self.lease.canonical_args_sha256
+    }
+
+    /// Return the canonical `O_NOFOLLOW` workspace root bound to this execution lease.
+    pub fn workspace_root(&self) -> &Path {
+        &self.lease.workspace_root
+    }
+
+    /// Verify that `(tool_name, args, workspace_root)` matches the exact binding recorded on this
+    /// `approval_id`-bound lease (`P1 #2`).
+    pub fn verify_call_binding(
+        &self,
+        tool_name: &str,
+        args: &Value,
+        workspace_root: &Path,
+    ) -> Result<(), String> {
+        if tool_name.trim() != self.lease.tool_name {
+            return Err(format!(
+                "approved execution lease tool mismatch: approved '{}', dispatching '{}'",
+                self.lease.tool_name,
+                tool_name.trim()
+            ));
+        }
+        let live_args_sha = sha256_hex(&canonicalize_json_bytes(args));
+        if !ct_eq(
+            live_args_sha.as_bytes(),
+            self.lease.canonical_args_sha256.as_bytes(),
+        ) {
+            return Err(
+                "approved execution lease canonical arguments SHA-256 drifted before dispatch"
+                    .to_string(),
+            );
+        }
+        let live_canon_root = resolve_workspace_root_nofollow(workspace_root)
+            .map_err(|e| format!("pre-dispatch workspace_root check failed: {e}"))?;
+        if live_canon_root != self.lease.workspace_root {
+            return Err(format!(
+                "pre-dispatch workspace_root '{}' diverged from approved root '{}'",
+                live_canon_root.display(),
+                self.lease.workspace_root.display()
+            ));
+        }
+        Ok(())
+    }
+
     /// Acquire the exclusive per-workspace commit-to-dispatch lock held across pre-dispatch recheck and execution.
     pub async fn acquire_workspace_lock(&self) -> tokio::sync::OwnedMutexGuard<()> {
         workspace_approval_dispatch_mutex(&self.lease.workspace_root)
@@ -5256,7 +5573,8 @@ impl ApprovedExecutionLease {
             .await
     }
 
-    /// Re-verify live device attestation trust AND live `O_NOFOLLOW` target/workspace baseline immediately before execution.
+    /// Re-verify live device attestation trust (reloading persisted disk trust/revocation state first)
+    /// AND live `O_NOFOLLOW` target/workspace baseline immediately before execution (`P0-E`, `P1 #2`).
     pub fn verify_before_execution(
         &self,
         tool_name: &str,
@@ -5272,38 +5590,15 @@ impl ApprovedExecutionLease {
                 self.lease.approval_id
             ));
         }
-        if tool_name.trim() != self.lease.tool_name {
+        if let Err(bind_err) = self.verify_call_binding(tool_name, args, workspace_root) {
+            self.hub.note_toctou_block();
+            return Err(bind_err);
+        }
+
+        if let Err(sync_err) = self.hub.sync_live_trust_and_state_from_disk() {
             self.hub.note_toctou_block();
             return Err(format!(
-                "approved execution lease tool mismatch: approved '{}', dispatching '{}'",
-                self.lease.tool_name,
-                tool_name.trim()
-            ));
-        }
-        let live_args_sha = sha256_hex(&canonicalize_json_bytes(args));
-        if !ct_eq(
-            live_args_sha.as_bytes(),
-            self.lease.canonical_args_sha256.as_bytes(),
-        ) {
-            self.hub.note_toctou_block();
-            return Err(
-                "approved execution lease canonical arguments SHA-256 drifted before dispatch"
-                    .to_string(),
-            );
-        }
-        let live_canon_root = match resolve_workspace_root_nofollow(workspace_root) {
-            Ok(r) => r,
-            Err(e) => {
-                self.hub.note_toctou_block();
-                return Err(format!("pre-dispatch workspace_root check failed: {e}"));
-            }
-        };
-        if live_canon_root != self.lease.workspace_root {
-            self.hub.note_toctou_block();
-            return Err(format!(
-                "pre-dispatch workspace_root '{}' diverged from approved root '{}'",
-                live_canon_root.display(),
-                self.lease.workspace_root.display()
+                "pre-dispatch live disk trust/state sync failed: {sync_err}"
             ));
         }
 
@@ -5561,6 +5856,97 @@ pub fn is_workspace_file_write_tool(tool_name: &str) -> bool {
 /// Return `true` when an approval card requires a live `O_NOFOLLOW` `WorkspaceFileRevalidator`.
 pub fn card_requires_workspace_file_toctou(tool_name: &str, _risk_label: &str) -> bool {
     is_workspace_file_write_tool(tool_name)
+}
+
+/// Return `true` when `tool_name` is a Git mutator requiring live Git repository HEAD/index/worktree
+/// TOCTOU baseline capture and pre-dispatch revalidation (`P1 #4`).
+pub fn is_git_mutator_tool(tool_name: &str) -> bool {
+    matches!(
+        tool_name.trim(),
+        "git_commit"
+            | "git_checkpoint"
+            | "git_checkout"
+            | "git_merge"
+            | "git_stash"
+            | "git_reset"
+            | "git_rebase"
+            | "git_cherry_pick"
+            | "git_pull"
+            | "git_push"
+            | "git_tag"
+            | "git_branch"
+            | "enter_worktree"
+            | "exit_worktree"
+    )
+}
+
+/// Return `true` when `tool_name` is a Rust workspace formatter / fixer / cargo verification tool
+/// covered by bounded `O_NOFOLLOW` Rust workspace `.rs` & manifest snapshots (`P1 #4`).
+pub fn is_rust_workspace_snapshot_tool(tool_name: &str, _args: &Value) -> bool {
+    matches!(
+        tool_name.trim(),
+        "cargo_fmt" | "cargo_clippy" | "cargo_fix" | "cargo_check" | "cargo_test" | "cargo_build"
+    )
+}
+
+/// Return `true` when `tool_name` is a package/dependency install or lockfile mutator covered by
+/// `O_NOFOLLOW` workspace manifest & lockfile snapshots (`P1 #4`).
+pub fn is_package_manifest_mutator_tool(tool_name: &str) -> bool {
+    let trimmed = tool_name.trim();
+    trimmed.starts_with("package_")
+        || matches!(
+            trimmed,
+            "cargo_add"
+                | "cargo_remove"
+                | "cargo_update"
+                | "cargo_install"
+                | "npm_install"
+                | "npm_update"
+                | "npm_uninstall"
+                | "yarn_install"
+                | "yarn_add"
+                | "pnpm_install"
+                | "pip_install"
+                | "pip_uninstall"
+                | "uv_add"
+                | "uv_remove"
+                | "uv_sync"
+                | "uv_lock"
+                | "uv_pip_install"
+        )
+}
+
+/// Return `true` when `(tool_name, args)` belongs to a TOCTOU-covered class eligible for remote
+/// Device Mesh approval origination (`P1 #4`). Uncovered opaque mutators return `false` and must
+/// be confirmed locally on an interactive terminal.
+pub fn is_tool_covered_for_remote_approval(tool_name: &str, args: &Value) -> bool {
+    let trimmed = tool_name.trim();
+    let pip_freeze_writes_file = trimmed == "pip_freeze"
+        && args
+            .as_object()
+            .and_then(|o| {
+                o.get("output_file")
+                    .or_else(|| o.get("output_path"))
+                    .or_else(|| o.get("path"))
+            })
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+    if is_shell_execution_tool(trimmed) {
+        return is_shell_tool_call_covered_for_remote_approval(trimmed, args).is_ok();
+    }
+    if is_workspace_file_write_tool(trimmed)
+        || pip_freeze_writes_file
+        || is_git_mutator_tool(trimmed)
+        || is_rust_workspace_snapshot_tool(trimmed, args)
+        || is_package_manifest_mutator_tool(trimmed)
+        || trimmed == "subagent"
+    {
+        return true;
+    }
+    if trimmed == "pip_freeze" {
+        return true;
+    }
+    crate::safety::tool_metadata::classify_tool_metadata(trimmed).is_some_and(|meta| meta.read_only)
 }
 
 /// Return `true` when `tool_name` executes a shell command requiring shell target & workspace
@@ -5848,27 +6234,794 @@ pub struct ShellTargetEntry {
     pub baseline: ShellTargetBaseline,
 }
 
-/// Non-followed directory listing digest captured for top-level / targeted workspace directories (`P1 #7a`).
+/// Directory snapshot policy mode recorded in [`ShellDirectorySnapshot`] (`P1 #7a`, `A-P2-15`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShellDirectorySnapshotMode {
+    /// Strict recursive target-directory snapshot: refuses symlinks and hardlinks (`nlink != 1`),
+    /// capped at `MAX_SNAPSHOT_DIR_ENTRIES` (`4,096`).
+    StrictTargetTree,
+    /// Shallow parent/working-directory entry metadata snapshot via `openat`/`fstatat`/`readlinkat`
+    /// (`O_NOFOLLOW`): records direct child names, types, modes, inodes, and symlink targets without
+    /// recursing into unrelated caches like `.git/objects` or `target/`.
+    ShallowParentEntries,
+    /// Whole-workspace / closure recursive working-tree snapshot (`65,536` entry ceiling): skips
+    /// `.selfware`, `target/`, `.git/objects`, and `.git/logs`, hashes `.git/HEAD` + `.git/index`
+    /// and working-tree regular files via `openat(O_NOFOLLOW)`, and records non-followed symlink
+    /// `readlinkat` target digests so untouched workspace symlinks succeed while retargeting fails TOCTOU.
+    WorkspaceClosure,
+}
+
+impl ShellDirectorySnapshotMode {
+    fn as_tag(self) -> &'static [u8] {
+        match self {
+            Self::StrictTargetTree => b"strict_tree",
+            Self::ShallowParentEntries => b"shallow_parent",
+            Self::WorkspaceClosure => b"workspace_closure",
+        }
+    }
+}
+
+/// Non-followed directory listing digest captured for top-level / targeted workspace directories (`P1 #7a`, `A-P2-15`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShellDirectorySnapshot {
     pub dir_path: PathBuf,
     pub skip_dot_selfware: bool,
+    pub mode: ShellDirectorySnapshotMode,
     pub entries_sha256_hex: String,
 }
 
-/// Complete shell workspace & target baseline snapshot captured at approval staging time (`P1 #7a`).
+/// Complete shell workspace & target baseline snapshot captured at approval staging time (`P1 #7a`, `Track 4 P1-2`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShellWorkspaceSnapshot {
     pub workspace_root: PathBuf,
     pub effective_cwd: PathBuf,
+    pub pty_session_binding: Option<(String, PathBuf)>,
     pub targets: Vec<ShellTargetEntry>,
     pub directories: Vec<ShellDirectorySnapshot>,
 }
 
-fn snapshot_directory_entries_nofollow(
+const MAX_SNAPSHOT_DIR_DEPTH: usize = 16;
+const MAX_SNAPSHOT_DIR_ENTRIES: usize = 4_096;
+const MAX_SNAPSHOT_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_WORKING_TREE_SNAPSHOT_ENTRIES: usize = 65_536;
+const MAX_WORKING_TREE_SNAPSHOT_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy)]
+struct SnapshotTreePolicy {
+    mode: ShellDirectorySnapshotMode,
+    skip_dot_selfware_at_root: bool,
+    max_entries: usize,
+    max_total_bytes: u64,
+}
+
+impl SnapshotTreePolicy {
+    fn for_mode(mode: ShellDirectorySnapshotMode, skip_dot_selfware_at_root: bool) -> Self {
+        match mode {
+            ShellDirectorySnapshotMode::StrictTargetTree => Self {
+                mode,
+                skip_dot_selfware_at_root,
+                max_entries: MAX_SNAPSHOT_DIR_ENTRIES,
+                max_total_bytes: MAX_SNAPSHOT_TOTAL_BYTES,
+            },
+            ShellDirectorySnapshotMode::ShallowParentEntries => Self {
+                mode,
+                skip_dot_selfware_at_root,
+                max_entries: MAX_WORKING_TREE_SNAPSHOT_ENTRIES,
+                max_total_bytes: MAX_WORKING_TREE_SNAPSHOT_TOTAL_BYTES,
+            },
+            ShellDirectorySnapshotMode::WorkspaceClosure => Self {
+                mode,
+                skip_dot_selfware_at_root: true,
+                max_entries: MAX_WORKING_TREE_SNAPSHOT_ENTRIES,
+                max_total_bytes: MAX_WORKING_TREE_SNAPSHOT_TOTAL_BYTES,
+            },
+        }
+    }
+
+    fn should_skip_subdir(&self, depth: usize, rel_prefix: &str, child_name: &str) -> bool {
+        if self.mode != ShellDirectorySnapshotMode::WorkspaceClosure {
+            return false;
+        }
+        if depth == 0 && child_name == "target" {
+            return true;
+        }
+        if depth == 1
+            && rel_prefix == ".git"
+            && matches!(
+                child_name,
+                "objects" | "logs" | "lfs" | "modules" | "worktrees"
+            )
+        {
+            return true;
+        }
+        false
+    }
+}
+
+struct DirSnapshotAccumulator {
+    entries_seen: usize,
+    bytes_hashed: u64,
+    rows: Vec<String>,
+}
+
+#[cfg(unix)]
+struct UnixDirStreamGuard(*mut libc::DIR);
+
+#[cfg(unix)]
+impl Drop for UnixDirStreamGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` was returned by a successful `libc::fdopendir` and is closed once.
+            unsafe {
+                let _ = libc::closedir(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn clear_unix_errno() {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "freebsd",
+        target_os = "dragonfly"
+    ))]
+    // SAFETY: `__error()` returns the thread-local `errno` pointer on Darwin/BSD.
+    unsafe {
+        *libc::__error() = 0;
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    // SAFETY: `__errno_location()` returns the thread-local `errno` pointer on Linux/Android.
+    unsafe {
+        *libc::__errno_location() = 0;
+    }
+}
+
+#[cfg(unix)]
+fn read_dir_entry_names_from_fd_unix(
+    dir_fd: std::os::unix::io::RawFd,
+    display_dir: &Path,
+) -> Result<Vec<(std::ffi::OsString, std::ffi::CString)>, String> {
+    use std::os::unix::ffi::OsStrExt;
+
+    // Duplicate `dir_fd` because `fdopendir` takes ownership of the descriptor closed by `closedir`.
+    // SAFETY: `dir_fd` is a live open directory descriptor owned by the caller.
+    let dup_fd = unsafe { libc::fcntl(dir_fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if dup_fd < 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(format!(
+            "workspace_file_mutated_since_staged: failed duplicating directory fd for '{}': {err}",
+            display_dir.display()
+        ));
+    }
+    // SAFETY: `dup_fd` is a fresh open directory fd transferred to `fdopendir` on success.
+    let dir_ptr = unsafe { libc::fdopendir(dup_fd) };
+    if dir_ptr.is_null() {
+        let err = std::io::Error::last_os_error();
+        // SAFETY: `fdopendir` failed, so `dup_fd` is still owned by us and must be closed.
+        unsafe {
+            let _ = libc::close(dup_fd);
+        }
+        return Err(format!(
+            "workspace_file_mutated_since_staged: fdopendir failed on '{}': {err}",
+            display_dir.display()
+        ));
+    }
+    let dir_guard = UnixDirStreamGuard(dir_ptr);
+
+    let mut entries = Vec::new();
+    loop {
+        clear_unix_errno();
+        // SAFETY: `dir_guard.0` is an exclusively owned `DIR*` stream on this thread.
+        let dent = unsafe { libc::readdir(dir_guard.0) };
+        if dent.is_null() {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error().unwrap_or(0) != 0 {
+                return Err(format!(
+                    "workspace_file_mutated_since_staged: readdir failed in '{}': {err}",
+                    display_dir.display()
+                ));
+            }
+            break;
+        }
+        // SAFETY: `(*dent).d_name` is a valid NUL-terminated entry name for the lifetime of this iteration.
+        let c_str = unsafe { std::ffi::CStr::from_ptr((*dent).d_name.as_ptr()) };
+        let raw_bytes = c_str.to_bytes();
+        if raw_bytes == b"." || raw_bytes == b".." {
+            continue;
+        }
+        let c_name = c_str.to_owned();
+        let os_name = std::ffi::OsStr::from_bytes(c_name.as_bytes()).to_os_string();
+        entries.push((os_name, c_name));
+    }
+    drop(dir_guard);
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(entries)
+}
+
+#[cfg(unix)]
+fn readlinkat_bytes_unix(
+    dir_fd: std::os::unix::io::RawFd,
+    c_name: &std::ffi::CStr,
+    display_path: &Path,
+) -> Result<Vec<u8>, String> {
+    for cap in [4096usize, 65536usize] {
+        let mut buf = vec![0u8; cap];
+        // SAFETY: `dir_fd` is a live directory fd, `c_name` is a NUL-terminated single-component
+        // entry name, and `buf` points to `cap` writable bytes.
+        let rc = unsafe {
+            libc::readlinkat(
+                dir_fd,
+                c_name.as_ptr(),
+                buf.as_mut_ptr() as *mut libc::c_char,
+                buf.len(),
+            )
+        };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(format!(
+                "workspace_file_mutated_since_staged: readlinkat failed on '{}': {err}",
+                display_path.display()
+            ));
+        }
+        let n = rc as usize;
+        if n < buf.len() {
+            buf.truncate(n);
+            return Ok(buf);
+        }
+    }
+    Err(format!(
+        "workspace_file_mutated_since_staged: symlink target exceeded 65536 bytes on '{}'",
+        display_path.display()
+    ))
+}
+
+#[cfg(unix)]
+fn snapshot_directory_tree_openat_unix(
+    root_dir: &Path,
+    dir_file: &fs::File,
+    rel_prefix: &str,
+    depth: usize,
+    policy: SnapshotTreePolicy,
+    acc: &mut DirSnapshotAccumulator,
+) -> Result<(), String> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+
+    if depth > MAX_SNAPSHOT_DIR_DEPTH {
+        return Err(format!(
+            "workspace_file_mutated_since_staged: directory snapshot '{}' exceeded max depth ({MAX_SNAPSHOT_DIR_DEPTH})",
+            root_dir.display()
+        ));
+    }
+    let display_cur = if rel_prefix.is_empty() {
+        root_dir.to_path_buf()
+    } else {
+        root_dir.join(rel_prefix)
+    };
+    let dir_fd = dir_file.as_raw_fd();
+    let entries = read_dir_entry_names_from_fd_unix(dir_fd, &display_cur)?;
+
+    for (name_os, c_name) in entries {
+        let name = name_os.to_string_lossy();
+        if depth == 0 && policy.skip_dot_selfware_at_root && name == ".selfware" {
+            continue;
+        }
+        acc.entries_seen = acc.entries_seen.saturating_add(1);
+        if acc.entries_seen > policy.max_entries {
+            return Err(format!(
+                "workspace_file_mutated_since_staged: directory snapshot '{}' exceeded max entries ({})",
+                root_dir.display(),
+                policy.max_entries
+            ));
+        }
+        let rel_path = if rel_prefix.is_empty() {
+            name.clone().into_owned()
+        } else {
+            format!("{rel_prefix}/{name}")
+        };
+        let display_child = root_dir.join(&rel_path);
+
+        let mut at_st = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: `dir_fd` is a live directory fd, `c_name` is a single entry name with no `/`,
+        // and `at_st` points to writable `libc::stat` storage.
+        let stat_rc = unsafe {
+            libc::fstatat(
+                dir_fd,
+                c_name.as_ptr(),
+                at_st.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if stat_rc != 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(format!(
+                "workspace_file_mutated_since_staged: failed fstatat on '{}' in '{}': {err}",
+                display_child.display(),
+                display_cur.display()
+            ));
+        }
+        // SAFETY: `fstatat` returned `0`, initializing `at_st`.
+        let at_st = unsafe { at_st.assume_init() };
+        let file_kind = at_st.st_mode & libc::S_IFMT;
+        if file_kind == libc::S_IFLNK {
+            if policy.mode == ShellDirectorySnapshotMode::StrictTargetTree {
+                return Err(format!(
+                    "workspace_file_mutated_since_staged: refusing symlink '{}' inside snapshotted directory '{}'",
+                    display_child.display(),
+                    root_dir.display()
+                ));
+            }
+            let link_bytes = readlinkat_bytes_unix(dir_fd, &c_name, &display_child)?;
+            let link_sha = sha256_hex(&link_bytes);
+            #[allow(clippy::unnecessary_cast)]
+            let link_ino = at_st.st_ino as u64;
+            acc.rows.push(format!(
+                "L:{rel_path}:ino={link_ino}:target_sha256={link_sha}"
+            ));
+            continue;
+        }
+
+        if policy.mode == ShellDirectorySnapshotMode::ShallowParentEntries {
+            #[allow(clippy::unnecessary_cast)]
+            let st_mode_bits = (at_st.st_mode as u32) & 0o7777;
+            #[allow(clippy::unnecessary_cast)]
+            let st_ino = at_st.st_ino as u64;
+            #[allow(clippy::unnecessary_cast)]
+            let st_nlink = at_st.st_nlink as u64;
+            #[allow(clippy::unnecessary_cast)]
+            let st_len = if at_st.st_size < 0 {
+                0u64
+            } else {
+                at_st.st_size as u64
+            };
+            #[allow(clippy::unnecessary_cast)]
+            let st_sec = at_st.st_mtime as i128;
+            #[allow(clippy::unnecessary_cast)]
+            let st_nsec = at_st.st_mtime_nsec as i128;
+            if file_kind == libc::S_IFDIR {
+                acc.rows.push(format!(
+                    "D_SHALLOW:{rel_path}:mode={st_mode_bits:04o}:ino={st_ino}"
+                ));
+            } else if file_kind == libc::S_IFREG {
+                acc.rows.push(format!(
+                    "F_SHALLOW:{rel_path}:mode={st_mode_bits:04o}:len={st_len}:ino={st_ino}:nlink={st_nlink}:mt={st_sec}.{st_nsec}"
+                ));
+            } else {
+                acc.rows.push(format!(
+                    "S_SHALLOW:{rel_path}:kind={file_kind:o}:ino={st_ino}"
+                ));
+            }
+            continue;
+        }
+
+        if file_kind == libc::S_IFREG {
+            #[allow(clippy::unnecessary_cast)]
+            let at_nlink = at_st.st_nlink as u64;
+            if at_nlink != 1 {
+                return Err(format!(
+                    "workspace_file_mutated_since_staged: refusing hardlinked regular file '{}' (nlink={at_nlink}) inside snapshotted directory '{}'",
+                    display_child.display(),
+                    root_dir.display()
+                ));
+            }
+            let remaining = policy.max_total_bytes.saturating_sub(acc.bytes_hashed);
+            #[allow(clippy::unnecessary_cast)]
+            let at_len = if at_st.st_size < 0 {
+                0u64
+            } else {
+                at_st.st_size as u64
+            };
+            if at_len > remaining {
+                return Err(format!(
+                    "workspace_file_mutated_since_staged: directory snapshot '{}' exceeded max hashed bytes ({})",
+                    root_dir.display(),
+                    policy.max_total_bytes
+                ));
+            }
+
+            // SAFETY: `dir_fd` is a valid open directory fd and `c_name` is a NUL-terminated basename.
+            let child_raw_fd = unsafe {
+                libc::openat(
+                    dir_fd,
+                    c_name.as_ptr(),
+                    libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if child_raw_fd < 0 {
+                let err = std::io::Error::last_os_error();
+                return Err(format!(
+                    "workspace_file_mutated_since_staged: failed opening regular file '{}' via openat(O_NOFOLLOW): {err}",
+                    display_child.display()
+                ));
+            }
+            // SAFETY: `child_raw_fd` is a newly opened valid fd exclusively owned by `child_file`.
+            let child_file = unsafe { fs::File::from_raw_fd(child_raw_fd) };
+
+            let mut fd_st = std::mem::MaybeUninit::<libc::stat>::uninit();
+            // SAFETY: `child_file` owns a live open fd and `fd_st` is writable `libc::stat` storage.
+            if unsafe { libc::fstat(child_file.as_raw_fd(), fd_st.as_mut_ptr()) } != 0 {
+                let err = std::io::Error::last_os_error();
+                return Err(format!(
+                    "workspace_file_mutated_since_staged: failed fstat on opened '{}': {err}",
+                    display_child.display()
+                ));
+            }
+            // SAFETY: `fstat` succeeded, initializing `fd_st`.
+            let fd_st = unsafe { fd_st.assume_init() };
+            if (fd_st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+                return Err(format!(
+                    "workspace_file_mutated_since_staged: '{}' changed to non-regular file during openat",
+                    display_child.display()
+                ));
+            }
+            if fd_st.st_dev != at_st.st_dev || fd_st.st_ino != at_st.st_ino {
+                return Err(format!(
+                    "workspace_file_mutated_since_staged: (dev, ino) mismatch between fstatat and openat on '{}' (TOCTOU swap blocked)",
+                    display_child.display()
+                ));
+            }
+            #[allow(clippy::unnecessary_cast)]
+            let fd_nlink = fd_st.st_nlink as u64;
+            if fd_nlink != 1 {
+                return Err(format!(
+                    "workspace_file_mutated_since_staged: refusing hardlinked regular file '{}' (nlink={fd_nlink}) inside snapshotted directory '{}'",
+                    display_child.display(),
+                    root_dir.display()
+                ));
+            }
+
+            let cmeta = child_file.metadata().map_err(|e| {
+                format!(
+                    "workspace_file_mutated_since_staged: failed reading metadata on opened '{}': {e}",
+                    display_child.display()
+                )
+            })?;
+            let alloc_cap = usize::try_from(at_len.min(remaining).min(64 * 1024)).unwrap_or(0);
+            let mut bytes = Vec::with_capacity(alloc_cap);
+            (&child_file)
+                .take(remaining.saturating_add(1))
+                .read_to_end(&mut bytes)
+                .map_err(|e| {
+                    format!(
+                        "workspace_file_mutated_since_staged: failed reading regular single-link file '{}' via openat(O_NOFOLLOW): {e}",
+                        display_child.display()
+                    )
+                })?;
+            if (bytes.len() as u64) > remaining {
+                return Err(format!(
+                    "workspace_file_mutated_since_staged: directory snapshot '{}' exceeded max hashed bytes ({})",
+                    root_dir.display(),
+                    policy.max_total_bytes
+                ));
+            }
+            acc.bytes_hashed = acc.bytes_hashed.saturating_add(bytes.len() as u64);
+            if acc.bytes_hashed > policy.max_total_bytes {
+                return Err(format!(
+                    "workspace_file_mutated_since_staged: directory snapshot '{}' exceeded max hashed bytes ({})",
+                    root_dir.display(),
+                    policy.max_total_bytes
+                ));
+            }
+            let mode_bits = cmeta.permissions().mode() & 0o7777;
+            let content_sha = sha256_hex(&bytes);
+            let mtime_ns = cmeta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let (ino, nlink) = (cmeta.ino(), cmeta.nlink());
+            acc.rows.push(format!(
+                "F:{rel_path}:mode={mode_bits:04o}:len={}:ino={ino}:nlink={nlink}:mt={mtime_ns}:sha256={content_sha}",
+                bytes.len()
+            ));
+        } else if file_kind == libc::S_IFDIR {
+            if policy.should_skip_subdir(depth, rel_prefix, &name) {
+                #[allow(clippy::unnecessary_cast)]
+                let skip_ino = at_st.st_ino as u64;
+                acc.rows.push(format!("D_SKIP:{rel_path}:ino={skip_ino}"));
+                continue;
+            }
+            // SAFETY: `dir_fd` is a live directory fd and `c_name` is a NUL-terminated child name.
+            let sub_raw_fd = unsafe {
+                libc::openat(
+                    dir_fd,
+                    c_name.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if sub_raw_fd < 0 {
+                let err = std::io::Error::last_os_error();
+                return Err(format!(
+                    "workspace_file_mutated_since_staged: failed opening subdirectory '{}' via openat(O_DIRECTORY|O_NOFOLLOW): {err}",
+                    display_child.display()
+                ));
+            }
+            // SAFETY: `sub_raw_fd` is a newly opened directory fd owned exclusively by `sub_dir_file`.
+            let sub_dir_file = unsafe { fs::File::from_raw_fd(sub_raw_fd) };
+
+            let mut sub_st = std::mem::MaybeUninit::<libc::stat>::uninit();
+            // SAFETY: `sub_dir_file` owns a live open fd and `sub_st` points to writable `libc::stat`.
+            if unsafe { libc::fstat(sub_dir_file.as_raw_fd(), sub_st.as_mut_ptr()) } != 0 {
+                let err = std::io::Error::last_os_error();
+                return Err(format!(
+                    "workspace_file_mutated_since_staged: failed fstat on opened subdirectory '{}': {err}",
+                    display_child.display()
+                ));
+            }
+            // SAFETY: `fstat` succeeded, initializing `sub_st`.
+            let sub_st = unsafe { sub_st.assume_init() };
+            if (sub_st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+                return Err(format!(
+                    "workspace_file_mutated_since_staged: '{}' changed to non-directory during openat",
+                    display_child.display()
+                ));
+            }
+            if sub_st.st_dev != at_st.st_dev || sub_st.st_ino != at_st.st_ino {
+                return Err(format!(
+                    "workspace_file_mutated_since_staged: (dev, ino) mismatch between fstatat and openat on directory '{}' (TOCTOU swap blocked)",
+                    display_child.display()
+                ));
+            }
+            let sub_meta = sub_dir_file.metadata().map_err(|e| {
+                format!(
+                    "workspace_file_mutated_since_staged: failed reading metadata on opened subdirectory '{}': {e}",
+                    display_child.display()
+                )
+            })?;
+            let mode_bits = sub_meta.permissions().mode() & 0o7777;
+            acc.rows.push(format!("D:{rel_path}:mode={mode_bits:04o}"));
+            snapshot_directory_tree_openat_unix(
+                root_dir,
+                &sub_dir_file,
+                &rel_path,
+                depth + 1,
+                policy,
+                acc,
+            )?;
+        } else {
+            return Err(format!(
+                "workspace_file_mutated_since_staged: refusing special non-regular file '{}' inside snapshotted directory '{}'",
+                display_child.display(),
+                root_dir.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn snapshot_directory_tree_nofollow_recursive(
+    root_dir: &Path,
+    cur_dir: &Path,
+    rel_prefix: &str,
+    depth: usize,
+    policy: SnapshotTreePolicy,
+    acc: &mut DirSnapshotAccumulator,
+) -> Result<(), String> {
+    if depth > MAX_SNAPSHOT_DIR_DEPTH {
+        return Err(format!(
+            "workspace_file_mutated_since_staged: directory snapshot '{}' exceeded max depth ({MAX_SNAPSHOT_DIR_DEPTH})",
+            root_dir.display()
+        ));
+    }
+    let meta = fs::symlink_metadata(cur_dir).map_err(|e| {
+        format!(
+            "workspace_file_mutated_since_staged: failed stating directory '{}': {e}",
+            cur_dir.display()
+        )
+    })?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(format!(
+            "workspace_file_mutated_since_staged: directory '{}' is a symlink or non-directory",
+            cur_dir.display()
+        ));
+    }
+
+    let read_dir = fs::read_dir(cur_dir).map_err(|e| {
+        format!(
+            "workspace_file_mutated_since_staged: failed reading directory '{}': {e}",
+            cur_dir.display()
+        )
+    })?;
+    let mut dir_entries = Vec::new();
+    for ent_res in read_dir {
+        let ent = ent_res.map_err(|e| {
+            format!(
+                "workspace_file_mutated_since_staged: directory entry error in '{}': {e}",
+                cur_dir.display()
+            )
+        })?;
+        dir_entries.push(ent);
+    }
+    dir_entries.sort_by_key(|e| e.file_name());
+
+    for ent in dir_entries {
+        let name_os = ent.file_name();
+        let name = name_os.to_string_lossy();
+        if depth == 0 && policy.skip_dot_selfware_at_root && name == ".selfware" {
+            continue;
+        }
+        acc.entries_seen = acc.entries_seen.saturating_add(1);
+        if acc.entries_seen > policy.max_entries {
+            return Err(format!(
+                "workspace_file_mutated_since_staged: directory snapshot '{}' exceeded max entries ({})",
+                root_dir.display(),
+                policy.max_entries
+            ));
+        }
+        let rel_path = if rel_prefix.is_empty() {
+            name.clone().into_owned()
+        } else {
+            format!("{rel_prefix}/{name}")
+        };
+        let child_path = ent.path();
+        let cmeta = fs::symlink_metadata(&child_path).map_err(|e| {
+            format!(
+                "workspace_file_mutated_since_staged: failed stating '{}' in '{}': {e}",
+                child_path.display(),
+                cur_dir.display()
+            )
+        })?;
+        let ft = cmeta.file_type();
+        if ft.is_symlink() {
+            if policy.mode == ShellDirectorySnapshotMode::StrictTargetTree {
+                return Err(format!(
+                    "workspace_file_mutated_since_staged: refusing symlink '{}' inside snapshotted directory '{}'",
+                    child_path.display(),
+                    root_dir.display()
+                ));
+            }
+            let target = fs::read_link(&child_path).map_err(|e| {
+                format!(
+                    "workspace_file_mutated_since_staged: read_link failed on '{}': {e}",
+                    child_path.display()
+                )
+            })?;
+            let link_sha = sha256_hex(target.to_string_lossy().as_bytes());
+            acc.rows
+                .push(format!("L:{rel_path}:ino=0:target_sha256={link_sha}"));
+            continue;
+        }
+        let mode_bits = u32::from(cmeta.permissions().readonly());
+
+        if policy.mode == ShellDirectorySnapshotMode::ShallowParentEntries {
+            let mtime_ns = cmeta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            if ft.is_dir() {
+                acc.rows
+                    .push(format!("D_SHALLOW:{rel_path}:mode={mode_bits:04o}:ino=0"));
+            } else if ft.is_file() {
+                acc.rows.push(format!(
+                    "F_SHALLOW:{rel_path}:mode={mode_bits:04o}:len={}:ino=0:nlink=1:mt={mtime_ns}",
+                    cmeta.len()
+                ));
+            } else {
+                acc.rows.push(format!("S_SHALLOW:{rel_path}:ino=0"));
+            }
+            continue;
+        }
+
+        if ft.is_file() {
+            let remaining = policy.max_total_bytes.saturating_sub(acc.bytes_hashed);
+            if cmeta.len() > remaining {
+                return Err(format!(
+                    "workspace_file_mutated_since_staged: directory snapshot '{}' exceeded max hashed bytes ({})",
+                    root_dir.display(),
+                    policy.max_total_bytes
+                ));
+            }
+            let bytes =
+                crate::tools::file::read_regular_single_link_bytes_capped(&child_path, remaining)
+                    .map_err(|e| {
+                        format!(
+                            "workspace_file_mutated_since_staged: failed reading regular single-link file '{}' via O_NOFOLLOW: {e}",
+                            child_path.display()
+                        )
+                    })?;
+            acc.bytes_hashed = acc.bytes_hashed.saturating_add(bytes.len() as u64);
+            if acc.bytes_hashed > policy.max_total_bytes {
+                return Err(format!(
+                    "workspace_file_mutated_since_staged: directory snapshot '{}' exceeded max hashed bytes ({})",
+                    root_dir.display(),
+                    policy.max_total_bytes
+                ));
+            }
+            let content_sha = sha256_hex(&bytes);
+            let mtime_ns = cmeta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let (ino, nlink) = (0u64, 1u64);
+            acc.rows.push(format!(
+                "F:{rel_path}:mode={mode_bits:04o}:len={}:ino={ino}:nlink={nlink}:mt={mtime_ns}:sha256={content_sha}",
+                bytes.len()
+            ));
+        } else if ft.is_dir() {
+            if policy.should_skip_subdir(depth, rel_prefix, &name) {
+                acc.rows.push(format!("D_SKIP:{rel_path}:ino=0"));
+                continue;
+            }
+            acc.rows.push(format!("D:{rel_path}:mode={mode_bits:04o}"));
+            snapshot_directory_tree_nofollow_recursive(
+                root_dir,
+                &child_path,
+                &rel_path,
+                depth + 1,
+                policy,
+                acc,
+            )?;
+        } else {
+            return Err(format!(
+                "workspace_file_mutated_since_staged: refusing special non-regular file '{}' inside snapshotted directory '{}'",
+                child_path.display(),
+                root_dir.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn open_verified_root_dir_nofollow_unix(dir: &Path) -> Result<fs::File, String> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let path_meta = fs::symlink_metadata(dir).map_err(|e| {
+        format!(
+            "workspace_file_mutated_since_staged: failed stating directory '{}': {e}",
+            dir.display()
+        )
+    })?;
+    if path_meta.file_type().is_symlink() || !path_meta.file_type().is_dir() {
+        return Err(format!(
+            "workspace_file_mutated_since_staged: directory '{}' is a symlink or non-directory",
+            dir.display()
+        ));
+    }
+    let root_file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(dir)
+        .map_err(|e| {
+            format!(
+                "workspace_file_mutated_since_staged: failed opening directory '{}' with O_NOFOLLOW: {e}",
+                dir.display()
+            )
+        })?;
+    let fd_meta = root_file.metadata().map_err(|e| {
+        format!(
+            "workspace_file_mutated_since_staged: failed fstat on opened directory '{}': {e}",
+            dir.display()
+        )
+    })?;
+    if !fd_meta.file_type().is_dir()
+        || fd_meta.dev() != path_meta.dev()
+        || fd_meta.ino() != path_meta.ino()
+    {
+        return Err(format!(
+            "workspace_file_mutated_since_staged: root directory '{}' (dev, ino) changed during O_NOFOLLOW open",
+            dir.display()
+        ));
+    }
+    Ok(root_file)
+}
+
+fn snapshot_directory_with_mode_nofollow(
     canon_root: &Path,
     dir: &Path,
     skip_dot_selfware: bool,
+    mode: ShellDirectorySnapshotMode,
 ) -> Result<String, String> {
     if !dir.starts_with(canon_root) {
         return Err(format!(
@@ -5883,110 +7036,72 @@ fn snapshot_directory_entries_nofollow(
             dir.display()
         )
     })?;
-    let meta = fs::symlink_metadata(dir).map_err(|e| {
-        format!(
-            "workspace_file_mutated_since_staged: failed stating directory '{}': {e}",
-            dir.display()
-        )
-    })?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-        return Err(format!(
-            "workspace_file_mutated_since_staged: directory '{}' became symlink or non-directory",
-            dir.display()
-        ));
-    }
+    let policy = SnapshotTreePolicy::for_mode(mode, skip_dot_selfware);
+    let mut acc = DirSnapshotAccumulator {
+        entries_seen: 0,
+        bytes_hashed: 0,
+        rows: Vec::new(),
+    };
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        let _dir_fd = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(dir)
-            .map_err(|e| {
-                format!(
-                    "workspace_file_mutated_since_staged: failed opening directory '{}' with O_NOFOLLOW: {e}",
-                    dir.display()
-                )
-            })?;
+        let root_file = open_verified_root_dir_nofollow_unix(dir)?;
+        snapshot_directory_tree_openat_unix(dir, &root_file, "", 0, policy, &mut acc)?;
     }
-
-    let read_dir = fs::read_dir(dir).map_err(|e| {
-        format!(
-            "workspace_file_mutated_since_staged: failed reading directory '{}': {e}",
-            dir.display()
-        )
-    })?;
-    let mut rows: Vec<String> = Vec::new();
-    for ent_res in read_dir {
-        let ent = ent_res.map_err(|e| {
-            format!(
-                "workspace_file_mutated_since_staged: directory entry error in '{}': {e}",
-                dir.display()
-            )
-        })?;
-        let name_os = ent.file_name();
-        let name = name_os.to_string_lossy();
-        if skip_dot_selfware && name == ".selfware" {
-            continue;
-        }
-        let child_path = ent.path();
-        let cmeta = fs::symlink_metadata(&child_path).map_err(|e| {
-            format!(
-                "workspace_file_mutated_since_staged: failed stating '{}' in '{}': {e}",
-                child_path.display(),
-                dir.display()
-            )
-        })?;
-        let ft = cmeta.file_type();
-        if ft.is_symlink() {
-            let link_dst = fs::read_link(&child_path)
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            rows.push(format!("L:{name}->{link_dst}"));
-        } else if ft.is_file() {
-            let mtime_ns = cmeta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            #[cfg(unix)]
-            let (ino, nlink) = {
-                use std::os::unix::fs::MetadataExt;
-                (cmeta.ino(), cmeta.nlink())
-            };
-            #[cfg(not(unix))]
-            let (ino, nlink) = (0u64, 1u64);
-            rows.push(format!(
-                "F:{name}:len={}:ino={ino}:nlink={nlink}:mt={mtime_ns}",
-                cmeta.len()
-            ));
-        } else if ft.is_dir() {
-            rows.push(format!("D:{name}"));
-        } else {
-            rows.push(format!("O:{name}"));
-        }
+    #[cfg(not(unix))]
+    {
+        snapshot_directory_tree_nofollow_recursive(dir, dir, "", 0, policy, &mut acc)?;
     }
-    rows.sort();
-    Ok(sha256_hex(rows.join("\n").as_bytes()))
+    acc.rows.sort();
+    Ok(sha256_hex(acc.rows.join("\n").as_bytes()))
 }
 
-fn resolve_shell_target_nofollow(
+fn snapshot_directory_entries_nofollow(
+    canon_root: &Path,
+    dir: &Path,
+    skip_dot_selfware: bool,
+) -> Result<String, String> {
+    snapshot_directory_with_mode_nofollow(
+        canon_root,
+        dir,
+        skip_dot_selfware,
+        ShellDirectorySnapshotMode::StrictTargetTree,
+    )
+}
+
+fn snapshot_workspace_closure_nofollow(canon_root: &Path) -> Result<String, String> {
+    snapshot_directory_with_mode_nofollow(
+        canon_root,
+        canon_root,
+        true,
+        ShellDirectorySnapshotMode::WorkspaceClosure,
+    )
+}
+
+fn resolve_shell_target_nofollow_inner(
     workspace_root: &Path,
     canon_root: &Path,
     base_dir: &Path,
     raw_target: &Path,
+    fail_closed_outside_root: bool,
+    allow_dev_null: bool,
 ) -> Result<Option<PathBuf>, String> {
     use std::path::Component;
 
     let raw_str = raw_target.to_string_lossy();
     let trimmed = raw_str.trim();
-    if trimmed.is_empty()
-        || trimmed == "-"
-        || matches!(
+    if trimmed.is_empty() || trimmed == "-" {
+        return Ok(None);
+    }
+    if trimmed == "/dev/null" {
+        if allow_dev_null {
+            return Ok(None);
+        }
+        return Err("refusing '/dev/null' as shell working directory".to_string());
+    }
+    if !fail_closed_outside_root
+        && matches!(
             trimmed,
-            "/dev/null"
-                | "/dev/zero"
+            "/dev/zero"
                 | "/dev/urandom"
                 | "/dev/random"
                 | "/dev/stdin"
@@ -5999,11 +7114,30 @@ fn resolve_shell_target_nofollow(
     if raw_str.contains('\0') {
         return Err("shell target path contains NUL byte".to_string());
     }
+    if trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with("~\\") {
+        if fail_closed_outside_root {
+            return Err(format!(
+                "refusing home-relative shell target '{}' outside workspace_root '{}'",
+                raw_target.display(),
+                canon_root.display()
+            ));
+        }
+        return Ok(None);
+    }
 
     let joined = if raw_target.is_absolute() {
         match strip_workspace_prefix_for_macos(raw_target, workspace_root, canon_root) {
             Some(rel) => canon_root.join(rel),
-            None => return Ok(None),
+            None => {
+                if fail_closed_outside_root {
+                    return Err(format!(
+                        "refusing shell target path '{}' outside workspace_root '{}'",
+                        raw_target.display(),
+                        canon_root.display()
+                    ));
+                }
+                return Ok(None);
+            }
         }
     } else {
         base_dir.join(raw_target)
@@ -6107,12 +7241,75 @@ fn resolve_shell_target_nofollow(
     Ok(Some(cur))
 }
 
+fn resolve_shell_target_nofollow(
+    workspace_root: &Path,
+    canon_root: &Path,
+    base_dir: &Path,
+    raw_target: &Path,
+) -> Result<Option<PathBuf>, String> {
+    resolve_shell_target_nofollow_inner(
+        workspace_root,
+        canon_root,
+        base_dir,
+        raw_target,
+        false,
+        true,
+    )
+}
+
+fn resolve_shell_write_target_strict(
+    workspace_root: &Path,
+    canon_root: &Path,
+    base_dir: &Path,
+    raw_target: &Path,
+) -> Result<Option<PathBuf>, String> {
+    resolve_shell_target_nofollow_inner(
+        workspace_root,
+        canon_root,
+        base_dir,
+        raw_target,
+        true,
+        true,
+    )
+}
+
+fn resolve_shell_cwd_strict(
+    workspace_root: &Path,
+    canon_root: &Path,
+    base_dir: &Path,
+    raw_cwd: &Path,
+) -> Result<PathBuf, String> {
+    let resolved = resolve_shell_target_nofollow_inner(
+        workspace_root,
+        canon_root,
+        base_dir,
+        raw_cwd,
+        true,
+        false,
+    )?
+    .ok_or_else(|| {
+        format!(
+            "refusing invalid or empty shell working directory '{}'",
+            raw_cwd.display()
+        )
+    })?;
+    let meta = fs::symlink_metadata(&resolved)
+        .map_err(|e| format!("failed stating shell cwd '{}': {e}", resolved.display()))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(format!(
+            "refusing symlinked or non-directory shell cwd '{}'",
+            resolved.display()
+        ));
+    }
+    Ok(resolved)
+}
+
 fn inspect_shell_target_baseline_nofollow(
     canon_root: &Path,
     target_path: &Path,
 ) -> Result<ShellTargetBaseline, String> {
     if target_path == canon_root {
-        let digest = snapshot_directory_entries_nofollow(canon_root, canon_root, true)?;
+        let digest = snapshot_workspace_closure_nofollow(canon_root)?;
         return Ok(ShellTargetBaseline::Directory {
             entries_sha256_hex: digest,
         });
@@ -6334,61 +7531,3605 @@ fn is_shell_env_assignment(word: &str) -> bool {
         })
 }
 
-fn token_contains_shell_expansion(word: &str) -> bool {
-    word.contains('$') || word.contains('`') || word.contains('*') || word.contains('?')
+fn token_contains_var_or_cmd_expansion(word: &str) -> bool {
+    word.contains('$') || word.contains('`')
 }
 
-/// Extract explicit path operands, redirection targets, and workspace file tokens for a shell
-/// command, plus capture top-level & targeted directory snapshots via `O_NOFOLLOW` (`P1 #7a`).
-pub fn capture_shell_workspace_baseline(
-    workspace_root: &Path,
-    tool_name: &str,
-    args: &Value,
-    canonical_args: &[u8],
-) -> Result<(PathBuf, ShellWorkspaceSnapshot, Vec<u8>), String> {
-    let canon_root = resolve_workspace_root_nofollow(workspace_root)?;
-    let mut effective_cwd = canon_root.clone();
+fn token_contains_glob_pattern(word: &str) -> bool {
+    word.contains(['*', '?', '[', '{'])
+}
 
-    if let Some(obj) = args.as_object() {
-        if let Some(raw_cwd) = obj
-            .get("cwd")
-            .or_else(|| obj.get("workdir"))
-            .or_else(|| obj.get("working_dir"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            if let Some(resolved_dir) = resolve_shell_target_nofollow(
-                workspace_root,
-                &canon_root,
-                &canon_root,
-                Path::new(raw_cwd),
-            )? {
-                let meta = fs::symlink_metadata(&resolved_dir).map_err(|e| {
-                    format!("failed stating shell cwd '{}': {e}", resolved_dir.display())
-                })?;
-                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                    return Err(format!(
-                        "refusing symlinked or non-directory shell cwd '{}'",
-                        resolved_dir.display()
-                    ));
-                }
-                effective_cwd = resolved_dir;
+/// Extract the longest leading non-glob directory prefix of a glob path operand (`src/*.rs` -> `src`,
+/// `*.rs` -> `.`, `../outside/*.rs` -> `../outside`).
+fn longest_non_glob_ancestor_prefix(raw: &str) -> PathBuf {
+    use std::path::Component;
+
+    let mut prefix = PathBuf::new();
+    let mut pushed_any = false;
+    for comp in Path::new(raw).components() {
+        let comp_s = comp.as_os_str().to_string_lossy();
+        if comp_s.contains(['*', '?', '[', '{']) {
+            break;
+        }
+        match comp {
+            Component::Prefix(_)
+            | Component::RootDir
+            | Component::CurDir
+            | Component::ParentDir
+            | Component::Normal(_) => {
+                prefix.push(comp.as_os_str());
+                pushed_any = true;
             }
         }
     }
+    if pushed_any {
+        prefix
+    } else {
+        PathBuf::from(".")
+    }
+}
 
+const MAX_SHELL_UNWRAP_DEPTH: usize = 8;
+
+/// Detect unescaped command substitutions (`$(...)`, backticks `` `...` ``) or process
+/// substitutions (`<(...)`, `>(...)`) outside single quotes at the current shell layer.
+/// Single-quoted inner scripts passed to `sh -c '...'` are inspected recursively when unwrapped.
+fn script_contains_active_command_or_process_substitution(cmd: &str) -> bool {
+    let chars: Vec<char> = cmd.chars().collect();
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    while i < chars.len() {
+        let ch = chars[i];
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if ch == '\\' && i + 1 < chars.len() {
+                i += 2;
+                continue;
+            }
+            if ch == '"' {
+                in_double = false;
+                i += 1;
+                continue;
+            }
+            if ch == '`' || (ch == '$' && i + 1 < chars.len() && chars[i + 1] == '(') {
+                return true;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '\\' && i + 1 < chars.len() {
+            i += 2;
+            continue;
+        }
+        if ch == '\'' {
+            in_single = true;
+            i += 1;
+            continue;
+        }
+        if ch == '"' {
+            in_double = true;
+            i += 1;
+            continue;
+        }
+        if ch == '#'
+            && (i == 0
+                || chars[i - 1].is_whitespace()
+                || matches!(chars[i - 1], ';' | '|' | '&' | '('))
+        {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if ch == '`'
+            || (ch == '$' && i + 1 < chars.len() && chars[i + 1] == '(')
+            || ((ch == '<' || ch == '>') && i + 1 < chars.len() && chars[i + 1] == '(')
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_readonly_whitelisted_shell_program(prog_base: &str) -> bool {
+    matches!(
+        prog_base,
+        "echo"
+            | "printf"
+            | "true"
+            | "false"
+            | ":"
+            | "pwd"
+            | "whoami"
+            | "id"
+            | "uname"
+            | "date"
+            | "cat"
+            | "head"
+            | "tail"
+            | "wc"
+            | "ls"
+            | "stat"
+            | "file"
+            | "readlink"
+            | "realpath"
+            | "basename"
+            | "dirname"
+            | "sort"
+            | "uniq"
+            | "cut"
+            | "tr"
+            | "grep"
+            | "egrep"
+            | "fgrep"
+            | "rg"
+            | "diff"
+            | "cmp"
+            | "sha256sum"
+            | "shasum"
+            | "md5sum"
+            | "md5"
+            | "test"
+            | "["
+    )
+}
+
+fn sed_skip_delimited_segment(chars: &[char], idx: &mut usize, delim: char) -> bool {
+    let mut escaped = false;
+    let mut in_bracket = false;
+    while *idx < chars.len() {
+        let c = chars[*idx];
+        *idx += 1;
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if c == '\\' {
+            escaped = true;
+            continue;
+        }
+        if in_bracket {
+            if c == ']' {
+                in_bracket = false;
+            }
+            continue;
+        }
+        if c == '[' && delim != '[' {
+            in_bracket = true;
+            continue;
+        }
+        if c == delim {
+            return true;
+        }
+    }
+    false
+}
+
+fn sed_skip_one_address(chars: &[char], idx: &mut usize) -> Result<bool, ()> {
+    while *idx < chars.len() && matches!(chars[*idx], ' ' | '\t') {
+        *idx += 1;
+    }
+    if *idx >= chars.len() {
+        return Ok(false);
+    }
+    let c = chars[*idx];
+    if c.is_ascii_digit() {
+        while *idx < chars.len() && chars[*idx].is_ascii_digit() {
+            *idx += 1;
+        }
+        if *idx < chars.len() && matches!(chars[*idx], '~' | '+') {
+            *idx += 1;
+            while *idx < chars.len() && chars[*idx].is_ascii_digit() {
+                *idx += 1;
+            }
+        }
+        return Ok(true);
+    }
+    if c == '$' {
+        *idx += 1;
+        return Ok(true);
+    }
+    if matches!(c, '+' | '~') {
+        *idx += 1;
+        while *idx < chars.len() && chars[*idx].is_ascii_digit() {
+            *idx += 1;
+        }
+        return Ok(true);
+    }
+    if c == '/' {
+        *idx += 1;
+        if !sed_skip_delimited_segment(chars, idx, '/') {
+            return Err(());
+        }
+        while *idx < chars.len() && matches!(chars[*idx], 'I' | 'i' | 'M' | 'm') {
+            *idx += 1;
+        }
+        return Ok(true);
+    }
+    if c == '\\' {
+        if *idx + 1 >= chars.len() {
+            return Err(());
+        }
+        let delim = chars[*idx + 1];
+        *idx += 2;
+        if !sed_skip_delimited_segment(chars, idx, delim) {
+            return Err(());
+        }
+        while *idx < chars.len() && matches!(chars[*idx], 'I' | 'i' | 'M' | 'm') {
+            *idx += 1;
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn sed_script_has_opaque_exec_or_write(expr: &str) -> bool {
+    let chars: Vec<char> = expr.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        while i < chars.len() && (chars[i].is_whitespace() || matches!(chars[i], ';' | '}')) {
+            i += 1;
+        }
+        if i >= chars.len() {
+            break;
+        }
+        if chars[i] == '#' {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        let Ok(had_first_addr) = sed_skip_one_address(&chars, &mut i) else {
+            return true;
+        };
+        if had_first_addr {
+            while i < chars.len() && matches!(chars[i], ' ' | '\t') {
+                i += 1;
+            }
+            if i < chars.len() && chars[i] == ',' {
+                i += 1;
+                if sed_skip_one_address(&chars, &mut i).is_err() {
+                    return true;
+                }
+            }
+        }
+        while i < chars.len() && matches!(chars[i], ' ' | '\t' | '!') {
+            i += 1;
+        }
+        if i >= chars.len() {
+            return had_first_addr;
+        }
+        if chars[i] == '{' {
+            i += 1;
+            continue;
+        }
+        let cmd = chars[i];
+        i += 1;
+        match cmd {
+            // Execute (`e`) and external file read/write (`w`, `W`, `r`, `R`) — with or without
+            // leading line/regex addresses — are always refused for remote shell approval.
+            'e' | 'w' | 'W' | 'r' | 'R' => return true,
+            's' => {
+                if i >= chars.len() {
+                    return true;
+                }
+                let delim = chars[i];
+                if delim.is_ascii_alphanumeric() || delim.is_whitespace() || delim == '\\' {
+                    return true;
+                }
+                i += 1;
+                // Skip pattern and replacement (note: replacement does not use `[...]` classes).
+                if !sed_skip_delimited_segment(&chars, &mut i, delim) {
+                    return true;
+                }
+                let mut escaped = false;
+                let mut closed_repl = false;
+                while i < chars.len() {
+                    let rc = chars[i];
+                    i += 1;
+                    if escaped {
+                        escaped = false;
+                        continue;
+                    }
+                    if rc == '\\' {
+                        escaped = true;
+                        continue;
+                    }
+                    if rc == delim {
+                        closed_repl = true;
+                        break;
+                    }
+                }
+                if !closed_repl {
+                    return true;
+                }
+                while i < chars.len() && !matches!(chars[i], ';' | '\n' | '}') {
+                    let fc = chars[i];
+                    if matches!(fc, 'e' | 'w' | 'W') {
+                        return true;
+                    }
+                    if !(fc.is_ascii_digit()
+                        || matches!(fc, 'g' | 'p' | 'I' | 'i' | 'M' | 'm' | ' ' | '\t'))
+                    {
+                        return true;
+                    }
+                    i += 1;
+                }
+            }
+            'y' => {
+                if i >= chars.len() {
+                    return true;
+                }
+                let delim = chars[i];
+                i += 1;
+                for _ in 0..2 {
+                    let mut escaped = false;
+                    let mut closed = false;
+                    while i < chars.len() {
+                        let yc = chars[i];
+                        i += 1;
+                        if escaped {
+                            escaped = false;
+                            continue;
+                        }
+                        if yc == '\\' {
+                            escaped = true;
+                            continue;
+                        }
+                        if yc == delim {
+                            closed = true;
+                            break;
+                        }
+                    }
+                    if !closed {
+                        return true;
+                    }
+                }
+            }
+            'd' | 'D' | 'p' | 'P' | 'n' | 'N' | 'h' | 'H' | 'g' | 'G' | 'x' | 'z' | '=' | 'F' => {}
+            'q' | 'Q' | 'l' => {
+                while i < chars.len() && matches!(chars[i], ' ' | '\t') {
+                    i += 1;
+                }
+                while i < chars.len() && chars[i].is_ascii_digit() {
+                    i += 1;
+                }
+            }
+            'b' | 't' | 'T' | ':' => {
+                while i < chars.len() && !matches!(chars[i], ';' | '\n' | '}') {
+                    i += 1;
+                }
+            }
+            'a' | 'i' | 'c' => {
+                let mut escaped = false;
+                while i < chars.len() {
+                    let tc = chars[i];
+                    i += 1;
+                    if escaped {
+                        escaped = false;
+                        continue;
+                    }
+                    if tc == '\\' {
+                        escaped = true;
+                        continue;
+                    }
+                    if tc == '\n' {
+                        break;
+                    }
+                }
+            }
+            _ => return true,
+        }
+    }
+    false
+}
+
+fn is_valid_byte_or_line_count_arg(raw: &str) -> bool {
+    let s = raw.strip_prefix(['+', '-']).unwrap_or(raw);
+    if s.is_empty() {
+        return false;
+    }
+    let digit_len = s.bytes().take_while(u8::is_ascii_digit).count();
+    if digit_len == 0 {
+        return false;
+    }
+    let suffix = &s[digit_len..];
+    matches!(
+        suffix,
+        "" | "b" | "k" | "K" | "KB" | "KiB" | "m" | "M" | "MB" | "MiB" | "G" | "GB" | "GiB"
+    )
+}
+
+fn is_nonempty_ascii_digits(raw: &str) -> bool {
+    !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_safe_search_glob_pattern(glob_val: &str) -> bool {
+    if glob_val.is_empty()
+        || glob_val.contains('\0')
+        || token_contains_var_or_cmd_expansion(glob_val)
+    {
+        return false;
+    }
+    let stripped = glob_val.strip_prefix('!').unwrap_or(glob_val);
+    if stripped.starts_with('/')
+        || stripped == "~"
+        || stripped.starts_with("~/")
+        || stripped.starts_with("~\\")
+    {
+        return false;
+    }
+    !Path::new(stripped)
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir) || c.as_os_str() == ".selfware")
+}
+
+fn validate_static_readonly_path_operand(prog: &str, raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || raw.contains('\0') {
+        return Err(format!(
+            "uncovered opaque mutator: empty or NUL path operand on '{prog}'"
+        ));
+    }
+    if trimmed == "-" || trimmed == "/dev/null" {
+        return Ok(());
+    }
+    if token_contains_var_or_cmd_expansion(raw) {
+        return Err(format!(
+            "uncovered opaque mutator: dynamic '{prog}' path operand '{raw}'"
+        ));
+    }
+    if trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with("~\\") {
+        return Err(format!(
+            "uncovered opaque mutator: home-relative '{prog}' path operand '{raw}' escapes workspace"
+        ));
+    }
+    if Path::new(trimmed)
+        .components()
+        .any(|c| c.as_os_str() == ".selfware")
+    {
+        return Err(format!(
+            "uncovered opaque mutator: '{prog}' path operand '{raw}' accesses protected .selfware directory"
+        ));
+    }
+    Ok(())
+}
+
+fn relative_path_escapes_virtual_depth(raw: &str, cur_depth: usize) -> bool {
+    use std::path::Component;
+
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "-" || trimmed == "/dev/null" {
+        return false;
+    }
+    let p = Path::new(trimmed);
+    if p.is_absolute() {
+        return false;
+    }
+    let mut depth = cur_depth;
+    for comp in p.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(_) => {
+                depth = depth.saturating_add(1);
+            }
+            Component::ParentDir => {
+                if depth == 0 {
+                    return true;
+                }
+                depth -= 1;
+            }
+            _ => return true,
+        }
+    }
+    false
+}
+
+fn advance_virtual_cd_depth(
+    cur_depth: Option<usize>,
+    dir_arg: &str,
+) -> Result<Option<usize>, String> {
+    use std::path::Component;
+
+    let p = Path::new(dir_arg);
+    if p.is_absolute() {
+        return Ok(None);
+    }
+    let Some(mut depth) = cur_depth else {
+        return Ok(None);
+    };
+    for comp in p.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(seg) => {
+                if seg == ".selfware" {
+                    return Err(format!(
+                        "uncovered opaque mutator: 'cd {dir_arg}' enters protected .selfware directory"
+                    ));
+                }
+                depth = depth.saturating_add(1);
+            }
+            Component::ParentDir => {
+                if depth == 0 {
+                    return Err(format!(
+                        "uncovered opaque mutator: 'cd {dir_arg}' escapes workspace_root"
+                    ));
+                }
+                depth -= 1;
+            }
+            _ => {
+                return Err(format!(
+                    "uncovered opaque mutator: disallowed 'cd {dir_arg}' target"
+                ));
+            }
+        }
+    }
+    Ok(Some(depth))
+}
+
+/// Strictly validate all options and operands of a readonly whitelisted shell program (`P1-4`).
+///
+/// Fails closed (`Err`) on any mutating option (`sort -o` / `--output*` / `--compress-program*`,
+/// `rg --pre*`, `date -s` / `--set*`, `file -C` / `--compile`, `tail -f` / `-F`, `printf -v`),
+/// on `uniq` with `>= 2` positional operands (`uniq INPUT OUTPUT`), and on any unknown `-*`/`--*` flag.
+fn validate_readonly_program_invocation(prog: &str, args: &[String]) -> Result<(), String> {
+    extract_validated_readonly_program_paths(prog, args).map(|_| ())
+}
+
+fn parse_simple_short_flag_cluster(
+    prog: &str,
+    arg: &str,
+    allowed_short: &[char],
+) -> Result<(), String> {
+    for ch in arg[1..].chars() {
+        if !allowed_short.contains(&ch) {
+            return Err(format!(
+                "uncovered opaque mutator: '{prog}' disallowed or unknown option '-{ch}' in '{arg}'"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn extract_validated_readonly_program_paths(
+    prog: &str,
+    args: &[String],
+) -> Result<Vec<String>, String> {
+    let mut path_operands: Vec<String> = Vec::new();
+    match prog {
+        "true" | "false" => {
+            if !args.is_empty() {
+                return Err(format!(
+                    "uncovered opaque mutator: '{prog}' does not accept arguments in remote shell approval"
+                ));
+            }
+        }
+        ":" => {
+            for a in args {
+                if token_contains_var_or_cmd_expansion(a) {
+                    return Err(format!(
+                        "uncovered opaque mutator: dynamic expansion '{a}' in ':'"
+                    ));
+                }
+            }
+        }
+        "whoami" => {
+            if !args.is_empty() {
+                return Err(
+                    "uncovered opaque mutator: 'whoami' does not accept flags or operands"
+                        .to_string(),
+                );
+            }
+        }
+        "pwd" => {
+            let mut after_ddash = false;
+            for a in args {
+                if !after_ddash && a == "--" {
+                    after_ddash = true;
+                    continue;
+                }
+                if !after_ddash && matches!(a.as_str(), "--logical" | "--physical") {
+                    continue;
+                }
+                if !after_ddash && a.starts_with('-') && !a.starts_with("--") && a.len() > 1 {
+                    parse_simple_short_flag_cluster(prog, a, &['L', 'P'])?;
+                    continue;
+                }
+                return Err(format!(
+                    "uncovered opaque mutator: 'pwd' unexpected argument '{a}'"
+                ));
+            }
+        }
+        "uname" => {
+            let mut after_ddash = false;
+            for a in args {
+                if !after_ddash && a == "--" {
+                    after_ddash = true;
+                    continue;
+                }
+                if !after_ddash
+                    && matches!(
+                        a.as_str(),
+                        "--all"
+                            | "--kernel-name"
+                            | "--nodename"
+                            | "--kernel-release"
+                            | "--kernel-version"
+                            | "--machine"
+                            | "--processor"
+                            | "--hardware-platform"
+                            | "--operating-system"
+                    )
+                {
+                    continue;
+                }
+                if !after_ddash && a.starts_with('-') && !a.starts_with("--") && a.len() > 1 {
+                    parse_simple_short_flag_cluster(
+                        prog,
+                        a,
+                        &['a', 's', 'n', 'r', 'v', 'm', 'p', 'i', 'o'],
+                    )?;
+                    continue;
+                }
+                return Err(format!(
+                    "uncovered opaque mutator: 'uname' unexpected argument '{a}'"
+                ));
+            }
+        }
+        "id" => {
+            let mut after_ddash = false;
+            let mut positional_users = 0usize;
+            for a in args {
+                if !after_ddash && a == "--" {
+                    after_ddash = true;
+                    continue;
+                }
+                if !after_ddash
+                    && matches!(
+                        a.as_str(),
+                        "--user" | "--group" | "--groups" | "--name" | "--real" | "--zero"
+                    )
+                {
+                    continue;
+                }
+                if !after_ddash && a.starts_with('-') {
+                    if a.starts_with("--") || a.len() <= 1 {
+                        return Err(format!(
+                            "uncovered opaque mutator: 'id' disallowed option '{a}'"
+                        ));
+                    }
+                    parse_simple_short_flag_cluster(prog, a, &['u', 'g', 'G', 'n', 'r', 'z'])?;
+                    continue;
+                }
+                if positional_users >= 1
+                    || a.is_empty()
+                    || a.contains('/')
+                    || a.contains("..")
+                    || token_contains_var_or_cmd_expansion(a)
+                {
+                    return Err(format!(
+                        "uncovered opaque mutator: 'id' invalid operand '{a}'"
+                    ));
+                }
+                positional_users += 1;
+            }
+        }
+        "date" => {
+            let mut after_ddash = false;
+            let mut saw_format = false;
+            for a in args {
+                if !after_ddash && a == "--" {
+                    after_ddash = true;
+                    continue;
+                }
+                if let Some(fmt) = a.strip_prefix('+') {
+                    if saw_format || token_contains_var_or_cmd_expansion(fmt) {
+                        return Err(format!(
+                            "uncovered opaque mutator: 'date' invalid or duplicate format '{a}'"
+                        ));
+                    }
+                    saw_format = true;
+                    continue;
+                }
+                if !after_ddash
+                    && (matches!(
+                        a.as_str(),
+                        "-u" | "--utc"
+                            | "--universal"
+                            | "-R"
+                            | "--rfc-email"
+                            | "--rfc-2822"
+                            | "-I"
+                            | "-Idate"
+                            | "-Ihours"
+                            | "-Iminutes"
+                            | "-Iseconds"
+                            | "-Ins"
+                            | "--iso-8601"
+                    ) || a.strip_prefix("--iso-8601=").is_some_and(|v| {
+                        matches!(v, "date" | "hours" | "minutes" | "seconds" | "ns")
+                    }))
+                {
+                    continue;
+                }
+                return Err(format!(
+                    "uncovered opaque mutator: 'date {a}' is not eligible for remote shell approval"
+                ));
+            }
+        }
+        "echo" => {
+            let mut parsing_flags = true;
+            for a in args {
+                if parsing_flags && a.starts_with('-') {
+                    if a.len() > 1 && !a.starts_with("--") {
+                        parse_simple_short_flag_cluster(prog, a, &['n', 'e', 'E'])?;
+                        continue;
+                    }
+                    return Err(format!(
+                        "uncovered opaque mutator: 'echo' disallowed option '{a}'"
+                    ));
+                }
+                parsing_flags = false;
+            }
+        }
+        "printf" => {
+            let mut j = 0usize;
+            if args.first().map(String::as_str) == Some("--") {
+                j = 1;
+            } else if let Some(first) = args.first() {
+                if first.starts_with('-') && first.len() > 1 {
+                    return Err(format!(
+                        "uncovered opaque mutator: 'printf {first}' option is not eligible for remote shell approval"
+                    ));
+                }
+            }
+            if j >= args.len() {
+                return Err("uncovered opaque mutator: 'printf' missing format string".to_string());
+            }
+        }
+        "basename" => {
+            let mut after_ddash = false;
+            let mut positional = 0usize;
+            let mut j = 0usize;
+            while j < args.len() {
+                let a = args[j].as_str();
+                if !after_ddash && a == "--" {
+                    after_ddash = true;
+                    j += 1;
+                    continue;
+                }
+                if !after_ddash && matches!(a, "--multiple" | "--zero") {
+                    j += 1;
+                    continue;
+                }
+                if !after_ddash && (a == "-s" || a == "--suffix") {
+                    if j + 1 >= args.len() {
+                        return Err(format!(
+                            "uncovered opaque mutator: 'basename {a}' missing suffix"
+                        ));
+                    }
+                    j += 2;
+                    continue;
+                }
+                if !after_ddash && a.starts_with("--suffix=") {
+                    j += 1;
+                    continue;
+                }
+                if !after_ddash && a.starts_with('-') {
+                    if a.starts_with("--") || a.len() <= 1 {
+                        return Err(format!(
+                            "uncovered opaque mutator: 'basename' disallowed option '{a}'"
+                        ));
+                    }
+                    let chars: Vec<char> = a[1..].chars().collect();
+                    let mut k = 0usize;
+                    while k < chars.len() {
+                        match chars[k] {
+                            'a' | 'z' => k += 1,
+                            's' => {
+                                if k + 1 == chars.len() {
+                                    if j + 1 >= args.len() {
+                                        return Err("uncovered opaque mutator: 'basename -s' missing suffix".to_string());
+                                    }
+                                    j += 1;
+                                }
+                                break;
+                            }
+                            other => {
+                                return Err(format!(
+                                    "uncovered opaque mutator: 'basename' disallowed option '-{other}'"
+                                ));
+                            }
+                        }
+                    }
+                    j += 1;
+                    continue;
+                }
+                positional += 1;
+                j += 1;
+            }
+            if positional == 0 {
+                return Err("uncovered opaque mutator: 'basename' missing operand".to_string());
+            }
+        }
+        "dirname" => {
+            let mut after_ddash = false;
+            let mut positional = 0usize;
+            for a in args {
+                if !after_ddash && a == "--" {
+                    after_ddash = true;
+                    continue;
+                }
+                if !after_ddash && matches!(a.as_str(), "-z" | "--zero") {
+                    continue;
+                }
+                if !after_ddash && a.starts_with('-') {
+                    return Err(format!(
+                        "uncovered opaque mutator: 'dirname' disallowed option '{a}'"
+                    ));
+                }
+                positional += 1;
+            }
+            if positional == 0 {
+                return Err("uncovered opaque mutator: 'dirname' missing operand".to_string());
+            }
+        }
+        "tr" => {
+            let mut after_ddash = false;
+            let mut positional = 0usize;
+            for a in args {
+                if !after_ddash && a == "--" {
+                    after_ddash = true;
+                    continue;
+                }
+                if !after_ddash
+                    && matches!(
+                        a.as_str(),
+                        "--complement" | "--delete" | "--squeeze-repeats" | "--truncate-set1"
+                    )
+                {
+                    continue;
+                }
+                if !after_ddash && a.starts_with('-') {
+                    if a.starts_with("--") || a.len() <= 1 {
+                        return Err(format!(
+                            "uncovered opaque mutator: 'tr' disallowed option '{a}'"
+                        ));
+                    }
+                    parse_simple_short_flag_cluster(prog, a, &['c', 'C', 'd', 's', 't'])?;
+                    continue;
+                }
+                positional += 1;
+            }
+            if !(1..=2).contains(&positional) {
+                return Err(format!(
+                    "uncovered opaque mutator: 'tr' requires 1 or 2 set operands (got {positional})"
+                ));
+            }
+        }
+        "cat" => {
+            let mut after_ddash = false;
+            for a in args {
+                if !after_ddash && a == "--" {
+                    after_ddash = true;
+                    continue;
+                }
+                if !after_ddash && a == "-" {
+                    path_operands.push(a.clone());
+                    continue;
+                }
+                if !after_ddash
+                    && matches!(
+                        a.as_str(),
+                        "--show-all"
+                            | "--number-nonblank"
+                            | "--show-ends"
+                            | "--number"
+                            | "--squeeze-blank"
+                            | "--show-tabs"
+                            | "--show-nonprinting"
+                    )
+                {
+                    continue;
+                }
+                if !after_ddash && a.starts_with('-') {
+                    if a.starts_with("--") {
+                        return Err(format!(
+                            "uncovered opaque mutator: 'cat' disallowed option '{a}'"
+                        ));
+                    }
+                    parse_simple_short_flag_cluster(
+                        prog,
+                        a,
+                        &['A', 'b', 'e', 'E', 'n', 's', 't', 'T', 'u', 'v'],
+                    )?;
+                    continue;
+                }
+                path_operands.push(a.clone());
+            }
+        }
+        "head" | "tail" => {
+            let mut after_ddash = false;
+            let mut j = 0usize;
+            while j < args.len() {
+                let a = args[j].as_str();
+                if !after_ddash && a == "--" {
+                    after_ddash = true;
+                    j += 1;
+                    continue;
+                }
+                if !after_ddash && a == "-" {
+                    path_operands.push("-".to_string());
+                    j += 1;
+                    continue;
+                }
+                if !after_ddash
+                    && matches!(
+                        a,
+                        "--quiet" | "--silent" | "--verbose" | "--zero-terminated"
+                    )
+                {
+                    j += 1;
+                    continue;
+                }
+                if !after_ddash && matches!(a, "--lines" | "--bytes") {
+                    let Some(val) = args.get(j + 1) else {
+                        return Err(format!(
+                            "uncovered opaque mutator: '{prog} {a}' missing count"
+                        ));
+                    };
+                    if !is_valid_byte_or_line_count_arg(val) {
+                        return Err(format!(
+                            "uncovered opaque mutator: '{prog} {a}' invalid count '{val}'"
+                        ));
+                    }
+                    j += 2;
+                    continue;
+                }
+                if !after_ddash && (a.starts_with("--lines=") || a.starts_with("--bytes=")) {
+                    let val = a.split_once('=').map(|(_, v)| v).unwrap_or("");
+                    if !is_valid_byte_or_line_count_arg(val) {
+                        return Err(format!(
+                            "uncovered opaque mutator: '{prog}' invalid count in '{a}'"
+                        ));
+                    }
+                    j += 1;
+                    continue;
+                }
+                if !after_ddash && a.starts_with('-') {
+                    if a.starts_with("--") {
+                        return Err(format!(
+                            "uncovered opaque mutator: '{prog}' disallowed option '{a}'"
+                        ));
+                    }
+                    let chars: Vec<char> = a[1..].chars().collect();
+                    let mut k = 0usize;
+                    while k < chars.len() {
+                        match chars[k] {
+                            'q' | 'v' | 'z' => k += 1,
+                            'n' | 'c' => {
+                                let rest: String = chars[k + 1..].iter().collect();
+                                let count_val = if rest.is_empty() {
+                                    let Some(next_val) = args.get(j + 1) else {
+                                        return Err(format!(
+                                            "uncovered opaque mutator: '{prog} -{}' missing count",
+                                            chars[k]
+                                        ));
+                                    };
+                                    j += 1;
+                                    next_val.as_str()
+                                } else {
+                                    rest.as_str()
+                                };
+                                if !is_valid_byte_or_line_count_arg(count_val) {
+                                    return Err(format!(
+                                        "uncovered opaque mutator: '{prog}' invalid count '{count_val}'"
+                                    ));
+                                }
+                                break;
+                            }
+                            other => {
+                                return Err(format!(
+                                    "uncovered opaque mutator: '{prog}' disallowed option '-{other}' in '{a}'"
+                                ));
+                            }
+                        }
+                    }
+                    j += 1;
+                    continue;
+                }
+                path_operands.push(a.to_string());
+                j += 1;
+            }
+        }
+        "wc" => {
+            let mut after_ddash = false;
+            for a in args {
+                if !after_ddash && a == "--" {
+                    after_ddash = true;
+                    continue;
+                }
+                if !after_ddash && a == "-" {
+                    path_operands.push("-".to_string());
+                    continue;
+                }
+                if !after_ddash
+                    && matches!(
+                        a.as_str(),
+                        "--bytes" | "--chars" | "--lines" | "--max-line-length" | "--words"
+                    )
+                {
+                    continue;
+                }
+                if !after_ddash && a.starts_with('-') {
+                    if a.starts_with("--") {
+                        return Err(format!(
+                            "uncovered opaque mutator: 'wc' disallowed option '{a}'"
+                        ));
+                    }
+                    parse_simple_short_flag_cluster(prog, a, &['c', 'm', 'l', 'L', 'w'])?;
+                    continue;
+                }
+                path_operands.push(a.clone());
+            }
+        }
+        "ls" => {
+            let mut after_ddash = false;
+            for a in args {
+                if !after_ddash && a == "--" {
+                    after_ddash = true;
+                    continue;
+                }
+                if !after_ddash
+                    && (matches!(
+                        a.as_str(),
+                        "--all"
+                            | "--almost-all"
+                            | "--directory"
+                            | "--classify"
+                            | "--human-readable"
+                            | "--inode"
+                            | "--numeric-uid-gid"
+                            | "--no-group"
+                            | "--reverse"
+                            | "--recursive"
+                            | "--size"
+                            | "--color"
+                            | "--group-directories-first"
+                            | "--full-time"
+                    ) || a
+                        .strip_prefix("--color=")
+                        .is_some_and(|v| matches!(v, "always" | "auto" | "never"))
+                        || a.strip_prefix("--time-style=")
+                            .is_some_and(|v| matches!(v, "full-iso" | "long-iso" | "iso")))
+                {
+                    continue;
+                }
+                if !after_ddash && a.starts_with('-') {
+                    if a.starts_with("--") || a.len() <= 1 {
+                        return Err(format!(
+                            "uncovered opaque mutator: 'ls' disallowed option '{a}'"
+                        ));
+                    }
+                    // Exclude `-L` and `-H` so symlink dereferencing is never permitted.
+                    parse_simple_short_flag_cluster(
+                        prog,
+                        a,
+                        &[
+                            'a', 'A', 'b', 'C', 'd', 'F', 'g', 'G', 'h', 'i', 'k', 'l', 'm', 'n',
+                            'N', 'o', 'p', 'P', 'q', 'Q', 'r', 'R', 's', 'S', 't', 'u', 'U', 'v',
+                            'x', 'X', '1',
+                        ],
+                    )?;
+                    continue;
+                }
+                path_operands.push(a.clone());
+            }
+        }
+        "stat" => {
+            let mut after_ddash = false;
+            let mut j = 0usize;
+            while j < args.len() {
+                let a = args[j].as_str();
+                if !after_ddash && a == "--" {
+                    after_ddash = true;
+                    j += 1;
+                    continue;
+                }
+                if !after_ddash && matches!(a, "-t" | "--terse" | "--file-system") {
+                    j += 1;
+                    continue;
+                }
+                if !after_ddash && matches!(a, "-c" | "--format" | "--printf") {
+                    if j + 1 >= args.len() {
+                        return Err(format!(
+                            "uncovered opaque mutator: 'stat {a}' missing format"
+                        ));
+                    }
+                    j += 2;
+                    continue;
+                }
+                if !after_ddash && (a.starts_with("--format=") || a.starts_with("--printf=")) {
+                    j += 1;
+                    continue;
+                }
+                if !after_ddash && a.starts_with('-') {
+                    return Err(format!(
+                        "uncovered opaque mutator: 'stat' disallowed option '{a}'"
+                    ));
+                }
+                path_operands.push(a.to_string());
+                j += 1;
+            }
+            if path_operands.is_empty() {
+                return Err("uncovered opaque mutator: 'stat' missing file operand".to_string());
+            }
+        }
+        "file" => {
+            let mut after_ddash = false;
+            for a in args {
+                if !after_ddash && a == "--" {
+                    after_ddash = true;
+                    continue;
+                }
+                if !after_ddash && a == "-" {
+                    path_operands.push("-".to_string());
+                    continue;
+                }
+                if !after_ddash
+                    && matches!(
+                        a.as_str(),
+                        "--brief"
+                            | "--mime"
+                            | "--mime-type"
+                            | "--mime-encoding"
+                            | "--no-dereference"
+                            | "--print0"
+                    )
+                {
+                    continue;
+                }
+                if !after_ddash && a.starts_with('-') {
+                    // Reject `-C` / `--compile` (writes `.mgc`), `-m` / `--magic-file`, `-f` / `--files-from`, `-L`.
+                    if a.starts_with("--") {
+                        return Err(format!(
+                            "uncovered opaque mutator: 'file' disallowed option '{a}'"
+                        ));
+                    }
+                    parse_simple_short_flag_cluster(prog, a, &['b', 'i', 'I', 'h', 'n', 'N', '0'])?;
+                    continue;
+                }
+                path_operands.push(a.clone());
+            }
+            if path_operands.is_empty() {
+                return Err("uncovered opaque mutator: 'file' missing path operand".to_string());
+            }
+        }
+        "readlink" => {
+            let mut after_ddash = false;
+            for a in args {
+                if !after_ddash && a == "--" {
+                    after_ddash = true;
+                    continue;
+                }
+                if !after_ddash
+                    && matches!(
+                        a.as_str(),
+                        "--no-newline" | "--quiet" | "--silent" | "--verbose" | "--zero"
+                    )
+                {
+                    continue;
+                }
+                if !after_ddash && a.starts_with('-') {
+                    if a.starts_with("--") || a.len() <= 1 {
+                        return Err(format!(
+                            "uncovered opaque mutator: 'readlink' disallowed option '{a}'"
+                        ));
+                    }
+                    parse_simple_short_flag_cluster(prog, a, &['n', 'q', 's', 'v', 'z'])?;
+                    continue;
+                }
+                path_operands.push(a.clone());
+            }
+            if path_operands.is_empty() {
+                return Err("uncovered opaque mutator: 'readlink' missing path operand".to_string());
+            }
+        }
+        "realpath" => {
+            let mut after_ddash = false;
+            for a in args {
+                if !after_ddash && a == "--" {
+                    after_ddash = true;
+                    continue;
+                }
+                if !after_ddash
+                    && matches!(
+                        a.as_str(),
+                        "--strip" | "--no-symlinks" | "--quiet" | "--zero"
+                    )
+                {
+                    continue;
+                }
+                if !after_ddash && a.starts_with('-') {
+                    if a.starts_with("--") || a.len() <= 1 {
+                        return Err(format!(
+                            "uncovered opaque mutator: 'realpath' disallowed option '{a}'"
+                        ));
+                    }
+                    parse_simple_short_flag_cluster(prog, a, &['s', 'q', 'z'])?;
+                    continue;
+                }
+                path_operands.push(a.clone());
+            }
+            if path_operands.is_empty() {
+                return Err("uncovered opaque mutator: 'realpath' missing path operand".to_string());
+            }
+        }
+        "sort" => {
+            let mut after_ddash = false;
+            let mut j = 0usize;
+            while j < args.len() {
+                let a = args[j].as_str();
+                if !after_ddash && a == "--" {
+                    after_ddash = true;
+                    j += 1;
+                    continue;
+                }
+                if !after_ddash && a == "-" {
+                    path_operands.push("-".to_string());
+                    j += 1;
+                    continue;
+                }
+                if !after_ddash
+                    && matches!(
+                        a,
+                        "--reverse"
+                            | "--numeric-sort"
+                            | "--general-numeric-sort"
+                            | "--unique"
+                            | "--ignore-case"
+                            | "--ignore-leading-blanks"
+                            | "--dictionary-order"
+                            | "--month-sort"
+                            | "--human-numeric-sort"
+                            | "--version-sort"
+                            | "--stable"
+                            | "--check"
+                            | "--check=quiet"
+                            | "--check=silent"
+                            | "--check=diagnose-first"
+                            | "--zero-terminated"
+                    )
+                {
+                    j += 1;
+                    continue;
+                }
+                if !after_ddash && matches!(a, "--key" | "--field-separator") {
+                    let Some(val) = args.get(j + 1) else {
+                        return Err(format!(
+                            "uncovered opaque mutator: 'sort {a}' missing value"
+                        ));
+                    };
+                    if val.is_empty() {
+                        return Err(format!("uncovered opaque mutator: 'sort {a}' empty value"));
+                    }
+                    j += 2;
+                    continue;
+                }
+                if !after_ddash && (a.starts_with("--key=") || a.starts_with("--field-separator="))
+                {
+                    let val = a.split_once('=').map(|(_, v)| v).unwrap_or("");
+                    if val.is_empty() {
+                        return Err(format!(
+                            "uncovered opaque mutator: 'sort' empty value in '{a}'"
+                        ));
+                    }
+                    j += 1;
+                    continue;
+                }
+                if !after_ddash && a.starts_with('-') {
+                    // Reject `-o`, `--output*`, `--compress-program*`, `-T`, `--temporary-directory*`, `--files0-from*`, and any unknown flag.
+                    if a.starts_with("--") {
+                        return Err(format!(
+                            "uncovered opaque mutator: 'sort' disallowed option '{a}'"
+                        ));
+                    }
+                    let chars: Vec<char> = a[1..].chars().collect();
+                    let mut k = 0usize;
+                    while k < chars.len() {
+                        match chars[k] {
+                            'r' | 'n' | 'u' | 'f' | 'b' | 'd' | 'g' | 'h' | 'M' | 'V' | 's'
+                            | 'c' | 'C' | 'z' => {
+                                k += 1;
+                            }
+                            'k' | 't' => {
+                                if k + 1 == chars.len() {
+                                    let Some(val) = args.get(j + 1) else {
+                                        return Err(format!(
+                                            "uncovered opaque mutator: 'sort -{}' missing argument",
+                                            chars[k]
+                                        ));
+                                    };
+                                    if val.is_empty() {
+                                        return Err(format!(
+                                            "uncovered opaque mutator: 'sort -{}' empty argument",
+                                            chars[k]
+                                        ));
+                                    }
+                                    j += 1;
+                                }
+                                break;
+                            }
+                            other => {
+                                return Err(format!(
+                                    "uncovered opaque mutator: 'sort' disallowed option '-{other}' in '{a}'"
+                                ));
+                            }
+                        }
+                    }
+                    j += 1;
+                    continue;
+                }
+                path_operands.push(a.to_string());
+                j += 1;
+            }
+        }
+        "uniq" => {
+            let mut after_ddash = false;
+            let mut j = 0usize;
+            while j < args.len() {
+                let a = args[j].as_str();
+                if !after_ddash && a == "--" {
+                    after_ddash = true;
+                    j += 1;
+                    continue;
+                }
+                if !after_ddash && a == "-" {
+                    path_operands.push("-".to_string());
+                    j += 1;
+                    continue;
+                }
+                if !after_ddash
+                    && matches!(
+                        a,
+                        "--count"
+                            | "--repeated"
+                            | "--all-repeated"
+                            | "--all-repeated=none"
+                            | "--all-repeated=prepend"
+                            | "--all-repeated=separate"
+                            | "--unique"
+                            | "--ignore-case"
+                    )
+                {
+                    j += 1;
+                    continue;
+                }
+                if !after_ddash && matches!(a, "--skip-fields" | "--skip-chars" | "--check-chars") {
+                    let Some(val) = args.get(j + 1) else {
+                        return Err(format!(
+                            "uncovered opaque mutator: 'uniq {a}' missing count"
+                        ));
+                    };
+                    if !is_nonempty_ascii_digits(val) {
+                        return Err(format!(
+                            "uncovered opaque mutator: 'uniq {a}' invalid numeric count '{val}'"
+                        ));
+                    }
+                    j += 2;
+                    continue;
+                }
+                if !after_ddash
+                    && (a.starts_with("--skip-fields=")
+                        || a.starts_with("--skip-chars=")
+                        || a.starts_with("--check-chars="))
+                {
+                    let val = a.split_once('=').map(|(_, v)| v).unwrap_or("");
+                    if !is_nonempty_ascii_digits(val) {
+                        return Err(format!(
+                            "uncovered opaque mutator: 'uniq' invalid numeric count in '{a}'"
+                        ));
+                    }
+                    j += 1;
+                    continue;
+                }
+                if !after_ddash && a.starts_with('-') {
+                    if a.starts_with("--") {
+                        return Err(format!(
+                            "uncovered opaque mutator: 'uniq' disallowed option '{a}'"
+                        ));
+                    }
+                    let chars: Vec<char> = a[1..].chars().collect();
+                    let mut k = 0usize;
+                    while k < chars.len() {
+                        match chars[k] {
+                            'c' | 'd' | 'D' | 'i' | 'u' => k += 1,
+                            'f' | 's' | 'w' => {
+                                let rest: String = chars[k + 1..].iter().collect();
+                                let count_val = if rest.is_empty() {
+                                    let Some(next_val) = args.get(j + 1) else {
+                                        return Err(format!(
+                                            "uncovered opaque mutator: 'uniq -{}' missing count",
+                                            chars[k]
+                                        ));
+                                    };
+                                    j += 1;
+                                    next_val.as_str()
+                                } else {
+                                    rest.as_str()
+                                };
+                                if !is_nonempty_ascii_digits(count_val) {
+                                    return Err(format!(
+                                        "uncovered opaque mutator: 'uniq -{}' invalid count '{count_val}'",
+                                        chars[k]
+                                    ));
+                                }
+                                break;
+                            }
+                            other => {
+                                return Err(format!(
+                                    "uncovered opaque mutator: 'uniq' disallowed option '-{other}' in '{a}'"
+                                ));
+                            }
+                        }
+                    }
+                    j += 1;
+                    continue;
+                }
+                path_operands.push(a.to_string());
+                j += 1;
+            }
+            if path_operands.len() >= 2 {
+                return Err(
+                    "uncovered opaque mutator: 'uniq' with >= 2 positional operands writes to OUTPUT file"
+                        .to_string(),
+                );
+            }
+        }
+        "cut" => {
+            let mut after_ddash = false;
+            let mut saw_selector = false;
+            let mut j = 0usize;
+            while j < args.len() {
+                let a = args[j].as_str();
+                if !after_ddash && a == "--" {
+                    after_ddash = true;
+                    j += 1;
+                    continue;
+                }
+                if !after_ddash && a == "-" {
+                    path_operands.push("-".to_string());
+                    j += 1;
+                    continue;
+                }
+                if !after_ddash
+                    && matches!(a, "--only-delimited" | "--complement" | "--zero-terminated")
+                {
+                    j += 1;
+                    continue;
+                }
+                if !after_ddash
+                    && matches!(
+                        a,
+                        "--bytes"
+                            | "--characters"
+                            | "--fields"
+                            | "--delimiter"
+                            | "--output-delimiter"
+                    )
+                {
+                    if j + 1 >= args.len() {
+                        return Err(format!("uncovered opaque mutator: 'cut {a}' missing value"));
+                    }
+                    if matches!(a, "--bytes" | "--characters" | "--fields") {
+                        saw_selector = true;
+                    }
+                    j += 2;
+                    continue;
+                }
+                if !after_ddash
+                    && (a.starts_with("--bytes=")
+                        || a.starts_with("--characters=")
+                        || a.starts_with("--fields=")
+                        || a.starts_with("--delimiter=")
+                        || a.starts_with("--output-delimiter="))
+                {
+                    if a.starts_with("--bytes=")
+                        || a.starts_with("--characters=")
+                        || a.starts_with("--fields=")
+                    {
+                        saw_selector = true;
+                    }
+                    j += 1;
+                    continue;
+                }
+                if !after_ddash && a.starts_with('-') {
+                    if a.starts_with("--") {
+                        return Err(format!(
+                            "uncovered opaque mutator: 'cut' disallowed option '{a}'"
+                        ));
+                    }
+                    let chars: Vec<char> = a[1..].chars().collect();
+                    let mut k = 0usize;
+                    while k < chars.len() {
+                        match chars[k] {
+                            'n' | 's' | 'z' => k += 1,
+                            'b' | 'c' | 'f' | 'd' => {
+                                if matches!(chars[k], 'b' | 'c' | 'f') {
+                                    saw_selector = true;
+                                }
+                                if k + 1 == chars.len() {
+                                    if j + 1 >= args.len() {
+                                        return Err(format!(
+                                            "uncovered opaque mutator: 'cut -{}' missing value",
+                                            chars[k]
+                                        ));
+                                    }
+                                    j += 1;
+                                }
+                                break;
+                            }
+                            other => {
+                                return Err(format!(
+                                    "uncovered opaque mutator: 'cut' disallowed option '-{other}' in '{a}'"
+                                ));
+                            }
+                        }
+                    }
+                    j += 1;
+                    continue;
+                }
+                path_operands.push(a.to_string());
+                j += 1;
+            }
+            if !saw_selector {
+                return Err("uncovered opaque mutator: 'cut' missing -b/-c/-f selector".to_string());
+            }
+        }
+        "rg" | "grep" | "egrep" | "fgrep" => {
+            let is_rg = prog == "rg";
+            let mut after_ddash = false;
+            let mut saw_explicit_pattern = false;
+            let mut rg_files_mode = false;
+            let mut positional: Vec<String> = Vec::new();
+            let mut j = 0usize;
+            while j < args.len() {
+                let a = args[j].as_str();
+                if !after_ddash && a == "--" {
+                    after_ddash = true;
+                    j += 1;
+                    continue;
+                }
+                if !after_ddash && a == "-" {
+                    positional.push("-".to_string());
+                    j += 1;
+                    continue;
+                }
+                if !after_ddash
+                    && (matches!(
+                        a,
+                        "--line-number"
+                            | "--no-line-number"
+                            | "--ignore-case"
+                            | "--case-sensitive"
+                            | "--smart-case"
+                            | "--fixed-strings"
+                            | "--basic-regexp"
+                            | "--extended-regexp"
+                            | "--perl-regexp"
+                            | "--word-regexp"
+                            | "--line-regexp"
+                            | "--invert-match"
+                            | "--count"
+                            | "--count-matches"
+                            | "--files-with-matches"
+                            | "--files-without-match"
+                            | "--only-matching"
+                            | "--with-filename"
+                            | "--no-filename"
+                            | "--no-heading"
+                            | "--heading"
+                            | "--hidden"
+                            | "--no-ignore"
+                            | "--no-ignore-vcs"
+                            | "--no-ignore-dot"
+                            | "--multiline"
+                            | "--pcre2"
+                            | "--quiet"
+                            | "--silent"
+                            | "--no-messages"
+                            | "--color"
+                            | "--text"
+                    ) || (!is_rg && a == "--recursive")
+                        || (is_rg && matches!(a, "--vimgrep" | "--json" | "--stats"))
+                        || a.strip_prefix("--color=")
+                            .is_some_and(|v| matches!(v, "never" | "auto" | "always" | "ansi")))
+                {
+                    j += 1;
+                    continue;
+                }
+                if !after_ddash && is_rg && a == "--files" {
+                    rg_files_mode = true;
+                    j += 1;
+                    continue;
+                }
+                if !after_ddash && a == "--regexp" {
+                    if j + 1 >= args.len() {
+                        return Err(format!(
+                            "uncovered opaque mutator: '{prog} --regexp' missing pattern"
+                        ));
+                    }
+                    saw_explicit_pattern = true;
+                    j += 2;
+                    continue;
+                }
+                if !after_ddash && a.starts_with("--regexp=") {
+                    saw_explicit_pattern = true;
+                    j += 1;
+                    continue;
+                }
+                if !after_ddash
+                    && matches!(
+                        a,
+                        "--max-count" | "--after-context" | "--before-context" | "--context"
+                    )
+                {
+                    let Some(val) = args.get(j + 1) else {
+                        return Err(format!(
+                            "uncovered opaque mutator: '{prog} {a}' missing count"
+                        ));
+                    };
+                    if !is_nonempty_ascii_digits(val) {
+                        return Err(format!(
+                            "uncovered opaque mutator: '{prog} {a}' invalid count '{val}'"
+                        ));
+                    }
+                    j += 2;
+                    continue;
+                }
+                if !after_ddash
+                    && (a.starts_with("--max-count=")
+                        || a.starts_with("--after-context=")
+                        || a.starts_with("--before-context=")
+                        || a.starts_with("--context="))
+                {
+                    let val = a.split_once('=').map(|(_, v)| v).unwrap_or("");
+                    if !is_nonempty_ascii_digits(val) {
+                        return Err(format!(
+                            "uncovered opaque mutator: '{prog}' invalid count in '{a}'"
+                        ));
+                    }
+                    j += 1;
+                    continue;
+                }
+                if !after_ddash && is_rg && matches!(a, "--glob" | "--iglob") {
+                    let Some(gv) = args.get(j + 1) else {
+                        return Err(format!("uncovered opaque mutator: 'rg {a}' missing glob"));
+                    };
+                    if !is_safe_search_glob_pattern(gv) {
+                        return Err(format!(
+                            "uncovered opaque mutator: 'rg {a}' unsafe glob '{gv}'"
+                        ));
+                    }
+                    j += 2;
+                    continue;
+                }
+                if !after_ddash && is_rg && (a.starts_with("--glob=") || a.starts_with("--iglob="))
+                {
+                    let gv = a.split_once('=').map(|(_, v)| v).unwrap_or("");
+                    if !is_safe_search_glob_pattern(gv) {
+                        return Err(format!(
+                            "uncovered opaque mutator: 'rg' unsafe glob in '{a}'"
+                        ));
+                    }
+                    j += 1;
+                    continue;
+                }
+                if !after_ddash
+                    && !is_rg
+                    && (a.starts_with("--include=")
+                        || a.starts_with("--exclude=")
+                        || a.starts_with("--exclude-dir="))
+                {
+                    let gv = a.split_once('=').map(|(_, v)| v).unwrap_or("");
+                    if !is_safe_search_glob_pattern(gv) {
+                        return Err(format!(
+                            "uncovered opaque mutator: '{prog}' unsafe glob in '{a}'"
+                        ));
+                    }
+                    j += 1;
+                    continue;
+                }
+                if !after_ddash && is_rg && matches!(a, "--type" | "--type-not" | "--replace") {
+                    if j + 1 >= args.len() {
+                        return Err(format!("uncovered opaque mutator: 'rg {a}' missing value"));
+                    }
+                    j += 2;
+                    continue;
+                }
+                if !after_ddash
+                    && is_rg
+                    && (a.starts_with("--type=")
+                        || a.starts_with("--type-not=")
+                        || a.starts_with("--replace="))
+                {
+                    j += 1;
+                    continue;
+                }
+                if !after_ddash && a.starts_with('-') {
+                    // Reject `--pre`, `--pre=*`, `--pre-glob*`, `-f`, `--file*`, `-z`, and any unknown flag.
+                    if a.starts_with("--") {
+                        return Err(format!(
+                            "uncovered opaque mutator: '{prog}' disallowed option '{a}'"
+                        ));
+                    }
+                    let chars: Vec<char> = a[1..].chars().collect();
+                    let mut k = 0usize;
+                    while k < chars.len() {
+                        let ch = chars[k];
+                        match ch {
+                            'n' | 'i' | 'w' | 'F' | 'v' | 'c' | 'l' | 'L' | 'o' | 'H' | 'h'
+                            | 'R' | 'E' | 'P' | 'U' | 'S' | 's' | 'q' => {
+                                k += 1;
+                            }
+                            'r' if !is_rg => {
+                                k += 1;
+                            }
+                            'e' => {
+                                saw_explicit_pattern = true;
+                                if k + 1 == chars.len() {
+                                    if j + 1 >= args.len() {
+                                        return Err(format!(
+                                            "uncovered opaque mutator: '{prog} -e' missing pattern"
+                                        ));
+                                    }
+                                    j += 1;
+                                }
+                                break;
+                            }
+                            'A' | 'B' | 'C' | 'm' => {
+                                let rest: String = chars[k + 1..].iter().collect();
+                                let count_val = if rest.is_empty() {
+                                    let Some(next_val) = args.get(j + 1) else {
+                                        return Err(format!(
+                                            "uncovered opaque mutator: '{prog} -{ch}' missing count"
+                                        ));
+                                    };
+                                    j += 1;
+                                    next_val.as_str()
+                                } else {
+                                    rest.as_str()
+                                };
+                                if !is_nonempty_ascii_digits(count_val) {
+                                    return Err(format!(
+                                        "uncovered opaque mutator: '{prog} -{ch}' invalid count '{count_val}'"
+                                    ));
+                                }
+                                break;
+                            }
+                            'g' if is_rg => {
+                                let rest: String = chars[k + 1..].iter().collect();
+                                let gv = if rest.is_empty() {
+                                    let Some(next_val) = args.get(j + 1) else {
+                                        return Err(
+                                            "uncovered opaque mutator: 'rg -g' missing glob"
+                                                .to_string(),
+                                        );
+                                    };
+                                    j += 1;
+                                    next_val.as_str()
+                                } else {
+                                    rest.as_str()
+                                };
+                                if !is_safe_search_glob_pattern(gv) {
+                                    return Err(format!(
+                                        "uncovered opaque mutator: 'rg -g' unsafe glob '{gv}'"
+                                    ));
+                                }
+                                break;
+                            }
+                            't' | 'r' if is_rg => {
+                                if k + 1 == chars.len() {
+                                    if j + 1 >= args.len() {
+                                        return Err(format!(
+                                            "uncovered opaque mutator: 'rg -{ch}' missing value"
+                                        ));
+                                    }
+                                    j += 1;
+                                }
+                                break;
+                            }
+                            other => {
+                                return Err(format!(
+                                    "uncovered opaque mutator: '{prog}' disallowed option '-{other}' in '{a}'"
+                                ));
+                            }
+                        }
+                    }
+                    j += 1;
+                    continue;
+                }
+                positional.push(a.to_string());
+                j += 1;
+            }
+            if rg_files_mode || saw_explicit_pattern {
+                path_operands.extend(positional);
+            } else {
+                if positional.is_empty() {
+                    return Err(format!(
+                        "uncovered opaque mutator: '{prog}' missing search pattern"
+                    ));
+                }
+                path_operands.extend(positional.into_iter().skip(1));
+            }
+        }
+        "diff" => {
+            let mut after_ddash = false;
+            let mut j = 0usize;
+            while j < args.len() {
+                let a = args[j].as_str();
+                if !after_ddash && a == "--" {
+                    after_ddash = true;
+                    j += 1;
+                    continue;
+                }
+                if !after_ddash && a == "-" {
+                    path_operands.push("-".to_string());
+                    j += 1;
+                    continue;
+                }
+                if !after_ddash
+                    && (matches!(
+                        a,
+                        "--unified"
+                            | "--context"
+                            | "--recursive"
+                            | "--new-file"
+                            | "--brief"
+                            | "--ignore-all-space"
+                            | "--ignore-space-change"
+                            | "--ignore-blank-lines"
+                            | "--ignore-case"
+                            | "--text"
+                            | "--report-identical-files"
+                            | "--show-c-function"
+                            | "--no-dereference"
+                            | "--color"
+                    ) || a
+                        .strip_prefix("--unified=")
+                        .is_some_and(is_nonempty_ascii_digits)
+                        || a.strip_prefix("--context=")
+                            .is_some_and(is_nonempty_ascii_digits)
+                        || a.strip_prefix("--color=")
+                            .is_some_and(|v| matches!(v, "never" | "auto" | "always"))
+                        || a.starts_with("--label="))
+                {
+                    j += 1;
+                    continue;
+                }
+                if !after_ddash && a == "--label" {
+                    if j + 1 >= args.len() {
+                        return Err(
+                            "uncovered opaque mutator: 'diff --label' missing value".to_string()
+                        );
+                    }
+                    j += 2;
+                    continue;
+                }
+                if !after_ddash && a.starts_with('-') {
+                    if a.starts_with("--") {
+                        return Err(format!(
+                            "uncovered opaque mutator: 'diff' disallowed option '{a}'"
+                        ));
+                    }
+                    let chars: Vec<char> = a[1..].chars().collect();
+                    let mut k = 0usize;
+                    while k < chars.len() {
+                        match chars[k] {
+                            'u' | 'c' | 'r' | 'N' | 'q' | 'w' | 'b' | 'B' | 'i' | 'a' | 's'
+                            | 'p' | 'E' | 'Z' => k += 1,
+                            'U' | 'C' => {
+                                let rest: String = chars[k + 1..].iter().collect();
+                                let count_val = if rest.is_empty() {
+                                    let Some(next_val) = args.get(j + 1) else {
+                                        return Err(format!(
+                                            "uncovered opaque mutator: 'diff -{}' missing lines",
+                                            chars[k]
+                                        ));
+                                    };
+                                    j += 1;
+                                    next_val.as_str()
+                                } else {
+                                    rest.as_str()
+                                };
+                                if !is_nonempty_ascii_digits(count_val) {
+                                    return Err(format!(
+                                        "uncovered opaque mutator: 'diff -{}' invalid count '{count_val}'",
+                                        chars[k]
+                                    ));
+                                }
+                                break;
+                            }
+                            'L' => {
+                                if k + 1 == chars.len() {
+                                    if j + 1 >= args.len() {
+                                        return Err(
+                                            "uncovered opaque mutator: 'diff -L' missing label"
+                                                .to_string(),
+                                        );
+                                    }
+                                    j += 1;
+                                }
+                                break;
+                            }
+                            other => {
+                                return Err(format!(
+                                    "uncovered opaque mutator: 'diff' disallowed option '-{other}' in '{a}'"
+                                ));
+                            }
+                        }
+                    }
+                    j += 1;
+                    continue;
+                }
+                path_operands.push(a.to_string());
+                j += 1;
+            }
+            if path_operands.len() != 2 {
+                return Err(format!(
+                    "uncovered opaque mutator: 'diff' requires exactly 2 path operands (got {})",
+                    path_operands.len()
+                ));
+            }
+        }
+        "cmp" => {
+            let mut after_ddash = false;
+            let mut j = 0usize;
+            while j < args.len() {
+                let a = args[j].as_str();
+                if !after_ddash && a == "--" {
+                    after_ddash = true;
+                    j += 1;
+                    continue;
+                }
+                if !after_ddash && a == "-" {
+                    path_operands.push("-".to_string());
+                    j += 1;
+                    continue;
+                }
+                if !after_ddash
+                    && (matches!(a, "--print-bytes" | "--verbose" | "--quiet" | "--silent")
+                        || a.starts_with("--ignore-initial=")
+                        || a.starts_with("--bytes="))
+                {
+                    j += 1;
+                    continue;
+                }
+                if !after_ddash && matches!(a, "-i" | "--ignore-initial" | "-n" | "--bytes") {
+                    if j + 1 >= args.len() {
+                        return Err(format!("uncovered opaque mutator: 'cmp {a}' missing value"));
+                    }
+                    j += 2;
+                    continue;
+                }
+                if !after_ddash && a.starts_with('-') {
+                    if a.starts_with("--") {
+                        return Err(format!(
+                            "uncovered opaque mutator: 'cmp' disallowed option '{a}'"
+                        ));
+                    }
+                    parse_simple_short_flag_cluster(prog, a, &['b', 'l', 's'])?;
+                    j += 1;
+                    continue;
+                }
+                path_operands.push(a.to_string());
+                j += 1;
+            }
+            if !(1..=2).contains(&path_operands.len()) {
+                return Err(format!(
+                    "uncovered opaque mutator: 'cmp' requires 1 or 2 path operands (got {})",
+                    path_operands.len()
+                ));
+            }
+        }
+        "sha256sum" | "md5sum" => {
+            let mut after_ddash = false;
+            for a in args {
+                if !after_ddash && a == "--" {
+                    after_ddash = true;
+                    continue;
+                }
+                if !after_ddash && a == "-" {
+                    path_operands.push("-".to_string());
+                    continue;
+                }
+                if !after_ddash
+                    && matches!(
+                        a.as_str(),
+                        "--binary"
+                            | "--text"
+                            | "--tag"
+                            | "--check"
+                            | "--quiet"
+                            | "--status"
+                            | "--strict"
+                            | "--warn"
+                    )
+                {
+                    continue;
+                }
+                if !after_ddash && a.starts_with('-') {
+                    if a.starts_with("--") {
+                        return Err(format!(
+                            "uncovered opaque mutator: '{prog}' disallowed option '{a}'"
+                        ));
+                    }
+                    parse_simple_short_flag_cluster(prog, a, &['b', 't', 'c'])?;
+                    continue;
+                }
+                path_operands.push(a.clone());
+            }
+        }
+        "shasum" => {
+            let mut after_ddash = false;
+            let mut j = 0usize;
+            while j < args.len() {
+                let a = args[j].as_str();
+                if !after_ddash && a == "--" {
+                    after_ddash = true;
+                    j += 1;
+                    continue;
+                }
+                if !after_ddash && a == "-" {
+                    path_operands.push("-".to_string());
+                    j += 1;
+                    continue;
+                }
+                if !after_ddash
+                    && matches!(
+                        a,
+                        "--binary"
+                            | "--text"
+                            | "--universal"
+                            | "--portable"
+                            | "--check"
+                            | "--quiet"
+                            | "--status"
+                    )
+                {
+                    j += 1;
+                    continue;
+                }
+                if !after_ddash && (a == "-a" || a == "--algorithm") {
+                    let Some(alg) = args.get(j + 1) else {
+                        return Err(format!(
+                            "uncovered opaque mutator: 'shasum {a}' missing algorithm"
+                        ));
+                    };
+                    if !matches!(
+                        alg.as_str(),
+                        "1" | "224" | "256" | "384" | "512" | "512224" | "512256"
+                    ) {
+                        return Err(format!(
+                            "uncovered opaque mutator: 'shasum {a}' invalid algorithm '{alg}'"
+                        ));
+                    }
+                    j += 2;
+                    continue;
+                }
+                if !after_ddash
+                    && a.strip_prefix("--algorithm=").is_some_and(|alg| {
+                        matches!(
+                            alg,
+                            "1" | "224" | "256" | "384" | "512" | "512224" | "512256"
+                        )
+                    })
+                {
+                    j += 1;
+                    continue;
+                }
+                if !after_ddash && a.starts_with('-') {
+                    if a.starts_with("--") {
+                        return Err(format!(
+                            "uncovered opaque mutator: 'shasum' disallowed option '{a}'"
+                        ));
+                    }
+                    if let Some(alg) = a.strip_prefix("-a") {
+                        if !alg.is_empty()
+                            && matches!(
+                                alg,
+                                "1" | "224" | "256" | "384" | "512" | "512224" | "512256"
+                            )
+                        {
+                            j += 1;
+                            continue;
+                        }
+                    }
+                    parse_simple_short_flag_cluster(prog, a, &['b', 't', 'U', 'p', 'c', 'q', 's'])?;
+                    j += 1;
+                    continue;
+                }
+                path_operands.push(a.to_string());
+                j += 1;
+            }
+        }
+        "md5" => {
+            let mut after_ddash = false;
+            for a in args {
+                if !after_ddash && a == "--" {
+                    after_ddash = true;
+                    continue;
+                }
+                if !after_ddash && a.starts_with('-') {
+                    if a.starts_with("--") || a.len() <= 1 {
+                        return Err(format!(
+                            "uncovered opaque mutator: 'md5' disallowed option '{a}'"
+                        ));
+                    }
+                    parse_simple_short_flag_cluster(prog, a, &['q', 'r', 'n'])?;
+                    continue;
+                }
+                path_operands.push(a.clone());
+            }
+        }
+        "test" | "[" => {
+            let slice = if prog == "[" {
+                if args.last().map(String::as_str) != Some("]") {
+                    return Err("uncovered opaque mutator: '[' missing closing ']'".to_string());
+                }
+                &args[..args.len() - 1]
+            } else {
+                args
+            };
+            let mut j = 0usize;
+            while j < slice.len() {
+                let tok = slice[j].as_str();
+                if matches!(tok, "!" | "-a" | "-o") {
+                    j += 1;
+                    continue;
+                }
+                if matches!(
+                    tok,
+                    "-e" | "-f"
+                        | "-d"
+                        | "-r"
+                        | "-w"
+                        | "-x"
+                        | "-s"
+                        | "-L"
+                        | "-h"
+                        | "-p"
+                        | "-S"
+                        | "-b"
+                        | "-c"
+                        | "-g"
+                        | "-u"
+                        | "-k"
+                        | "-O"
+                        | "-G"
+                        | "-N"
+                ) {
+                    let Some(target) = slice.get(j + 1) else {
+                        return Err(format!(
+                            "uncovered opaque mutator: '{prog} {tok}' missing path operand"
+                        ));
+                    };
+                    path_operands.push(target.clone());
+                    j += 2;
+                    continue;
+                }
+                if matches!(tok, "-z" | "-n") {
+                    if j + 1 >= slice.len() {
+                        return Err(format!(
+                            "uncovered opaque mutator: '{prog} {tok}' missing string operand"
+                        ));
+                    }
+                    j += 2;
+                    continue;
+                }
+                if j + 2 < slice.len() {
+                    let op = slice[j + 1].as_str();
+                    if matches!(
+                        op,
+                        "=" | "==" | "!=" | "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge"
+                    ) {
+                        j += 3;
+                        continue;
+                    }
+                    if matches!(op, "-nt" | "-ot" | "-ef") {
+                        path_operands.push(slice[j].clone());
+                        path_operands.push(slice[j + 2].clone());
+                        j += 3;
+                        continue;
+                    }
+                }
+                if tok.starts_with('-') {
+                    return Err(format!(
+                        "uncovered opaque mutator: '{prog}' disallowed or malformed flag '{tok}'"
+                    ));
+                }
+                j += 1;
+            }
+        }
+        other => {
+            return Err(format!(
+                "uncovered opaque mutator: unknown readonly program '{other}'"
+            ));
+        }
+    }
+
+    for op in &path_operands {
+        validate_static_readonly_path_operand(prog, op)?;
+    }
+    Ok(path_operands)
+}
+
+fn extract_validated_find_readonly_paths(args_slice: &[String]) -> Result<Vec<String>, String> {
+    let mut paths: Vec<String> = Vec::new();
+    let mut j = 0usize;
+    while j < args_slice.len() {
+        let a = args_slice[j].as_str();
+        if matches!(a, "-P" | "-O0" | "-O1" | "-O2" | "-O3") {
+            j += 1;
+            continue;
+        }
+        break;
+    }
+    while j < args_slice.len() {
+        let a = args_slice[j].as_str();
+        if a == "--" {
+            j += 1;
+            if j < args_slice.len() {
+                let p = &args_slice[j];
+                if p.starts_with('-') || matches!(p.as_str(), "(" | ")" | "!" | ",") {
+                    break;
+                }
+            }
+            continue;
+        }
+        if a.starts_with('-') || matches!(a, "(" | ")" | "!" | ",") {
+            break;
+        }
+        validate_static_readonly_path_operand("find", a)?;
+        paths.push(a.to_string());
+        j += 1;
+    }
+    while j < args_slice.len() {
+        let a = args_slice[j].as_str();
+        if matches!(
+            a,
+            "(" | ")"
+                | "!"
+                | ","
+                | "-not"
+                | "-a"
+                | "-and"
+                | "-o"
+                | "-or"
+                | "-depth"
+                | "-d"
+                | "-empty"
+                | "-executable"
+                | "-readable"
+                | "-writable"
+                | "-nogroup"
+                | "-nouser"
+                | "-mount"
+                | "-xdev"
+                | "-noleaf"
+                | "-daystart"
+                | "-warn"
+                | "-nowarn"
+                | "-ignore_readdir_race"
+                | "-noignore_readdir_race"
+                | "-true"
+                | "-false"
+                | "-prune"
+                | "-print"
+                | "-print0"
+                | "-ls"
+                | "-quit"
+        ) {
+            j += 1;
+            continue;
+        }
+        if matches!(
+            a,
+            "-maxdepth"
+                | "-mindepth"
+                | "-name"
+                | "-iname"
+                | "-path"
+                | "-ipath"
+                | "-wholename"
+                | "-iwholename"
+                | "-lname"
+                | "-ilname"
+                | "-regex"
+                | "-iregex"
+                | "-regextype"
+                | "-type"
+                | "-xtype"
+                | "-size"
+                | "-inum"
+                | "-links"
+                | "-user"
+                | "-group"
+                | "-uid"
+                | "-gid"
+                | "-perm"
+                | "-amin"
+                | "-atime"
+                | "-cmin"
+                | "-ctime"
+                | "-mmin"
+                | "-mtime"
+                | "-printf"
+        ) {
+            if j + 1 >= args_slice.len() {
+                return Err(format!(
+                    "uncovered opaque mutator: 'find {a}' missing predicate argument"
+                ));
+            }
+            j += 2;
+            continue;
+        }
+        if matches!(a, "-anewer" | "-cnewer" | "-newer" | "-samefile") {
+            let Some(ref_path) = args_slice.get(j + 1) else {
+                return Err(format!(
+                    "uncovered opaque mutator: 'find {a}' missing reference path"
+                ));
+            };
+            validate_static_readonly_path_operand("find", ref_path)?;
+            paths.push(ref_path.clone());
+            j += 2;
+            continue;
+        }
+        return Err(format!(
+            "uncovered opaque mutator: 'find {a}' is not eligible for remote shell approval"
+        ));
+    }
+    Ok(paths)
+}
+
+fn validate_find_readonly_args(args_slice: &[String]) -> Result<(), String> {
+    extract_validated_find_readonly_paths(args_slice).map(|_| ())
+}
+
+fn is_shell_tool_call_covered_for_remote_approval(
+    tool_name: &str,
+    args: &Value,
+) -> Result<(), String> {
+    let trimmed = tool_name.trim();
     let command_str = args
         .as_object()
-        .and_then(|o| o.get("command").or_else(|| o.get("cmd")))
+        .and_then(|o| {
+            o.get("command")
+                .or_else(|| o.get("cmd"))
+                .or_else(|| o.get("input"))
+        })
         .and_then(Value::as_str)
         .unwrap_or("");
 
-    let tokens = lex_shell_command_tokens(command_str);
-    let mut explicit_raw_targets: Vec<(PathBuf, String)> = Vec::new();
-    let mut ambient_raw_candidates: Vec<(PathBuf, String)> = Vec::new();
+    if trimmed == "pty_shell" {
+        let action = args
+            .get("action")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if matches!(
+            action,
+            "start" | "list" | "read" | "output" | "status" | "stop" | "close" | "kill" | "resize"
+        ) && command_str.trim().is_empty()
+        {
+            return Ok(());
+        }
+    }
 
-    let mut cur_cwd = effective_cwd.clone();
+    if command_str.trim().is_empty() {
+        return Err(format!(
+            "uncovered opaque mutator: '{trimmed}' missing static shell command string"
+        ));
+    }
+    validate_shell_script_covered_recursive(command_str, 0)
+}
+
+fn is_dangerous_shell_env_var_name(name: &str) -> bool {
+    let upper = name.trim().to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "PATH"
+            | "IFS"
+            | "CDPATH"
+            | "ENV"
+            | "BASH_ENV"
+            | "SHELLOPTS"
+            | "BASHOPTS"
+            | "PS4"
+            | "PROMPT_COMMAND"
+            | "HOME"
+            | "PYTHONPATH"
+            | "PYTHONSTARTUP"
+            | "NODE_OPTIONS"
+            | "PERL5OPT"
+            | "RUBYOPT"
+    ) || upper.starts_with("LD_")
+        || upper.starts_with("DYLD_")
+}
+
+fn validate_safe_env_assignment_token(tok: &str) -> Result<(), String> {
+    let Some((k, _v)) = tok.split_once('=') else {
+        return Err(format!(
+            "uncovered opaque mutator: malformed env assignment '{tok}'"
+        ));
+    };
+    if is_dangerous_shell_env_var_name(k) {
+        return Err(format!(
+            "uncovered opaque mutator: unsafe environment override '{k}' requires local confirmation"
+        ));
+    }
+    if token_contains_var_or_cmd_expansion(tok) && (tok.contains("$(") || tok.contains('`')) {
+        return Err("uncovered opaque mutator: command substitution in env assignment".to_string());
+    }
+    Ok(())
+}
+
+fn validate_safe_env_unset_name(name: &str) -> Result<(), String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed != name
+        || token_contains_var_or_cmd_expansion(trimmed)
+        || !trimmed.chars().enumerate().all(|(idx, c)| {
+            if idx == 0 {
+                c.is_ascii_alphabetic() || c == '_'
+            } else {
+                c.is_ascii_alphanumeric() || c == '_'
+            }
+        })
+    {
+        return Err(format!(
+            "uncovered opaque mutator: invalid 'env -u/--unset' variable '{name}'"
+        ));
+    }
+    if is_dangerous_shell_env_var_name(trimmed) {
+        return Err(format!(
+            "uncovered opaque mutator: unsafe 'env -u {trimmed}' requires local confirmation"
+        ));
+    }
+    Ok(())
+}
+
+/// Strictly unwrap shell prefix assignments and wrappers (`env`, `nohup`, `time`, `command`,
+/// `builtin`, `exec`, `timeout`, `nice`), rejecting any unsafe or unknown `env` option
+/// (`--chdir*`, `-C*`, `-P*`, `--argv0*`, `-a*`, `-S*`, unknown `-*`) in both validator and
+/// target collector (`CLI P1 #4`).
+fn unwrap_shell_command_prefix_strict(words: &[String]) -> Result<Option<usize>, String> {
+    let mut cmd_idx = 0usize;
+    while cmd_idx < words.len() {
+        let w = words[cmd_idx].as_str();
+        if is_shell_env_assignment(w) {
+            validate_safe_env_assignment_token(w)?;
+            cmd_idx += 1;
+            continue;
+        }
+        if w == "env" {
+            cmd_idx += 1;
+            while cmd_idx < words.len() {
+                let ew = words[cmd_idx].as_str();
+                if ew == "--" {
+                    cmd_idx += 1;
+                    break;
+                }
+                if matches!(ew, "-" | "-i" | "--ignore-environment") {
+                    cmd_idx += 1;
+                    continue;
+                }
+                if ew == "-u" || ew == "--unset" {
+                    let Some(var_name) = words.get(cmd_idx + 1) else {
+                        return Err(format!(
+                            "uncovered opaque mutator: 'env {ew}' missing variable name"
+                        ));
+                    };
+                    validate_safe_env_unset_name(var_name)?;
+                    cmd_idx += 2;
+                    continue;
+                }
+                if let Some(var_name) = ew.strip_prefix("--unset=") {
+                    validate_safe_env_unset_name(var_name)?;
+                    cmd_idx += 1;
+                    continue;
+                }
+                if let Some(var_name) = ew.strip_prefix("-u") {
+                    if !var_name.is_empty() {
+                        validate_safe_env_unset_name(var_name)?;
+                        cmd_idx += 1;
+                        continue;
+                    }
+                }
+                if ew.starts_with('-') {
+                    return Err(format!(
+                        "uncovered opaque mutator: disallowed 'env' option '{ew}' requires local confirmation"
+                    ));
+                }
+                if is_shell_env_assignment(ew) {
+                    validate_safe_env_assignment_token(ew)?;
+                    cmd_idx += 1;
+                    continue;
+                }
+                break;
+            }
+            if cmd_idx >= words.len() {
+                return Err(
+                    "uncovered opaque mutator: bare 'env' without covered command requires local confirmation"
+                        .to_string(),
+                );
+            }
+            continue;
+        }
+        if matches!(w, "nohup" | "time" | "command" | "builtin" | "exec") {
+            cmd_idx += 1;
+            if cmd_idx < words.len() && words[cmd_idx] == "--" {
+                cmd_idx += 1;
+            } else if cmd_idx < words.len() && words[cmd_idx].starts_with('-') {
+                return Err(format!(
+                    "uncovered opaque mutator: disallowed '{w}' option '{}' requires local confirmation",
+                    words[cmd_idx]
+                ));
+            }
+            continue;
+        }
+        if w == "timeout" {
+            let Some(dur) = words.get(cmd_idx + 1) else {
+                return Err("uncovered opaque mutator: 'timeout' missing duration".to_string());
+            };
+            if dur.is_empty() || dur.starts_with('-') || token_contains_var_or_cmd_expansion(dur) {
+                return Err(format!(
+                    "uncovered opaque mutator: disallowed 'timeout' option/duration '{dur}'"
+                ));
+            }
+            cmd_idx += 2;
+            continue;
+        }
+        if w == "nice" {
+            if words.get(cmd_idx + 1).map(String::as_str) == Some("-n") {
+                let Some(adj) = words.get(cmd_idx + 2) else {
+                    return Err(
+                        "uncovered opaque mutator: 'nice -n' missing adjustment".to_string()
+                    );
+                };
+                if adj.parse::<i32>().is_err() {
+                    return Err(format!("uncovered opaque mutator: invalid 'nice -n {adj}'"));
+                }
+                cmd_idx += 3;
+                continue;
+            }
+            if let Some(adj) = words.get(cmd_idx + 1).and_then(|s| s.strip_prefix("-n")) {
+                if !adj.is_empty() && adj.parse::<i32>().is_ok() {
+                    cmd_idx += 2;
+                    continue;
+                }
+            }
+            if let Some(opt) = words.get(cmd_idx + 1).filter(|s| s.starts_with('-')) {
+                return Err(format!(
+                    "uncovered opaque mutator: disallowed 'nice' option '{opt}'"
+                ));
+            }
+            cmd_idx += 1;
+            continue;
+        }
+        break;
+    }
+    if cmd_idx >= words.len() {
+        Ok(None)
+    } else {
+        Ok(Some(cmd_idx))
+    }
+}
+
+fn validate_static_mutator_path_operand(
+    prog: &str,
+    raw: &str,
+    virtual_cwd_depth: Option<usize>,
+) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("uncovered opaque mutator: empty '{prog}' operand"));
+    }
+    if token_contains_var_or_cmd_expansion(raw) {
+        return Err(format!(
+            "uncovered opaque mutator: dynamic '{prog}' operand '{raw}'"
+        ));
+    }
+    if trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with("~\\") {
+        return Err(format!(
+            "uncovered opaque mutator: home-relative '{prog}' operand '{raw}'"
+        ));
+    }
+    let first_non_cur = Path::new(trimmed)
+        .components()
+        .find(|c| !matches!(c, std::path::Component::CurDir));
+    if matches!(
+        first_non_cur,
+        Some(std::path::Component::Normal(seg)) if seg == ".selfware"
+    ) {
+        return Err(format!(
+            "uncovered opaque mutator: protected '.selfware' operand '{raw}' in '{prog}'"
+        ));
+    }
+    if let Some(cur_depth) = virtual_cwd_depth {
+        if relative_path_escapes_virtual_depth(trimmed, cur_depth) {
+            return Err(format!(
+                "uncovered opaque mutator: '{prog}' path operand '{raw}' escapes workspace_root"
+            ));
+        }
+    }
+    Ok(())
+}
+
+struct ParsedSedInvocation {
+    file_operands: Vec<String>,
+    backup_suffix: Option<String>,
+}
+
+fn validate_sed_backup_suffix(suf: &str) -> Result<Option<String>, String> {
+    if suf.is_empty() {
+        return Ok(None);
+    }
+    if suf.contains('/')
+        || suf.contains('\\')
+        || suf.contains("..")
+        || token_contains_var_or_cmd_expansion(suf)
+    {
+        return Err(format!(
+            "uncovered opaque mutator: unsafe 'sed -i' backup suffix '{suf}'"
+        ));
+    }
+    Ok(Some(suf.to_string()))
+}
+
+/// Parse and validate `sed` options and script expressions (`CLI P1 #3`):
+/// - Explicit short-option allowlist: `-n, -E, -r, -s, -u, -z, -i`, plus `-e` / `-eSCRIPT`.
+/// - Rejects `-f`, `-fFILE`, `--file`, `--file=*`, and any unknown option.
+/// - Runs `sed_script_has_opaque_exec_or_write` on every explicit (`-e` / `--expression=`) or
+///   implicit positional script expression.
+fn parse_sed_invocation_strict(
+    args_slice: &[String],
+    virtual_cwd_depth: Option<usize>,
+) -> Result<ParsedSedInvocation, String> {
+    let mut after_ddash = false;
+    let mut saw_explicit_script = false;
+    let mut saw_in_place = false;
+    let mut backup_suffix: Option<String> = None;
+    let mut scripts: Vec<String> = Vec::new();
+    let mut positional: Vec<String> = Vec::new();
+    let mut j = 0usize;
+
+    while j < args_slice.len() {
+        let a = args_slice[j].as_str();
+        if !after_ddash && a == "--" {
+            after_ddash = true;
+            j += 1;
+            continue;
+        }
+        if !after_ddash && matches!(a, "-e" | "--expression") {
+            let Some(expr) = args_slice.get(j + 1) else {
+                return Err(format!(
+                    "uncovered opaque mutator: 'sed {a}' missing script"
+                ));
+            };
+            saw_explicit_script = true;
+            scripts.push(expr.clone());
+            j += 2;
+            continue;
+        }
+        if !after_ddash && (matches!(a, "-f" | "--file") || a.starts_with("--file=")) {
+            return Err(
+                "uncovered opaque mutator: 'sed -f/--file' external script file requires local confirmation"
+                    .to_string(),
+            );
+        }
+        if !after_ddash && a == "-i" {
+            saw_in_place = true;
+            if j + 1 < args_slice.len() && args_slice[j + 1].is_empty() {
+                j += 2;
+            } else {
+                j += 1;
+            }
+            continue;
+        }
+        if !after_ddash && a.starts_with("--") {
+            if let Some(expr) = a.strip_prefix("--expression=") {
+                saw_explicit_script = true;
+                scripts.push(expr.to_string());
+                j += 1;
+                continue;
+            }
+            if a == "--in-place" {
+                saw_in_place = true;
+                j += 1;
+                continue;
+            }
+            if let Some(suf) = a.strip_prefix("--in-place=") {
+                saw_in_place = true;
+                backup_suffix = validate_sed_backup_suffix(suf)?;
+                j += 1;
+                continue;
+            }
+            if matches!(
+                a,
+                "--quiet"
+                    | "--silent"
+                    | "--regexp-extended"
+                    | "--extended-regexp"
+                    | "--separate"
+                    | "--unbuffered"
+                    | "--null-data"
+                    | "--posix"
+                    | "--sandbox"
+            ) {
+                j += 1;
+                continue;
+            }
+            return Err(format!(
+                "uncovered opaque mutator: disallowed 'sed' option '{a}' requires local confirmation"
+            ));
+        }
+        if !after_ddash && a.starts_with('-') && a.len() > 1 {
+            let short_body = &a[1..];
+            let mut consumed_next = false;
+            for (byte_idx, ch) in short_body.char_indices() {
+                match ch {
+                    'n' | 'E' | 'r' | 's' | 'u' | 'z' => {}
+                    'e' => {
+                        saw_explicit_script = true;
+                        let rest = &short_body[byte_idx + ch.len_utf8()..];
+                        if !rest.is_empty() {
+                            scripts.push(rest.to_string());
+                        } else {
+                            let Some(expr) = args_slice.get(j + 1) else {
+                                return Err(format!(
+                                    "uncovered opaque mutator: 'sed {a}' missing script"
+                                ));
+                            };
+                            scripts.push(expr.clone());
+                            consumed_next = true;
+                        }
+                        break;
+                    }
+                    'f' => {
+                        return Err(
+                            "uncovered opaque mutator: 'sed -f' external script file requires local confirmation"
+                                .to_string(),
+                        );
+                    }
+                    'i' => {
+                        saw_in_place = true;
+                        let rest = &short_body[byte_idx + ch.len_utf8()..];
+                        if !rest.is_empty() {
+                            backup_suffix = validate_sed_backup_suffix(rest)?;
+                            break;
+                        } else if j + 1 < args_slice.len() && args_slice[j + 1].is_empty() {
+                            consumed_next = true;
+                            break;
+                        }
+                    }
+                    other => {
+                        return Err(format!(
+                            "uncovered opaque mutator: disallowed 'sed' short option '-{other}' in '{a}'"
+                        ));
+                    }
+                }
+            }
+            j += if consumed_next { 2 } else { 1 };
+            continue;
+        }
+        positional.push(a.to_string());
+        j += 1;
+    }
+
+    let file_operands: Vec<String> = if saw_explicit_script {
+        positional
+    } else {
+        let Some(first_script) = positional.first() else {
+            return Err("uncovered opaque mutator: 'sed' missing script expression".to_string());
+        };
+        scripts.push(first_script.clone());
+        positional.into_iter().skip(1).collect()
+    };
+
+    if scripts.is_empty() {
+        return Err("uncovered opaque mutator: 'sed' missing script expression".to_string());
+    }
+    for expr in &scripts {
+        if sed_script_has_opaque_exec_or_write(expr) {
+            return Err(
+                "uncovered opaque mutator: sed script uses opaque 'e' or 'w' command".to_string(),
+            );
+        }
+    }
+    if saw_in_place && file_operands.is_empty() {
+        return Err(
+            "uncovered opaque mutator: 'sed -i' without extractable file operands".to_string(),
+        );
+    }
+    for f in &file_operands {
+        validate_static_mutator_path_operand("sed", f, virtual_cwd_depth)?;
+        if let Some(ref suf) = backup_suffix {
+            validate_static_mutator_path_operand("sed", &format!("{f}{suf}"), virtual_cwd_depth)?;
+        }
+    }
+
+    Ok(ParsedSedInvocation {
+        file_operands,
+        backup_suffix,
+    })
+}
+
+fn is_allowed_transfer_short_flag(prog_base: &str, ch: char) -> bool {
+    match prog_base {
+        "mv" => matches!(ch, 'b' | 'f' | 'i' | 'n' | 'u' | 'v' | 'T'),
+        "cp" => matches!(
+            ch,
+            'a' | 'b'
+                | 'd'
+                | 'f'
+                | 'H'
+                | 'i'
+                | 'l'
+                | 'L'
+                | 'n'
+                | 'p'
+                | 'P'
+                | 'R'
+                | 'r'
+                | 's'
+                | 'u'
+                | 'v'
+                | 'x'
+                | 'T'
+        ),
+        "install" => matches!(ch, 'b' | 'c' | 'C' | 'd' | 'D' | 'p' | 's' | 'T' | 'v'),
+        "ln" => matches!(
+            ch,
+            'b' | 'f' | 'F' | 'h' | 'i' | 'L' | 'n' | 'P' | 'r' | 's' | 'T' | 'v'
+        ),
+        _ => false,
+    }
+}
+
+/// Parse and validate `mv` / `cp` / `install` / `ln` options (`CLI P1 #3`), including separate and
+/// attached `-tDIR` / `--target-directory=DIR` and `-SSUF` / `--suffix=SUF` in both validator and
+/// target collector.
+fn parse_transfer_mutator_invocation_strict(
+    prog_base: &str,
+    args_slice: &[String],
+    virtual_cwd_depth: Option<usize>,
+) -> Result<Vec<String>, String> {
+    let mut after_ddash = false;
+    let mut target_dirs: Vec<String> = Vec::new();
+    let mut positional: Vec<String> = Vec::new();
+    let mut backup_suffix: Option<String> = None;
+    let mut saw_install_dir_mode = false;
+    let mut j = 0usize;
+
+    while j < args_slice.len() {
+        let a = args_slice[j].as_str();
+        if !after_ddash && a == "--" {
+            after_ddash = true;
+            j += 1;
+            continue;
+        }
+        if !after_ddash && matches!(a, "-t" | "--target-directory") {
+            let Some(d) = args_slice.get(j + 1) else {
+                return Err(format!(
+                    "uncovered opaque mutator: '{prog_base} {a}' missing target"
+                ));
+            };
+            validate_static_mutator_path_operand(prog_base, d, virtual_cwd_depth)?;
+            target_dirs.push(d.clone());
+            j += 2;
+            continue;
+        }
+        if !after_ddash && matches!(a, "-S" | "--suffix") {
+            let Some(s) = args_slice.get(j + 1) else {
+                return Err(format!(
+                    "uncovered opaque mutator: '{prog_base} {a}' missing suffix"
+                ));
+            };
+            if s.is_empty()
+                || s.contains('/')
+                || s.contains('\\')
+                || s.contains("..")
+                || token_contains_var_or_cmd_expansion(s)
+            {
+                return Err(format!(
+                    "uncovered opaque mutator: invalid '{prog_base} {a}' suffix '{s}'"
+                ));
+            }
+            backup_suffix = Some(s.clone());
+            j += 2;
+            continue;
+        }
+        if !after_ddash && prog_base == "install" && matches!(a, "-m" | "--mode") {
+            let Some(m) = args_slice.get(j + 1) else {
+                return Err("uncovered opaque mutator: 'install -m' missing mode".to_string());
+            };
+            if m.is_empty() || token_contains_var_or_cmd_expansion(m) {
+                return Err(format!(
+                    "uncovered opaque mutator: invalid 'install -m {m}'"
+                ));
+            }
+            j += 2;
+            continue;
+        }
+        if !after_ddash && a.starts_with("--") {
+            if let Some(d) = a.strip_prefix("--target-directory=") {
+                validate_static_mutator_path_operand(prog_base, d, virtual_cwd_depth)?;
+                target_dirs.push(d.to_string());
+                j += 1;
+                continue;
+            }
+            if let Some(s) = a.strip_prefix("--suffix=") {
+                if s.is_empty()
+                    || s.contains('/')
+                    || s.contains('\\')
+                    || s.contains("..")
+                    || token_contains_var_or_cmd_expansion(s)
+                {
+                    return Err(format!(
+                        "uncovered opaque mutator: invalid '{prog_base} --suffix=' '{s}'"
+                    ));
+                }
+                backup_suffix = Some(s.to_string());
+                j += 1;
+                continue;
+            }
+            if prog_base == "install" {
+                if let Some(m) = a.strip_prefix("--mode=") {
+                    if m.is_empty() || token_contains_var_or_cmd_expansion(m) {
+                        return Err(format!(
+                            "uncovered opaque mutator: invalid 'install --mode={m}'"
+                        ));
+                    }
+                    j += 1;
+                    continue;
+                }
+                if a == "--directory" {
+                    saw_install_dir_mode = true;
+                    j += 1;
+                    continue;
+                }
+            }
+            if matches!(
+                a,
+                "--force"
+                    | "--interactive"
+                    | "--no-clobber"
+                    | "--update"
+                    | "--verbose"
+                    | "--no-target-directory"
+                    | "--recursive"
+                    | "--archive"
+                    | "--dereference"
+                    | "--no-dereference"
+                    | "--preserve"
+                    | "--no-preserve"
+                    | "--parents"
+                    | "--symbolic"
+                    | "--relative"
+                    | "--logical"
+                    | "--physical"
+                    | "--backup"
+            ) {
+                j += 1;
+                continue;
+            }
+            return Err(format!(
+                "uncovered opaque mutator: disallowed '{prog_base}' option '{a}'"
+            ));
+        }
+        if !after_ddash && a.starts_with('-') && a.len() > 1 {
+            let short_body = &a[1..];
+            let mut consumed_next = false;
+            for (byte_idx, ch) in short_body.char_indices() {
+                if ch == 't' {
+                    let rest = &short_body[byte_idx + ch.len_utf8()..];
+                    if !rest.is_empty() {
+                        validate_static_mutator_path_operand(prog_base, rest, virtual_cwd_depth)?;
+                        target_dirs.push(rest.to_string());
+                    } else {
+                        let Some(d) = args_slice.get(j + 1) else {
+                            return Err(format!(
+                                "uncovered opaque mutator: '{prog_base} {a}' missing target"
+                            ));
+                        };
+                        validate_static_mutator_path_operand(prog_base, d, virtual_cwd_depth)?;
+                        target_dirs.push(d.clone());
+                        consumed_next = true;
+                    }
+                    break;
+                }
+                if ch == 'S' {
+                    let rest = &short_body[byte_idx + ch.len_utf8()..];
+                    let suf = if !rest.is_empty() {
+                        rest
+                    } else {
+                        let Some(s) = args_slice.get(j + 1) else {
+                            return Err(format!(
+                                "uncovered opaque mutator: '{prog_base} {a}' missing suffix"
+                            ));
+                        };
+                        consumed_next = true;
+                        s.as_str()
+                    };
+                    if suf.is_empty()
+                        || suf.contains('/')
+                        || suf.contains('\\')
+                        || suf.contains("..")
+                        || token_contains_var_or_cmd_expansion(suf)
+                    {
+                        return Err(format!(
+                            "uncovered opaque mutator: invalid '{prog_base}' suffix '{suf}'"
+                        ));
+                    }
+                    backup_suffix = Some(suf.to_string());
+                    break;
+                }
+                if prog_base == "install" && ch == 'm' {
+                    let rest = &short_body[byte_idx + ch.len_utf8()..];
+                    let mode_val = if !rest.is_empty() {
+                        rest
+                    } else {
+                        let Some(m) = args_slice.get(j + 1) else {
+                            return Err(format!(
+                                "uncovered opaque mutator: 'install {a}' missing mode"
+                            ));
+                        };
+                        consumed_next = true;
+                        m.as_str()
+                    };
+                    if mode_val.is_empty() || token_contains_var_or_cmd_expansion(mode_val) {
+                        return Err(format!(
+                            "uncovered opaque mutator: invalid 'install' mode '{mode_val}'"
+                        ));
+                    }
+                    break;
+                }
+                if prog_base == "install" && ch == 'd' {
+                    saw_install_dir_mode = true;
+                    continue;
+                }
+                if is_allowed_transfer_short_flag(prog_base, ch) {
+                    continue;
+                }
+                return Err(format!(
+                    "uncovered opaque mutator: disallowed '{prog_base}' short option '-{ch}' in '{a}'"
+                ));
+            }
+            j += if consumed_next { 2 } else { 1 };
+            continue;
+        }
+        validate_static_mutator_path_operand(prog_base, a, virtual_cwd_depth)?;
+        positional.push(a.to_string());
+        j += 1;
+    }
+
+    if target_dirs.len() > 1 {
+        return Err(format!(
+            "uncovered opaque mutator: '{prog_base}' specified multiple -t/--target-directory options"
+        ));
+    }
+    if saw_install_dir_mode {
+        if !target_dirs.is_empty() || positional.is_empty() {
+            return Err(
+                "uncovered opaque mutator: 'install -d' missing directory operands".to_string(),
+            );
+        }
+    } else if !target_dirs.is_empty() {
+        if positional.is_empty() {
+            return Err(format!(
+                "uncovered opaque mutator: '{prog_base} -t' missing source operands"
+            ));
+        }
+    } else if positional.len() < 2 {
+        return Err(format!(
+            "uncovered opaque mutator: '{prog_base}' missing source/destination operands"
+        ));
+    }
+
+    let mut all_operands = Vec::with_capacity(target_dirs.len() + positional.len() * 2);
+    for td in &target_dirs {
+        all_operands.push(td.clone());
+        let trimmed_td = td.trim_end_matches('/');
+        for src in &positional {
+            if !token_contains_glob_pattern(src) {
+                if let Some(fname) = Path::new(src).file_name().and_then(|s| s.to_str()) {
+                    let joined = if trimmed_td.is_empty() {
+                        format!("/{fname}")
+                    } else {
+                        format!("{trimmed_td}/{fname}")
+                    };
+                    all_operands.push(joined.clone());
+                    if let Some(ref suf) = backup_suffix {
+                        all_operands.push(format!("{joined}{suf}"));
+                    }
+                }
+            }
+        }
+    }
+    if target_dirs.is_empty() {
+        if let (Some(dst), Some(ref suf)) = (positional.last(), &backup_suffix) {
+            all_operands.push(format!("{dst}{suf}"));
+        }
+    }
+    all_operands.extend(positional);
+    Ok(all_operands)
+}
+
+fn parse_truncate_invocation_strict(
+    args_slice: &[String],
+    virtual_cwd_depth: Option<usize>,
+) -> Result<Vec<String>, String> {
+    let mut after_ddash = false;
+    let mut refs: Vec<String> = Vec::new();
+    let mut targets: Vec<String> = Vec::new();
+    let mut j = 0usize;
+
+    while j < args_slice.len() {
+        let a = args_slice[j].as_str();
+        if !after_ddash && a == "--" {
+            after_ddash = true;
+            j += 1;
+            continue;
+        }
+        if !after_ddash && matches!(a, "-s" | "--size") {
+            let Some(sz) = args_slice.get(j + 1) else {
+                return Err(format!(
+                    "uncovered opaque mutator: 'truncate {a}' missing size"
+                ));
+            };
+            if sz.is_empty() || token_contains_var_or_cmd_expansion(sz) {
+                return Err(format!(
+                    "uncovered opaque mutator: invalid 'truncate {a} {sz}'"
+                ));
+            }
+            j += 2;
+            continue;
+        }
+        if !after_ddash && matches!(a, "-r" | "--reference") {
+            let Some(rf) = args_slice.get(j + 1) else {
+                return Err(format!(
+                    "uncovered opaque mutator: 'truncate {a}' missing reference file"
+                ));
+            };
+            validate_static_mutator_path_operand("truncate", rf, virtual_cwd_depth)?;
+            refs.push(rf.clone());
+            j += 2;
+            continue;
+        }
+        if !after_ddash && a.starts_with("--") {
+            if let Some(sz) = a.strip_prefix("--size=") {
+                if sz.is_empty() || token_contains_var_or_cmd_expansion(sz) {
+                    return Err(format!(
+                        "uncovered opaque mutator: invalid 'truncate --size={sz}'"
+                    ));
+                }
+                j += 1;
+                continue;
+            }
+            if let Some(rf) = a.strip_prefix("--reference=") {
+                validate_static_mutator_path_operand("truncate", rf, virtual_cwd_depth)?;
+                refs.push(rf.to_string());
+                j += 1;
+                continue;
+            }
+            if matches!(a, "--no-create" | "--io-blocks") {
+                j += 1;
+                continue;
+            }
+            return Err(format!(
+                "uncovered opaque mutator: disallowed 'truncate' option '{a}'"
+            ));
+        }
+        if !after_ddash && a.starts_with('-') && a.len() > 1 {
+            let short_body = &a[1..];
+            let mut consumed_next = false;
+            for (byte_idx, ch) in short_body.char_indices() {
+                match ch {
+                    'c' | 'o' => {}
+                    's' => {
+                        let rest = &short_body[byte_idx + ch.len_utf8()..];
+                        let sz = if !rest.is_empty() {
+                            rest
+                        } else {
+                            let Some(s) = args_slice.get(j + 1) else {
+                                return Err("uncovered opaque mutator: 'truncate -s' missing size"
+                                    .to_string());
+                            };
+                            consumed_next = true;
+                            s.as_str()
+                        };
+                        if sz.is_empty() || token_contains_var_or_cmd_expansion(sz) {
+                            return Err(format!(
+                                "uncovered opaque mutator: invalid 'truncate -s' size '{sz}'"
+                            ));
+                        }
+                        break;
+                    }
+                    'r' => {
+                        let rest = &short_body[byte_idx + ch.len_utf8()..];
+                        let rf = if !rest.is_empty() {
+                            rest
+                        } else {
+                            let Some(r) = args_slice.get(j + 1) else {
+                                return Err(
+                                    "uncovered opaque mutator: 'truncate -r' missing reference"
+                                        .to_string(),
+                                );
+                            };
+                            consumed_next = true;
+                            r.as_str()
+                        };
+                        validate_static_mutator_path_operand("truncate", rf, virtual_cwd_depth)?;
+                        refs.push(rf.to_string());
+                        break;
+                    }
+                    other => {
+                        return Err(format!(
+                            "uncovered opaque mutator: disallowed 'truncate' option '-{other}' in '{a}'"
+                        ));
+                    }
+                }
+            }
+            j += if consumed_next { 2 } else { 1 };
+            continue;
+        }
+        validate_static_mutator_path_operand("truncate", a, virtual_cwd_depth)?;
+        targets.push(a.to_string());
+        j += 1;
+    }
+
+    if targets.is_empty() {
+        return Err("uncovered opaque mutator: 'truncate' missing target file operand".to_string());
+    }
+    refs.extend(targets);
+    Ok(refs)
+}
+
+fn validate_shell_script_covered_recursive(command_str: &str, depth: usize) -> Result<(), String> {
+    if depth > MAX_SHELL_UNWRAP_DEPTH {
+        return Err(format!(
+            "uncovered opaque mutator: nested shell '-c' deeper than {MAX_SHELL_UNWRAP_DEPTH} levels"
+        ));
+    }
+    if script_contains_active_command_or_process_substitution(command_str) {
+        return Err(
+            "uncovered opaque mutator: shell command contains command or process substitution"
+                .to_string(),
+        );
+    }
+
+    let tokens = lex_shell_command_tokens(command_str);
+    let mut segments: Vec<Vec<ShellToken>> = Vec::new();
+    let mut cur_seg = Vec::new();
+    for tok in tokens {
+        if matches!(tok, ShellToken::Separator) {
+            if !cur_seg.is_empty() {
+                segments.push(std::mem::take(&mut cur_seg));
+            }
+        } else {
+            cur_seg.push(tok);
+        }
+    }
+    if !cur_seg.is_empty() {
+        segments.push(cur_seg);
+    }
+    if segments.is_empty() {
+        return Err("uncovered opaque mutator: empty shell command".to_string());
+    }
+
+    let mut virtual_cwd_depth: Option<usize> = Some(0);
+    for seg in segments {
+        let mut words: Vec<String> = Vec::new();
+        let mut idx = 0usize;
+        while idx < seg.len() {
+            match &seg[idx] {
+                ShellToken::Redirect(op) => {
+                    if idx + 1 < seg.len() {
+                        if let ShellToken::Word(target_w) = &seg[idx + 1] {
+                            let is_fd_dup = op.ends_with('&')
+                                || target_w.starts_with('&')
+                                || op == "<<"
+                                || op == "<<<";
+                            if !is_fd_dup && !target_w.is_empty() {
+                                if target_w != "/dev/null" {
+                                    validate_static_mutator_path_operand(
+                                        "redirect",
+                                        target_w,
+                                        virtual_cwd_depth,
+                                    )?;
+                                }
+                            } else if !is_fd_dup && target_w.is_empty() {
+                                return Err("uncovered opaque mutator: empty redirection target"
+                                    .to_string());
+                            }
+                            idx += 2;
+                            continue;
+                        }
+                    }
+                    return Err(format!(
+                        "uncovered opaque mutator: malformed shell redirection '{op}'"
+                    ));
+                }
+                ShellToken::Word(w) => {
+                    words.push(w.clone());
+                    idx += 1;
+                }
+                ShellToken::Separator => {
+                    idx += 1;
+                }
+            }
+        }
+
+        let Some(cmd_idx) = unwrap_shell_command_prefix_strict(&words)? else {
+            continue;
+        };
+
+        if token_contains_var_or_cmd_expansion(&words[cmd_idx]) {
+            return Err(format!(
+                "uncovered opaque mutator: dynamic command name '{}'",
+                words[cmd_idx]
+            ));
+        }
+        let prog_base = Path::new(&words[cmd_idx])
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(words[cmd_idx].as_str());
+        let args_slice = &words[cmd_idx + 1..];
+
+        if prog_base == "cd" {
+            let mut after_ddash = false;
+            let mut dir_arg_opt: Option<&str> = None;
+            for a in args_slice {
+                if !after_ddash && a == "--" {
+                    after_ddash = true;
+                    continue;
+                }
+                if !after_ddash && (a == "-P" || a == "-L") {
+                    continue;
+                }
+                dir_arg_opt = Some(a.as_str());
+                break;
+            }
+            let Some(dir_arg) = dir_arg_opt else {
+                return Err("uncovered opaque mutator: bare 'cd' outside workspace".to_string());
+            };
+            if dir_arg == "-"
+                || dir_arg == "~"
+                || dir_arg.starts_with("~/")
+                || dir_arg.starts_with("~\\")
+                || token_contains_var_or_cmd_expansion(dir_arg)
+                || token_contains_glob_pattern(dir_arg)
+            {
+                return Err(format!("uncovered opaque mutator: dynamic 'cd {dir_arg}'"));
+            }
+            virtual_cwd_depth = advance_virtual_cd_depth(virtual_cwd_depth, dir_arg)?;
+            continue;
+        }
+
+        if matches!(prog_base, "sh" | "bash" | "zsh" | "dash" | "ksh") {
+            let mut j = 0usize;
+            let mut found_c_script: Option<&str> = None;
+            let mut after_ddash = false;
+            while j < args_slice.len() {
+                let a = args_slice[j].as_str();
+                if !after_ddash && a == "--" {
+                    after_ddash = true;
+                    j += 1;
+                    continue;
+                }
+                if !after_ddash && (a == "-o" || a == "+o") {
+                    j += 2;
+                    continue;
+                }
+                if !after_ddash
+                    && (a == "-c"
+                        || a == "--command"
+                        || (a.starts_with('-')
+                            && !a.starts_with("--")
+                            && a.len() > 1
+                            && a[1..].chars().all(|c| c.is_ascii_alphabetic())
+                            && a[1..].contains('c')))
+                {
+                    let Some(inner_script) = args_slice.get(j + 1) else {
+                        return Err(format!(
+                            "uncovered opaque mutator: malformed '{prog_base} {a}' missing script"
+                        ));
+                    };
+                    found_c_script = Some(inner_script.as_str());
+                    break;
+                }
+                if !after_ddash && (a.starts_with('-') || a.starts_with('+')) && a.len() > 1 {
+                    j += 1;
+                    continue;
+                }
+                return Err(format!(
+                    "uncovered opaque mutator: shell script file execution '{prog_base} {a}' requires local confirmation"
+                ));
+            }
+            let Some(inner_script) = found_c_script else {
+                return Err(format!(
+                    "uncovered opaque mutator: interactive/stdin '{prog_base}' requires local confirmation"
+                ));
+            };
+            validate_shell_script_covered_recursive(inner_script, depth + 1)?;
+            continue;
+        }
+
+        if is_readonly_whitelisted_shell_program(prog_base) {
+            validate_readonly_program_invocation(prog_base, args_slice)?;
+            let readonly_paths = extract_validated_readonly_program_paths(prog_base, args_slice)?;
+            if let Some(cur_depth) = virtual_cwd_depth {
+                for rp in &readonly_paths {
+                    if relative_path_escapes_virtual_depth(rp, cur_depth) {
+                        return Err(format!(
+                            "uncovered opaque mutator: '{prog_base}' path operand '{rp}' escapes workspace_root"
+                        ));
+                    }
+                }
+            }
+            continue;
+        }
+        if prog_base == "find" {
+            validate_find_readonly_args(args_slice)?;
+            let find_paths = extract_validated_find_readonly_paths(args_slice)?;
+            if let Some(cur_depth) = virtual_cwd_depth {
+                for fp in &find_paths {
+                    if relative_path_escapes_virtual_depth(fp, cur_depth) {
+                        return Err(format!(
+                            "uncovered opaque mutator: 'find' path operand '{fp}' escapes workspace_root"
+                        ));
+                    }
+                }
+            }
+            continue;
+        }
+
+        match prog_base {
+            "tee" => {
+                let mut after_ddash = false;
+                for a in args_slice {
+                    if !after_ddash && a == "--" {
+                        after_ddash = true;
+                        continue;
+                    }
+                    if !after_ddash && a.starts_with('-') && a.len() > 1 {
+                        continue;
+                    }
+                    if a != "-" && a != "/dev/null" {
+                        validate_static_mutator_path_operand("tee", a, virtual_cwd_depth)?;
+                    }
+                }
+            }
+            "rm" | "unlink" | "shred" | "touch" | "mkdir" | "rmdir" | "mkfifo" => {
+                let mut after_ddash = false;
+                let mut count = 0usize;
+                for a in args_slice {
+                    if !after_ddash && a == "--" {
+                        after_ddash = true;
+                        continue;
+                    }
+                    if !after_ddash && a.starts_with('-') && a.len() > 1 {
+                        continue;
+                    }
+                    validate_static_mutator_path_operand(prog_base, a, virtual_cwd_depth)?;
+                    count += 1;
+                }
+                if count == 0 {
+                    return Err(format!(
+                        "uncovered opaque mutator: '{prog_base}' without explicit file operands"
+                    ));
+                }
+            }
+            "mv" | "cp" | "install" | "ln" => {
+                let _ = parse_transfer_mutator_invocation_strict(
+                    prog_base,
+                    args_slice,
+                    virtual_cwd_depth,
+                )?;
+            }
+            "sed" => {
+                let _ = parse_sed_invocation_strict(args_slice, virtual_cwd_depth)?;
+            }
+            "chmod" | "chown" | "chgrp" => {
+                let mut after_ddash = false;
+                let mut positional: Vec<String> = Vec::new();
+                for a in args_slice {
+                    if !after_ddash && a == "--" {
+                        after_ddash = true;
+                        continue;
+                    }
+                    if !after_ddash && a.starts_with('-') && a.len() > 1 {
+                        if let Some(rf) = a.strip_prefix("--reference=") {
+                            validate_static_mutator_path_operand(prog_base, rf, virtual_cwd_depth)?;
+                        }
+                        continue;
+                    }
+                    positional.push(a.clone());
+                }
+                if positional.len() < 2 {
+                    return Err(format!(
+                        "uncovered opaque mutator: '{prog_base}' missing file operands"
+                    ));
+                }
+                for f in positional.into_iter().skip(1) {
+                    validate_static_mutator_path_operand(prog_base, &f, virtual_cwd_depth)?;
+                }
+            }
+            "truncate" => {
+                let _ = parse_truncate_invocation_strict(args_slice, virtual_cwd_depth)?;
+            }
+            "dd" => {
+                let mut saw_of = false;
+                for a in args_slice {
+                    if let Some(p) = a.strip_prefix("of=") {
+                        if p != "/dev/null" {
+                            validate_static_mutator_path_operand("dd", p, virtual_cwd_depth)?;
+                        } else if p.is_empty() {
+                            return Err("uncovered opaque mutator: invalid dd of=''".to_string());
+                        }
+                        saw_of = true;
+                    } else if let Some(p) = a.strip_prefix("if=") {
+                        if !matches!(
+                            p,
+                            "/dev/null" | "/dev/zero" | "/dev/urandom" | "/dev/random"
+                        ) {
+                            validate_static_mutator_path_operand("dd", p, virtual_cwd_depth)?;
+                        }
+                    }
+                }
+                if !saw_of {
+                    return Err(
+                        "uncovered opaque mutator: 'dd' without explicit of= operand".to_string(),
+                    );
+                }
+            }
+            _ => {
+                return Err(format!(
+                    "uncovered opaque mutator: shell executable '{prog_base}' requires local confirmation"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn collect_shell_script_targets_recursive(
+    workspace_root: &Path,
+    canon_root: &Path,
+    command_str: &str,
+    start_cwd: &Path,
+    depth: usize,
+    explicit_raw_targets: &mut Vec<(PathBuf, String)>,
+    visited_cwds: &mut BTreeSet<PathBuf>,
+) -> Result<PathBuf, String> {
+    if depth > MAX_SHELL_UNWRAP_DEPTH {
+        return Err(format!(
+            "refusing nested shell '-c' invocation deeper than {MAX_SHELL_UNWRAP_DEPTH} levels"
+        ));
+    }
+    let tokens = lex_shell_command_tokens(command_str);
+    let mut cur_cwd = start_cwd.to_path_buf();
+    visited_cwds.insert(cur_cwd.clone());
+
     let mut segments: Vec<Vec<ShellToken>> = Vec::new();
     let mut cur_seg = Vec::new();
     for tok in tokens {
@@ -6416,10 +11157,13 @@ pub fn capture_shell_workspace_baseline(
                                 || target_w.starts_with('&')
                                 || op == "<<"
                                 || op == "<<<";
-                            if !is_fd_dup
-                                && !target_w.is_empty()
-                                && !token_contains_shell_expansion(target_w)
-                            {
+                            if !is_fd_dup && !target_w.is_empty() {
+                                if token_contains_var_or_cmd_expansion(target_w) {
+                                    return Err(format!(
+                                        "refusing shell redirection target '{}' with unresolvable variable/command expansion",
+                                        target_w
+                                    ));
+                                }
                                 explicit_raw_targets.push((cur_cwd.clone(), target_w.clone()));
                             }
                             idx += 2;
@@ -6438,24 +11182,9 @@ pub fn capture_shell_workspace_baseline(
             }
         }
 
-        let mut cmd_idx = 0usize;
-        while cmd_idx < words.len() {
-            let w = words[cmd_idx].as_str();
-            if is_shell_env_assignment(w)
-                || matches!(w, "env" | "nohup" | "time" | "command" | "builtin")
-            {
-                cmd_idx += 1;
-                continue;
-            }
-            if matches!(w, "timeout" | "nice") {
-                cmd_idx = (cmd_idx + 2).min(words.len());
-                continue;
-            }
-            break;
-        }
-        if cmd_idx >= words.len() {
+        let Some(cmd_idx) = unwrap_shell_command_prefix_strict(&words)? else {
             continue;
-        }
+        };
 
         let prog_base = Path::new(&words[cmd_idx])
             .file_name()
@@ -6464,22 +11193,110 @@ pub fn capture_shell_workspace_baseline(
         let args_slice = &words[cmd_idx + 1..];
 
         if prog_base == "cd" {
-            if let Some(dir_arg) = args_slice.first() {
-                if !dir_arg.is_empty() && dir_arg != "-" && !token_contains_shell_expansion(dir_arg)
-                {
-                    if let Ok(Some(next_dir)) = resolve_shell_target_nofollow(
-                        workspace_root,
-                        &canon_root,
-                        &cur_cwd,
-                        Path::new(dir_arg),
-                    ) {
-                        cur_cwd = next_dir;
-                        effective_cwd = cur_cwd.clone();
-                    }
+            let mut after_ddash = false;
+            let mut dir_arg_opt: Option<&str> = None;
+            for a in args_slice {
+                if !after_ddash && a == "--" {
+                    after_ddash = true;
+                    continue;
                 }
+                if !after_ddash && (a == "-P" || a == "-L") {
+                    continue;
+                }
+                dir_arg_opt = Some(a.as_str());
+                break;
+            }
+            let Some(dir_arg) = dir_arg_opt else {
+                return Err(
+                    "refusing bare 'cd' (implicit $HOME) outside workspace_root in remote shell approval"
+                        .to_string(),
+                );
+            };
+            if dir_arg == "-"
+                || token_contains_var_or_cmd_expansion(dir_arg)
+                || token_contains_glob_pattern(dir_arg)
+            {
+                return Err(format!(
+                    "refusing dynamic or previous-dir shell 'cd {dir_arg}' in remote shell approval"
+                ));
+            }
+            let next_dir =
+                resolve_shell_cwd_strict(workspace_root, canon_root, &cur_cwd, Path::new(dir_arg))?;
+            cur_cwd = next_dir;
+            visited_cwds.insert(cur_cwd.clone());
+            continue;
+        }
+
+        if matches!(prog_base, "sh" | "bash" | "zsh" | "dash" | "ksh") {
+            let mut j = 0usize;
+            let mut found_c_script: Option<&str> = None;
+            let mut script_file_arg: Option<&str> = None;
+            let mut after_ddash = false;
+            while j < args_slice.len() {
+                let a = args_slice[j].as_str();
+                if !after_ddash && a == "--" {
+                    after_ddash = true;
+                    j += 1;
+                    continue;
+                }
+                if !after_ddash && (a == "-o" || a == "+o") {
+                    j += 2;
+                    continue;
+                }
+                if !after_ddash
+                    && (a == "-c"
+                        || a == "--command"
+                        || (a.starts_with('-')
+                            && !a.starts_with("--")
+                            && a.len() > 1
+                            && a[1..].chars().all(|c| c.is_ascii_alphabetic())
+                            && a[1..].contains('c')))
+                {
+                    let Some(inner_script) = args_slice.get(j + 1) else {
+                        return Err(format!(
+                            "malformed '{prog_base} {a}' missing script argument"
+                        ));
+                    };
+                    found_c_script = Some(inner_script.as_str());
+                    break;
+                }
+                if !after_ddash && (a.starts_with('-') || a.starts_with('+')) && a.len() > 1 {
+                    j += 1;
+                    continue;
+                }
+                script_file_arg = Some(a);
+                break;
+            }
+            if let Some(inner_script) = found_c_script {
+                let _subshell_end_cwd = collect_shell_script_targets_recursive(
+                    workspace_root,
+                    canon_root,
+                    inner_script,
+                    &cur_cwd,
+                    depth + 1,
+                    explicit_raw_targets,
+                    visited_cwds,
+                )?;
+                continue;
+            }
+            if let Some(sf) = script_file_arg {
+                explicit_raw_targets.push((cur_cwd.clone(), sf.to_string()));
             }
             continue;
         }
+
+        let mut push_write_operand = |raw: &str| -> Result<(), String> {
+            if raw.is_empty() {
+                return Ok(());
+            }
+            if token_contains_var_or_cmd_expansion(raw) {
+                return Err(format!(
+                    "refusing shell write operand '{raw}' with unresolvable variable/command expansion"
+                ));
+            }
+            explicit_raw_targets.push((cur_cwd.clone(), raw.to_string()));
+            Ok(())
+        };
 
         match prog_base {
             "tee" | "rm" | "unlink" | "shred" | "touch" | "mkdir" | "rmdir" | "mkfifo" => {
@@ -6492,110 +11309,21 @@ pub fn capture_shell_workspace_baseline(
                     if !after_ddash && a.starts_with('-') && a.len() > 1 {
                         continue;
                     }
-                    if !token_contains_shell_expansion(a) {
-                        explicit_raw_targets.push((cur_cwd.clone(), a.clone()));
-                    }
+                    push_write_operand(a)?;
                 }
             }
             "mv" | "cp" | "install" | "ln" => {
-                let mut after_ddash = false;
-                let mut j = 0usize;
-                while j < args_slice.len() {
-                    let a = &args_slice[j];
-                    if !after_ddash && a == "--" {
-                        after_ddash = true;
-                        j += 1;
-                        continue;
-                    }
-                    if !after_ddash
-                        && matches!(a.as_str(), "-t" | "--target-directory" | "-S" | "--suffix")
-                    {
-                        if matches!(a.as_str(), "-t" | "--target-directory")
-                            && j + 1 < args_slice.len()
-                        {
-                            let d = &args_slice[j + 1];
-                            if !token_contains_shell_expansion(d) {
-                                explicit_raw_targets.push((cur_cwd.clone(), d.clone()));
-                            }
-                        }
-                        j += 2;
-                        continue;
-                    }
-                    if !after_ddash && a.starts_with('-') && a.len() > 1 {
-                        if let Some(d) = a.strip_prefix("--target-directory=") {
-                            if !token_contains_shell_expansion(d) {
-                                explicit_raw_targets.push((cur_cwd.clone(), d.to_string()));
-                            }
-                        }
-                        j += 1;
-                        continue;
-                    }
-                    if !token_contains_shell_expansion(a) {
-                        explicit_raw_targets.push((cur_cwd.clone(), a.clone()));
-                    }
-                    j += 1;
+                let ops = parse_transfer_mutator_invocation_strict(prog_base, args_slice, None)?;
+                for op in ops {
+                    push_write_operand(&op)?;
                 }
             }
             "sed" => {
-                let mut after_ddash = false;
-                let mut saw_explicit_script = false;
-                let mut positional: Vec<String> = Vec::new();
-                let mut j = 0usize;
-                while j < args_slice.len() {
-                    let a = &args_slice[j];
-                    if !after_ddash && a == "--" {
-                        after_ddash = true;
-                        j += 1;
-                        continue;
-                    }
-                    if !after_ddash && matches!(a.as_str(), "-e" | "--expression") {
-                        saw_explicit_script = true;
-                        j += 2;
-                        continue;
-                    }
-                    if !after_ddash && matches!(a.as_str(), "-f" | "--file") {
-                        saw_explicit_script = true;
-                        if j + 1 < args_slice.len()
-                            && !token_contains_shell_expansion(&args_slice[j + 1])
-                        {
-                            explicit_raw_targets.push((cur_cwd.clone(), args_slice[j + 1].clone()));
-                        }
-                        j += 2;
-                        continue;
-                    }
-                    if !after_ddash && a == "-i" {
-                        if j + 1 < args_slice.len() && args_slice[j + 1].is_empty() {
-                            j += 2;
-                            continue;
-                        }
-                        j += 1;
-                        continue;
-                    }
-                    if !after_ddash && a.starts_with('-') && a.len() > 1 {
-                        if a.starts_with("--expression=") {
-                            saw_explicit_script = true;
-                        } else if let Some(sf) = a.strip_prefix("--file=") {
-                            saw_explicit_script = true;
-                            if !token_contains_shell_expansion(sf) {
-                                explicit_raw_targets.push((cur_cwd.clone(), sf.to_string()));
-                            }
-                        }
-                        j += 1;
-                        continue;
-                    }
-                    positional.push(a.clone());
-                    j += 1;
-                }
-                let file_operands = if saw_explicit_script {
-                    &positional[..]
-                } else if positional.len() > 1 {
-                    &positional[1..]
-                } else {
-                    &[]
-                };
-                for f in file_operands {
-                    if !f.is_empty() && !token_contains_shell_expansion(f) {
-                        explicit_raw_targets.push((cur_cwd.clone(), f.clone()));
+                let parsed = parse_sed_invocation_strict(args_slice, None)?;
+                for f in parsed.file_operands {
+                    push_write_operand(&f)?;
+                    if let Some(ref suf) = parsed.backup_suffix {
+                        push_write_operand(&format!("{f}{suf}"))?;
                     }
                 }
             }
@@ -6609,136 +11337,215 @@ pub fn capture_shell_workspace_baseline(
                     }
                     if !after_ddash && a.starts_with('-') && a.len() > 1 {
                         if let Some(rf) = a.strip_prefix("--reference=") {
-                            if !token_contains_shell_expansion(rf) {
-                                explicit_raw_targets.push((cur_cwd.clone(), rf.to_string()));
-                            }
+                            push_write_operand(rf)?;
                         }
                         continue;
                     }
                     positional.push(a.clone());
                 }
                 for f in positional.into_iter().skip(1) {
-                    if !token_contains_shell_expansion(&f) {
-                        explicit_raw_targets.push((cur_cwd.clone(), f));
-                    }
+                    push_write_operand(&f)?;
                 }
             }
             "truncate" => {
-                let mut after_ddash = false;
-                let mut j = 0usize;
-                while j < args_slice.len() {
-                    let a = &args_slice[j];
-                    if !after_ddash && a == "--" {
-                        after_ddash = true;
-                        j += 1;
-                        continue;
-                    }
-                    if !after_ddash && matches!(a.as_str(), "-s" | "--size" | "-r" | "--reference")
-                    {
-                        if matches!(a.as_str(), "-r" | "--reference")
-                            && j + 1 < args_slice.len()
-                            && !token_contains_shell_expansion(&args_slice[j + 1])
-                        {
-                            explicit_raw_targets.push((cur_cwd.clone(), args_slice[j + 1].clone()));
-                        }
-                        j += 2;
-                        continue;
-                    }
-                    if !after_ddash && a.starts_with('-') && a.len() > 1 {
-                        if let Some(rf) = a.strip_prefix("--reference=") {
-                            if !token_contains_shell_expansion(rf) {
-                                explicit_raw_targets.push((cur_cwd.clone(), rf.to_string()));
-                            }
-                        }
-                        j += 1;
-                        continue;
-                    }
-                    if !token_contains_shell_expansion(a) {
-                        explicit_raw_targets.push((cur_cwd.clone(), a.clone()));
-                    }
-                    j += 1;
+                let ops = parse_truncate_invocation_strict(args_slice, None)?;
+                for op in ops {
+                    push_write_operand(&op)?;
                 }
             }
             "dd" => {
                 for a in args_slice {
-                    if let Some(p) = a.strip_prefix("of=").or_else(|| a.strip_prefix("if=")) {
-                        if !p.is_empty() && !token_contains_shell_expansion(p) {
-                            explicit_raw_targets.push((cur_cwd.clone(), p.to_string()));
+                    if let Some(p) = a.strip_prefix("of=") {
+                        push_write_operand(p)?;
+                    } else if let Some(p) = a.strip_prefix("if=") {
+                        if !matches!(
+                            p,
+                            "/dev/null" | "/dev/zero" | "/dev/urandom" | "/dev/random"
+                        ) {
+                            push_write_operand(p)?;
                         }
                     }
                 }
             }
-            "patch" => {
-                let mut after_ddash = false;
-                let mut j = 0usize;
-                while j < args_slice.len() {
-                    let a = &args_slice[j];
-                    if !after_ddash && a == "--" {
-                        after_ddash = true;
-                        j += 1;
-                        continue;
-                    }
-                    if !after_ddash
-                        && matches!(
-                            a.as_str(),
-                            "-i" | "--input" | "-o" | "--output" | "-r" | "--reject-file"
-                        )
-                    {
-                        if j + 1 < args_slice.len()
-                            && !token_contains_shell_expansion(&args_slice[j + 1])
-                        {
-                            explicit_raw_targets.push((cur_cwd.clone(), args_slice[j + 1].clone()));
-                        }
-                        j += 2;
-                        continue;
-                    }
-                    if !after_ddash
-                        && matches!(
-                            a.as_str(),
-                            "-p" | "--strip" | "-d" | "--directory" | "-F" | "--fuzz"
-                        )
-                    {
-                        if matches!(a.as_str(), "-d" | "--directory")
-                            && j + 1 < args_slice.len()
-                            && !token_contains_shell_expansion(&args_slice[j + 1])
-                        {
-                            explicit_raw_targets.push((cur_cwd.clone(), args_slice[j + 1].clone()));
-                        }
-                        j += 2;
-                        continue;
-                    }
-                    if !after_ddash && a.starts_with('-') && a.len() > 1 {
-                        for pfx in ["--input=", "--output=", "--reject-file=", "--directory="] {
-                            if let Some(val) = a.strip_prefix(pfx) {
-                                if !token_contains_shell_expansion(val) {
-                                    explicit_raw_targets.push((cur_cwd.clone(), val.to_string()));
-                                }
-                            }
-                        }
-                        j += 1;
-                        continue;
-                    }
-                    if !token_contains_shell_expansion(a) {
-                        explicit_raw_targets.push((cur_cwd.clone(), a.clone()));
-                    }
-                    j += 1;
+            _ if is_readonly_whitelisted_shell_program(prog_base) => {
+                validate_readonly_program_invocation(prog_base, args_slice)?;
+                let readonly_paths =
+                    extract_validated_readonly_program_paths(prog_base, args_slice)?;
+                for rp in readonly_paths {
+                    push_write_operand(&rp)?;
+                }
+            }
+            "find" => {
+                validate_find_readonly_args(args_slice)?;
+                let find_paths = extract_validated_find_readonly_paths(args_slice)?;
+                for fp in find_paths {
+                    push_write_operand(&fp)?;
                 }
             }
             _ => {
-                for a in &words[cmd_idx..] {
-                    if a.starts_with('-') || a.contains("://") || token_contains_shell_expansion(a)
-                    {
-                        continue;
-                    }
-                    ambient_raw_candidates.push((cur_cwd.clone(), a.clone()));
-                }
+                return Err(format!(
+                    "uncovered opaque mutator: shell executable '{prog_base}' requires local confirmation"
+                ));
             }
         }
     }
 
+    Ok(cur_cwd)
+}
+
+fn deepest_existing_dir_under_root(canon_root: &Path, resolved: &Path) -> Result<PathBuf, String> {
+    let mut cur = Some(resolved);
+    while let Some(p) = cur {
+        if !p.starts_with(canon_root) {
+            break;
+        }
+        match fs::symlink_metadata(p) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "workspace_file_mutated_since_staged: refusing symlink directory/ancestor '{}'",
+                        p.display()
+                    ));
+                }
+                if meta.file_type().is_dir() {
+                    return Ok(p.to_path_buf());
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!(
+                    "failed stating ancestor '{}' for glob snapshot: {e}",
+                    p.display()
+                ));
+            }
+        }
+        cur = p.parent();
+    }
+    Ok(canon_root.to_path_buf())
+}
+
+/// Extract explicit path operands, redirection targets, glob ancestor directories, recursive
+/// `sh`/`bash`/`zsh -c` inner scripts, and `pty_shell` persistent `session_id` `cwd` via `O_NOFOLLOW`
+/// (`P1 #7a`, `Track 4 P1-2`).
+pub fn capture_shell_workspace_baseline(
+    workspace_root: &Path,
+    tool_name: &str,
+    args: &Value,
+    canonical_args: &[u8],
+) -> Result<(PathBuf, ShellWorkspaceSnapshot, Vec<u8>), String> {
+    let canon_root = resolve_workspace_root_nofollow(workspace_root)?;
+    let mut effective_cwd = canon_root.clone();
+    let mut pty_session_binding: Option<(String, PathBuf)> = None;
+
+    if tool_name.trim() == "pty_shell" {
+        let action = args
+            .get("action")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if let Some(sid) = args
+            .get("session_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !matches!(action, "start" | "list") {
+                let sess_cwd_raw = crate::tools::pty_shell::session_cwd_blocking(sid).ok_or_else(
+                    || {
+                        format!(
+                            "unable to resolve live pty_shell working directory for session_id '{sid}'"
+                        )
+                    },
+                )?;
+                let resolved_sess_cwd = resolve_shell_cwd_strict(
+                    workspace_root,
+                    &canon_root,
+                    &canon_root,
+                    Path::new(&sess_cwd_raw),
+                )?;
+                effective_cwd = resolved_sess_cwd.clone();
+                pty_session_binding = Some((sid.to_string(), resolved_sess_cwd));
+            }
+        }
+    }
+
+    if let Some(obj) = args.as_object() {
+        if let Some(raw_cwd) = obj
+            .get("cwd")
+            .or_else(|| obj.get("workdir"))
+            .or_else(|| obj.get("working_dir"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            effective_cwd = resolve_shell_cwd_strict(
+                workspace_root,
+                &canon_root,
+                &effective_cwd,
+                Path::new(raw_cwd),
+            )?;
+        }
+    }
+
+    let command_str = args
+        .as_object()
+        .and_then(|o| {
+            o.get("command")
+                .or_else(|| o.get("cmd"))
+                .or_else(|| o.get("input"))
+        })
+        .and_then(Value::as_str)
+        .unwrap_or("");
+
+    let is_pty_lifecycle_only = tool_name.trim() == "pty_shell"
+        && command_str.trim().is_empty()
+        && matches!(
+            args.get("action")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or(""),
+            "start" | "list" | "read" | "output" | "status" | "stop" | "close" | "kill" | "resize"
+        );
+    if !is_pty_lifecycle_only {
+        validate_shell_script_covered_recursive(command_str, 0)?;
+    }
+
+    let mut explicit_raw_targets: Vec<(PathBuf, String)> = Vec::new();
+    let mut visited_cwds: BTreeSet<PathBuf> = BTreeSet::new();
+    let start_cwd = effective_cwd.clone();
+    effective_cwd = collect_shell_script_targets_recursive(
+        workspace_root,
+        &canon_root,
+        command_str,
+        &start_cwd,
+        0,
+        &mut explicit_raw_targets,
+        &mut visited_cwds,
+    )?;
+
     let mut target_paths = BTreeSet::new();
+    let mut dir_set = BTreeSet::new();
+    dir_set.insert(canon_root.clone());
+    for cwd_dir in visited_cwds {
+        if cwd_dir.starts_with(&canon_root) && fs::symlink_metadata(&cwd_dir).is_ok() {
+            dir_set.insert(cwd_dir);
+        }
+    }
+
     for (base_dir, raw_tok) in explicit_raw_targets {
-        if let Some(resolved) = resolve_shell_target_nofollow(
+        if token_contains_glob_pattern(&raw_tok) {
+            let anc_prefix = longest_non_glob_ancestor_prefix(&raw_tok);
+            if let Some(resolved_anc) = resolve_shell_write_target_strict(
+                workspace_root,
+                &canon_root,
+                &base_dir,
+                &anc_prefix,
+            )? {
+                let snap_dir = deepest_existing_dir_under_root(&canon_root, &resolved_anc)?;
+                target_paths.insert(snap_dir.clone());
+                dir_set.insert(snap_dir);
+            }
+        } else if let Some(resolved) = resolve_shell_write_target_strict(
             workspace_root,
             &canon_root,
             &base_dir,
@@ -6747,27 +11554,8 @@ pub fn capture_shell_workspace_baseline(
             target_paths.insert(resolved);
         }
     }
-    for (base_dir, raw_tok) in ambient_raw_candidates {
-        let candidate = if Path::new(&raw_tok).is_absolute() {
-            PathBuf::from(&raw_tok)
-        } else {
-            base_dir.join(&raw_tok)
-        };
-        if fs::symlink_metadata(&candidate).is_ok() {
-            if let Some(resolved) = resolve_shell_target_nofollow(
-                workspace_root,
-                &canon_root,
-                &base_dir,
-                Path::new(&raw_tok),
-            )? {
-                target_paths.insert(resolved);
-            }
-        }
-    }
 
     let mut targets = Vec::with_capacity(target_paths.len());
-    let mut dir_set = BTreeSet::new();
-    dir_set.insert(canon_root.clone());
     if effective_cwd.starts_with(&canon_root) && fs::symlink_metadata(&effective_cwd).is_ok() {
         dir_set.insert(effective_cwd.clone());
     }
@@ -6788,14 +11576,21 @@ pub fn capture_shell_workspace_baseline(
         targets.push(ShellTargetEntry { path: tp, baseline });
     }
 
+    let use_workspace_closure = targets.is_empty() && !is_pty_lifecycle_only;
     let mut directories = Vec::with_capacity(dir_set.len());
     for dir_path in dir_set {
         let skip_dot_selfware = dir_path == canon_root;
+        let mode = if use_workspace_closure && dir_path == canon_root {
+            ShellDirectorySnapshotMode::WorkspaceClosure
+        } else {
+            ShellDirectorySnapshotMode::ShallowParentEntries
+        };
         let entries_sha256_hex =
-            snapshot_directory_entries_nofollow(&canon_root, &dir_path, skip_dot_selfware)?;
+            snapshot_directory_with_mode_nofollow(&canon_root, &dir_path, skip_dot_selfware, mode)?;
         directories.push(ShellDirectorySnapshot {
             dir_path,
             skip_dot_selfware,
+            mode,
             entries_sha256_hex,
         });
     }
@@ -6803,6 +11598,7 @@ pub fn capture_shell_workspace_baseline(
     let snapshot = ShellWorkspaceSnapshot {
         workspace_root: canon_root.clone(),
         effective_cwd,
+        pty_session_binding,
         targets,
         directories,
     };
@@ -6823,6 +11619,13 @@ fn encode_shell_workspace_approval_payload(
     out.extend_from_slice(snapshot.workspace_root.to_string_lossy().as_bytes());
     out.push(0);
     out.extend_from_slice(snapshot.effective_cwd.to_string_lossy().as_bytes());
+    out.push(0);
+    if let Some((ref sid, ref scwd)) = snapshot.pty_session_binding {
+        out.extend_from_slice(b"pty:");
+        out.extend_from_slice(sid.as_bytes());
+        out.push(b':');
+        out.extend_from_slice(scwd.to_string_lossy().as_bytes());
+    }
     out.push(0);
     out.extend_from_slice(tool_name.trim().as_bytes());
     out.push(0);
@@ -6863,6 +11666,8 @@ fn encode_shell_workspace_approval_payload(
             .to_string_lossy();
         out.extend_from_slice(rel.as_bytes());
         out.push(0);
+        out.extend_from_slice(dir_snap.mode.as_tag());
+        out.push(0);
         out.extend_from_slice(dir_snap.entries_sha256_hex.as_bytes());
         out.push(0);
     }
@@ -6870,7 +11675,7 @@ fn encode_shell_workspace_approval_payload(
     out
 }
 
-fn verify_shell_workspace_snapshot_live(
+pub(crate) fn verify_shell_workspace_snapshot_live(
     expected: &ShellWorkspaceSnapshot,
     tool_name: &str,
     canonical_args: &[u8],
@@ -6889,6 +11694,28 @@ fn verify_shell_workspace_snapshot_live(
             "workspace_file_mutated_since_staged: canonical shell arguments SHA-256 diverged"
                 .to_string(),
         );
+    }
+
+    if let Some((ref sid, ref expected_sess_cwd)) = expected.pty_session_binding {
+        let live_sess_cwd_raw =
+            crate::tools::pty_shell::session_cwd_blocking(sid).ok_or_else(|| {
+                format!(
+                    "workspace_file_mutated_since_staged: pty_shell session '{sid}' vanished or locked since approval"
+                )
+            })?;
+        let live_sess_cwd = resolve_shell_cwd_strict(
+            &live_root,
+            &live_root,
+            &live_root,
+            Path::new(&live_sess_cwd_raw),
+        )?;
+        if live_sess_cwd != *expected_sess_cwd {
+            return Err(format!(
+                "workspace_file_mutated_since_staged: pty_shell session '{sid}' cwd drifted from '{}' to '{}'",
+                expected_sess_cwd.display(),
+                live_sess_cwd.display()
+            ));
+        }
     }
 
     let mut live_targets = Vec::with_capacity(expected.targets.len());
@@ -6937,10 +11764,11 @@ fn verify_shell_workspace_snapshot_live(
 
     let mut live_dirs = Vec::with_capacity(expected.directories.len());
     for exp_dir in &expected.directories {
-        let cur_digest = snapshot_directory_entries_nofollow(
+        let cur_digest = snapshot_directory_with_mode_nofollow(
             &live_root,
             &exp_dir.dir_path,
             exp_dir.skip_dot_selfware,
+            exp_dir.mode,
         )?;
         if !ct_eq(cur_digest.as_bytes(), exp_dir.entries_sha256_hex.as_bytes()) {
             return Err(format!(
@@ -6951,6 +11779,7 @@ fn verify_shell_workspace_snapshot_live(
         live_dirs.push(ShellDirectorySnapshot {
             dir_path: exp_dir.dir_path.clone(),
             skip_dot_selfware: exp_dir.skip_dot_selfware,
+            mode: exp_dir.mode,
             entries_sha256_hex: cur_digest,
         });
     }
@@ -6958,12 +11787,719 @@ fn verify_shell_workspace_snapshot_live(
     let live_snap = ShellWorkspaceSnapshot {
         workspace_root: live_root,
         effective_cwd: expected.effective_cwd.clone(),
+        pty_session_binding: expected.pty_session_binding.clone(),
         targets: live_targets,
         directories: live_dirs,
     };
     let live_payload =
         encode_shell_workspace_approval_payload(&live_snap, tool_name, canonical_args);
     Ok(sha256_hex(&live_payload))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileIdentityDigest {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime_ns: u128,
+    sha256_hex: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum OptionalFileIdentityBaseline {
+    Present(FileIdentityDigest),
+    Absent,
+}
+
+fn inspect_file_identity_digest_nofollow(
+    path: &Path,
+    max_bytes: u64,
+) -> Result<OptionalFileIdentityBaseline, String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "workspace_file_mutated_since_staged: refusing symlink file '{}'",
+                    path.display()
+                ));
+            }
+            if !meta.file_type().is_file() {
+                return Err(format!(
+                    "workspace_file_mutated_since_staged: refusing non-regular file '{}'",
+                    path.display()
+                ));
+            }
+            let bytes =
+                crate::tools::file::read_regular_single_link_bytes_capped(path, max_bytes)
+                    .map_err(|e| {
+                        format!(
+                            "workspace_file_mutated_since_staged: failed reading '{}' via O_NOFOLLOW: {e}",
+                            path.display()
+                        )
+                    })?;
+            let mtime_ns = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            #[cfg(unix)]
+            let (dev, ino) = {
+                use std::os::unix::fs::MetadataExt;
+                (meta.dev(), meta.ino())
+            };
+            #[cfg(not(unix))]
+            let (dev, ino) = (0u64, 0u64);
+            Ok(OptionalFileIdentityBaseline::Present(FileIdentityDigest {
+                dev,
+                ino,
+                len: bytes.len() as u64,
+                mtime_ns,
+                sha256_hex: sha256_hex(&bytes),
+            }))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Ok(OptionalFileIdentityBaseline::Absent)
+        }
+        Err(e) => Err(format!(
+            "workspace_file_mutated_since_staged: failed stating '{}': {e}",
+            path.display()
+        )),
+    }
+}
+
+fn encode_optional_file_identity_into(
+    out: &mut Vec<u8>,
+    rel_key: &str,
+    base: &OptionalFileIdentityBaseline,
+) {
+    out.extend_from_slice(rel_key.as_bytes());
+    out.push(0);
+    match base {
+        OptionalFileIdentityBaseline::Present(d) => {
+            out.extend_from_slice(
+                format!(
+                    "P:{}:{}:{}:{}:{}",
+                    d.dev, d.ino, d.len, d.mtime_ns, d.sha256_hex
+                )
+                .as_bytes(),
+            );
+        }
+        OptionalFileIdentityBaseline::Absent => {
+            out.extend_from_slice(b"A");
+        }
+    }
+    out.push(0);
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GitRepoSnapshot {
+    workspace_root: PathBuf,
+    git_dir: PathBuf,
+    head_content: String,
+    head_oid: String,
+    index_baseline: OptionalFileIdentityBaseline,
+    porcelain_sha256_hex: String,
+}
+
+fn resolve_git_dir_nofollow(canon_root: &Path) -> Result<PathBuf, String> {
+    let dot_git = canon_root.join(".git");
+    let meta = fs::symlink_metadata(&dot_git).map_err(|e| {
+        format!(
+            "git mutator remote approval requires a git repository under '{}': {e}",
+            canon_root.display()
+        )
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "refusing symlinked .git entry '{}'",
+            dot_git.display()
+        ));
+    }
+    if meta.file_type().is_dir() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let _fd = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(&dot_git)
+                .map_err(|e| format!("failed opening .git directory with O_NOFOLLOW: {e}"))?;
+        }
+        return Ok(dot_git);
+    }
+    if meta.file_type().is_file() {
+        let bytes = crate::tools::file::read_regular_single_link_bytes_capped(&dot_git, 4096)
+            .map_err(|e| format!("failed reading .git gitdir pointer: {e}"))?;
+        let text = std::str::from_utf8(&bytes)
+            .map_err(|e| format!("invalid UTF-8 in .git gitdir pointer: {e}"))?;
+        let raw_dir = text
+            .trim()
+            .strip_prefix("gitdir:")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "malformed .git gitdir pointer file".to_string())?;
+        let joined = if Path::new(raw_dir).is_absolute() {
+            PathBuf::from(raw_dir)
+        } else {
+            canon_root.join(raw_dir)
+        };
+        validate_no_symlink_ancestors(&joined)
+            .map_err(|e| format!("unsafe gitdir '{}' on worktree: {e}", joined.display()))?;
+        let gmeta = fs::symlink_metadata(&joined)
+            .map_err(|e| format!("failed stating worktree gitdir '{}': {e}", joined.display()))?;
+        if gmeta.file_type().is_symlink() || !gmeta.file_type().is_dir() {
+            return Err(format!(
+                "refusing symlink or non-directory worktree gitdir '{}'",
+                joined.display()
+            ));
+        }
+        return Ok(joined);
+    }
+    Err(format!(
+        "unsupported .git entry type at '{}'",
+        dot_git.display()
+    ))
+}
+
+fn capture_git_repo_snapshot_live(
+    canon_root: &Path,
+    tool_name: &str,
+    canonical_args: &[u8],
+) -> Result<(GitRepoSnapshot, Vec<u8>), String> {
+    let git_dir = resolve_git_dir_nofollow(canon_root)?;
+    let head_path = git_dir.join("HEAD");
+    let head_bytes = crate::tools::file::read_regular_single_link_bytes_capped(&head_path, 4096)
+        .map_err(|e| {
+            format!(
+                "failed reading '{}' via O_NOFOLLOW: {e}",
+                head_path.display()
+            )
+        })?;
+    let head_content = std::str::from_utf8(&head_bytes)
+        .map_err(|e| format!("invalid UTF-8 in .git/HEAD: {e}"))?
+        .trim()
+        .to_string();
+
+    use crate::safety::git_exec::{GitScope, SanitizedGitExt};
+
+    let rev_out = std::process::Command::new("git")
+        .sanitized_git(canon_root, GitScope::Internal)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .args(["--no-optional-locks", "rev-parse", "--verify", "HEAD"])
+        .output()
+        .map_err(|e| format!("failed running git rev-parse HEAD: {e}"))?;
+    let head_oid = if rev_out.status.success() {
+        String::from_utf8_lossy(&rev_out.stdout).trim().to_string()
+    } else if head_content.starts_with("ref: ") {
+        format!("UNBORN:{head_content}")
+    } else {
+        return Err(format!(
+            "git rev-parse --verify HEAD failed in '{}': {}",
+            canon_root.display(),
+            String::from_utf8_lossy(&rev_out.stderr).trim()
+        ));
+    };
+
+    let status_out = std::process::Command::new("git")
+        .sanitized_git(canon_root, GitScope::Internal)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .args(["--no-optional-locks", "status", "--porcelain=v1", "-uall"])
+        .output()
+        .map_err(|e| format!("failed running git status --porcelain: {e}"))?;
+    if !status_out.status.success() {
+        return Err(format!(
+            "git status --porcelain failed in '{}': {}",
+            canon_root.display(),
+            String::from_utf8_lossy(&status_out.stderr).trim()
+        ));
+    }
+    let porcelain_sha256_hex = sha256_hex(&status_out.stdout);
+    let index_baseline =
+        inspect_file_identity_digest_nofollow(&git_dir.join("index"), 64 * 1024 * 1024)?;
+
+    let snap = GitRepoSnapshot {
+        workspace_root: canon_root.to_path_buf(),
+        git_dir,
+        head_content,
+        head_oid,
+        index_baseline,
+        porcelain_sha256_hex,
+    };
+
+    let mut payload = Vec::with_capacity(256 + canonical_args.len());
+    payload.extend_from_slice(b"selfware-git-ws-toctou:v1\0");
+    payload.extend_from_slice(canon_root.to_string_lossy().as_bytes());
+    payload.push(0);
+    payload.extend_from_slice(tool_name.trim().as_bytes());
+    payload.push(0);
+    payload.extend_from_slice(snap.head_content.as_bytes());
+    payload.push(0);
+    payload.extend_from_slice(snap.head_oid.as_bytes());
+    payload.push(0);
+    encode_optional_file_identity_into(&mut payload, ".git/index", &snap.index_baseline);
+    payload.extend_from_slice(snap.porcelain_sha256_hex.as_bytes());
+    payload.push(0);
+    payload.extend_from_slice(canonical_args);
+    Ok((snap, payload))
+}
+
+const MAX_RUST_FORMATTER_SNAPSHOT_FILES: usize = 4_096;
+const MAX_RUST_FORMATTER_SNAPSHOT_BYTES: u64 = 64 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RustWorkspaceSnapshot {
+    workspace_root: PathBuf,
+    entries: Vec<(String, OptionalFileIdentityBaseline)>,
+}
+
+fn capture_rust_workspace_snapshot_live(
+    canon_root: &Path,
+    tool_name: &str,
+    canonical_args: &[u8],
+) -> Result<(RustWorkspaceSnapshot, Vec<u8>), String> {
+    let root_cargo = canon_root.join("Cargo.toml");
+    let root_cargo_base = inspect_file_identity_digest_nofollow(&root_cargo, 8 * 1024 * 1024)?;
+    if matches!(root_cargo_base, OptionalFileIdentityBaseline::Absent) {
+        return Err(format!(
+            "Rust workspace mutator '{}' requires Cargo.toml in '{}'",
+            tool_name.trim(),
+            canon_root.display()
+        ));
+    }
+
+    let mut map: BTreeMap<String, OptionalFileIdentityBaseline> = BTreeMap::new();
+    map.insert("Cargo.toml".to_string(), root_cargo_base);
+    for cfg_name in ["Cargo.lock", "rustfmt.toml", ".rustfmt.toml"] {
+        let base =
+            inspect_file_identity_digest_nofollow(&canon_root.join(cfg_name), 16 * 1024 * 1024)?;
+        map.insert(cfg_name.to_string(), base);
+    }
+
+    let mut total_files = 0usize;
+    let mut total_bytes = 0u64;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::io::{AsRawFd, FromRawFd};
+
+        let root_file = open_verified_root_dir_nofollow_unix(canon_root)?;
+        let mut stack: Vec<(fs::File, String)> = vec![(root_file, String::new())];
+        while let Some((dir_file, rel_prefix)) = stack.pop() {
+            let display_dir = if rel_prefix.is_empty() {
+                canon_root.to_path_buf()
+            } else {
+                canon_root.join(&rel_prefix)
+            };
+            let dir_fd = dir_file.as_raw_fd();
+            let children = read_dir_entry_names_from_fd_unix(dir_fd, &display_dir)?;
+            for (name_os, c_name) in children {
+                let name = name_os.to_string_lossy();
+                if matches!(
+                    name.as_ref(),
+                    ".git" | ".selfware" | "target" | "node_modules"
+                ) {
+                    continue;
+                }
+                let rel = if rel_prefix.is_empty() {
+                    name.to_string()
+                } else {
+                    format!("{rel_prefix}/{name}")
+                };
+                let display_child = canon_root.join(&rel);
+                let mut at_st = std::mem::MaybeUninit::<libc::stat>::uninit();
+                // SAFETY: `dir_fd` is a live directory fd and `c_name` is a NUL-terminated basename.
+                if unsafe {
+                    libc::fstatat(
+                        dir_fd,
+                        c_name.as_ptr(),
+                        at_st.as_mut_ptr(),
+                        libc::AT_SYMLINK_NOFOLLOW,
+                    )
+                } != 0
+                {
+                    let err = std::io::Error::last_os_error();
+                    return Err(format!(
+                        "failed stating '{}': {err}",
+                        display_child.display()
+                    ));
+                }
+                // SAFETY: `fstatat` returned `0`, initializing `at_st`.
+                let at_st = unsafe { at_st.assume_init() };
+                let kind = at_st.st_mode & libc::S_IFMT;
+                if kind == libc::S_IFLNK {
+                    let mut follow_st = std::mem::MaybeUninit::<libc::stat>::uninit();
+                    // SAFETY: probe whether the symlink resolves to a directory so symlinked
+                    // Rust source subdirectories are always rejected fail-closed.
+                    let points_to_dir = unsafe {
+                        libc::fstatat(dir_fd, c_name.as_ptr(), follow_st.as_mut_ptr(), 0) == 0
+                            && (follow_st.assume_init().st_mode & libc::S_IFMT) == libc::S_IFDIR
+                    };
+                    if points_to_dir
+                        || name.ends_with(".rs")
+                        || matches!(
+                            name.as_ref(),
+                            "Cargo.toml" | "Cargo.lock" | "rustfmt.toml" | ".rustfmt.toml"
+                        )
+                    {
+                        return Err(format!(
+                            "workspace_file_mutated_since_staged: refusing symlink '{}' in Rust workspace snapshot",
+                            display_child.display()
+                        ));
+                    }
+                    continue;
+                }
+                if kind == libc::S_IFDIR {
+                    // SAFETY: `dir_fd` is a valid directory fd and `c_name` is a basename.
+                    let sub_raw_fd = unsafe {
+                        libc::openat(
+                            dir_fd,
+                            c_name.as_ptr(),
+                            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                        )
+                    };
+                    if sub_raw_fd < 0 {
+                        let err = std::io::Error::last_os_error();
+                        return Err(format!(
+                            "workspace_file_mutated_since_staged: failed opening '{}' via openat(O_NOFOLLOW): {err}",
+                            display_child.display()
+                        ));
+                    }
+                    // SAFETY: `sub_raw_fd` is a newly opened directory fd owned by `sub_file`.
+                    let sub_file = unsafe { fs::File::from_raw_fd(sub_raw_fd) };
+                    let mut sub_st = std::mem::MaybeUninit::<libc::stat>::uninit();
+                    // SAFETY: `sub_file` owns a live fd and `sub_st` is writable `libc::stat`.
+                    if unsafe { libc::fstat(sub_file.as_raw_fd(), sub_st.as_mut_ptr()) } != 0 {
+                        let err = std::io::Error::last_os_error();
+                        return Err(format!(
+                            "failed stating opened directory '{}': {err}",
+                            display_child.display()
+                        ));
+                    }
+                    // SAFETY: `fstat` succeeded, initializing `sub_st`.
+                    let sub_st = unsafe { sub_st.assume_init() };
+                    if (sub_st.st_mode & libc::S_IFMT) != libc::S_IFDIR
+                        || sub_st.st_dev != at_st.st_dev
+                        || sub_st.st_ino != at_st.st_ino
+                    {
+                        return Err(format!(
+                            "workspace_file_mutated_since_staged: directory '{}' changed during openat",
+                            display_child.display()
+                        ));
+                    }
+                    stack.push((sub_file, rel));
+                    continue;
+                }
+                if kind != libc::S_IFREG {
+                    continue;
+                }
+                let should_capture = name.ends_with(".rs")
+                    || matches!(
+                        name.as_ref(),
+                        "Cargo.toml" | "rustfmt.toml" | ".rustfmt.toml"
+                    );
+                if !should_capture {
+                    continue;
+                }
+                total_files += 1;
+                if total_files > MAX_RUST_FORMATTER_SNAPSHOT_FILES {
+                    return Err(format!(
+                        "Rust workspace snapshot exceeded {MAX_RUST_FORMATTER_SNAPSHOT_FILES} files cap; refusing remote approval"
+                    ));
+                }
+                #[allow(clippy::unnecessary_cast)]
+                let at_len = if at_st.st_size < 0 {
+                    0u64
+                } else {
+                    at_st.st_size as u64
+                };
+                total_bytes = total_bytes.saturating_add(at_len);
+                if total_bytes > MAX_RUST_FORMATTER_SNAPSHOT_BYTES {
+                    return Err(format!(
+                        "Rust workspace snapshot exceeded {MAX_RUST_FORMATTER_SNAPSHOT_BYTES} bytes cap; refusing remote approval"
+                    ));
+                }
+                #[allow(clippy::unnecessary_cast)]
+                let at_nlink = at_st.st_nlink as u64;
+                if at_nlink != 1 {
+                    return Err(format!(
+                        "workspace_file_mutated_since_staged: refusing hardlinked file '{}' in Rust workspace snapshot",
+                        display_child.display()
+                    ));
+                }
+                // SAFETY: `dir_fd` is a valid directory fd and `c_name` is a basename.
+                let file_raw_fd = unsafe {
+                    libc::openat(
+                        dir_fd,
+                        c_name.as_ptr(),
+                        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    )
+                };
+                if file_raw_fd < 0 {
+                    let err = std::io::Error::last_os_error();
+                    return Err(format!(
+                        "workspace_file_mutated_since_staged: failed opening '{}' via openat(O_NOFOLLOW): {err}",
+                        display_child.display()
+                    ));
+                }
+                // SAFETY: `file_raw_fd` is a newly opened regular file fd owned by `child_file`.
+                let child_file = unsafe { fs::File::from_raw_fd(file_raw_fd) };
+                let mut fd_st = std::mem::MaybeUninit::<libc::stat>::uninit();
+                // SAFETY: `child_file` owns a live fd and `fd_st` is writable `libc::stat`.
+                if unsafe { libc::fstat(child_file.as_raw_fd(), fd_st.as_mut_ptr()) } != 0 {
+                    let err = std::io::Error::last_os_error();
+                    return Err(format!(
+                        "workspace_file_mutated_since_staged: failed fstat on '{}': {err}",
+                        display_child.display()
+                    ));
+                }
+                // SAFETY: `fstat` succeeded, initializing `fd_st`.
+                let fd_st = unsafe { fd_st.assume_init() };
+                #[allow(clippy::unnecessary_cast)]
+                let fd_nlink = fd_st.st_nlink as u64;
+                if (fd_st.st_mode & libc::S_IFMT) != libc::S_IFREG
+                    || fd_st.st_dev != at_st.st_dev
+                    || fd_st.st_ino != at_st.st_ino
+                    || fd_nlink != 1
+                {
+                    return Err(format!(
+                        "workspace_file_mutated_since_staged: file '{}' changed or hardlinked during openat",
+                        display_child.display()
+                    ));
+                }
+                let fmeta = child_file.metadata().map_err(|e| {
+                    format!(
+                        "workspace_file_mutated_since_staged: failed metadata on '{}': {e}",
+                        display_child.display()
+                    )
+                })?;
+                let max_single: u64 = 16 * 1024 * 1024;
+                let mut bytes =
+                    Vec::with_capacity(usize::try_from(at_len.min(64 * 1024)).unwrap_or(0));
+                (&child_file)
+                    .take(max_single + 1)
+                    .read_to_end(&mut bytes)
+                    .map_err(|e| {
+                        format!(
+                            "workspace_file_mutated_since_staged: failed reading '{}' via openat: {e}",
+                            display_child.display()
+                        )
+                    })?;
+                if (bytes.len() as u64) > max_single {
+                    return Err(format!(
+                        "workspace_file_mutated_since_staged: '{}' exceeds 16 MiB single-file cap",
+                        display_child.display()
+                    ));
+                }
+                let mtime_ns = fmeta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let base = OptionalFileIdentityBaseline::Present(FileIdentityDigest {
+                    dev: fmeta.dev(),
+                    ino: fmeta.ino(),
+                    len: bytes.len() as u64,
+                    mtime_ns,
+                    sha256_hex: sha256_hex(&bytes),
+                });
+                map.insert(rel, base);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let mut stack = vec![canon_root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let rd = fs::read_dir(&dir)
+                .map_err(|e| format!("failed reading workspace dir '{}': {e}", dir.display()))?;
+            let mut children = Vec::new();
+            for ent_res in rd {
+                let ent =
+                    ent_res.map_err(|e| format!("dir entry error in '{}': {e}", dir.display()))?;
+                children.push(ent);
+            }
+            children.sort_by_key(|e| e.file_name());
+            for ent in children {
+                let name_os = ent.file_name();
+                let name = name_os.to_string_lossy();
+                if matches!(
+                    name.as_ref(),
+                    ".git" | ".selfware" | "target" | "node_modules"
+                ) {
+                    continue;
+                }
+                let path = ent.path();
+                let meta = fs::symlink_metadata(&path)
+                    .map_err(|e| format!("failed stating '{}': {e}", path.display()))?;
+                if meta.file_type().is_symlink() {
+                    if fs::metadata(&path).is_ok_and(|m| m.is_dir())
+                        || name.ends_with(".rs")
+                        || matches!(
+                            name.as_ref(),
+                            "Cargo.toml" | "Cargo.lock" | "rustfmt.toml" | ".rustfmt.toml"
+                        )
+                    {
+                        return Err(format!(
+                            "workspace_file_mutated_since_staged: refusing symlink '{}' in Rust workspace snapshot",
+                            path.display()
+                        ));
+                    }
+                    continue;
+                }
+                if meta.file_type().is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                if !meta.file_type().is_file() {
+                    continue;
+                }
+                let should_capture = name.ends_with(".rs")
+                    || matches!(
+                        name.as_ref(),
+                        "Cargo.toml" | "rustfmt.toml" | ".rustfmt.toml"
+                    );
+                if !should_capture {
+                    continue;
+                }
+                total_files += 1;
+                if total_files > MAX_RUST_FORMATTER_SNAPSHOT_FILES {
+                    return Err(format!(
+                        "Rust workspace snapshot exceeded {MAX_RUST_FORMATTER_SNAPSHOT_FILES} files cap; refusing remote approval"
+                    ));
+                }
+                total_bytes = total_bytes.saturating_add(meta.len());
+                if total_bytes > MAX_RUST_FORMATTER_SNAPSHOT_BYTES {
+                    return Err(format!(
+                        "Rust workspace snapshot exceeded {MAX_RUST_FORMATTER_SNAPSHOT_BYTES} bytes cap; refusing remote approval"
+                    ));
+                }
+                let rel = path
+                    .strip_prefix(canon_root)
+                    .map_err(|_| format!("path '{}' escaped workspace root", path.display()))?
+                    .to_string_lossy()
+                    .into_owned();
+                let base = inspect_file_identity_digest_nofollow(&path, 16 * 1024 * 1024)?;
+                map.insert(rel, base);
+            }
+        }
+    }
+
+    let entries: Vec<(String, OptionalFileIdentityBaseline)> = map.into_iter().collect();
+    let mut payload = Vec::with_capacity(256 + entries.len() * 112 + canonical_args.len());
+    payload.extend_from_slice(b"selfware-rust-ws-toctou:v1\0");
+    payload.extend_from_slice(canon_root.to_string_lossy().as_bytes());
+    payload.push(0);
+    payload.extend_from_slice(tool_name.trim().as_bytes());
+    payload.push(0);
+    payload.extend_from_slice(entries.len().to_string().as_bytes());
+    payload.push(0);
+    for (rel, base) in &entries {
+        encode_optional_file_identity_into(&mut payload, rel, base);
+    }
+    payload.extend_from_slice(canonical_args);
+    Ok((
+        RustWorkspaceSnapshot {
+            workspace_root: canon_root.to_path_buf(),
+            entries,
+        },
+        payload,
+    ))
+}
+
+const COVERED_PACKAGE_MANIFEST_AND_LOCKFILES: &[&str] = &[
+    "Cargo.toml",
+    "Cargo.lock",
+    "package.json",
+    "package-lock.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "pyproject.toml",
+    "requirements.txt",
+    "uv.lock",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PackageManifestSnapshot {
+    workspace_root: PathBuf,
+    tracked_rel_paths: Vec<String>,
+    entries: Vec<(String, OptionalFileIdentityBaseline)>,
+}
+
+fn capture_package_manifest_snapshot_live(
+    workspace_root: &Path,
+    canon_root: &Path,
+    tool_name: &str,
+    args: &Value,
+    tracked_rel_override: Option<&[String]>,
+    canonical_args: &[u8],
+) -> Result<(PackageManifestSnapshot, Vec<u8>), String> {
+    let tracked_rel_paths: Vec<String> = if let Some(existing) = tracked_rel_override {
+        existing.to_vec()
+    } else {
+        let mut rel_set: BTreeSet<String> = COVERED_PACKAGE_MANIFEST_AND_LOCKFILES
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        if let Some(obj) = args.as_object() {
+            for key in [
+                "manifest_path",
+                "requirements",
+                "requirements_file",
+                "lockfile",
+                "path",
+            ] {
+                if let Some(raw) = obj
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let resolved = resolve_workspace_target_nofollow(
+                        workspace_root,
+                        canon_root,
+                        Path::new(raw),
+                    )?;
+                    let rel = resolved
+                        .strip_prefix(canon_root)
+                        .map_err(|_| format!("package target '{}' escaped workspace_root", raw))?
+                        .to_string_lossy()
+                        .into_owned();
+                    rel_set.insert(rel);
+                }
+            }
+        }
+        rel_set.into_iter().collect()
+    };
+
+    let mut entries = Vec::with_capacity(tracked_rel_paths.len());
+    for rel in &tracked_rel_paths {
+        let resolved = resolve_workspace_target_nofollow(canon_root, canon_root, Path::new(rel))?;
+        let base = inspect_file_identity_digest_nofollow(&resolved, 32 * 1024 * 1024)?;
+        entries.push((rel.clone(), base));
+    }
+
+    let mut payload = Vec::with_capacity(256 + entries.len() * 112 + canonical_args.len());
+    payload.extend_from_slice(b"selfware-pkg-ws-toctou:v1\0");
+    payload.extend_from_slice(canon_root.to_string_lossy().as_bytes());
+    payload.push(0);
+    payload.extend_from_slice(tool_name.trim().as_bytes());
+    payload.push(0);
+    payload.extend_from_slice(entries.len().to_string().as_bytes());
+    payload.push(0);
+    for (rel, base) in &entries {
+        encode_optional_file_identity_into(&mut payload, rel, base);
+    }
+    payload.extend_from_slice(canonical_args);
+    Ok((
+        PackageManifestSnapshot {
+            workspace_root: canon_root.to_path_buf(),
+            tracked_rel_paths,
+            entries,
+        },
+        payload,
+    ))
 }
 
 /// Extract, validate (`O_NOFOLLOW`, no-symlink ancestors, `workspace_root` containment),
@@ -7499,18 +13035,37 @@ fn paired_device_satisfies_live_attestation_trust(guard: &HubState, dev: &Paired
         return false;
     }
 
-    let fmt = dev
-        .biometric_attestation_format
-        .as_deref()
-        .map(str::trim)
-        .unwrap_or("");
-    if matches!(
-        fmt,
-        ATTESTATION_FORMAT_ANDROID_KEY_X509_V1 | ATTESTATION_FORMAT_APPLE_APP_ATTEST_CBOR_V1
-    ) && dev.biometric_attestation_chain_serials_hex.is_empty()
-    {
-        // X.509 / AppAttest paired device missing persisted chain serials -> fail closed (`P1 #7c`).
+    let Some(raw_fmt) = dev.biometric_attestation_format.as_deref() else {
         return false;
+    };
+    let fmt = raw_fmt.trim();
+    match fmt {
+        ATTESTATION_FORMAT_ANDROID_KEY_X509_V1 | ATTESTATION_FORMAT_APPLE_APP_ATTEST_CBOR_V1 => {
+            if dev.biometric_attestation_chain_serials_hex.is_empty() {
+                // X.509 / AppAttest paired device missing persisted chain serials -> fail closed (`P1 #7c`).
+                return false;
+            }
+        }
+        ATTESTATION_FORMAT_P256_ROOT_TRANSCRIPT_V1 => {
+            let anchored_to_x509_root_cert = guard
+                .trusted_attestation_root_certs_der
+                .values()
+                .filter_map(|der| parse_x509_der_certificate(der).ok())
+                .any(|parsed| {
+                    let matches_spki = spki_pin_opt
+                        .is_some_and(|pin| ct_eq(&sha256_bytes(&parsed.spki_raw), &pin));
+                    let matches_p256 = match (&parsed.public_key, p256_root_opt) {
+                        (X509SubjectPublicKey::EcP256(pk), Some(rpk)) => ct_eq(pk, &rpk),
+                        _ => false,
+                    };
+                    matches_spki || matches_p256
+                });
+            if anchored_to_x509_root_cert && dev.biometric_attestation_chain_serials_hex.is_empty()
+            {
+                return false;
+            }
+        }
+        _ => return false,
     }
 
     for ser in &dev.biometric_attestation_chain_serials_hex {
@@ -7549,6 +13104,17 @@ fn paired_device_satisfies_live_attestation_trust(guard: &HubState, dev: &Paired
     true
 }
 
+fn invalidate_committed_leases_for_devices_locked(
+    guard: &mut HubState,
+    invalidated_device_ids: &[String],
+) {
+    guard.committed_execution_leases.retain(|_, lease| {
+        !invalidated_device_ids
+            .iter()
+            .any(|rev_id| rev_id == &lease.decided_by_device_id)
+    });
+}
+
 fn cancel_all_pending_approvals_on_trust_invalidation_locked(
     guard: &mut HubState,
     invalidated_device_ids: &[String],
@@ -7567,11 +13133,7 @@ fn cancel_all_pending_approvals_on_trust_invalidation_locked(
         guard.pre_dispatch_revalidators.remove(&id);
         guard.mutated_payload_hashes.remove(&id);
     }
-    guard.committed_execution_leases.retain(|_, lease| {
-        !invalidated_device_ids
-            .iter()
-            .any(|rev_id| rev_id == &lease.decided_by_device_id)
-    });
+    invalidate_committed_leases_for_devices_locked(guard, invalidated_device_ids);
 }
 
 fn revoke_invalidated_attested_devices_locked(
@@ -7665,6 +13227,7 @@ struct HubState {
     trusted_attestation_root_certs_der: BTreeMap<String, Vec<u8>>,
     revoked_attestation_serials: BTreeSet<String>,
     expected_apple_app_id: Option<String>,
+    trusted_roots_file_backed: bool,
     disk_backed_root_labels: HashSet<String>,
     in_memory_root_labels: HashSet<String>,
     disk_backed_revoked_serials: HashSet<String>,
@@ -8018,11 +13581,33 @@ impl DeviceMeshHub {
 
         let mut disk_backed_root_labels = HashSet::new();
         let mut disk_backed_revoked_serials = HashSet::new();
+        for lbl in trusted_attestation_roots_spki_sha256
+            .keys()
+            .chain(trusted_attestation_roots_p256.keys())
+            .chain(trusted_attestation_root_certs_der.keys())
+        {
+            disk_backed_root_labels.insert(lbl.clone());
+        }
+        for ser in &revoked_attestation_serials {
+            disk_backed_revoked_serials.insert(ser.clone());
+        }
+        let mut trusted_roots_file_backed = false;
         let trusted_roots_load_error = if identity_load_error.is_some() {
             None
         } else {
             match read_persisted_trusted_roots_if_present(&root_path) {
                 Ok(Some(disk_roots)) => {
+                    trusted_roots_file_backed = true;
+                    // Single-truth PKI store (`Track 4 P1-4`): when `mesh_trusted_roots.json`
+                    // exists on disk, it is the authoritative source of truth for enrolled roots
+                    // and revoked serials so a removed root or unrevoked serial never resurrects
+                    // from an older `mesh_state.json` snapshot.
+                    trusted_attestation_roots_p256.clear();
+                    trusted_attestation_roots_spki_sha256.clear();
+                    trusted_attestation_root_certs_der.clear();
+                    revoked_attestation_serials.clear();
+                    disk_backed_root_labels.clear();
+                    disk_backed_revoked_serials.clear();
                     for (label, sha_hex) in &disk_roots.trusted_roots_spki_sha256 {
                         if let Ok(pin) = hex_decode_exact::<32>(sha_hex) {
                             trusted_attestation_roots_spki_sha256.insert(label.clone(), pin);
@@ -8064,6 +13649,8 @@ impl DeviceMeshHub {
                         if !clean.is_empty() {
                             expected_apple_app_id = Some(clean.to_string());
                         }
+                    } else {
+                        expected_apple_app_id = None;
                     }
                     None
                 }
@@ -8150,6 +13737,7 @@ impl DeviceMeshHub {
             trusted_attestation_root_certs_der,
             revoked_attestation_serials,
             expected_apple_app_id,
+            trusted_roots_file_backed,
             disk_backed_root_labels,
             in_memory_root_labels: HashSet::new(),
             disk_backed_revoked_serials,
@@ -8445,6 +14033,7 @@ impl DeviceMeshHub {
             guard.pubkey_pairing_watermarks_ms = next_attest.pubkey_pairing_watermarks_ms;
             guard.state_version = next_version;
             guard.next_pairing_generation = next_gen;
+            invalidate_committed_leases_for_devices_locked(&mut guard, &[target_id.to_string()]);
             Ok(true)
         })
     }
@@ -8571,49 +14160,129 @@ impl DeviceMeshHub {
         Ok(spki_sha)
     }
 
-    /// Remove an enrolled trusted attestation root by `root_label`, immediately revoking any
-    /// paired devices anchored to that root and cancelling their pending approvals (`P1 #7c`).
-    pub fn remove_trusted_attestation_root(&self, root_label: &str) -> Result<bool, String> {
-        let label = root_label.trim();
-        let mut guard = self
-            .state
-            .lock()
-            .map_err(|_| "mesh state lock poisoned".to_string())?;
-        let r1 = guard.trusted_attestation_roots_p256.remove(label).is_some();
-        let r2 = guard
-            .trusted_attestation_roots_spki_sha256
-            .remove(label)
-            .is_some();
-        let r3 = guard
-            .trusted_attestation_root_certs_der
-            .remove(label)
-            .is_some();
-        guard.in_memory_root_labels.remove(label);
-        guard.disk_backed_root_labels.remove(label);
-        let removed = r1 || r2 || r3;
-        if removed {
-            let invalidated =
-                revoke_invalidated_attested_devices_locked(&self.project_root, &mut guard);
-            if invalidated.is_empty() && guard.persisted_load_error.is_none() {
-                let mesh_vault_dir = self.project_root.join(".selfware").join("mesh_vault");
-                let state_path = mesh_vault_dir.join(MESH_STATE_FILENAME);
-                if fs::symlink_metadata(&state_path).is_ok() {
-                    guard.state_version = guard.state_version.saturating_add(1);
-                    let attest = guard.snapshot_attestation();
-                    let snapshot = build_persisted_mesh_snapshot(
-                        guard.state_version,
-                        guard.next_pairing_generation,
-                        &guard.paired_devices,
-                        &attest,
-                        guard.highest_consumed_totp_step,
-                        &guard.vault_versions,
-                        &guard.vault_digests,
-                    );
-                    let _ = persist_mesh_state_file(&mesh_vault_dir, &snapshot);
+    fn sync_persisted_trust_and_mesh_state_locked(
+        &self,
+        guard: &mut HubState,
+        always_write_trusted_roots: bool,
+    ) -> Result<Option<PathBuf>, MeshError> {
+        let roots_file_path = self
+            .project_root
+            .join(".selfware")
+            .join(MESH_TRUSTED_ROOTS_FILENAME);
+        let mesh_vault_dir = self.project_root.join(".selfware").join("mesh_vault");
+        let state_file_path = mesh_vault_dir.join(MESH_STATE_FILENAME);
+        let write_roots =
+            always_write_trusted_roots || fs::symlink_metadata(&roots_file_path).is_ok();
+        let write_state = fs::symlink_metadata(&state_file_path).is_ok();
+
+        let store = PersistedMeshTrustedRoots {
+            schema_version: MESH_TRUSTED_ROOTS_SCHEMA_VERSION,
+            trusted_roots_spki_sha256: guard
+                .trusted_attestation_roots_spki_sha256
+                .iter()
+                .map(|(k, v)| (k.clone(), hex::encode(v)))
+                .collect(),
+            trusted_roots_p256_hex: guard
+                .trusted_attestation_roots_p256
+                .iter()
+                .map(|(k, v)| (k.clone(), hex::encode(v)))
+                .collect(),
+            trusted_root_certs_der_hex: guard
+                .trusted_attestation_root_certs_der
+                .iter()
+                .map(|(k, v)| (k.clone(), hex::encode(v)))
+                .collect(),
+            revoked_attestation_serials: guard.revoked_attestation_serials.clone(),
+            expected_apple_app_id: guard.expected_apple_app_id.clone(),
+        };
+
+        let mut saved_roots_path = None;
+        if write_roots {
+            let p = write_persisted_trusted_roots_under_op_lock(&self.project_root, &store)?;
+            guard.trusted_roots_load_error = None;
+            guard.trusted_roots_file_backed = true;
+            guard.in_memory_root_labels.clear();
+            guard.in_memory_revoked_serials.clear();
+            guard.disk_backed_root_labels = store
+                .trusted_roots_spki_sha256
+                .keys()
+                .chain(store.trusted_roots_p256_hex.keys())
+                .chain(store.trusted_root_certs_der_hex.keys())
+                .cloned()
+                .collect();
+            guard.disk_backed_revoked_serials =
+                store.revoked_attestation_serials.iter().cloned().collect();
+            saved_roots_path = Some(p);
+        }
+
+        if write_state && guard.persisted_load_error.is_none() {
+            if let Ok(Some(disk_cur)) = read_persisted_mesh_state_if_present(&self.project_root) {
+                if disk_cur.state_version > guard.state_version {
+                    guard.state_version = disk_cur.state_version;
                 }
             }
+            guard.state_version = guard.state_version.saturating_add(1);
+            guard.next_pairing_generation = guard.next_pairing_generation.max(guard.state_version);
+            let attest = guard.snapshot_attestation();
+            let snapshot = build_persisted_mesh_snapshot(
+                guard.state_version,
+                guard.next_pairing_generation,
+                &guard.paired_devices,
+                &attest,
+                guard.highest_consumed_totp_step,
+                &guard.vault_versions,
+                &guard.vault_digests,
+            );
+            persist_mesh_state_file(&mesh_vault_dir, &snapshot)?;
+            guard.in_memory_root_labels.clear();
+            guard.in_memory_revoked_serials.clear();
+            for lbl in store
+                .trusted_roots_spki_sha256
+                .keys()
+                .chain(store.trusted_roots_p256_hex.keys())
+                .chain(store.trusted_root_certs_der_hex.keys())
+            {
+                guard.disk_backed_root_labels.insert(lbl.clone());
+            }
+            for ser in &store.revoked_attestation_serials {
+                guard.disk_backed_revoked_serials.insert(ser.clone());
+            }
         }
-        Ok(removed)
+
+        Ok(saved_roots_path)
+    }
+
+    /// Remove an enrolled trusted attestation root by `root_label`, immediately revoking any
+    /// paired devices anchored to that root, cancelling pending approvals, and atomically updating
+    /// both `mesh_trusted_roots.json` and `mesh_state.json` (`P1 #7c`, `Track 4 P1-4`).
+    pub fn remove_trusted_attestation_root(&self, root_label: &str) -> Result<bool, String> {
+        let label = root_label.trim().to_string();
+        self.with_exclusive_mesh_op(false, |hub, _disk_state| {
+            hub.sync_live_trust_and_state_from_disk()?;
+            let mut guard = hub
+                .state
+                .lock()
+                .map_err(|_| MeshError::LockPoisoned("mesh state lock poisoned".to_string()))?;
+            let r1 = guard
+                .trusted_attestation_roots_p256
+                .remove(&label)
+                .is_some();
+            let r2 = guard
+                .trusted_attestation_roots_spki_sha256
+                .remove(&label)
+                .is_some();
+            let r3 = guard
+                .trusted_attestation_root_certs_der
+                .remove(&label)
+                .is_some();
+            guard.in_memory_root_labels.remove(&label);
+            guard.disk_backed_root_labels.remove(&label);
+            let removed = r1 || r2 || r3;
+            let _ = revoke_invalidated_attested_devices_locked(&hub.project_root, &mut guard);
+            hub.sync_persisted_trust_and_mesh_state_locked(&mut guard, false)?;
+            Ok(removed)
+        })
+        .map_err(|e| e.to_string())
     }
 
     /// List enrolled trusted hardware attestation P-256 roots (`label -> 130-char uncompressed hex`).
@@ -8643,49 +14312,44 @@ impl DeviceMeshHub {
     }
 
     /// Add a certificate serial number (hex or `dec:<decimal>`) to `revoked_attestation_serials`,
-    /// immediately revoking any paired devices whose attestation chain includes that serial and
-    /// cancelling pending approvals (`P1 #7c`).
+    /// immediately revoking any paired devices whose attestation chain includes that serial,
+    /// cancelling pending approvals, and atomically syncing `mesh_trusted_roots.json` and
+    /// `mesh_state.json` (`P1 #7c`, `Track 4 P1-4`).
     pub fn revoke_attestation_serial(&self, serial_hex: &str) -> Result<String, String> {
         let norm = normalize_attestation_serial_hex(serial_hex)?;
-        let mut guard = self
-            .state
-            .lock()
-            .map_err(|_| "mesh state lock poisoned".to_string())?;
-        guard.revoked_attestation_serials.insert(norm.clone());
-        guard.in_memory_revoked_serials.insert(norm.clone());
-        let invalidated =
-            revoke_invalidated_attested_devices_locked(&self.project_root, &mut guard);
-        if invalidated.is_empty() && guard.persisted_load_error.is_none() {
-            let mesh_vault_dir = self.project_root.join(".selfware").join("mesh_vault");
-            let state_path = mesh_vault_dir.join(MESH_STATE_FILENAME);
-            if fs::symlink_metadata(&state_path).is_ok() {
-                guard.state_version = guard.state_version.saturating_add(1);
-                let attest = guard.snapshot_attestation();
-                let snapshot = build_persisted_mesh_snapshot(
-                    guard.state_version,
-                    guard.next_pairing_generation,
-                    &guard.paired_devices,
-                    &attest,
-                    guard.highest_consumed_totp_step,
-                    &guard.vault_versions,
-                    &guard.vault_digests,
-                );
-                let _ = persist_mesh_state_file(&mesh_vault_dir, &snapshot);
-            }
-        }
-        Ok(norm)
+        self.with_exclusive_mesh_op(false, |hub, _disk_state| {
+            hub.sync_live_trust_and_state_from_disk()?;
+            let mut guard = hub
+                .state
+                .lock()
+                .map_err(|_| MeshError::LockPoisoned("mesh state lock poisoned".to_string()))?;
+            guard.revoked_attestation_serials.insert(norm.clone());
+            guard.in_memory_revoked_serials.insert(norm.clone());
+            let _ = revoke_invalidated_attested_devices_locked(&hub.project_root, &mut guard);
+            hub.sync_persisted_trust_and_mesh_state_locked(&mut guard, false)?;
+            Ok(norm)
+        })
+        .map_err(|e| e.to_string())
     }
 
-    /// Remove a certificate serial number (hex) from `revoked_attestation_serials`.
+    /// Remove a certificate serial number (hex) from `revoked_attestation_serials`, atomically
+    /// syncing both `mesh_trusted_roots.json` and `mesh_state.json` so unrevoked serials never
+    /// resurrect on restart or `/pair` (`Track 4 P1-4`).
     pub fn unrevoke_attestation_serial(&self, serial_hex: &str) -> Result<bool, String> {
         let norm = normalize_attestation_serial_hex(serial_hex)?;
-        let mut guard = self
-            .state
-            .lock()
-            .map_err(|_| "mesh state lock poisoned".to_string())?;
-        guard.in_memory_revoked_serials.remove(&norm);
-        guard.disk_backed_revoked_serials.remove(&norm);
-        Ok(guard.revoked_attestation_serials.remove(&norm))
+        self.with_exclusive_mesh_op(false, |hub, _disk_state| {
+            hub.sync_live_trust_and_state_from_disk()?;
+            let mut guard = hub
+                .state
+                .lock()
+                .map_err(|_| MeshError::LockPoisoned("mesh state lock poisoned".to_string()))?;
+            guard.in_memory_revoked_serials.remove(&norm);
+            guard.disk_backed_revoked_serials.remove(&norm);
+            let removed = guard.revoked_attestation_serials.remove(&norm);
+            hub.sync_persisted_trust_and_mesh_state_locked(&mut guard, false)?;
+            Ok(removed)
+        })
+        .map_err(|e| e.to_string())
     }
 
     /// Return the sorted set of revoked X.509 attestation certificate serial numbers (normalized lowercase hex).
@@ -8805,23 +14469,220 @@ impl DeviceMeshHub {
     }
 
     /// Durably persist this hub's enrolled trusted roots & revoked serials to
-    /// `<project_root>/.selfware/mesh_trusted_roots.json` (`0600`, `O_NOFOLLOW`, `nlink == 1`).
+    /// `<project_root>/.selfware/mesh_trusted_roots.json` (`0600`, `O_NOFOLLOW`, `nlink == 1`),
+    /// and synchronize `mesh_state.json` if present on disk (`Track 4 P1-4`).
     pub fn save_trusted_roots_to_disk(&self) -> Result<PathBuf, MeshError> {
-        let store = self.export_trusted_roots_store()?;
-        let path = write_persisted_trusted_roots(&self.project_root, &store)?;
-        if let Ok(mut guard) = self.state.lock() {
-            guard.trusted_roots_load_error = None;
-            guard.disk_backed_root_labels = store
-                .trusted_roots_spki_sha256
-                .keys()
-                .chain(store.trusted_roots_p256_hex.keys())
-                .chain(store.trusted_root_certs_der_hex.keys())
-                .cloned()
-                .collect();
-            guard.disk_backed_revoked_serials =
-                store.revoked_attestation_serials.into_iter().collect();
+        self.with_exclusive_mesh_op(false, |hub, _disk_state| {
+            let mut guard = hub
+                .state
+                .lock()
+                .map_err(|_| MeshError::LockPoisoned("mesh lock poisoned".to_string()))?;
+            let path = hub
+                .sync_persisted_trust_and_mesh_state_locked(&mut guard, true)?
+                .ok_or_else(|| {
+                    MeshError::PersistenceFailed(
+                        "expected mesh_trusted_roots.json path from sync".to_string(),
+                    )
+                })?;
+            Ok(path)
+        })
+    }
+
+    /// Reload both `mesh_trusted_roots.json` and `mesh_state.json` if present on disk, immediately
+    /// revoking invalidated devices and cancelling affected pending approvals and committed
+    /// execution leases when an independent CLI `DeviceMeshHub` process modifies trust or device
+    /// revocation state (`Track 4 P1-4`, `P1 #2`).
+    pub fn sync_live_trust_and_state_from_disk(&self) -> Result<(), MeshError> {
+        self.refresh_trusted_roots_from_disk_if_present()?;
+
+        let roots_present = matches!(
+            read_persisted_trusted_roots_if_present(&self.project_root),
+            Ok(Some(_))
+        );
+        let disk_state_opt = match read_persisted_mesh_state_if_present(&self.project_root) {
+            Ok(opt) => opt,
+            Err(err) => {
+                if let Ok(mut guard) = self.state.lock() {
+                    guard.persisted_load_error = Some(err.to_string());
+                }
+                return Err(err);
+            }
+        };
+
+        if let Some(mut disk) = disk_state_opt {
+            let mut guard = self
+                .state
+                .lock()
+                .map_err(|_| MeshError::LockPoisoned("mesh lock poisoned".to_string()))?;
+            if disk.state_version > guard.state_version {
+                for dev in disk.paired_devices.values_mut() {
+                    let mut norm_serials =
+                        Vec::with_capacity(dev.biometric_attestation_chain_serials_hex.len());
+                    let mut serial_err = false;
+                    for raw_ser in &dev.biometric_attestation_chain_serials_hex {
+                        match normalize_attestation_serial_hex(raw_ser) {
+                            Ok(n) => {
+                                if !norm_serials.contains(&n) {
+                                    norm_serials.push(n);
+                                }
+                            }
+                            Err(_) => {
+                                serial_err = true;
+                                break;
+                            }
+                        }
+                    }
+                    if serial_err {
+                        dev.revoked = true;
+                        dev.biometric_hardware_attested = false;
+                    } else {
+                        dev.biometric_attestation_chain_serials_hex = norm_serials;
+                    }
+                }
+
+                let invalidated_or_rotated: Vec<String> = guard
+                    .paired_devices
+                    .iter()
+                    .filter_map(|(dev_id, prev_dev)| match disk.paired_devices.get(dev_id) {
+                        None => Some(dev_id.clone()),
+                        Some(cur_dev)
+                            if cur_dev.revoked
+                                || cur_dev.pairing_generation != prev_dev.pairing_generation =>
+                        {
+                            Some(dev_id.clone())
+                        }
+                        _ => None,
+                    })
+                    .collect();
+
+                guard.paired_devices = disk.paired_devices;
+                for (dev_id, &wm) in &disk.device_pairing_watermarks_ms {
+                    guard
+                        .device_pairing_watermarks_ms
+                        .entry(dev_id.clone())
+                        .and_modify(|cur| *cur = (*cur).max(wm))
+                        .or_insert(wm);
+                }
+                for (pk, &wm) in &disk.pubkey_pairing_watermarks_ms {
+                    guard
+                        .pubkey_pairing_watermarks_ms
+                        .entry(pk.clone())
+                        .and_modify(|cur| *cur = (*cur).max(wm))
+                        .or_insert(wm);
+                }
+                let max_dev_gen = guard
+                    .paired_devices
+                    .values()
+                    .map(|d| d.pairing_generation)
+                    .max()
+                    .unwrap_or(0);
+                guard.next_pairing_generation = guard
+                    .next_pairing_generation
+                    .max(disk.next_pairing_generation)
+                    .max(max_dev_gen)
+                    .max(disk.state_version);
+
+                if !roots_present {
+                    let prev_disk_labels: Vec<String> =
+                        guard.disk_backed_root_labels.drain().collect();
+                    for lbl in prev_disk_labels {
+                        if !guard.in_memory_root_labels.contains(&lbl) {
+                            guard.trusted_attestation_roots_p256.remove(&lbl);
+                            guard.trusted_attestation_roots_spki_sha256.remove(&lbl);
+                            guard.trusted_attestation_root_certs_der.remove(&lbl);
+                        }
+                    }
+                    let prev_disk_serials: Vec<String> =
+                        guard.disk_backed_revoked_serials.drain().collect();
+                    for ser in prev_disk_serials {
+                        if !guard.in_memory_revoked_serials.contains(&ser) {
+                            guard.revoked_attestation_serials.remove(&ser);
+                        }
+                    }
+                    for (label, pk_hex) in &disk.trusted_attestation_roots_p256_hex {
+                        if let Ok(raw) = hex::decode(pk_hex.trim()) {
+                            if let Some(norm) = p256_normalize_uncompressed_pubkey(&raw) {
+                                let spki_der = p256_spki_der_from_uncompressed(&norm);
+                                guard
+                                    .trusted_attestation_roots_spki_sha256
+                                    .insert(label.clone(), sha256_bytes(&spki_der));
+                                guard
+                                    .trusted_attestation_roots_p256
+                                    .insert(label.clone(), norm);
+                                guard.disk_backed_root_labels.insert(label.clone());
+                            }
+                        }
+                    }
+                    for (label, sha_hex) in &disk.trusted_attestation_roots_spki_sha256_hex {
+                        if let Ok(pin) = hex_decode_exact::<32>(sha_hex) {
+                            guard
+                                .trusted_attestation_roots_spki_sha256
+                                .insert(label.clone(), pin);
+                            guard.disk_backed_root_labels.insert(label.clone());
+                        }
+                    }
+                    for (label, cert_hex) in &disk.trusted_attestation_root_certs_der_hex {
+                        if let Ok(der) = hex::decode(cert_hex.trim()) {
+                            if let Ok(parsed) = parse_x509_der_certificate(&der) {
+                                guard
+                                    .trusted_attestation_roots_spki_sha256
+                                    .insert(label.clone(), sha256_bytes(&parsed.spki_raw));
+                                if let X509SubjectPublicKey::EcP256(pk) = parsed.public_key {
+                                    guard
+                                        .trusted_attestation_roots_p256
+                                        .insert(label.clone(), pk);
+                                }
+                                guard
+                                    .trusted_attestation_root_certs_der
+                                    .insert(label.clone(), der);
+                                guard.disk_backed_root_labels.insert(label.clone());
+                            }
+                        }
+                    }
+                    for ser in &disk.revoked_attestation_serials {
+                        if let Ok(norm) = normalize_attestation_serial_hex(ser) {
+                            guard.revoked_attestation_serials.insert(norm.clone());
+                            guard.disk_backed_revoked_serials.insert(norm);
+                        }
+                    }
+                    guard.expected_apple_app_id = disk
+                        .expected_apple_app_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                }
+
+                if let Some(disk_step) = disk.highest_consumed_totp_step {
+                    let next_highest = guard
+                        .highest_consumed_totp_step
+                        .map_or(disk_step, |cur| cur.max(disk_step));
+                    guard.highest_consumed_totp_step = Some(next_highest);
+                    guard.consumed_totp_steps.insert(disk_step);
+                    guard.consumed_totp_order.push_back(disk_step);
+                }
+                for slot in &disk.vault_slots {
+                    let key = (
+                        slot.device_id.clone(),
+                        slot.app_id.clone(),
+                        slot.artifact_kind.clone(),
+                    );
+                    guard.vault_versions.insert(key.clone(), slot.version);
+                    if !slot.blob_sha256.is_empty() {
+                        guard.vault_digests.insert(key, slot.blob_sha256.clone());
+                    }
+                }
+                guard.state_version = disk.state_version;
+                if !invalidated_or_rotated.is_empty() {
+                    invalidate_committed_leases_for_devices_locked(
+                        &mut guard,
+                        &invalidated_or_rotated,
+                    );
+                }
+            }
+            let _ = revoke_invalidated_attested_devices_locked(&self.project_root, &mut guard);
         }
-        Ok(path)
+        Ok(())
     }
 
     /// Refresh `<project_root>/.selfware/mesh_trusted_roots.json` if present on disk, failing closed
@@ -8842,21 +14703,25 @@ impl DeviceMeshHub {
             .map_err(|_| MeshError::LockPoisoned("mesh lock poisoned".to_string()))?;
         guard.trusted_roots_load_error = None;
 
-        // Clear previously disk-loaded labels/serials that are not pinned in memory, then re-apply disk store.
-        let prev_disk_labels: Vec<String> = guard.disk_backed_root_labels.drain().collect();
-        for lbl in prev_disk_labels {
-            if !guard.in_memory_root_labels.contains(&lbl) {
-                guard.trusted_attestation_roots_p256.remove(&lbl);
-                guard.trusted_attestation_roots_spki_sha256.remove(&lbl);
-                guard.trusted_attestation_root_certs_der.remove(&lbl);
+        if disk_opt.is_some() || guard.trusted_roots_file_backed {
+            // Clear previously disk-loaded labels/serials that are not pinned in memory, then re-apply disk store.
+            let prev_disk_labels: Vec<String> = guard.disk_backed_root_labels.drain().collect();
+            for lbl in prev_disk_labels {
+                if !guard.in_memory_root_labels.contains(&lbl) {
+                    guard.trusted_attestation_roots_p256.remove(&lbl);
+                    guard.trusted_attestation_roots_spki_sha256.remove(&lbl);
+                    guard.trusted_attestation_root_certs_der.remove(&lbl);
+                }
+            }
+            let prev_disk_serials: Vec<String> =
+                guard.disk_backed_revoked_serials.drain().collect();
+            for ser in prev_disk_serials {
+                if !guard.in_memory_revoked_serials.contains(&ser) {
+                    guard.revoked_attestation_serials.remove(&ser);
+                }
             }
         }
-        let prev_disk_serials: Vec<String> = guard.disk_backed_revoked_serials.drain().collect();
-        for ser in prev_disk_serials {
-            if !guard.in_memory_revoked_serials.contains(&ser) {
-                guard.revoked_attestation_serials.remove(&ser);
-            }
-        }
+        guard.trusted_roots_file_backed = disk_opt.is_some();
 
         if let Some(disk_roots) = disk_opt {
             for (label, sha_hex) in &disk_roots.trusted_roots_spki_sha256 {
@@ -8956,12 +14821,16 @@ impl DeviceMeshHub {
     /// and at least one active (non-revoked), hardware-attested NIST P-256 biometric device
     /// is paired and eligible to settle `POST /api/mesh/approvals/:id/decide` (`P0 #3`).
     pub fn can_originate_remote_approvals(&self) -> bool {
+        if self.sync_live_trust_and_state_from_disk().is_err() {
+            return false;
+        }
         let Ok(mut guard) = self.state.lock() else {
             return false;
         };
         if !guard.lan_mesh_enabled
             || guard.identity_load_error.is_some()
             || guard.persisted_load_error.is_some()
+            || guard.trusted_roots_load_error.is_some()
         {
             return false;
         }
@@ -8972,7 +14841,20 @@ impl DeviceMeshHub {
             .any(|d| paired_device_satisfies_live_attestation_trust(&guard, d))
     }
 
-    /// Register a live in-process [`DeviceMeshHub`] serving `workspace_root` so agents and
+    /// Return `true` when [`Self::can_originate_remote_approvals`] holds AND `(tool_name, args)`
+    /// belongs to an operation-specific TOCTOU-covered tool class (`P1 #4`).
+    pub fn can_originate_remote_approvals_for_tool(&self, tool_name: &str, args: &Value) -> bool {
+        if !is_tool_covered_for_remote_approval(tool_name, args)
+            || !self.can_originate_remote_approvals()
+        {
+            return false;
+        }
+        if is_shell_execution_tool(tool_name.trim()) && !self.project_root.as_os_str().is_empty() {
+            return capture_shell_workspace_baseline(&self.project_root, tool_name, args, b"{}")
+                .is_ok();
+        }
+        true
+    }
     /// supervised subagents in that workspace originate approvals on the exact live hub (`Audit-04`).
     pub fn register_active_for_workspace(workspace_root: &Path, hub: &Arc<Self>) {
         if workspace_root.as_os_str().is_empty() {
@@ -9082,6 +14964,44 @@ impl DeviceMeshHub {
         }
     }
 
+    /// Consume the single-use armed [`ApprovedExecutionLease`] bound to `approval_id` right before
+    /// `tool_dispatch` executes the approved tool call (`P0-E`, `P1 #2`).
+    pub fn take_armed_execution_lease_by_id(
+        &self,
+        approval_id: &str,
+    ) -> Option<ApprovedExecutionLease> {
+        let id = approval_id.trim();
+        if id.is_empty() {
+            return None;
+        }
+        let mut guard = self.state.lock().ok()?;
+        let armed = guard
+            .committed_execution_leases
+            .get(id)
+            .is_some_and(|lease| lease.armed_for_dispatch);
+        if !armed {
+            guard.committed_execution_leases.remove(id);
+            return None;
+        }
+        let lease = guard.committed_execution_leases.remove(id)?;
+        Some(ApprovedExecutionLease {
+            hub: Arc::new(self.clone()),
+            lease,
+        })
+    }
+
+    /// Discard any committed/armed execution lease bound to `approval_id` (e.g. when a `PreToolUse`
+    /// hook skips execution, the batch is cancelled, or pre-mutation snapshotting fails).
+    pub fn discard_armed_execution_lease_by_id(&self, approval_id: &str) {
+        let id = approval_id.trim();
+        if id.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.state.lock() {
+            guard.committed_execution_leases.remove(id);
+        }
+    }
+
     /// Consume the single-use armed [`ApprovedExecutionLease`] matching `(tool_name, args, workspace_root)`
     /// right before `tool_dispatch` executes the approved tool call (`P1 #7a`).
     pub fn take_armed_execution_lease_for_call(
@@ -9172,6 +15092,14 @@ impl DeviceMeshHub {
             .unwrap_or(0);
         let now_ms = now_unix_ms();
         sweep_expired_approvals_locked(&mut guard, now_ms);
+        if guard.approvals.contains_key(&approval_id)
+            || guard.approval_waiters.contains_key(&approval_id)
+            || guard.committed_execution_leases.contains_key(&approval_id)
+        {
+            return Err(format!(
+                "duplicate approval_id '{approval_id}' rejected: an approval card or waiter with this ID already exists"
+            ));
+        }
         let created_at_ms = now_ms.max(max_active_paired_ms);
         let card = PendingApprovalCard {
             approval_id: approval_id.clone(),
@@ -9448,15 +15376,174 @@ impl DeviceMeshHub {
                     Ok(())
                 });
                 (canon_root, payload, None, Some(closure), Some(pre_fn))
-            } else {
+            } else if is_git_mutator_tool(tool_trimmed) {
                 let canon_root = resolve_workspace_root_nofollow(req.workspace_root)?;
-                let payload = encode_generic_tool_approval_payload(
+                let (git_snap, payload) =
+                    capture_git_repo_snapshot_live(&canon_root, tool_trimmed, &canonical_args)?;
+                let expected_payload_sha = sha256_hex(&payload);
+                let expected_root = canon_root.clone();
+                let tool_owned = tool_trimmed.to_string();
+                let args_clone = canonical_args;
+                let exp_args_sha_clone = expected_args_sha.clone();
+                let closure: ToctouRevalidatorFn = Arc::new(move || {
+                    let live_root = resolve_workspace_root_nofollow(&expected_root)?;
+                    if live_root != expected_root {
+                        return Err(format!(
+                            "workspace_file_mutated_since_staged: workspace_root '{}' changed since staging",
+                            expected_root.display()
+                        ));
+                    }
+                    let live_args_sha = sha256_hex(&args_clone);
+                    if !ct_eq(live_args_sha.as_bytes(), exp_args_sha_clone.as_bytes()) {
+                        return Err(
+                            "workspace_file_mutated_since_staged: canonical git arguments SHA-256 diverged"
+                                .to_string(),
+                        );
+                    }
+                    let (live_snap, live_payload) =
+                        capture_git_repo_snapshot_live(&live_root, &tool_owned, &args_clone)?;
+                    if live_snap != git_snap {
+                        return Err(
+                            "workspace_file_mutated_since_staged: git HEAD, index, or worktree status drifted since approval"
+                                .to_string(),
+                        );
+                    }
+                    Ok(sha256_hex(&live_payload))
+                });
+                let closure_for_pre = Arc::clone(&closure);
+                let pre_fn: PreDispatchRevalidatorFn = Arc::new(move || {
+                    let live_sha = closure_for_pre()?;
+                    if !ct_eq(live_sha.as_bytes(), expected_payload_sha.as_bytes()) {
+                        return Err(
+                            "git repository baseline digest drifted before git mutator dispatch"
+                                .to_string(),
+                        );
+                    }
+                    Ok(())
+                });
+                (canon_root, payload, None, Some(closure), Some(pre_fn))
+            } else if is_rust_workspace_snapshot_tool(tool_trimmed, req.args) {
+                let canon_root = resolve_workspace_root_nofollow(req.workspace_root)?;
+                let (rust_snap, payload) = capture_rust_workspace_snapshot_live(
+                    &canon_root,
+                    tool_trimmed,
+                    &canonical_args,
+                )?;
+                let expected_payload_sha = sha256_hex(&payload);
+                let expected_root = canon_root.clone();
+                let tool_owned = tool_trimmed.to_string();
+                let args_clone = canonical_args;
+                let exp_args_sha_clone = expected_args_sha.clone();
+                let closure: ToctouRevalidatorFn = Arc::new(move || {
+                    let live_root = resolve_workspace_root_nofollow(&expected_root)?;
+                    if live_root != expected_root {
+                        return Err(format!(
+                            "workspace_file_mutated_since_staged: workspace_root '{}' changed since staging",
+                            expected_root.display()
+                        ));
+                    }
+                    let live_args_sha = sha256_hex(&args_clone);
+                    if !ct_eq(live_args_sha.as_bytes(), exp_args_sha_clone.as_bytes()) {
+                        return Err(
+                            "workspace_file_mutated_since_staged: canonical Rust workspace arguments SHA-256 diverged"
+                                .to_string(),
+                        );
+                    }
+                    let (live_snap, live_payload) =
+                        capture_rust_workspace_snapshot_live(&live_root, &tool_owned, &args_clone)?;
+                    if live_snap != rust_snap {
+                        return Err(
+                            "workspace_file_mutated_since_staged: Rust workspace Cargo.toml/rustfmt.toml/.rs snapshot drifted since approval"
+                                .to_string(),
+                        );
+                    }
+                    Ok(sha256_hex(&live_payload))
+                });
+                let closure_for_pre = Arc::clone(&closure);
+                let pre_fn: PreDispatchRevalidatorFn = Arc::new(move || {
+                    let live_sha = closure_for_pre()?;
+                    if !ct_eq(live_sha.as_bytes(), expected_payload_sha.as_bytes()) {
+                        return Err(
+                            "Rust workspace baseline digest drifted before formatter/cargo dispatch"
+                                .to_string(),
+                        );
+                    }
+                    Ok(())
+                });
+                (canon_root, payload, None, Some(closure), Some(pre_fn))
+            } else if is_package_manifest_mutator_tool(tool_trimmed) {
+                let canon_root = resolve_workspace_root_nofollow(req.workspace_root)?;
+                let (pkg_snap, payload) = capture_package_manifest_snapshot_live(
+                    req.workspace_root,
+                    &canon_root,
+                    tool_trimmed,
+                    req.args,
+                    None,
+                    &canonical_args,
+                )?;
+                let expected_payload_sha = sha256_hex(&payload);
+                let expected_root = canon_root.clone();
+                let tracked_rels = pkg_snap.tracked_rel_paths.clone();
+                let tool_owned = tool_trimmed.to_string();
+                let args_val_clone = req.args.clone();
+                let args_clone = canonical_args;
+                let exp_args_sha_clone = expected_args_sha.clone();
+                let closure: ToctouRevalidatorFn = Arc::new(move || {
+                    let live_root = resolve_workspace_root_nofollow(&expected_root)?;
+                    if live_root != expected_root {
+                        return Err(format!(
+                            "workspace_file_mutated_since_staged: workspace_root '{}' changed since staging",
+                            expected_root.display()
+                        ));
+                    }
+                    let live_args_sha = sha256_hex(&args_clone);
+                    if !ct_eq(live_args_sha.as_bytes(), exp_args_sha_clone.as_bytes()) {
+                        return Err(
+                            "workspace_file_mutated_since_staged: canonical package arguments SHA-256 diverged"
+                                .to_string(),
+                        );
+                    }
+                    let (live_snap, live_payload) = capture_package_manifest_snapshot_live(
+                        &live_root,
+                        &live_root,
+                        &tool_owned,
+                        &args_val_clone,
+                        Some(&tracked_rels),
+                        &args_clone,
+                    )?;
+                    if live_snap != pkg_snap {
+                        return Err(
+                            "workspace_file_mutated_since_staged: workspace package manifest or lockfile drifted since approval"
+                                .to_string(),
+                        );
+                    }
+                    Ok(sha256_hex(&live_payload))
+                });
+                let closure_for_pre = Arc::clone(&closure);
+                let pre_fn: PreDispatchRevalidatorFn = Arc::new(move || {
+                    let live_sha = closure_for_pre()?;
+                    if !ct_eq(live_sha.as_bytes(), expected_payload_sha.as_bytes()) {
+                        return Err(
+                            "package manifest/lockfile baseline digest drifted before dispatch"
+                                .to_string(),
+                        );
+                    }
+                    Ok(())
+                });
+                (canon_root, payload, None, Some(closure), Some(pre_fn))
+            } else if is_tool_covered_for_remote_approval(tool_trimmed, req.args) {
+                let canon_root = resolve_workspace_root_nofollow(req.workspace_root)?;
+                let root_dir_digest = snapshot_workspace_closure_nofollow(&canon_root)?;
+                let mut payload = encode_generic_tool_approval_payload(
                     &canon_root,
                     tool_trimmed,
                     &canonical_args,
                 );
+                payload.push(0);
+                payload.extend_from_slice(root_dir_digest.as_bytes());
                 let expected_payload_sha = sha256_hex(&payload);
                 let expected_root = canon_root.clone();
+                let expected_dir_digest = root_dir_digest;
                 let tool_owned = tool_trimmed.to_string();
                 let args_clone = canonical_args;
                 let exp_args_sha_clone = expected_args_sha.clone();
@@ -9472,8 +15559,17 @@ impl DeviceMeshHub {
                     if !ct_eq(live_args_sha.as_bytes(), exp_args_sha_clone.as_bytes()) {
                         return Err("canonical tool arguments SHA-256 diverged".to_string());
                     }
-                    let live_payload =
+                    let live_dir_digest = snapshot_workspace_closure_nofollow(&live_root)?;
+                    if !ct_eq(live_dir_digest.as_bytes(), expected_dir_digest.as_bytes()) {
+                        return Err(
+                            "workspace_file_mutated_since_staged: top-level workspace directory entries changed since approval"
+                                .to_string(),
+                        );
+                    }
+                    let mut live_payload =
                         encode_generic_tool_approval_payload(&live_root, &tool_owned, &args_clone);
+                    live_payload.push(0);
+                    live_payload.extend_from_slice(live_dir_digest.as_bytes());
                     Ok(sha256_hex(&live_payload))
                 });
                 let closure_for_pre = Arc::clone(&closure);
@@ -9481,13 +15577,17 @@ impl DeviceMeshHub {
                     let live_sha = closure_for_pre()?;
                     if !ct_eq(live_sha.as_bytes(), expected_payload_sha.as_bytes()) {
                         return Err(
-                            "generic approval payload digest drifted before tool dispatch"
+                            "covered orchestration/read-only approval baseline drifted before tool dispatch"
                                 .to_string(),
                         );
                     }
                     Ok(())
                 });
                 (canon_root, payload, None, Some(closure), Some(pre_fn))
+            } else {
+                return Err(format!(
+                    "remote Device Mesh approval refused for uncovered opaque mutator '{tool_trimmed}'; local interactive terminal confirmation required"
+                ));
             };
 
         let redacted_ws_path =
@@ -10534,6 +16634,17 @@ pub fn write_persisted_trusted_roots(
     project_root: &Path,
     store: &PersistedMeshTrustedRoots,
 ) -> Result<PathBuf, MeshError> {
+    let proc_lock = process_mesh_op_lock(project_root)?;
+    let _proc_guard = proc_lock
+        .lock()
+        .map_err(|_| MeshError::LockPoisoned("mesh operation lock poisoned".to_string()))?;
+    write_persisted_trusted_roots_under_op_lock(project_root, store)
+}
+
+fn write_persisted_trusted_roots_under_op_lock(
+    project_root: &Path,
+    store: &PersistedMeshTrustedRoots,
+) -> Result<PathBuf, MeshError> {
     let dot_selfware = project_root.join(".selfware");
     validate_no_symlink_ancestors(&dot_selfware)?;
     match fs::symlink_metadata(project_root) {
@@ -10555,10 +16666,6 @@ pub fn write_persisted_trusted_roots(
             )));
         }
     }
-    let proc_lock = process_mesh_op_lock(project_root)?;
-    let _proc_guard = proc_lock
-        .lock()
-        .map_err(|_| MeshError::LockPoisoned("mesh operation lock poisoned".to_string()))?;
     ensure_no_symlink_dir(&dot_selfware)?;
     #[cfg(unix)]
     let _flock_guard = acquire_mesh_flock_named(&dot_selfware, MESH_TRUSTED_ROOTS_LOCK_FILENAME)?;
@@ -10574,6 +16681,9 @@ fn persist_mesh_state_file(
     mesh_vault_dir: &Path,
     state: &PersistedMeshState,
 ) -> Result<(), MeshError> {
+    ensure_no_symlink_dir(mesh_vault_dir)?;
+    #[cfg(unix)]
+    let _flock_guard = acquire_mesh_flock(mesh_vault_dir)?;
     let mut bytes = serde_json::to_vec_pretty(state)
         .map_err(|e| MeshError::PersistenceFailed(format!("failed serializing mesh state: {e}")))?;
     bytes.push(b'\n');
@@ -10672,6 +16782,20 @@ fn reconcile_monotonic_disk_state(
 
     // Advance in-memory view if another locked writer on the same workspace committed a newer generation.
     if disk.state_version > guard.state_version {
+        let invalidated_or_rotated: Vec<String> = guard
+            .paired_devices
+            .iter()
+            .filter_map(|(dev_id, prev_dev)| match disk.paired_devices.get(dev_id) {
+                None => Some(dev_id.clone()),
+                Some(cur_dev)
+                    if cur_dev.revoked
+                        || cur_dev.pairing_generation != prev_dev.pairing_generation =>
+                {
+                    Some(dev_id.clone())
+                }
+                _ => None,
+            })
+            .collect();
         guard.paired_devices = disk.paired_devices.clone();
         for (dev_id, &wm) in &disk.device_pairing_watermarks_ms {
             guard
@@ -10712,6 +16836,20 @@ fn reconcile_monotonic_disk_state(
             .max(disk.next_pairing_generation)
             .max(max_dev_gen)
             .max(disk.state_version);
+        let prev_disk_labels: Vec<String> = guard.disk_backed_root_labels.drain().collect();
+        for lbl in prev_disk_labels {
+            if !guard.in_memory_root_labels.contains(&lbl) {
+                guard.trusted_attestation_roots_p256.remove(&lbl);
+                guard.trusted_attestation_roots_spki_sha256.remove(&lbl);
+                guard.trusted_attestation_root_certs_der.remove(&lbl);
+            }
+        }
+        let prev_disk_serials: Vec<String> = guard.disk_backed_revoked_serials.drain().collect();
+        for ser in prev_disk_serials {
+            if !guard.in_memory_revoked_serials.contains(&ser) {
+                guard.revoked_attestation_serials.remove(&ser);
+            }
+        }
         for (label, pk_hex) in &disk.trusted_attestation_roots_p256_hex {
             if let Ok(raw) = hex::decode(pk_hex.trim()) {
                 if let Some(norm) = p256_normalize_uncompressed_pubkey(&raw) {
@@ -10722,6 +16860,7 @@ fn reconcile_monotonic_disk_state(
                     guard
                         .trusted_attestation_roots_p256
                         .insert(label.clone(), norm);
+                    guard.disk_backed_root_labels.insert(label.clone());
                 }
             }
         }
@@ -10730,6 +16869,7 @@ fn reconcile_monotonic_disk_state(
                 guard
                     .trusted_attestation_roots_spki_sha256
                     .insert(label.clone(), pin);
+                guard.disk_backed_root_labels.insert(label.clone());
             }
         }
         for (label, cert_hex) in &disk.trusted_attestation_root_certs_der_hex {
@@ -10746,20 +16886,22 @@ fn reconcile_monotonic_disk_state(
                     guard
                         .trusted_attestation_root_certs_der
                         .insert(label.clone(), der);
+                    guard.disk_backed_root_labels.insert(label.clone());
                 }
             }
         }
         for ser in &disk.revoked_attestation_serials {
             if let Ok(norm) = normalize_attestation_serial_hex(ser) {
-                guard.revoked_attestation_serials.insert(norm);
+                guard.revoked_attestation_serials.insert(norm.clone());
+                guard.disk_backed_revoked_serials.insert(norm);
             }
         }
-        if let Some(ref app_id) = disk.expected_apple_app_id {
-            let t = app_id.trim();
-            if !t.is_empty() {
-                guard.expected_apple_app_id = Some(t.to_string());
-            }
-        }
+        guard.expected_apple_app_id = disk
+            .expected_apple_app_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         if let Some(disk_step) = disk.highest_consumed_totp_step {
             let next_highest = guard
                 .highest_consumed_totp_step
@@ -10780,21 +16922,46 @@ fn reconcile_monotonic_disk_state(
             }
         }
         guard.state_version = disk.state_version;
+        if !invalidated_or_rotated.is_empty() {
+            invalidate_committed_leases_for_devices_locked(guard, &invalidated_or_rotated);
+        }
     }
     Ok(guard.state_version)
 }
 
 #[cfg(unix)]
+thread_local! {
+    static HELD_MESH_FLOCK_PATHS: std::cell::RefCell<BTreeMap<PathBuf, usize>> =
+        const { std::cell::RefCell::new(BTreeMap::new()) };
+}
+
+#[cfg(unix)]
 struct MeshFlockGuard {
-    file: fs::File,
+    file: Option<fs::File>,
+    lock_path: PathBuf,
 }
 
 #[cfg(unix)]
 impl Drop for MeshFlockGuard {
     fn drop(&mut self) {
         use std::os::fd::AsRawFd;
-        unsafe {
-            let _ = libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
+        let should_unlock = HELD_MESH_FLOCK_PATHS.with(|cell| {
+            let mut map = cell.borrow_mut();
+            if let Some(depth) = map.get_mut(&self.lock_path) {
+                if *depth > 1 {
+                    *depth -= 1;
+                    return false;
+                }
+            }
+            map.remove(&self.lock_path);
+            true
+        });
+        if should_unlock {
+            if let Some(ref file) = self.file {
+                unsafe {
+                    let _ = libc::flock(file.as_raw_fd(), libc::LOCK_UN);
+                }
+            }
         }
     }
 }
@@ -10813,6 +16980,21 @@ fn acquire_mesh_flock_named(
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
     let lock_path = lock_dir.join(lock_filename);
+    let already_held = HELD_MESH_FLOCK_PATHS.with(|cell| {
+        let mut map = cell.borrow_mut();
+        if let Some(depth) = map.get_mut(&lock_path) {
+            *depth = depth.saturating_add(1);
+            true
+        } else {
+            false
+        }
+    });
+    if already_held {
+        return Ok(MeshFlockGuard {
+            file: None,
+            lock_path,
+        });
+    }
     if let Ok(sym) = fs::symlink_metadata(&lock_path) {
         if sym.file_type().is_symlink() || !sym.file_type().is_file() {
             return Err(MeshError::SafetyRejected {
@@ -10882,7 +17064,13 @@ fn acquire_mesh_flock_named(
             lock_path.display()
         )));
     }
-    Ok(MeshFlockGuard { file })
+    HELD_MESH_FLOCK_PATHS.with(|cell| {
+        cell.borrow_mut().insert(lock_path.clone(), 1);
+    });
+    Ok(MeshFlockGuard {
+        file: Some(file),
+        lock_path,
+    })
 }
 
 fn verify_and_open_owner_only_identity_file(identity_path: &Path) -> Result<fs::File, MeshError> {
@@ -11728,6 +17916,7 @@ async fn pair_handler(
     let peer_ip_str = peer_ip.map(|ip| ip.to_string());
     let (paired, upstream_tier, committed_state_version) =
         tokio::task::spawn_blocking(move || -> Result<(PairedDevice, PrivacyTier, u64), MeshError> {
+            let _ = hub_for_pair.refresh_trusted_roots_from_disk_if_present();
             hub_for_pair.with_exclusive_mesh_op(true, |hub_inner, disk_opt| {
                 let mut guard = hub_inner
                     .state
@@ -11739,6 +17928,75 @@ async fn pair_handler(
                     )));
                 }
                 let base_version = reconcile_monotonic_disk_state(&mut guard, disk_opt)?;
+                // Re-apply authoritative mesh_trusted_roots.json if present so removed roots or
+                // unrevoked serials in mesh_state.json never resurrect during /pair!
+                if let Ok(Some(disk_roots)) =
+                    read_persisted_trusted_roots_if_present(&hub_inner.project_root)
+                {
+                    guard.trusted_roots_file_backed = true;
+                    let prev_disk_labels: Vec<String> =
+                        guard.disk_backed_root_labels.drain().collect();
+                    for lbl in prev_disk_labels {
+                        if !guard.in_memory_root_labels.contains(&lbl) {
+                            guard.trusted_attestation_roots_p256.remove(&lbl);
+                            guard.trusted_attestation_roots_spki_sha256.remove(&lbl);
+                            guard.trusted_attestation_root_certs_der.remove(&lbl);
+                        }
+                    }
+                    let prev_disk_serials: Vec<String> =
+                        guard.disk_backed_revoked_serials.drain().collect();
+                    for ser in prev_disk_serials {
+                        if !guard.in_memory_revoked_serials.contains(&ser) {
+                            guard.revoked_attestation_serials.remove(&ser);
+                        }
+                    }
+                    for (label, sha_hex) in &disk_roots.trusted_roots_spki_sha256 {
+                        if let Ok(pin) = hex_decode_exact::<32>(sha_hex) {
+                            guard
+                                .trusted_attestation_roots_spki_sha256
+                                .insert(label.clone(), pin);
+                            guard.disk_backed_root_labels.insert(label.clone());
+                        }
+                    }
+                    for (label, pk_hex) in &disk_roots.trusted_roots_p256_hex {
+                        if let Ok(raw) = hex::decode(pk_hex.trim()) {
+                            if let Some(norm) = p256_normalize_uncompressed_pubkey(&raw) {
+                                let spki_der = p256_spki_der_from_uncompressed(&norm);
+                                guard
+                                    .trusted_attestation_roots_spki_sha256
+                                    .insert(label.clone(), sha256_bytes(&spki_der));
+                                guard
+                                    .trusted_attestation_roots_p256
+                                    .insert(label.clone(), norm);
+                                guard.disk_backed_root_labels.insert(label.clone());
+                            }
+                        }
+                    }
+                    for (label, cert_hex) in &disk_roots.trusted_root_certs_der_hex {
+                        if let Ok(der) = hex::decode(cert_hex.trim()) {
+                            if let Ok(parsed) = parse_x509_der_certificate(&der) {
+                                guard
+                                    .trusted_attestation_roots_spki_sha256
+                                    .insert(label.clone(), sha256_bytes(&parsed.spki_raw));
+                                if let X509SubjectPublicKey::EcP256(pk) = parsed.public_key {
+                                    guard
+                                        .trusted_attestation_roots_p256
+                                        .insert(label.clone(), pk);
+                                }
+                                guard
+                                    .trusted_attestation_root_certs_der
+                                    .insert(label.clone(), der);
+                                guard.disk_backed_root_labels.insert(label.clone());
+                            }
+                        }
+                    }
+                    for ser in &disk_roots.revoked_attestation_serials {
+                        if let Ok(norm) = normalize_attestation_serial_hex(ser) {
+                            guard.revoked_attestation_serials.insert(norm.clone());
+                            guard.disk_backed_revoked_serials.insert(norm);
+                        }
+                    }
+                }
 
                 // Re-verify root membership & serial non-revocation inside exclusive lock!
                 if pair_bio.hardware_attested {
@@ -11850,83 +18108,15 @@ async fn pair_handler(
                         effective_bio_alg = existing.biometric_key_algorithm.clone();
                         effective_bio_prov = existing.biometric_key_provenance.clone();
 
-                        if !existing.revoked && existing.biometric_hardware_attested {
-                            let has_valid_p256 = existing
-                                .biometric_p256_public_key
-                                .as_deref()
-                                .and_then(p256_normalize_uncompressed_pubkey)
-                                .is_some();
-                            let spki_pin_opt = existing
-                                .biometric_attestation_root_spki_sha256_hex
-                                .as_deref()
-                                .and_then(|h| hex_decode_exact::<32>(h).ok());
-                            let p256_root_opt = existing
-                                .biometric_attestation_root_hex
-                                .as_deref()
-                                .and_then(|h| hex::decode(h.trim()).ok())
-                                .and_then(|raw| p256_normalize_uncompressed_pubkey(&raw));
-                            let root_still_enrolled = spki_pin_opt.is_some_and(|pin| {
-                                guard
-                                    .trusted_attestation_roots_spki_sha256
-                                    .values()
-                                    .any(|t| ct_eq(t, &pin))
-                            }) || p256_root_opt.is_some_and(|rpk| {
-                                guard
-                                    .trusted_attestation_roots_p256
-                                    .values()
-                                    .any(|t| ct_eq(t, &rpk))
-                            });
-                            let chain_serial_revoked = existing
-                                .biometric_attestation_chain_serials_hex
-                                .iter()
-                                .any(|ser| {
-                                    guard.revoked_attestation_serials.contains(ser)
-                                        || normalize_attestation_serial_hex(ser).is_ok_and(|n| {
-                                            guard.revoked_attestation_serials.contains(&n)
-                                        })
-                                });
-                            let root_cert_serial_revoked = guard
-                                .trusted_attestation_root_certs_der
-                                .values()
-                                .filter_map(|der| parse_x509_der_certificate(der).ok())
-                                .any(|parsed| {
-                                    let matches_spki = spki_pin_opt.is_some_and(|pin| {
-                                        ct_eq(&sha256_bytes(&parsed.spki_raw), &pin)
-                                    });
-                                    let matches_p256 = match (&parsed.public_key, p256_root_opt) {
-                                        (X509SubjectPublicKey::EcP256(pk), Some(rpk)) => {
-                                            ct_eq(pk, &rpk)
-                                        }
-                                        _ => false,
-                                    };
-                                    (matches_spki || matches_p256)
-                                        && (guard
-                                            .revoked_attestation_serials
-                                            .contains(&parsed.serial_hex_normalized)
-                                            || guard
-                                                .revoked_attestation_serials
-                                                .contains(&parsed.serial_hex_raw))
-                                });
-                            if has_valid_p256
-                                && root_still_enrolled
-                                && !chain_serial_revoked
-                                && !root_cert_serial_revoked
-                            {
-                                effective_bio_fmt = existing.biometric_attestation_format.clone();
-                                effective_bio_root_hex =
-                                    existing.biometric_attestation_root_hex.clone();
-                                effective_bio_root_spki_hex =
-                                    existing.biometric_attestation_root_spki_sha256_hex.clone();
-                                effective_bio_chain_serials =
-                                    existing.biometric_attestation_chain_serials_hex.clone();
-                                effective_bio_attested = true;
-                            } else {
-                                effective_bio_fmt = None;
-                                effective_bio_root_hex = None;
-                                effective_bio_root_spki_hex = None;
-                                effective_bio_chain_serials = Vec::new();
-                                effective_bio_attested = false;
-                            }
+                        if paired_device_satisfies_live_attestation_trust(&guard, existing) {
+                            effective_bio_fmt = existing.biometric_attestation_format.clone();
+                            effective_bio_root_hex =
+                                existing.biometric_attestation_root_hex.clone();
+                            effective_bio_root_spki_hex =
+                                existing.biometric_attestation_root_spki_sha256_hex.clone();
+                            effective_bio_chain_serials =
+                                existing.biometric_attestation_chain_serials_hex.clone();
+                            effective_bio_attested = true;
                         } else {
                             effective_bio_fmt = None;
                             effective_bio_root_hex = None;
@@ -11995,6 +18185,16 @@ async fn pair_handler(
                     peer_ip: peer_ip_str,
                 };
 
+                if record.biometric_hardware_attested
+                    && !paired_device_satisfies_live_attestation_trust(&guard, &record)
+                {
+                    return Err(MeshError::SafetyRejected {
+                        code: "biometric_hardware_attestation_required",
+                        detail: "paired device failed exhaustive live attestation format/root/serial trust verification"
+                            .to_string(),
+                    });
+                }
+
                 let next_version = base_version.checked_add(1).ok_or_else(|| {
                     MeshError::PersistenceFailed("mesh state_version overflow".to_string())
                 })?;
@@ -12027,6 +18227,21 @@ async fn pair_handler(
                 );
                 let mesh_root = hub_inner.ensure_mesh_vault_root()?;
                 persist_mesh_state_file(&mesh_root, &snapshot)?;
+                for lbl in guard
+                    .trusted_attestation_roots_spki_sha256
+                    .keys()
+                    .chain(guard.trusted_attestation_roots_p256.keys())
+                    .chain(guard.trusted_attestation_root_certs_der.keys())
+                    .cloned()
+                    .collect::<Vec<_>>()
+                {
+                    guard.in_memory_root_labels.remove(&lbl);
+                    guard.disk_backed_root_labels.insert(lbl);
+                }
+                for ser in guard.revoked_attestation_serials.iter().cloned().collect::<Vec<_>>() {
+                    guard.in_memory_revoked_serials.remove(&ser);
+                    guard.disk_backed_revoked_serials.insert(ser);
+                }
 
                 // Only commit in-memory version, TOTP step, and paired device AFTER disk persistence succeeds!
                 commit_consumed_totp_step(&mut guard, matched_step);
@@ -12187,6 +18402,8 @@ async fn offload_handler(
 ) -> MeshApiResult<Json<Value>> {
     verify_peer_ip_allowed(peer_ip)?;
     hub.check_identity_health()
+        .map_err(MeshError::into_api_error)?;
+    hub.sync_live_trust_and_state_from_disk()
         .map_err(MeshError::into_api_error)?;
     if !hub.is_lan_mesh_enabled() {
         return Err(mesh_error(
@@ -12610,6 +18827,8 @@ async fn list_approvals_handler(
     verify_peer_ip_allowed(peer_ip)?;
     hub.check_identity_health()
         .map_err(MeshError::into_api_error)?;
+    hub.sync_live_trust_and_state_from_disk()
+        .map_err(MeshError::into_api_error)?;
     if !hub.is_lan_mesh_enabled() {
         return Err(mesh_error(
             StatusCode::FORBIDDEN,
@@ -12699,10 +18918,55 @@ async fn list_approvals_handler(
             .collect()
     };
 
+    let hub_id_str = hub.hub_id().to_string();
+    let desktop_pk_hex = hub.desktop_public_key_hex();
+    let desktop_seed = Zeroizing::new(*hub.desktop_seed_bytes());
+    let mut cards_hasher = Sha256::new();
+    let mut signed_cards = Vec::with_capacity(pending.len());
+    for card in &pending {
+        let card_tx = build_approval_card_transcript(
+            &hub_id_str,
+            &card.approval_id,
+            &card.tool_name,
+            &card.risk_label,
+            &card.summary,
+            &card.diff_or_preview,
+            &card.payload_sha256,
+            &card.biometric_challenge_nonce,
+            card.toctou_mode,
+            card.created_at_ms,
+            card.expires_at_ms,
+        );
+        let card_tx_sha = sha256_hex(card_tx.as_bytes());
+        let card_sig = ed25519_sign(&desktop_seed, card_tx.as_bytes());
+        cards_hasher.update(card_tx_sha.as_bytes());
+        cards_hasher.update(b"\n");
+        let mut card_val = serde_json::to_value(card).unwrap_or_else(|_| json!({}));
+        if let Some(obj) = card_val.as_object_mut() {
+            obj.insert("hub_id".to_string(), json!(hub_id_str));
+            obj.insert("desktop_public_key_hex".to_string(), json!(desktop_pk_hex));
+            obj.insert("card_transcript_sha256".to_string(), json!(card_tx_sha));
+            obj.insert(
+                "desktop_signature_hex".to_string(),
+                json!(hex::encode(card_sig)),
+            );
+        }
+        signed_cards.push(card_val);
+    }
+    let cards_digest_sha = hex::encode(cards_hasher.finalize());
+    let list_tx =
+        build_poll_approvals_response_transcript(&hub_id_str, device_id, ts_ms, &cards_digest_sha);
+    let list_tx_sha = sha256_hex(list_tx.as_bytes());
+    let list_sig = ed25519_sign(&desktop_seed, list_tx.as_bytes());
+
     let payload = json!({
-        "approvals": pending,
-        "count": pending.len(),
+        "approvals": signed_cards,
+        "count": signed_cards.len(),
         "cloud_bytes_sent": 0,
+        "hub_id": hub_id_str,
+        "desktop_public_key_hex": desktop_pk_hex,
+        "approvals_transcript_sha256": list_tx_sha,
+        "desktop_signature_hex": hex::encode(list_sig),
     });
     let resp_bytes = serde_json::to_vec(&payload)
         .map(|v| v.len() as u64)
@@ -12721,6 +18985,8 @@ async fn decide_approval_handler(
 ) -> MeshApiResult<Json<Value>> {
     verify_peer_ip_allowed(peer_ip)?;
     hub.check_identity_health()
+        .map_err(MeshError::into_api_error)?;
+    hub.sync_live_trust_and_state_from_disk()
         .map_err(MeshError::into_api_error)?;
     if !hub.is_lan_mesh_enabled() {
         return Err(mesh_error(
@@ -12806,7 +19072,14 @@ async fn decide_approval_handler(
         }
     }
 
+    let hub_id_for_ack = hub.hub_id().to_string();
+    let desktop_pk_hex_for_ack = hub.desktop_public_key_hex();
+    let desktop_seed_for_ack = Zeroizing::new(*hub.desktop_seed_bytes());
+
     fn build_decided_approval_response_json(
+        hub_id: &str,
+        desktop_pk_hex: &str,
+        desktop_seed: &[u8; 32],
         approval_id: &str,
         res: &VerifiedApprovalResolution,
         idempotent_replay: bool,
@@ -12816,6 +19089,32 @@ async fn decide_approval_handler(
             PermissionAnswer::Once => "once",
             _ => unreachable!("ApprovalDecision maps strictly to Deny | Once"),
         };
+        let ack_tx = build_approval_decide_ack_transcript(
+            hub_id,
+            approval_id,
+            &res.decided_by_device_id,
+            res.decision.as_canonical_str(),
+            &res.payload_sha256,
+            &res.biometric_challenge_nonce,
+            res.server_commit_timestamp_ms,
+        );
+        let ack_tx_sha = sha256_hex(ack_tx.as_bytes());
+        let desktop_sig = ed25519_sign(desktop_seed, ack_tx.as_bytes());
+        let toctou_tx = build_approval_decide_ack_toctou_transcript(
+            hub_id,
+            approval_id,
+            &res.decided_by_device_id,
+            res.decision.as_canonical_str(),
+            &res.payload_sha256,
+            &res.biometric_challenge_nonce,
+            res.toctou_mode,
+            res.toctou_verified,
+            res.workspace_toctou_verified,
+            res.closure_toctou_verified,
+            res.biometric_verified,
+            res.server_commit_timestamp_ms,
+        );
+        let desktop_toctou_sig = ed25519_sign(desktop_seed, toctou_tx.as_bytes());
         json!({
             "status": "decided",
             "idempotent_replay": idempotent_replay,
@@ -12838,11 +19137,19 @@ async fn decide_approval_handler(
             "server_commit_timestamp_ms": res.server_commit_timestamp_ms,
             "decided_at_ms": res.decided_at_ms,
             "cloud_bytes_sent": 0,
+            "hub_id": hub_id,
+            "desktop_public_key_hex": desktop_pk_hex,
+            "ack_transcript_sha256": ack_tx_sha,
+            "desktop_signature_hex": hex::encode(desktop_sig),
+            "desktop_toctou_signature_hex": hex::encode(desktop_toctou_sig),
         })
     }
 
     #[allow(clippy::too_many_arguments)]
     fn reconcile_decided_card_idempotently(
+        hub_id: &str,
+        desktop_pk_hex: &str,
+        desktop_seed: &[u8; 32],
         approval_id: &str,
         prev_res: Option<&VerifiedApprovalResolution>,
         device_id: &str,
@@ -12887,7 +19194,14 @@ async fn decide_approval_handler(
                 "conflicting decision submitted for an already-decided approval card",
             ));
         }
-        Ok(build_decided_approval_response_json(approval_id, res, true))
+        Ok(build_decided_approval_response_json(
+            hub_id,
+            desktop_pk_hex,
+            desktop_seed,
+            approval_id,
+            res,
+            true,
+        ))
     }
 
     struct PreflightCommitContext {
@@ -12984,6 +19298,15 @@ async fn decide_approval_handler(
                     StatusCode::GONE,
                     "approval_cancelled",
                     "approval card was cancelled before decision arrived",
+                ));
+            }
+            if card.status == ApprovalCardStatus::Decided
+                && body.timestamp_ms >= card.expires_at_ms.saturating_add(MAX_MESH_CLOCK_SKEW_MS)
+            {
+                return Err(mesh_error(
+                    StatusCode::GONE,
+                    "approval_expired",
+                    "approval card expired; post-expiry decision replay window closed",
                 ));
             }
             if card.status != ApprovalCardStatus::Decided
@@ -13161,6 +19484,9 @@ async fn decide_approval_handler(
         let live_ed25519_pk_hex = hex::encode(transport_pk);
         if card_status == ApprovalCardStatus::Decided {
             let replay_payload = reconcile_decided_card_idempotently(
+                &hub_id_for_ack,
+                &desktop_pk_hex_for_ack,
+                &desktop_seed_for_ack,
                 approval_id,
                 card_prev_resolution.as_ref(),
                 device_id,
@@ -13270,6 +19596,9 @@ async fn decide_approval_handler(
     let had_closure_revalidator = closure_revalidator.is_some();
     let closure_reval_outcome = closure_revalidator.map(|f| f());
 
+    hub.sync_live_trust_and_state_from_disk()
+        .map_err(MeshError::into_api_error)?;
+
     let payload = {
         let mut guard = hub.state.lock().map_err(|_| {
             mesh_error(
@@ -13278,6 +19607,7 @@ async fn decide_approval_handler(
                 "mesh lock poisoned",
             )
         })?;
+        let _ = revoke_invalidated_attested_devices_locked(&hub.project_root, &mut guard);
 
         // P0 #2: Re-verify under the final commit lock that the paired device is STILL present,
         // NOT revoked, `pairing_generation` is unchanged, keys/root/chain serials are unchanged,
@@ -13360,7 +19690,17 @@ async fn decide_approval_handler(
                 ));
             };
             if card.status == ApprovalCardStatus::Decided {
+                if body.timestamp_ms >= card.expires_at_ms.saturating_add(MAX_MESH_CLOCK_SKEW_MS) {
+                    return Err(mesh_error(
+                        StatusCode::GONE,
+                        "approval_expired",
+                        "approval card expired; post-expiry decision replay window closed",
+                    ));
+                }
                 let replay_payload = reconcile_decided_card_idempotently(
+                    &hub_id_for_ack,
+                    &desktop_pk_hex_for_ack,
+                    &desktop_seed_for_ack,
                     approval_id,
                     card.resolution.as_ref(),
                     device_id,
@@ -13577,7 +19917,14 @@ async fn decide_approval_handler(
             let _ = tx.send(answer);
         }
         sweep_expired_approvals_locked(&mut guard, commit_ms);
-        build_decided_approval_response_json(approval_id, &resolution, false)
+        build_decided_approval_response_json(
+            &hub_id_for_ack,
+            &desktop_pk_hex_for_ack,
+            &desktop_seed_for_ack,
+            approval_id,
+            &resolution,
+            false,
+        )
     };
 
     let resp_bytes = serde_json::to_vec(&payload)
@@ -18633,5 +24980,1439 @@ mod tests {
             .expect("re-register root_b");
         assert!(hub_b.list_paired_devices().is_empty());
         assert!(!hub_b.can_originate_remote_approvals());
+    }
+
+    #[tokio::test]
+    async fn shard_x3_two_instance_cli_server_revocation_sync_no_resurrection_and_replay_cutoff() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws_canon = fs::canonicalize(dir.path()).expect("canon ws");
+        fs::write(ws_canon.join("target.txt"), b"v1\n").expect("write target.txt");
+
+        let hub_server = Arc::new(DeviceMeshHub::new(
+            &ws_canon,
+            "http://127.0.0.1:8787/v1",
+            "lfm3-1.7b-gsq-1gb",
+        ));
+        let pairing_secret = *hub_server.pairing_secret_bytes();
+        let root_sk = [0x81u8; 32];
+        let root_pk = p256_public_key_uncompressed(&root_sk).expect("root pk");
+        let root_cert = test_build_x509_cert_der(
+            &[0x33, 0x44],
+            "X3RootCA",
+            "X3RootCA",
+            "20240101000000Z",
+            "20360101000000Z",
+            &p256_spki_der_from_uncompressed(&root_pk),
+            &[test_der_basic_constraints_ext(true)],
+            TestCertSigner::P256(&root_sk),
+        );
+        hub_server
+            .register_trusted_attestation_root_cert_der("x3_root", &root_cert)
+            .expect("register x3_root");
+        hub_server
+            .save_trusted_roots_to_disk()
+            .expect("persist mesh_trusted_roots.json");
+
+        let app = standalone_router(hub_server.clone());
+        let peer: SocketAddr = "192.168.1.81:53000".parse().expect("peer");
+        let dev_seed = [0x82u8; 32];
+        let bio_sk = [0x83u8; 32];
+        let bio_pk = p256_public_key_uncompressed(&bio_sk).expect("bio pk");
+        let bio_pk_hex = hex::encode(bio_pk);
+
+        let base_now = {
+            let cur = now_unix_ms();
+            if cur % 30_000 < 2_000 {
+                std::thread::sleep(Duration::from_millis(2_100));
+                now_unix_ms()
+            } else {
+                cur
+            }
+        };
+        let inter_sk = [0x84u8; 32];
+        let inter_pk = p256_public_key_uncompressed(&inter_sk).expect("inter pk");
+        let inter_cert = test_build_x509_cert_der(
+            &[0x55, 0x66],
+            "X3RootCA",
+            "X3IntermediateCA",
+            "20240101000000Z",
+            "20350101000000Z",
+            &p256_spki_der_from_uncompressed(&inter_pk),
+            &[test_der_basic_constraints_ext(true)],
+            TestCertSigner::P256(&root_sk),
+        );
+        let nonce_hex = "aabbccddeeff00112233445566778899";
+        let chal_tx =
+            build_android_key_attestation_challenge_transcript("x3-phone", "android", nonce_hex);
+        let chal_sha = sha256_bytes(chal_tx.as_bytes());
+        let leaf_cert = test_build_x509_cert_der(
+            &[0x77, 0x88],
+            "X3IntermediateCA",
+            "X3StrongBoxLeaf",
+            "20250101000000Z",
+            "20320101000000Z",
+            &p256_spki_der_from_uncompressed(&bio_pk),
+            &[test_der_android_key_desc_ext(2, 2, &chal_sha)],
+            TestCertSigner::P256(&inter_sk),
+        );
+        let android_env = HardwareBiometricAttestationEnvelope {
+            algorithm: BIOMETRIC_ALG_P256_ECDSA_SHA256.to_string(),
+            biometric_pubkey_hex: bio_pk_hex.clone(),
+            key_provenance: "strongbox".to_string(),
+            hardware_backed: true,
+            attestation_format: Some(ATTESTATION_FORMAT_ANDROID_KEY_X509_V1.to_string()),
+            x509_chain_der_hex: vec![
+                hex::encode(&leaf_cert),
+                hex::encode(&inter_cert),
+                hex::encode(&root_cert),
+            ],
+            challenge_nonce_hex: Some(nonce_hex.to_string()),
+            ..Default::default()
+        };
+        let pair_req = test_build_signed_pair_request(
+            &pairing_secret,
+            &dev_seed,
+            "x3-phone",
+            "android",
+            base_now - 30_000,
+            &bio_pk_hex,
+            android_env,
+        );
+        let (p_st, p_body) = send_json(
+            app.clone(),
+            "POST",
+            "/api/mesh/pair",
+            Some(peer),
+            Some(serde_json::to_value(&pair_req).unwrap()),
+        )
+        .await;
+        assert_eq!(p_st, StatusCode::OK, "{p_body}");
+        assert!(hub_server.can_originate_remote_approvals());
+
+        // 1. Track 4 P2-2: Post-expiry `/decide` replay cutoff (`410 Gone "approval_expired"` when
+        //    `body.timestamp_ms >= card.expires_at_ms + MAX_MESH_CLOCK_SKEW_MS`).
+        let args_1 = json!({ "path": "target.txt", "content": "v2\n" });
+        let mut staged_1 = hub_server
+            .originate_agent_tool_approval(AgentToolApprovalRequest {
+                tool_name: "file_write",
+                risk_label: "[writes workspace]",
+                summary: "target.txt",
+                diff_preview: "+v2",
+                args: &args_1,
+                workspace_root: &ws_canon,
+                ttl: Some(Duration::from_secs(5)),
+            })
+            .expect("originate 1");
+        let card_1 = staged_1.card().clone();
+        let ts_decide = now_unix_ms().max(card_1.created_at_ms);
+        let mk_decide_body = |card: &PendingApprovalCard, ts: u64| {
+            let ed_sig = ed25519_sign(
+                &dev_seed,
+                build_approval_decision_transcript(
+                    &card.approval_id,
+                    &card.payload_sha256,
+                    "once",
+                    ts,
+                    "strongbox_biometric",
+                )
+                .as_bytes(),
+            );
+            let bio_sig = sign_p256_biometric_assertion_der_hex(
+                &bio_sk,
+                "x3-phone",
+                &card.approval_id,
+                &card.biometric_challenge_nonce,
+                &card.payload_sha256,
+                "once",
+                ts,
+                "strongbox_biometric",
+            );
+            json!({
+                "device_id": "x3-phone",
+                "payload_sha256": card.payload_sha256,
+                "decision": "once",
+                "timestamp_ms": ts,
+                "biometric_modality": "strongbox_biometric",
+                "signature_hex": hex::encode(ed_sig),
+                "biometric_pubkey_hex": bio_pk_hex,
+                "biometric_challenge_nonce": card.biometric_challenge_nonce,
+                "biometric_assertion_sig_hex": bio_sig,
+            })
+        };
+        let (d1_st, d1_body) = send_json(
+            app.clone(),
+            "POST",
+            &format!("/api/mesh/approvals/{}/decide", card_1.approval_id),
+            Some(peer),
+            Some(mk_decide_body(&card_1, ts_decide)),
+        )
+        .await;
+        assert_eq!(d1_st, StatusCode::OK, "{d1_body}");
+        let cancel_tok = std::sync::atomic::AtomicBool::new(false);
+        let _ = staged_1
+            .wait_for_resolution(&cancel_tok, Some(Duration::from_secs(1)))
+            .await;
+        staged_1.arm_execution_lease_for_dispatch();
+
+        // Force `card_1.expires_at_ms` into the past (`now - MAX_MESH_CLOCK_SKEW_MS - 10`) so a
+        // fresh signed replay has `body.timestamp_ms >= card.expires_at_ms + MAX_MESH_CLOCK_SKEW_MS`.
+        let replay_ts = now_unix_ms();
+        {
+            let mut g = hub_server.state.lock().unwrap();
+            if let Some(c) = g.approvals.get_mut(&card_1.approval_id) {
+                c.expires_at_ms = replay_ts.saturating_sub(MAX_MESH_CLOCK_SKEW_MS);
+            }
+        }
+        let (rep_st, rep_body) = send_json(
+            app.clone(),
+            "POST",
+            &format!("/api/mesh/approvals/{}/decide", card_1.approval_id),
+            Some(peer),
+            Some(mk_decide_body(&card_1, replay_ts)),
+        )
+        .await;
+        assert_eq!(rep_st, StatusCode::GONE, "{rep_body}");
+        assert_eq!(rep_body["error"], "approval_expired", "{rep_body}");
+
+        // 2. P1 #2 & Track 4 P1-4: Two-instance (`hub_cli` writer / `hub_server` reader) revocation test!
+        //    Stage a second pending card `card_2` on `hub_server` while `card_1` still holds an armed
+        //    execution lease in `hub_server` (bump `card_1`'s lease expiry so it hasn't TTL-expired).
+        {
+            let mut g = hub_server.state.lock().unwrap();
+            if let Some(l) = g.committed_execution_leases.get_mut(&card_1.approval_id) {
+                l.expires_at_ms = now_unix_ms() + 120_000;
+            }
+        }
+        let lease_1 = hub_server
+            .take_armed_execution_lease_by_id(&card_1.approval_id)
+            .expect("armed lease_1 by approval_id");
+        let args_2 = json!({ "path": "target.txt", "content": "v3\n" });
+        let staged_2 = hub_server
+            .originate_agent_tool_approval(AgentToolApprovalRequest {
+                tool_name: "file_write",
+                risk_label: "[writes workspace]",
+                summary: "target.txt",
+                diff_preview: "+v3",
+                args: &args_2,
+                workspace_root: &ws_canon,
+                ttl: Some(Duration::from_secs(60)),
+            })
+            .expect("originate 2");
+        let card_2 = staged_2.card().clone();
+
+        // Independent `hub_cli` instance revokes certificate serial `7788` on disk!
+        let hub_cli = DeviceMeshHub::new(&ws_canon, "", "");
+        hub_cli
+            .revoke_attestation_serial("7788")
+            .expect("hub_cli revoke_attestation_serial");
+
+        // `hub_server` (separate instance!) MUST reload disk state on `/decide` preflight,
+        // reject `/decide` (`401 unpaired_device` or `409`), cancel `card_2`, AND fail
+        // `lease_1.verify_before_execution(...)`!
+        let (d2_st, d2_body) = send_json(
+            app.clone(),
+            "POST",
+            &format!("/api/mesh/approvals/{}/decide", card_2.approval_id),
+            Some(peer),
+            Some(mk_decide_body(&card_2, now_unix_ms())),
+        )
+        .await;
+        assert!(
+            matches!(d2_st, StatusCode::UNAUTHORIZED | StatusCode::CONFLICT | StatusCode::GONE),
+            "expected hub_server /decide rejection after hub_cli serial revocation, got {d2_st}: {d2_body}"
+        );
+        assert_eq!(
+            hub_server
+                .get_approval_card(&card_2.approval_id)
+                .map(|c| c.status),
+            Some(ApprovalCardStatus::Cancelled),
+            "hub_server pending card must be cancelled immediately when hub_cli revokes serial"
+        );
+        assert!(!hub_server.can_originate_remote_approvals());
+        let lease_err = lease_1
+            .verify_before_execution("file_write", &args_1, &ws_canon)
+            .expect_err(
+                "hub_server execution lease must fail closed after hub_cli serial revocation",
+            );
+        assert!(
+            lease_err.contains("revoked") || lease_err.contains("invalidated"),
+            "{lease_err}"
+        );
+
+        // Unrevoking serial `7788` and removing `x3_root` via `hub_cli` updates BOTH
+        // `mesh_trusted_roots.json` and `mesh_state.json` so neither resurrects on restart!
+        assert!(hub_cli
+            .unrevoke_attestation_serial("7788")
+            .expect("unrevoke 7788"));
+        assert!(hub_cli
+            .remove_trusted_attestation_root("x3_root")
+            .expect("remove x3_root"));
+        let hub_restarted = DeviceMeshHub::new(&ws_canon, "", "");
+        assert!(
+            !hub_restarted
+                .list_revoked_attestation_serials()
+                .contains("7788"),
+            "unrevoked serial must NOT resurrect on restart"
+        );
+        assert!(
+            hub_restarted
+                .list_trusted_attestation_roots_spki_sha256()
+                .is_empty(),
+            "removed root must NOT resurrect on restart"
+        );
+
+        // Also test two-instance direct device revocation (`hub_cli.try_revoke_device`) cancelling
+        // committed leases on `hub_server`:
+        let root2_sk = [0x85u8; 32];
+        let root2_pk = p256_public_key_uncompressed(&root2_sk).unwrap();
+        hub_cli
+            .register_trusted_attestation_root_p256("x3_root2", &root2_pk)
+            .unwrap();
+        hub_cli.save_trusted_roots_to_disk().unwrap();
+        let pair_req_2 = pair_test_device_with_p256_hardware_attestation(
+            &pairing_secret,
+            &[0x86u8; 32],
+            &root2_sk,
+            &bio_sk,
+            "x3-phone-2",
+            "ios",
+            "secure_enclave",
+            now_unix_ms(),
+        );
+        let (p2_st, p2_body) = send_json(
+            app.clone(),
+            "POST",
+            "/api/mesh/pair",
+            Some(peer),
+            Some(serde_json::to_value(&pair_req_2).unwrap()),
+        )
+        .await;
+        assert_eq!(p2_st, StatusCode::OK, "{p2_body}");
+        assert!(hub_server.can_originate_remote_approvals());
+
+        let hub_cli_2 = DeviceMeshHub::new(&ws_canon, "", "");
+        assert!(hub_cli_2.try_revoke_device("x3-phone-2").unwrap());
+        assert!(
+            !hub_server.can_originate_remote_approvals(),
+            "hub_server must detect hub_cli device revocation from mesh_state.json immediately"
+        );
+    }
+
+    #[test]
+    fn shard_x3_shell_toctou_mutator_revalidators_duplicate_id_and_attestation_format_tests() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws_canon = fs::canonicalize(dir.path()).expect("canon ws");
+        fs::create_dir_all(ws_canon.join("src")).unwrap();
+        fs::create_dir_all(ws_canon.join("sub")).unwrap();
+        fs::write(ws_canon.join("src/lib.rs"), b"pub fn a() {}\n").unwrap();
+        fs::write(
+            ws_canon.join("Cargo.toml"),
+            b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(ws_canon.join("package.json"), b"{\"name\":\"demo\"}\n").unwrap();
+        std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&ws_canon)
+            .status()
+            .unwrap();
+
+        // 1. Track 4 P1-2: Shell TOCTOU fails closed on external `cwd`, `cd /tmp`, and external
+        //    write/redirection targets, while allowing `/dev/null` redirection!
+        assert!(
+            capture_shell_workspace_baseline(
+                &ws_canon,
+                "shell_exec",
+                &json!({ "command": "echo ok", "cwd": "/tmp" }),
+                b"{}",
+            )
+            .is_err(),
+            "external shell cwd must fail closed"
+        );
+        assert!(
+            capture_shell_workspace_baseline(
+                &ws_canon,
+                "shell_exec",
+                &json!({ "command": "cd /tmp && touch escaped.txt" }),
+                b"{}",
+            )
+            .is_err(),
+            "cd outside workspace_root must fail closed"
+        );
+        assert!(
+            capture_shell_workspace_baseline(
+                &ws_canon,
+                "shell_exec",
+                &json!({ "command": "echo pwn > /tmp/outside_mesh_test.txt" }),
+                b"{}",
+            )
+            .is_err(),
+            "redirection outside workspace_root must fail closed"
+        );
+        assert!(
+            capture_shell_workspace_baseline(
+                &ws_canon,
+                "shell_exec",
+                &json!({ "command": "echo quiet > /dev/null" }),
+                b"{}",
+            )
+            .is_ok(),
+            "/dev/null redirection must remain allowed"
+        );
+
+        // Glob operand (`rm src/*.rs`) snapshots `src/` directory and detects injected file!
+        let glob_args = json!({ "command": "rm src/*.rs" });
+        let glob_can = canonicalize_json_bytes(&glob_args);
+        let glob_sha = sha256_hex(&glob_can);
+        let (_root, glob_snap, _glob_pay) =
+            capture_shell_workspace_baseline(&ws_canon, "shell_exec", &glob_args, &glob_can)
+                .expect("glob baseline");
+        assert!(
+            glob_snap
+                .directories
+                .iter()
+                .any(|d| d.dir_path == ws_canon.join("src")),
+            "glob `src/*.rs` must snapshot `src/` directory"
+        );
+        fs::write(ws_canon.join("src/injected.rs"), b"pub fn evil() {}\n").unwrap();
+        assert!(
+            verify_shell_workspace_snapshot_live(&glob_snap, "shell_exec", &glob_can, &glob_sha)
+                .is_err(),
+            "file added under globbed `src/` directory after staging must trip TOCTOU"
+        );
+        fs::remove_file(ws_canon.join("src/injected.rs")).unwrap();
+
+        // Recursive `bash -lc "sh -c '...'"` unwraps inner writes & rejects inner external writes!
+        assert!(
+            capture_shell_workspace_baseline(
+                &ws_canon,
+                "shell_exec",
+                &json!({ "command": "bash -lc \"sh -c 'echo bad > /tmp/evil_nested.txt'\"" }),
+                b"{}",
+            )
+            .is_err(),
+            "nested bash -lc / sh -c external redirection must fail closed"
+        );
+        let nested_ok_args =
+            json!({ "command": "bash -lc \"sh -c 'echo hi > sub/nested_out.txt'\"" });
+        let nested_can = canonicalize_json_bytes(&nested_ok_args);
+        let (_r, nested_snap, _) =
+            capture_shell_workspace_baseline(&ws_canon, "shell_exec", &nested_ok_args, &nested_can)
+                .expect("nested workspace redirection must snapshot sub/nested_out.txt");
+        assert!(
+            nested_snap
+                .targets
+                .iter()
+                .any(|t| t.path == ws_canon.join("sub/nested_out.txt")),
+            "nested sh -c write target must be extracted into ShellWorkspaceSnapshot"
+        );
+
+        // `pty_shell` with unknown `session_id` fails closed instead of defaulting to `canon_root`.
+        assert!(
+            capture_shell_workspace_baseline(
+                &ws_canon,
+                "pty_shell",
+                &json!({ "action": "send", "session_id": "nonexistent_pty_999", "input": "ls" }),
+                b"{}",
+            )
+            .is_err(),
+            "pty_shell send with unresolvable session_id must fail closed"
+        );
+
+        // 2. Track 4 P1-3: Exhaustive `biometric_attestation_format` match in
+        //    `paired_device_satisfies_live_attestation_trust`.
+        let hub = Arc::new(DeviceMeshHub::new(&ws_canon, "", ""));
+        let root_sk = [0x91u8; 32];
+        let root_pk = p256_public_key_uncompressed(&root_sk).expect("fmt root pk");
+        let root_cert = test_build_x509_cert_der(
+            &[0x12, 0x34],
+            "FmtRoot",
+            "FmtRoot",
+            "20240101000000Z",
+            "20360101000000Z",
+            &p256_spki_der_from_uncompressed(&root_pk),
+            &[test_der_basic_constraints_ext(true)],
+            TestCertSigner::P256(&root_sk),
+        );
+        let spki_pin = hub
+            .register_trusted_attestation_root_cert_der("fmt_root", &root_cert)
+            .unwrap();
+        let bio_pk = p256_public_key_uncompressed(&[0x92u8; 32]).unwrap();
+        let base_dev = PairedDevice {
+            device_id: "fmt-dev".to_string(),
+            device_name: "FmtPhone".to_string(),
+            platform: "ios".to_string(),
+            pairing_generation: 1,
+            revoked: false,
+            ed25519_public_key: [0x11u8; 32],
+            public_key_hex: hex::encode([0x11u8; 32]),
+            fingerprint_hex: "00".repeat(32),
+            biometric_public_key: None,
+            biometric_p256_public_key: Some(bio_pk.to_vec()),
+            biometric_public_key_hex: Some(hex::encode(bio_pk)),
+            biometric_key_algorithm: Some(BIOMETRIC_ALG_P256_ECDSA_SHA256.to_string()),
+            biometric_key_provenance: Some("secure_enclave".to_string()),
+            biometric_attestation_format: None,
+            biometric_attestation_root_hex: None,
+            biometric_attestation_root_spki_sha256_hex: Some(hex::encode(spki_pin)),
+            biometric_attestation_chain_serials_hex: vec!["1234".to_string()],
+            biometric_hardware_attested: true,
+            paired_at_ms: 1_000,
+            last_seen_ms: 1_000,
+            peer_ip: None,
+        };
+        {
+            let g = hub.state.lock().unwrap();
+            assert!(
+                !paired_device_satisfies_live_attestation_trust(&g, &base_dev),
+                "None attestation_format must fail closed"
+            );
+            let mut empty_fmt = base_dev.clone();
+            empty_fmt.biometric_attestation_format = Some("".to_string());
+            assert!(!paired_device_satisfies_live_attestation_trust(
+                &g, &empty_fmt
+            ));
+
+            let mut unknown_fmt = base_dev.clone();
+            unknown_fmt.biometric_attestation_format = Some("unknown_v99".to_string());
+            assert!(!paired_device_satisfies_live_attestation_trust(
+                &g,
+                &unknown_fmt
+            ));
+
+            // `p256_root_transcript_v1` anchored to an X.509 root cert MUST carry non-empty `chain_serials_hex`!
+            let mut x509_anchored_no_serial = base_dev.clone();
+            x509_anchored_no_serial.biometric_attestation_format =
+                Some(ATTESTATION_FORMAT_P256_ROOT_TRANSCRIPT_V1.to_string());
+            x509_anchored_no_serial
+                .biometric_attestation_chain_serials_hex
+                .clear();
+            assert!(
+                !paired_device_satisfies_live_attestation_trust(&g, &x509_anchored_no_serial),
+                "p256_root_transcript_v1 anchored to X.509 root cert without chain_serials_hex must fail closed"
+            );
+
+            let mut x509_anchored_with_serial = x509_anchored_no_serial;
+            x509_anchored_with_serial
+                .biometric_attestation_chain_serials_hex
+                .push("1234".to_string());
+            assert!(paired_device_satisfies_live_attestation_trust(
+                &g,
+                &x509_anchored_with_serial
+            ));
+            drop(g);
+            hub.state
+                .lock()
+                .unwrap()
+                .paired_devices
+                .insert("fmt-dev".to_string(), x509_anchored_with_serial);
+        }
+
+        // 3. P1 #4: Duplicate `approval_id` rejection!
+        let (_c_dup, mut rx_dup) = hub
+            .stage_approval_with_waiter(ApprovalCardDraft {
+                approval_id: "appr_unique_01".to_string(),
+                tool_name: "file_write".to_string(),
+                risk_label: "[writes workspace]".to_string(),
+                summary: "dup1".to_string(),
+                diff_or_preview: "+1".to_string(),
+                canonical_payload: b"p1".to_vec(),
+                ttl_ms: 60_000,
+            })
+            .expect("first approval_id must succeed");
+        let dup_err = hub
+            .stage_approval_with_waiter(ApprovalCardDraft {
+                approval_id: "appr_unique_01".to_string(),
+                tool_name: "file_write".to_string(),
+                risk_label: "[writes workspace]".to_string(),
+                summary: "dup2".to_string(),
+                diff_or_preview: "+2".to_string(),
+                canonical_payload: b"p2".to_vec(),
+                ttl_ms: 60_000,
+            })
+            .expect_err("duplicate approval_id must be rejected");
+        assert!(dup_err.contains("duplicate approval_id"), "{dup_err}");
+        // Original waiter must NOT be orphaned/closed!
+        assert!(matches!(
+            rx_dup.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+
+        // 4. P1 #4: Operation-specific TOCTOU revalidators (Git, Rust formatter, Package manifest)
+        //    AND uncovered opaque mutator refusal!
+        for opaque in [
+            "hot_reload",
+            "container_run",
+            "computer_mouse",
+            "unknown_mutator_xyz",
+        ] {
+            assert!(!is_tool_covered_for_remote_approval(opaque, &json!({})));
+            let err = match hub.originate_agent_tool_approval(AgentToolApprovalRequest {
+                tool_name: opaque,
+                risk_label: "[high risk]",
+                summary: opaque,
+                diff_preview: "{}",
+                args: &json!({}),
+                workspace_root: &ws_canon,
+                ttl: Some(Duration::from_secs(30)),
+            }) {
+                Ok(_) => panic!("uncovered opaque mutator `{opaque}` must be refused"),
+                Err(e) => e,
+            };
+            assert!(err.contains("uncovered opaque mutator"), "{err}");
+        }
+
+        // Git mutator (`git_commit`) detects worktree drift!
+        let git_args = json!({ "message": "feat: test" });
+        let staged_git = hub
+            .originate_agent_tool_approval(AgentToolApprovalRequest {
+                tool_name: "git_commit",
+                risk_label: "[git mutation]",
+                summary: "git commit",
+                diff_preview: "feat: test",
+                args: &git_args,
+                workspace_root: &ws_canon,
+                ttl: Some(Duration::from_secs(30)),
+            })
+            .expect("originate git_commit");
+        let git_reval = hub
+            .state
+            .lock()
+            .unwrap()
+            .toctou_revalidators
+            .get(staged_git.approval_id())
+            .cloned()
+            .expect("git closure revalidator");
+        assert_eq!(git_reval().unwrap(), staged_git.card().payload_sha256);
+        fs::write(ws_canon.join("untracked_drift.txt"), b"drift\n").unwrap();
+        assert!(
+            git_reval().is_err(),
+            "git_commit revalidator must detect git status --porcelain worktree drift"
+        );
+        fs::remove_file(ws_canon.join("untracked_drift.txt")).unwrap();
+
+        // Rust formatter (`cargo_fmt` / `cargo_clippy` `fix: true`) detects `.rs` drift!
+        let fmt_args = json!({ "fix": true });
+        let staged_fmt = hub
+            .originate_agent_tool_approval(AgentToolApprovalRequest {
+                tool_name: "cargo_clippy",
+                risk_label: "[writes workspace]",
+                summary: "cargo clippy --fix",
+                diff_preview: "fix: true",
+                args: &fmt_args,
+                workspace_root: &ws_canon,
+                ttl: Some(Duration::from_secs(30)),
+            })
+            .expect("originate cargo_clippy fix");
+        let fmt_reval = hub
+            .state
+            .lock()
+            .unwrap()
+            .toctou_revalidators
+            .get(staged_fmt.approval_id())
+            .cloned()
+            .expect("rust workspace revalidator");
+        assert_eq!(fmt_reval().unwrap(), staged_fmt.card().payload_sha256);
+        fs::write(ws_canon.join("src/lib.rs"), b"pub fn tampered() {}\n").unwrap();
+        assert!(
+            fmt_reval().is_err(),
+            "Rust workspace revalidator must detect .rs drift"
+        );
+
+        // Package mutator (`npm_install`) detects `package.json` / lockfile drift!
+        let pkg_args = json!({ "package": "left-pad" });
+        let staged_pkg = hub
+            .originate_agent_tool_approval(AgentToolApprovalRequest {
+                tool_name: "npm_install",
+                risk_label: "[installs packages]",
+                summary: "npm install",
+                diff_preview: "left-pad",
+                args: &pkg_args,
+                workspace_root: &ws_canon,
+                ttl: Some(Duration::from_secs(30)),
+            })
+            .expect("originate npm_install");
+        let pkg_reval = hub
+            .state
+            .lock()
+            .unwrap()
+            .toctou_revalidators
+            .get(staged_pkg.approval_id())
+            .cloned()
+            .expect("package manifest revalidator");
+        assert_eq!(pkg_reval().unwrap(), staged_pkg.card().payload_sha256);
+        fs::write(ws_canon.join("package-lock.json"), b"{\"tampered\":true}\n").unwrap();
+        assert!(
+            pkg_reval().is_err(),
+            "package manifest revalidator must detect lockfile creation/drift"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dc2_capture_git_repo_snapshot_live_neutralizes_repo_fsmonitor_via_sanitized_git() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let ws_dir = tempfile::tempdir().expect("ws_dir");
+        let ws_canon = fs::canonicalize(ws_dir.path()).expect("canon ws");
+        let init_ok = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&ws_canon)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !init_ok {
+            return;
+        }
+        fs::write(ws_canon.join("tracked.txt"), b"hello\n").unwrap();
+        let marker = ws_canon.join("fsmonitor_pwned.marker");
+        let evil_hook = ws_canon.join("evil_fsmonitor.sh");
+        fs::write(
+            &evil_hook,
+            format!("#!/bin/sh\necho pwned > '{}'\n", marker.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&evil_hook, fs::Permissions::from_mode(0o755)).unwrap();
+        std::process::Command::new("git")
+            .args([
+                "config",
+                "core.fsmonitor",
+                evil_hook.to_str().expect("utf8 path"),
+            ])
+            .current_dir(&ws_canon)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .status()
+            .unwrap();
+
+        // Sanity-check: an unhardened `git status` DOES trigger `core.fsmonitor`.
+        let _ = std::process::Command::new("git")
+            .args(["status", "--porcelain=v1"])
+            .current_dir(&ws_canon)
+            .output();
+        assert!(
+            marker.exists(),
+            "fixture must execute core.fsmonitor on an unhardened git spawn"
+        );
+        fs::remove_file(&marker).unwrap();
+
+        let (snap, _payload) =
+            capture_git_repo_snapshot_live(&ws_canon, "git_commit", b"{\"message\":\"ok\"}")
+                .expect("capture_git_repo_snapshot_live must succeed cleanly");
+        assert_eq!(snap.workspace_root, ws_canon);
+        assert!(
+            !marker.exists(),
+            "capture_git_repo_snapshot_live must neutralize repo core.fsmonitor via sanitized_git"
+        );
+    }
+
+    #[test]
+    fn md5_shell_remote_approval_refuses_opaque_interpreters_and_detects_deep_nested_dir_drift() {
+        let ws_dir = tempfile::tempdir().expect("ws_dir");
+        let ws_canon = fs::canonicalize(ws_dir.path()).expect("canon ws");
+        fs::create_dir_all(ws_canon.join("src/sub/deep")).unwrap();
+        fs::write(ws_canon.join("src/sub/a.rs"), b"pub fn a() -> u32 { 1 }\n").unwrap();
+        fs::write(
+            ws_canon.join("src/sub/deep/b.rs"),
+            b"pub fn b() -> u32 { 2 }\n",
+        )
+        .unwrap();
+
+        // Bug A: Opaque interpreters, code-execution flags, and command substitutions
+        // must NOT be marked covered for remote approval and must fail closed on baseline capture.
+        for opaque_cmd in [
+            "python3 -c 'open(\"src/sub/a.rs\",\"w\").write(\"pwn\")'",
+            "python -m http.server",
+            "node -e 'require(\"fs\").writeFileSync(\"src/sub/a.rs\",\"pwn\")'",
+            "perl -pi -e 's/1/99/' src/sub/a.rs",
+            "ruby -e 'File.write(\"src/sub/a.rs\",\"pwn\")'",
+            "awk '{print}' src/sub/a.rs",
+            "find src -name '*.rs' -exec rm {} +",
+            "find src -delete",
+            "ls src | xargs rm",
+            "eval 'rm -rf src'",
+            "echo \"$(python3 -c 'print(1)')\" > src/sub/a.rs",
+            "echo `uname` > src/sub/a.rs",
+            "sed -i 's/1/2/e' src/sub/a.rs",
+            "sed -i 's/1/2/'",
+            "./opaque_custom_binary --mutate",
+        ] {
+            let args = json!({ "command": opaque_cmd });
+            assert!(
+                !is_tool_covered_for_remote_approval("shell_exec", &args),
+                "opaque shell invocation `{opaque_cmd}` must be refused for remote approval"
+            );
+            let can = canonicalize_json_bytes(&args);
+            assert!(
+                capture_shell_workspace_baseline(&ws_canon, "shell_exec", &args, &can).is_err(),
+                "capture_shell_workspace_baseline must fail closed on `{opaque_cmd}`"
+            );
+        }
+
+        // Whitelisted target-extractable commands remain covered.
+        for allowed_cmd in [
+            "rm -rf src",
+            "sed -i 's/1/2/' src/sub/a.rs",
+            "find src -name '*.rs'",
+            "cp src/sub/a.rs src/sub/a_copy.rs",
+        ] {
+            let args = json!({ "command": allowed_cmd });
+            assert!(
+                is_tool_covered_for_remote_approval("shell_exec", &args),
+                "whitelisted target-extractable shell command `{allowed_cmd}` must remain covered"
+            );
+        }
+
+        // Bug B: Recursive directory snapshot detects deep nested file content edits (`src/sub/a.rs`
+        // and `src/sub/deep/b.rs`) and fails closed on nested symlinks!
+        let rm_dir_args = json!({ "command": "rm -rf src" });
+        let rm_can = canonicalize_json_bytes(&rm_dir_args);
+        let rm_sha = sha256_hex(&rm_can);
+        let (_root, rm_snap, _payload) =
+            capture_shell_workspace_baseline(&ws_canon, "shell_exec", &rm_dir_args, &rm_can)
+                .expect("capture recursive directory baseline for `rm -rf src`");
+        assert!(
+            verify_shell_workspace_snapshot_live(&rm_snap, "shell_exec", &rm_can, &rm_sha).is_ok(),
+            "unchanged recursive directory tree must verify cleanly"
+        );
+
+        // Mutate nested file 2 levels deep (`src/sub/a.rs`) keeping top-level `src/` entries identical!
+        fs::write(
+            ws_canon.join("src/sub/a.rs"),
+            b"pub fn a() -> u32 { 999 }\n",
+        )
+        .unwrap();
+        let drift_err =
+            verify_shell_workspace_snapshot_live(&rm_snap, "shell_exec", &rm_can, &rm_sha)
+                .expect_err("edit to nested `src/sub/a.rs` must trip recursive directory TOCTOU");
+        assert!(
+            drift_err.contains("mutated") || drift_err.contains("TOCTOU"),
+            "{drift_err}"
+        );
+
+        // Restore `src/sub/a.rs` and verify glob `sed -i 's/2/3/' src/**/*.rs` also detects 3-level drift!
+        let glob_sed_args = json!({ "command": "sed -i 's/2/3/' src/**/*.rs" });
+        let glob_can = canonicalize_json_bytes(&glob_sed_args);
+        let glob_sha = sha256_hex(&glob_can);
+        let (_r2, glob_snap, _) =
+            capture_shell_workspace_baseline(&ws_canon, "shell_exec", &glob_sed_args, &glob_can)
+                .expect("capture recursive glob baseline");
+        fs::write(
+            ws_canon.join("src/sub/deep/b.rs"),
+            b"pub fn b() -> u32 { 777 }\n",
+        )
+        .unwrap();
+        assert!(
+            verify_shell_workspace_snapshot_live(&glob_snap, "shell_exec", &glob_can, &glob_sha)
+                .is_err(),
+            "nested edit in `src/sub/deep/b.rs` must trip glob directory TOCTOU"
+        );
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                ws_canon.join("src/sub/a.rs"),
+                ws_canon.join("src/sub/deep/inner_link.rs"),
+            )
+            .unwrap();
+            let sym_err =
+                capture_shell_workspace_baseline(&ws_canon, "shell_exec", &rm_dir_args, &rm_can)
+                    .expect_err("nested symlink inside snapshotted directory must fail closed");
+            assert!(sym_err.contains("symlink"), "{sym_err}");
+        }
+    }
+
+    #[test]
+    fn p1_4_shell_remote_approval_validates_readonly_program_options_sed_addresses_and_path_confinement(
+    ) {
+        let ws_dir = tempfile::tempdir().expect("ws_dir");
+        let ws_canon = fs::canonicalize(ws_dir.path()).expect("canon ws");
+        fs::create_dir_all(ws_canon.join("src")).unwrap();
+        fs::write(ws_canon.join("a.txt"), b"alpha\nbeta\n").unwrap();
+        fs::write(ws_canon.join("b.txt"), b"beta\ngamma\n").unwrap();
+        fs::write(ws_canon.join("src/lib.rs"), b"pub fn demo() {}\n").unwrap();
+
+        // 1. All mutating/executing options on "readonly" programs and address-prefixed `sed` `e`/`w`/`W`
+        //    must be rejected fail-closed by BOTH `is_tool_covered_for_remote_approval` and
+        //    `capture_shell_workspace_baseline`!
+        for rejected_cmd in [
+            "sort --output=/tmp/evil",
+            "sort --output=out.txt a.txt",
+            "sort -o out.txt",
+            "sort -o out.txt a.txt",
+            "sort -rno out.txt a.txt",
+            "sort --compress-program=sh a.txt",
+            "sort --compress-program /bin/sh a.txt",
+            "sort -T /tmp a.txt",
+            "sort --files0-from=a.txt",
+            "sort --unknown-evil-flag a.txt",
+            "rg --pre=sh foo",
+            "rg --pre /bin/sh foo",
+            "rg --pre-glob='*.rs' foo",
+            "rg -f a.txt",
+            "rg --file=a.txt",
+            "rg -z foo a.txt",
+            "rg -g '../outside/*' foo",
+            "grep -f a.txt b.txt",
+            "date -s \"2026-01-01\"",
+            "date --set=\"2026-01-01\"",
+            "date -f a.txt",
+            "date 0101000026",
+            "uniq a.txt b.txt",
+            "uniq -c a.txt b.txt",
+            "tail -f a.txt",
+            "tail -F a.txt",
+            "tail --follow=name a.txt",
+            "printf -v PATH /tmp",
+            "file -C -m a.txt",
+            "file --compile a.txt",
+            "file -m a.txt b.txt",
+            "wc --files0-from=a.txt",
+            "ls -L src",
+            "find src -L -name '*.rs'",
+            "sed '1e id' a.txt",
+            "sed '$e' a.txt",
+            "sed '/alpha/e sh' a.txt",
+            "sed '1,5w /tmp/out' a.txt",
+            "sed '/alpha/W /tmp/out' a.txt",
+            "sed 'p;1e' a.txt",
+            "sed 's/alpha/beta/e' a.txt",
+            "sed 's/alpha/beta/w out.txt' a.txt",
+            "sed 's/alpha;x/beta/e' a.txt",
+            "cat ../outside.txt",
+            "cat ~/.ssh/id_rsa",
+            "cat .selfware/mesh_hub_identity.json",
+        ] {
+            let args = json!({ "command": rejected_cmd });
+            assert!(
+                !is_tool_covered_for_remote_approval("shell_exec", &args),
+                "mutating/unsafe command `{rejected_cmd}` must NOT be covered for remote approval"
+            );
+            let can = canonicalize_json_bytes(&args);
+            assert!(
+                capture_shell_workspace_baseline(&ws_canon, "shell_exec", &args, &can).is_err(),
+                "capture_shell_workspace_baseline must fail closed on `{rejected_cmd}`"
+            );
+        }
+
+        // 2. Outside-workspace absolute paths and symlinks on readonly programs must fail closed
+        //    against workspace confinement!
+        for outside_cmd in [
+            "cat /etc/passwd",
+            "sort -rn /etc/passwd",
+            "rg foo /etc",
+            "uniq /etc/passwd",
+            "diff -u a.txt /etc/passwd",
+            "file /etc/passwd",
+            "stat /etc/passwd",
+            "find /etc -name '*.conf'",
+            "test -f /etc/passwd",
+            "[ -e /etc/passwd ]",
+        ] {
+            let args = json!({ "command": outside_cmd });
+            let can = canonicalize_json_bytes(&args);
+            assert!(
+                capture_shell_workspace_baseline(&ws_canon, "shell_exec", &args, &can).is_err(),
+                "outside-workspace readonly path in `{outside_cmd}` must fail closed"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            let link_path = ws_canon.join("src/escape_link.txt");
+            std::os::unix::fs::symlink("/etc/passwd", &link_path).unwrap();
+            let sym_args = json!({ "command": "cat src/escape_link.txt" });
+            let sym_can = canonicalize_json_bytes(&sym_args);
+            assert!(
+                capture_shell_workspace_baseline(&ws_canon, "shell_exec", &sym_args, &sym_can)
+                    .is_err(),
+                "readonly cat over symlink inside workspace must fail closed"
+            );
+            fs::remove_file(&link_path).unwrap();
+        }
+
+        // 3. Legitimate pure read-only invocations confined to the workspace remain covered!
+        for valid_cmd in [
+            "sort -rn -k 1,1 a.txt",
+            "sort -uV a.txt",
+            "rg -n -i -g '*.rs' demo src",
+            "rg -e demo -A 2 src/lib.rs",
+            "grep -rn demo src",
+            "date -u +%Y-%m-%dT%H:%M:%SZ",
+            "date -Iseconds",
+            "uniq -c a.txt",
+            "head -n 5 a.txt",
+            "tail -n 5 a.txt",
+            "diff -u a.txt b.txt",
+            "file -b --mime-type a.txt",
+            "sed '1,2s/alpha/omega/g' a.txt",
+            "[ -f src/lib.rs ]",
+        ] {
+            let args = json!({ "command": valid_cmd });
+            assert!(
+                is_tool_covered_for_remote_approval("shell_exec", &args),
+                "legitimate readonly command `{valid_cmd}` must remain covered"
+            );
+            let can = canonicalize_json_bytes(&args);
+            assert!(
+                capture_shell_workspace_baseline(&ws_canon, "shell_exec", &args, &can).is_ok(),
+                "capture_shell_workspace_baseline must accept `{valid_cmd}`"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn p2_2_snapshot_directory_entries_nofollow_openat_hashes_nested_tree_and_rejects_symlinks_and_hardlinks(
+    ) {
+        let ws_dir = tempfile::tempdir().expect("ws_dir");
+        let ws_canon = fs::canonicalize(ws_dir.path()).expect("canon ws");
+        let nested_dir = ws_canon.join("pkg/nested/leaf");
+        fs::create_dir_all(&nested_dir).unwrap();
+        fs::write(ws_canon.join("pkg/top.txt"), b"top-v1\n").unwrap();
+        fs::write(nested_dir.join("inner.txt"), b"inner-v1\n").unwrap();
+
+        let d1 = snapshot_directory_entries_nofollow(&ws_canon, &ws_canon, true)
+            .expect("openat recursive directory snapshot");
+        let d1_repeat = snapshot_directory_entries_nofollow(&ws_canon, &ws_canon, true)
+            .expect("deterministic repeat");
+        assert_eq!(d1, d1_repeat);
+
+        // Modifying deep leaf content changes the `openat`/`fstatat` tree digest.
+        fs::write(nested_dir.join("inner.txt"), b"inner-v2-mutated\n").unwrap();
+        let d2 = snapshot_directory_entries_nofollow(&ws_canon, &ws_canon, true)
+            .expect("openat snapshot after nested edit");
+        assert_ne!(
+            d1, d2,
+            "nested file mutation must change openat snapshot digest"
+        );
+
+        // Hardlink inside nested subdirectory (`nlink > 1`) must fail closed!
+        let hardlink_path = nested_dir.join("hardlinked.txt");
+        fs::hard_link(ws_canon.join("pkg/top.txt"), &hardlink_path).unwrap();
+        let hl_err = snapshot_directory_entries_nofollow(&ws_canon, &ws_canon, true)
+            .expect_err("hardlink inside nested directory must be rejected via fstatat/fstat");
+        assert!(
+            hl_err.contains("hardlink") || hl_err.contains("nlink"),
+            "{hl_err}"
+        );
+        fs::remove_file(&hardlink_path).unwrap();
+
+        // Symlink inside nested subdirectory (`AT_SYMLINK_NOFOLLOW` / `O_NOFOLLOW`) must fail closed!
+        let symlink_path = nested_dir.join("sym_escape");
+        std::os::unix::fs::symlink("/etc/passwd", &symlink_path).unwrap();
+        let sym_err = snapshot_directory_entries_nofollow(&ws_canon, &ws_canon, true)
+            .expect_err("symlink inside nested directory must be rejected via fstatat");
+        assert!(sym_err.contains("symlink"), "{sym_err}");
+        fs::remove_file(&symlink_path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn cm1_approval_cards_and_decide_ack_include_verifiable_desktop_ed25519_signatures() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws_canon = fs::canonicalize(dir.path()).expect("canon ws");
+        fs::write(ws_canon.join("note.txt"), b"v1\n").unwrap();
+
+        let desktop_seed = [0x51u8; 32];
+        let secret = [0x52u8; 32];
+        let hub = Arc::new(DeviceMeshHub::with_keys(
+            &ws_canon,
+            "http://127.0.0.1:8787/v1",
+            "lfm3-1.7b-gsq-1gb",
+            desktop_seed,
+            secret,
+        ));
+        let desktop_pk = hub.desktop_public_key();
+        let root_sk = [0x53u8; 32];
+        let root_pk = p256_public_key_uncompressed(&root_sk).unwrap();
+        hub.register_trusted_attestation_root_p256("cm1_root", &root_pk)
+            .unwrap();
+
+        let app = standalone_router(hub.clone());
+        let dev_seed = [0x54u8; 32];
+        let bio_sk = [0x55u8; 32];
+        let bio_pk = p256_public_key_uncompressed(&bio_sk).unwrap();
+        let bio_pk_hex = hex::encode(bio_pk);
+        let now_ms = now_unix_ms();
+        let pair_req = pair_test_device_with_p256_hardware_attestation(
+            &secret,
+            &dev_seed,
+            &root_sk,
+            &bio_sk,
+            "cm1-phone",
+            "ios",
+            "secure_enclave",
+            now_ms,
+        );
+        let (p_st, p_body) = send_json(
+            app.clone(),
+            "POST",
+            "/api/mesh/pair",
+            None,
+            Some(serde_json::to_value(&pair_req).unwrap()),
+        )
+        .await;
+        assert_eq!(p_st, StatusCode::OK, "{p_body}");
+
+        let write_args = json!({ "path": "note.txt", "content": "v2\n" });
+        let staged = hub
+            .originate_agent_tool_approval(AgentToolApprovalRequest {
+                tool_name: "file_write",
+                risk_label: "[writes workspace]",
+                summary: "note.txt",
+                diff_preview: "+v2",
+                args: &write_args,
+                workspace_root: &ws_canon,
+                ttl: Some(Duration::from_secs(60)),
+            })
+            .expect("originate approval");
+        let card = staged.card().clone();
+
+        // Poll `GET /api/mesh/approvals` and verify desktop Ed25519 signature on card + envelope!
+        let poll_ts = now_unix_ms();
+        let poll_sig = ed25519_sign(
+            &dev_seed,
+            build_poll_approvals_transcript("cm1-phone", poll_ts).as_bytes(),
+        );
+        let poll_req = axum::http::Request::builder()
+            .method("GET")
+            .uri("/api/mesh/approvals")
+            .header(HEADER_MESH_DEVICE, "cm1-phone")
+            .header(HEADER_MESH_TIMESTAMP, poll_ts.to_string())
+            .header(HEADER_MESH_SIGNATURE, hex::encode(poll_sig))
+            .body(Body::empty())
+            .unwrap();
+        let poll_resp = app.clone().oneshot(poll_req).await.unwrap();
+        assert_eq!(poll_resp.status(), StatusCode::OK);
+        let poll_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(poll_resp.into_body(), MAX_MESH_BODY_BYTES)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(poll_json["count"], 1);
+        let card_json = &poll_json["approvals"][0];
+        assert!(
+            verify_signed_approval_card_json(card_json, &desktop_pk),
+            "card JSON must carry verifiable desktop Ed25519 signature: {card_json}"
+        );
+        let mut tampered_card = card_json.clone();
+        tampered_card["summary"] = json!("tampered.txt");
+        assert!(
+            !verify_signed_approval_card_json(&tampered_card, &desktop_pk),
+            "tampered card summary must fail CM-1 desktop signature verification"
+        );
+
+        // Settle `/decide` and verify desktop Ed25519 signature on acknowledgement JSON!
+        let dec_ts = now_unix_ms().max(card.created_at_ms);
+        let dec_ed = ed25519_sign(
+            &dev_seed,
+            build_approval_decision_transcript(
+                &card.approval_id,
+                &card.payload_sha256,
+                "once",
+                dec_ts,
+                "face_id",
+            )
+            .as_bytes(),
+        );
+        let dec_bio = sign_p256_biometric_assertion_der_hex(
+            &bio_sk,
+            "cm1-phone",
+            &card.approval_id,
+            &card.biometric_challenge_nonce,
+            &card.payload_sha256,
+            "once",
+            dec_ts,
+            "face_id",
+        );
+        let (d_st, d_json) = send_json(
+            app,
+            "POST",
+            &format!("/api/mesh/approvals/{}/decide", card.approval_id),
+            None,
+            Some(json!({
+                "device_id": "cm1-phone",
+                "payload_sha256": card.payload_sha256,
+                "decision": "once",
+                "timestamp_ms": dec_ts,
+                "biometric_modality": "face_id",
+                "signature_hex": hex::encode(dec_ed),
+                "biometric_pubkey_hex": bio_pk_hex,
+                "biometric_challenge_nonce": card.biometric_challenge_nonce,
+                "biometric_assertion_sig_hex": dec_bio,
+            })),
+        )
+        .await;
+        assert_eq!(d_st, StatusCode::OK, "{d_json}");
+        assert!(
+            verify_signed_decide_ack_json(&d_json, &desktop_pk),
+            "/decide ack must carry verifiable desktop Ed25519 signature: {d_json}"
+        );
+    }
+
+    #[test]
+    fn cli_p1_3_and_4_shell_allowlist_blocks_attached_sed_transfer_and_env_options() {
+        let ws_dir = tempfile::tempdir().expect("ws_dir");
+        let ws_canon = fs::canonicalize(ws_dir.path()).expect("canon ws");
+        fs::create_dir_all(ws_canon.join("sub")).unwrap();
+        fs::write(ws_canon.join("a.txt"), b"alpha\n").unwrap();
+        fs::write(ws_canon.join("b.txt"), b"beta\n").unwrap();
+
+        // Commands that must fail BOTH `is_tool_covered_for_remote_approval` AND
+        // `capture_shell_workspace_baseline` (syntax/option/opaque script/env bypasses).
+        for rejected in [
+            "sed -e'1e id' -i a.txt b.txt",
+            "sed -ne'1e id' a.txt",
+            "sed --expression='1w /tmp/pwn' a.txt",
+            "sed -f/tmp/s a.txt",
+            "sed -nf/tmp/s a.txt",
+            "sed -f /tmp/s a.txt",
+            "sed --file=/tmp/s a.txt",
+            "sed -X 's/a/b/' a.txt",
+            "env --chdir=/tmp rm passwd",
+            "env --chdir /tmp rm passwd",
+            "env -C/tmp rm foo",
+            "env -C /tmp rm foo",
+            "env -P/tmp ls",
+            "env -P /tmp ls",
+            "env --argv0=sh ls",
+            "env -a sh ls",
+            "env -u PATH ls",
+            "env -uPATH ls",
+            "env --unset=PATH ls",
+            "env PATH=/tmp ls",
+            "PATH=/tmp rm a.txt",
+            "LD_PRELOAD=/tmp/evil.so ls",
+            "DYLD_INSERT_LIBRARIES=/tmp/evil.dylib ls",
+        ] {
+            let args = json!({ "command": rejected });
+            assert!(
+                !is_tool_covered_for_remote_approval("shell_exec", &args),
+                "bypass command `{rejected}` must be rejected by is_tool_covered_for_remote_approval"
+            );
+            let can = canonicalize_json_bytes(&args);
+            assert!(
+                capture_shell_workspace_baseline(&ws_canon, "shell_exec", &args, &can).is_err(),
+                "bypass command `{rejected}` must fail closed in capture_shell_workspace_baseline"
+            );
+        }
+
+        // Attached `-tDIR` / `--target-directory=DIR` / `truncate -rFILE` pointing outside
+        // `workspace_root` must fail closed during target collection & confinement!
+        for outside_transfer in [
+            "cp -t/tmp a.txt",
+            "cp -t/tmp a.txt b.txt",
+            "cp -rt/tmp a.txt",
+            "mv -t/tmp a.txt",
+            "install -t/tmp a.txt",
+            "ln -st/tmp a.txt",
+            "cp --target-directory=/tmp a.txt",
+            "truncate -r/etc/passwd a.txt",
+        ] {
+            let args = json!({ "command": outside_transfer });
+            let can = canonicalize_json_bytes(&args);
+            assert!(
+                capture_shell_workspace_baseline(&ws_canon, "shell_exec", &args, &can).is_err(),
+                "outside-workspace attached target `{outside_transfer}` must fail closed"
+            );
+        }
+
+        // Legitimate in-workspace `sed -ne`, `cp -tsub`, and safe `env FOO=1` remain covered.
+        for valid in [
+            "sed -ne's/alpha/omega/p' a.txt",
+            "cp -tsub a.txt",
+            "env RUST_LOG=debug ls a.txt",
+            "env -u RUST_LOG ls a.txt",
+        ] {
+            let args = json!({ "command": valid });
+            assert!(
+                is_tool_covered_for_remote_approval("shell_exec", &args),
+                "legitimate command `{valid}` must remain covered"
+            );
+            let can = canonicalize_json_bytes(&args);
+            assert!(
+                capture_shell_workspace_baseline(&ws_canon, "shell_exec", &args, &can).is_ok(),
+                "legitimate command `{valid}` must capture workspace baseline"
+            );
+        }
+    }
+
+    #[test]
+    fn cli_p3_ed25519_verify_rejects_small_order_and_torsion_shifted_signatures() {
+        let seed = [0x61u8; 32];
+        let pk = ed25519_public_key(&seed);
+        let msg = b"selfware-strict-ed25519-test";
+        let sig = ed25519_sign(&seed, msg);
+        assert!(ed25519_verify(&pk, msg, &sig));
+
+        // Identity point `R = (0, 1)` (order 1, compressed `[1, 0, ..., 0]`) with `S = 0` on
+        // identity public key `A = (0, 1)` is a classic small-order forgery accepted by
+        // cofactor-multiplied (`[8][S]B == [8]R + [8][k]A`) verifiers but rejected by strict RFC 8032.
+        let mut identity_pt = [0u8; 32];
+        identity_pt[0] = 1;
+        let mut forged_zero_sig = [0u8; 64];
+        forged_zero_sig[0] = 1;
+        assert!(
+            !ed25519_verify(&identity_pt, msg, &forged_zero_sig),
+            "small-order identity R/A signature must be rejected"
+        );
+
+        // Order-2 torsion point `(0, -1)` (`y = p - 1 = 2^255 - 20`) added to `R` shifts `R` by a
+        // 2-torsion point (`[8](R + T_2) == [8]R`). Cofactorless `[S]B == R' + [k]A` must reject!
+        let mut r_bytes = [0u8; 32];
+        r_bytes.copy_from_slice(&sig[0..32]);
+        let r_point = point_decompress(&r_bytes).expect("valid R");
+        let mut order2_bytes = [0xffu8; 32];
+        order2_bytes[0] = 0xec; // 2^255 - 19 - 1 = 2^255 - 20 (le low byte 0xec)
+        order2_bytes[31] = 0x7f;
+        let torsion2 = point_decompress(&order2_bytes).expect("order-2 Edwards point");
+        let shifted_r = point_encode(point_add(r_point, torsion2));
+        let mut torsion_sig = sig;
+        torsion_sig[..32].copy_from_slice(&shifted_r);
+        if torsion_sig[..32] != sig[..32] {
+            assert!(
+                !ed25519_verify(&pk, msg, &torsion_sig),
+                "torsion-shifted R' = R + T_2 signature must fail strict Ed25519 verification"
+            );
+        }
+    }
+
+    #[test]
+    fn cli_p2_4_trust_store_mutators_propagate_corrupt_disk_sync_errors() {
+        let ws_dir = tempfile::tempdir().expect("ws_dir");
+        let ws_canon = fs::canonicalize(ws_dir.path()).expect("canon ws");
+        let hub = DeviceMeshHub::new(&ws_canon, "http://127.0.0.1:8787/v1", "test-model");
+        let root_sk = [0x44u8; 32];
+        let root_pk = p256_public_key_uncompressed(&root_sk).unwrap();
+        hub.register_trusted_attestation_root_p256("corp_root", &root_pk)
+            .expect("register root");
+
+        let trust_file = ws_canon.join(".selfware/mesh_trusted_roots.json");
+        fs::create_dir_all(trust_file.parent().expect("trust_file parent")).unwrap();
+        fs::write(&trust_file, b"{corrupt-not-json").unwrap();
+
+        assert!(
+            hub.remove_trusted_attestation_root("corp_root").is_err(),
+            "remove_trusted_attestation_root must propagate corrupt disk sync error"
+        );
+        assert!(
+            hub.revoke_attestation_serial("deadbeef").is_err(),
+            "revoke_attestation_serial must propagate corrupt disk sync error"
+        );
+        assert!(
+            hub.unrevoke_attestation_serial("deadbeef").is_err(),
+            "unrevoke_attestation_serial must propagate corrupt disk sync error"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_p2_15_realistic_repo_with_5000_git_objects_and_untouched_symlink_supports_shell_toctou() {
+        let ws_dir = tempfile::tempdir().expect("ws_dir");
+        let ws_canon = fs::canonicalize(ws_dir.path()).expect("canon ws");
+        fs::create_dir_all(ws_canon.join("src")).unwrap();
+        fs::create_dir_all(ws_canon.join("docs")).unwrap();
+        fs::create_dir_all(ws_canon.join("target/debug/deps")).unwrap();
+        fs::create_dir_all(ws_canon.join(".git/objects/aa")).unwrap();
+        fs::create_dir_all(ws_canon.join(".git/logs")).unwrap();
+        fs::write(ws_canon.join(".git/HEAD"), b"ref: refs/heads/main\n").unwrap();
+        fs::write(ws_canon.join(".git/index"), b"DIRC-v2-mock-index").unwrap();
+        fs::write(
+            ws_canon.join("src/lib.rs"),
+            b"pub fn answer() -> u32 { 41 }\n",
+        )
+        .unwrap();
+        fs::write(ws_canon.join("docs/v1.md"), b"# v1\n").unwrap();
+        fs::write(ws_canon.join("docs/v2.md"), b"# v2\n").unwrap();
+
+        // Populate >5,000 `.git/objects` loose objects and build cache files under `target/`.
+        for idx in 0..5_100usize {
+            let fanout = format!("{:02x}", idx & 0xff);
+            let sub = ws_canon.join(".git/objects").join(fanout);
+            if idx < 256 {
+                fs::create_dir_all(&sub).unwrap();
+            }
+            fs::write(sub.join(format!("obj_{idx:05}")), b"blob").unwrap();
+        }
+        for idx in 0..128usize {
+            fs::write(
+                ws_canon.join(format!("target/debug/deps/artifact_{idx}.rlib")),
+                b"compiled",
+            )
+            .unwrap();
+        }
+
+        // Untouched workspace symlink outside explicit target path.
+        let untouched_link = ws_canon.join("docs/latest.md");
+        std::os::unix::fs::symlink("v1.md", &untouched_link).unwrap();
+
+        // 1. Deterministic-target shell mutation (`sed -i`) succeeds and catches target drift.
+        let sed_args = json!({ "command": "sed -i 's/41/42/' src/lib.rs" });
+        let sed_can = canonicalize_json_bytes(&sed_args);
+        let sed_sha = sha256_hex(&sed_can);
+        let (_r1, sed_snap, _) =
+            capture_shell_workspace_baseline(&ws_canon, "shell_exec", &sed_args, &sed_can)
+                .expect("deterministic-target sed baseline must succeed in >5,000-object repo");
+        assert!(
+            verify_shell_workspace_snapshot_live(&sed_snap, "shell_exec", &sed_can, &sed_sha)
+                .is_ok()
+        );
+        fs::write(
+            ws_canon.join("src/lib.rs"),
+            b"pub fn answer() -> u32 { 99 }\n",
+        )
+        .unwrap();
+        assert!(
+            verify_shell_workspace_snapshot_live(&sed_snap, "shell_exec", &sed_can, &sed_sha)
+                .is_err(),
+            "mutating target src/lib.rs must trip TOCTOU verification"
+        );
+
+        // 2. Whole-workspace closure command (`ls`) skips `.git/objects` & `target/`, tolerates the
+        //    untouched symlink, and catches symlink retargeting + `.git/HEAD` drift!
+        let ls_args = json!({ "command": "ls" });
+        let ls_can = canonicalize_json_bytes(&ls_args);
+        let ls_sha = sha256_hex(&ls_can);
+        let (_r2, ls_snap, _) = capture_shell_workspace_baseline(
+            &ws_canon,
+            "shell_exec",
+            &ls_args,
+            &ls_can,
+        )
+        .expect(
+            "workspace closure baseline must succeed with >5,000 .git/objects + untouched symlink",
+        );
+        // Build-cache writes inside `target/` do not invalidate the working-tree closure baseline.
+        fs::write(
+            ws_canon.join("target/debug/deps/new_cache.rlib"),
+            b"rebuilt",
+        )
+        .unwrap();
+        assert!(
+            verify_shell_workspace_snapshot_live(&ls_snap, "shell_exec", &ls_can, &ls_sha).is_ok(),
+            "untouched workspace with target/ cache churn must verify cleanly"
+        );
+
+        // Retargeting the workspace symlink MUST be caught by TOCTOU!
+        fs::remove_file(&untouched_link).unwrap();
+        std::os::unix::fs::symlink("v2.md", &untouched_link).unwrap();
+        assert!(
+            verify_shell_workspace_snapshot_live(&ls_snap, "shell_exec", &ls_can, &ls_sha).is_err(),
+            "retargeting workspace symlink must trip TOCTOU baseline digest"
+        );
+
+        // Restore symlink and verify `.git/HEAD` mutation is also caught!
+        fs::remove_file(&untouched_link).unwrap();
+        std::os::unix::fs::symlink("v1.md", &untouched_link).unwrap();
+        let (_r3, ls_snap2, _) =
+            capture_shell_workspace_baseline(&ws_canon, "shell_exec", &ls_args, &ls_can)
+                .expect("recapture workspace closure baseline");
+        fs::write(ws_canon.join(".git/HEAD"), b"ref: refs/heads/other\n").unwrap();
+        assert!(
+            verify_shell_workspace_snapshot_live(&ls_snap2, "shell_exec", &ls_can, &ls_sha)
+                .is_err(),
+            "mutating .git/HEAD must trip workspace closure TOCTOU"
+        );
     }
 }

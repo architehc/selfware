@@ -1189,7 +1189,7 @@ public struct ComposableStudioState: Equatable, Sendable {
     public func statusSummary(for componentId: String) -> String {
         switch componentId {
         case ComposableStudioConstants.wfTriggerGate:
-            return "ARMED=\(current.triggerGateArmed) · PULSES=\(current.triggerPulseCount) · 0 B CLOUD"
+            return "FOREGROUND_GATE=\(current.triggerGateArmed ? "READY" : "IDLE") · PULSES=\(current.triggerPulseCount) · 0 B CLOUD"
         case ComposableStudioConstants.wfTaintAirlock:
             return "TOOLS_DISARMED=true · SANITIZED=\(current.airlockSanitizedCount) · 0 B CLOUD"
         case ComposableStudioConstants.wfHumanSignoff:
@@ -1197,7 +1197,7 @@ public struct ComposableStudioState: Equatable, Sendable {
         case ComposableStudioConstants.wfSnapshotCommit:
             return "SNAPSHOT=v\(current.snapshotVersion).enc · 1-TAP_UNDO=READY"
         case ComposableStudioConstants.remCadenceAlarm:
-            return "CADENCE=\(cadenceLabel) · LOCAL_CRON=ON"
+            return "CADENCE=\(cadenceLabel) · \(SovereignBackgroundSchedulerTokens.manualForegroundOnlyLabel)"
         case ComposableStudioConstants.remGraceSnooze:
             return "GRACE_SHIELD=+\(current.graceSnoozeMinutes)m · ZERO_SHAME=true"
         case ComposableStudioConstants.remSinglePin:

@@ -27,6 +27,18 @@ pub struct ProcessGroupGuard {
     armed: bool,
 }
 
+/// Convert a spawned child PID/PGID into a safe `nix::unistd::Pid` for `killpg`,
+/// rejecting `0` (caller's own process group), `1` (`init` / launchd), and any
+/// `u32` that overflows positive `i32` (`raw <= 1`).
+#[cfg(unix)]
+#[inline]
+pub(crate) fn valid_child_pgid(pgid: u32) -> Option<nix::unistd::Pid> {
+    i32::try_from(pgid)
+        .ok()
+        .filter(|&raw| raw > 1)
+        .map(nix::unistd::Pid::from_raw)
+}
+
 impl ProcessGroupGuard {
     pub fn new(pgid: Option<u32>) -> Self {
         Self { pgid, armed: true }
@@ -48,13 +60,9 @@ impl ProcessGroupGuard {
 
     fn kill_pg(&self) {
         #[cfg(unix)]
-        if let Some(pgid) = self.pgid {
-            // Guard against pgid 0, which would signal the caller's own process group.
-            if pgid > 0 {
-                use nix::sys::signal::{killpg, Signal};
-                use nix::unistd::Pid;
-                let _ = killpg(Pid::from_raw(pgid as i32), Signal::SIGKILL);
-            }
+        if let Some(pg) = self.pgid.and_then(valid_child_pgid) {
+            use nix::sys::signal::{killpg, Signal};
+            let _ = killpg(pg, Signal::SIGKILL);
         }
     }
 }
@@ -239,15 +247,9 @@ pub fn std_output_bounded_in_process_group(
                                         let reaped =
                                             reaped_lock.lock().unwrap_or_else(|e| e.into_inner());
                                         if !*reaped {
-                                            if let Ok(raw_pgid) = i32::try_from(pgid) {
-                                                if raw_pgid > 0 {
-                                                    use nix::sys::signal::{killpg, Signal};
-                                                    use nix::unistd::Pid;
-                                                    let _ = killpg(
-                                                        Pid::from_raw(raw_pgid),
-                                                        Signal::SIGKILL,
-                                                    );
-                                                }
+                                            if let Some(pg) = valid_child_pgid(pgid) {
+                                                use nix::sys::signal::{killpg, Signal};
+                                                let _ = killpg(pg, Signal::SIGKILL);
                                             }
                                         }
                                     }
@@ -476,10 +478,9 @@ pub fn std_output_retry_etxtbsy_capped(
                         if buf.len().saturating_add(n) > max_output_bytes {
                             aborted.store(true, Ordering::Release);
                             #[cfg(unix)]
-                            if pgid > 0 {
+                            if let Some(pg) = valid_child_pgid(pgid) {
                                 use nix::sys::signal::{killpg, Signal};
-                                use nix::unistd::Pid;
-                                let _ = killpg(Pid::from_raw(pgid as i32), Signal::SIGKILL);
+                                let _ = killpg(pg, Signal::SIGKILL);
                             }
                             return Err(std::io::Error::other(format!(
                                 "grouped subprocess {stream_name} exceeded {max_output_bytes}-byte output limit"
@@ -911,15 +912,10 @@ pub fn verify_process_group_empty_bounded(pgid: u32, timeout: Duration) -> Proce
     {
         use nix::errno::Errno;
         use nix::sys::signal::killpg;
-        use nix::unistd::Pid;
 
-        let Ok(raw_pgid) = i32::try_from(pgid) else {
+        let Some(pg) = valid_child_pgid(pgid) else {
             return ProcessGroupEmptyProbe::Unverified;
         };
-        if raw_pgid <= 0 {
-            return ProcessGroupEmptyProbe::Unverified;
-        }
-        let pg = Pid::from_raw(raw_pgid);
         let deadline = std::time::Instant::now() + timeout;
         loop {
             match killpg(pg, None) {
@@ -1629,6 +1625,32 @@ pub(crate) mod tests {
         assert_eq!(
             verify_process_group_empty_bounded(pgid, Duration::from_millis(250)),
             ProcessGroupEmptyProbe::VerifiedEmpty
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn valid_child_pgid_rejects_zero_init_and_i32_overflow() {
+        assert_eq!(valid_child_pgid(0), None);
+        assert_eq!(valid_child_pgid(1), None);
+        assert_eq!(valid_child_pgid((i32::MAX as u32) + 1), None);
+        assert_eq!(valid_child_pgid(u32::MAX), None);
+        assert_eq!(valid_child_pgid(2), Some(nix::unistd::Pid::from_raw(2)));
+        assert_eq!(
+            valid_child_pgid(i32::MAX as u32),
+            Some(nix::unistd::Pid::from_raw(i32::MAX))
+        );
+        assert_eq!(
+            verify_process_group_empty_bounded(0, Duration::from_millis(10)),
+            ProcessGroupEmptyProbe::Unverified
+        );
+        assert_eq!(
+            verify_process_group_empty_bounded(1, Duration::from_millis(10)),
+            ProcessGroupEmptyProbe::Unverified
+        );
+        assert_eq!(
+            verify_process_group_empty_bounded(u32::MAX, Duration::from_millis(10)),
+            ProcessGroupEmptyProbe::Unverified
         );
     }
 }

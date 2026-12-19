@@ -39,16 +39,16 @@ jobs:
     timeout-minutes: 90
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Install system dependencies
         run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev libxcb-composite0-dev
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       - name: Cache build
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: live-endpoint
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -62,10 +62,10 @@ jobs:
           SELFWARE_TEST_MODEL: deepseek-v4.1-flash
           SELFWARE_API_KEY: EMPTY
           SELFWARE_REQUIRE_TEST_ENDPOINT: "1"
-        run: cargo test --features system-tests --test e2e_system_test -- --nocapture
+        run: cargo test --locked --features system-tests --test e2e_system_test -- --nocapture
 
       - name: Build release binary
-        run: cargo build --release
+        run: cargo build --release --locked
 
       - name: Headless review task with citation check
         env:
@@ -74,7 +74,7 @@ jobs:
 
       - name: Upload run output
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: live-endpoint-out
           path: live-endpoint-out
@@ -100,16 +100,16 @@ jobs:
       EVAL_SAMPLES: ${{ github.event.inputs.eval_samples || '5' }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Install system dependencies
         run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev libxcb-composite0-dev
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       - name: Cache build
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: live-endpoint
           save-if: false
@@ -118,7 +118,7 @@ jobs:
         run: curl -fsS -m 20 "$SELFWARE_ENDPOINT/models"
 
       - name: Build release binary
-        run: cargo build --release
+        run: cargo build --release --locked
 
       - name: Run quick scenarios
         # Per-run failures are recorded and judged by the report step below.
@@ -145,7 +145,7 @@ jobs:
 
       - name: Upload live-eval results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: live-eval-out
           path: live-eval-out

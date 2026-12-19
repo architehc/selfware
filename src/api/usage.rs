@@ -320,24 +320,31 @@ impl UsageLedger {
         (!state.unattributed_usage && unmetered == 0, unmetered)
     }
 
+    /// Shared completeness predicate across recorded attempts + unattributed usage flag.
+    pub(crate) fn compute_usage_status_from_attempts(
+        unattributed_usage: bool,
+        attempts: &[UsageAttempt],
+    ) -> (bool, usize) {
+        let incomplete = attempts
+            .iter()
+            .filter(|attempt| !attempt.usage_complete())
+            .count();
+        (!unattributed_usage && incomplete == 0, incomplete)
+    }
+
     /// Provider token-accounting completeness across all recorded attempts (`(usage_complete, incomplete_attempts)`).
     ///
     /// Marks accounting incomplete (`false`) whenever unattributed/restored usage was seeded or any
     /// attempt lacked an explicit, positive, reconciled provider `total_tokens` (even if
     /// `prompt_tokens` and `completion_tokens` were both reported) or relied on fallback estimates.
-    #[cfg(test)]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn usage_status(&self) -> (bool, usize) {
         let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let incomplete = state
-            .attempts
-            .iter()
-            .filter(|attempt| !attempt.usage_complete())
-            .count();
-        (!state.unattributed_usage && incomplete == 0, incomplete)
+        Self::compute_usage_status_from_attempts(state.unattributed_usage, &state.attempts)
     }
 
     /// Shorthand for `self.usage_status().0`.
-    #[cfg(test)]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn usage_complete(&self) -> bool {
         self.usage_status().0
     }
@@ -408,6 +415,47 @@ impl UsageLedger {
             path,
             started,
         }
+    }
+}
+
+impl super::client::ApiClient {
+    /// Provider token-accounting completeness across all recorded attempts for the
+    /// current run segment (`(usage_complete, incomplete_attempts)`), mirroring
+    /// `UsageLedger::usage_status` while honoring unattributed/restored usage floors.
+    pub fn token_accounting_status(&self) -> (bool, usize) {
+        let attempts = self.usage_attempts();
+        let (cost_complete, unmetered) = self.cost_accounting_status();
+        let accounted = self.accounted_usage();
+        let (attempts_tokens, attempts_cost) =
+            attempts
+                .iter()
+                .fold((0usize, 0.0f64), |(tok_acc, cost_acc), a| {
+                    let base_tok = a.usage.as_ref().map(|u| u.total_tokens).unwrap_or(0);
+                    let est_tok = a
+                        .estimated_usage
+                        .as_ref()
+                        .map(|u| u.total_tokens)
+                        .unwrap_or(0);
+                    let c = a
+                        .usage
+                        .as_ref()
+                        .and_then(|u| u.cost)
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                        .unwrap_or(0.0);
+                    (
+                        tok_acc.saturating_add(base_tok).saturating_add(est_tok),
+                        cost_acc + c,
+                    )
+                });
+        let unattributed = (unmetered == 0 && !cost_complete)
+            || accounted.total_tokens > attempts_tokens
+            || accounted.cost.unwrap_or(0.0) > attempts_cost + 1e-12;
+        UsageLedger::compute_usage_status_from_attempts(unattributed, &attempts)
+    }
+
+    /// Shorthand for `self.token_accounting_status().0`.
+    pub fn token_accounting_complete(&self) -> bool {
+        self.token_accounting_status().0
     }
 }
 
@@ -1085,88 +1133,11 @@ fn normalize_secret_key_name(raw_name: &str) -> String {
 }
 
 fn is_sensitive_param_or_flag_name(raw_name: &str) -> bool {
-    let norm = normalize_secret_key_name(raw_name);
-    if norm.is_empty() {
-        return false;
-    }
-    matches!(
-        norm.as_str(),
-        "api_key"
-            | "apikey"
-            | "x_api_key"
-            | "key"
-            | "token"
-            | "access_token"
-            | "refresh_token"
-            | "id_token"
-            | "hf_token"
-            | "auth"
-            | "auth_token"
-            | "authorization"
-            | "proxy_authorization"
-            | "proxy_auth"
-            | "secret"
-            | "client_secret"
-            | "app_secret"
-            | "webhook_secret"
-            | "secret_key"
-            | "access_key"
-            | "password"
-            | "passwd"
-            | "pwd"
-            | "http_password"
-            | "proxy_password"
-            | "credential"
-            | "credentials"
-            | "bearer"
-            | "oauth2_bearer"
-            | "private_key"
-            | "signing_key"
-            | "hmac_key"
-            | "encryption_key"
-            | "jwt"
-            | "sig"
-            | "signature"
-            | "session"
-            | "session_id"
-            | "session_key"
-            | "cookie"
-            | "cookies"
-            | "set_cookie"
-            | "x_selfware_session"
-            | "pairing_secret"
-            | "pairing_secret_hex"
-            | "hub_ed25519_seed_hex"
-    ) || [
-        "_api_key",
-        "_apikey",
-        "_token",
-        "_secret",
-        "_secret_key",
-        "_access_key",
-        "_password",
-        "_passwd",
-        "_pwd",
-        "_credential",
-        "_credentials",
-        "_private_key",
-        "_signing_key",
-        "_session_key",
-        "_bearer",
-        "_authorization",
-        "_cookie",
-        "_signature",
-    ]
-    .iter()
-    .any(|suffix| norm.ends_with(suffix))
+    crate::safety::redact::classify_sensitive_key_kind(raw_name, true).is_some()
 }
 
 fn is_sensitive_json_field_name(raw_name: &str) -> bool {
-    let norm = normalize_secret_key_name(raw_name);
-    if norm.is_empty() || norm == "key" {
-        return false;
-    }
-    is_sensitive_param_or_flag_name(raw_name)
+    crate::safety::redact::classify_sensitive_key_kind(raw_name, false).is_some()
 }
 
 fn is_non_secret_standard_header(raw_name: &str) -> bool {
@@ -1367,14 +1338,11 @@ fn scrub_inline_secrets_for_preview(input: &str) -> String {
         .into_owned();
 
     let query_param_re = QUERY_PARAM_RE.get_or_init(|| {
-        Regex::new(
-            r#"(?i)([?&#](?:[a-z0-9_.-]*[_-])?(?:api[_-]?key|apikey|x[_-]?api[_-]?key|key|token|access[_-]?token|refresh[_-]?token|id[_-]?token|auth|auth[_-]?token|secret|client[_-]?secret|password|passwd|pwd|sig|signature|bearer)=)([^&#\s"'<>\\)\]}]+)"#,
-        )
-        .expect("query param regex")
+        Regex::new(r#"([?&#]([A-Za-z0-9_.-]+)=)([^&#\s"'<>\\)\]}]+)"#).expect("query param regex")
     });
     cur = query_param_re
         .replace_all(&cur, |caps: &regex::Captures<'_>| {
-            if caps[2].contains("[REDACTED]") {
+            if !is_sensitive_param_or_flag_name(&caps[2]) || caps[3].contains("[REDACTED]") {
                 caps[0].to_string()
             } else {
                 format!("{}[REDACTED]", &caps[1])
@@ -1391,24 +1359,25 @@ fn scrub_inline_secrets_for_preview(input: &str) -> String {
         .into_owned();
 
     let json_kv_re = JSON_KV_RE.get_or_init(|| {
-        Regex::new(
-            r#"(?i)("(?:[a-z0-9_.-]*[_-])?(?:api[_-]?key|apikey|x[_-]?api[_-]?key|token|access[_-]?token|refresh[_-]?token|id[_-]?token|hf[_-]?token|auth|auth[_-]?token|authorization|proxy[_-]?authorization|secret|client[_-]?secret|secret[_-]?key|access[_-]?key|password|passwd|pwd|credential|credentials|bearer|private[_-]?key|signing[_-]?key|jwt|sig|signature|cookie|cookies|set[_-]?cookie|session[_-]?key|x[_-]?selfware[_-]?session|pairing[_-]?secret(?:[_-]?hex)?|hub[_-]?ed25519[_-]?seed[_-]?hex)"\s*:\s*)"(?:\\.|[^"\\])*""#,
-        )
-        .expect("json kv regex")
+        Regex::new(r#"("([A-Za-z0-9_.-]+)"\s*:\s*)"(?:\\.|[^"\\])*""#).expect("json kv regex")
     });
     cur = json_kv_re
-        .replace_all(&cur, r#"$1"[REDACTED]""#)
+        .replace_all(&cur, |caps: &regex::Captures<'_>| {
+            if is_sensitive_json_field_name(&caps[2]) {
+                format!("{}\"[REDACTED]\"", &caps[1])
+            } else {
+                caps[0].to_string()
+            }
+        })
         .into_owned();
 
     let cli_eq_re = CLI_EQ_RE.get_or_init(|| {
-        Regex::new(
-            r#"(?i)(--?(?:[a-z0-9_-]*[-_])?(?:api[-_]?key|apikey|token|access[-_]?token|refresh[-_]?token|auth[-_]?token|authorization|bearer|oauth2[-_]?bearer|secret|client[-_]?secret|password|passwd|pwd|credential|credentials|private[-_]?key|key|sig|signature|cookie)\s*[=:]\s*)("[^"]*"|'[^']*'|[^\s"',;)}\]]+)"#,
-        )
-        .expect("cli eq regex")
+        Regex::new(r#"(--?([A-Za-z0-9][A-Za-z0-9_.-]*)\s*[=:]\s*)("[^"]*"|'[^']*'|[^\s"',;)}\]]+)"#)
+            .expect("cli eq regex")
     });
     cur = cli_eq_re
         .replace_all(&cur, |caps: &regex::Captures<'_>| {
-            if caps[2].contains("[REDACTED]") {
+            if !is_sensitive_param_or_flag_name(&caps[2]) || caps[3].contains("[REDACTED]") {
                 caps[0].to_string()
             } else {
                 format!("{}[REDACTED]", &caps[1])
@@ -1418,13 +1387,13 @@ fn scrub_inline_secrets_for_preview(input: &str) -> String {
 
     let cli_spaced_re = CLI_SPACED_RE.get_or_init(|| {
         Regex::new(
-            r#"(?i)(--(?:[a-z0-9_-]*[-_])?(?:api[-_]?key|apikey|token|access[-_]?token|refresh[-_]?token|auth[-_]?token|authorization|bearer|oauth2[-_]?bearer|secret|client[-_]?secret|password|passwd|pwd|credential|credentials|private[-_]?key|sig|signature|cookie)\s+)("[^"]*"|'[^']*'|[^\s"',;)}\]-][^\s"',;)}\]]*)"#,
+            r#"(--([A-Za-z0-9][A-Za-z0-9_.-]*)\s+)("[^"]*"|'[^']*'|[^\s"',;)}\]-][^\s"',;)}\]]*)"#,
         )
         .expect("cli spaced regex")
     });
     cur = cli_spaced_re
         .replace_all(&cur, |caps: &regex::Captures<'_>| {
-            if caps[2].contains("[REDACTED]") {
+            if !is_sensitive_param_or_flag_name(&caps[2]) || caps[3].contains("[REDACTED]") {
                 caps[0].to_string()
             } else {
                 format!("{}[REDACTED]", &caps[1])
@@ -1745,10 +1714,13 @@ pub fn redact_json_value_secrets(value: &serde_json::Value) -> serde_json::Value
                 }
 
                 if is_sensitive_json_field_name(k) {
-                    if v.is_null() {
-                        out.insert(k.clone(), Value::Null);
-                    } else {
-                        out.insert(k.clone(), Value::String("[REDACTED]".to_string()));
+                    match v {
+                        Value::Null | Value::Bool(_) => {
+                            out.insert(k.clone(), v.clone());
+                        }
+                        _ => {
+                            out.insert(k.clone(), Value::String("[REDACTED]".to_string()));
+                        }
                     }
                     continue;
                 }
@@ -2699,5 +2671,88 @@ mod tests {
         ] {
             assert!(!dumped.contains(secret), "leaked `{secret}` in {dumped}");
         }
+
+        // `S-2`: `*_PASS` and `*PASSPHRASE*` across JSON fields, CLI flags, query params, and inline env!
+        let s2_val = serde_json::json!({
+            "db_pass": "DbPassJsonSecret1",
+            "redis_pass": "RedisPassJsonSecret2",
+            "smtp_pass": "SmtpPassJsonSecret3",
+            "pass": "BarePassJsonSecret4",
+            "ssh_passphrase": "SshPassphraseJsonSecret5",
+            "pgp_passphrase": "PgpPassphraseJsonSecret6",
+            "passphrase": "BarePassphraseJsonSecret7",
+            "args": ["--db-pass", "CliDbPassSecret8", "--ssh-passphrase", "CliSshPassphrase9"],
+            "inline": "DB_PASS=InlineDbPass10 SSH_PASSPHRASE=\"InlineSshPassphrase11\" https://api.local/v1?db_pass=QueryDbPass12&passphrase=QueryPassphrase13"
+        });
+        let s2_red = redact_json_value_secrets(&s2_val).to_string();
+        for leak in [
+            "DbPassJsonSecret1",
+            "RedisPassJsonSecret2",
+            "SmtpPassJsonSecret3",
+            "BarePassJsonSecret4",
+            "SshPassphraseJsonSecret5",
+            "PgpPassphraseJsonSecret6",
+            "BarePassphraseJsonSecret7",
+            "CliDbPassSecret8",
+            "CliSshPassphrase9",
+            "InlineDbPass10",
+            "InlineSshPassphrase11",
+            "QueryDbPass12",
+            "QueryPassphrase13",
+        ] {
+            assert!(
+                !s2_red.contains(leak),
+                "api::usage preview redactor leaked `{leak}` in: {s2_red}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_p2_19_usage_json_redactor_preserves_benign_segment_keys_and_boolean_values() {
+        let doc = serde_json::json!({
+            "author": "Grace Hopper",
+            "tokenizer": "sentencepiece_gemma3",
+            "session_id": "sess_abcdef0123456789",
+            "max_tokens": 4096,
+            "prompt_tokens": 1536,
+            "keyboard": "en_US",
+            "render_pass": true,
+            "bypass": false,
+            "authenticated": true,
+            "auth": false,
+            "cookie": true,
+            "api_key": "sk_secret_live_987654321",
+            "client_secret": "csec_live_123456789",
+        });
+        let scrubbed = redact_json_value_secrets(&doc);
+        assert_eq!(scrubbed["author"], "Grace Hopper");
+        assert_eq!(scrubbed["tokenizer"], "sentencepiece_gemma3");
+        assert_eq!(scrubbed["session_id"], "sess_abcdef0123456789");
+        assert_eq!(scrubbed["max_tokens"], 4096);
+        assert_eq!(scrubbed["prompt_tokens"], 1536);
+        assert_eq!(scrubbed["keyboard"], "en_US");
+        assert_eq!(scrubbed["render_pass"], serde_json::Value::Bool(true));
+        assert_eq!(scrubbed["bypass"], serde_json::Value::Bool(false));
+        assert_eq!(scrubbed["authenticated"], serde_json::Value::Bool(true));
+        assert_eq!(scrubbed["auth"], serde_json::Value::Bool(false));
+        assert_eq!(scrubbed["cookie"], serde_json::Value::Bool(true));
+        assert_eq!(scrubbed["api_key"], "[REDACTED]");
+        assert_eq!(scrubbed["client_secret"], "[REDACTED]");
+
+        let inline = doc.to_string();
+        let preview = redact_and_bound_preview(&inline, 2000);
+        assert!(preview.contains("\"author\":\"Grace Hopper\""), "{preview}");
+        assert!(
+            preview.contains("\"tokenizer\":\"sentencepiece_gemma3\""),
+            "{preview}"
+        );
+        assert!(
+            preview.contains("\"session_id\":\"sess_abcdef0123456789\""),
+            "{preview}"
+        );
+        assert!(preview.contains("\"keyboard\":\"en_US\""), "{preview}");
+        assert!(preview.contains("\"render_pass\":true"), "{preview}");
+        assert!(!preview.contains("sk_secret_live_987654321"), "{preview}");
+        assert!(!preview.contains("csec_live_123456789"), "{preview}");
     }
 }

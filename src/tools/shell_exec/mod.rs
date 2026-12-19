@@ -389,6 +389,11 @@ pub(crate) fn build_sandbox_container_command(
     for (k, v) in env {
         c.arg("-e").arg(format!("{k}={v}"));
     }
+    if crate::boot::offline_fallback::is_process_offline_mode() {
+        for &(k, v) in super::OFFLINE_CHILD_ENV_VARS {
+            c.arg("-e").arg(format!("{k}={v}"));
+        }
+    }
     c.arg(validated_image).arg("sh").arg("-c").arg(command);
     Ok((c, mask_guard))
 }
@@ -455,6 +460,13 @@ fn try_parse_sed_substitution(command: &str) -> Option<SedSubstitution> {
     let sub_end = after_quote.find(quote_char)?;
     let sub_expr = &after_quote[..sub_end]; // e.g. "s/old/new/g"
 
+    // In double quotes, `$` (`$VAR`, `${VAR}`, `$(...)`) and `` ` `` undergo
+    // shell expansion before sed ever sees the script (`T-7`). Skip host
+    // interception so we never write `$VAR` literally while claiming equivalence.
+    if quote_char == '"' && sub_expr.contains(['$', '`']) {
+        return None;
+    }
+
     if !sub_expr.starts_with('s') {
         return None; // y///, d, etc. → real sed
     }
@@ -504,7 +516,11 @@ fn try_parse_sed_substitution(command: &str) -> Option<SedSubstitution> {
         return None; // Multiple files or extra args — too complex
     }
     let file = file_tokens[0];
-    if file.starts_with('-') {
+    if file.starts_with('-')
+        || file.contains([
+            '\'', '"', '$', '`', '*', '?', '~', ';', '|', '&', '<', '>', '(', ')', '\\',
+        ])
+    {
         return None;
     }
 
@@ -559,9 +575,9 @@ fn replace_first_per_line(content: &str, old: &str, new: &str) -> (String, usize
 /// at `<file><suffix>`, and a no-match substitution exits 0 without touching
 /// the file.
 async fn apply_sed_substitution(file: &str, sub: &SedSubstitution) -> anyhow::Result<Value> {
-    // Path validation
+    // Path validation (write-mode: sed -i mutates the target file).
     let safety = crate::tools::file::resolve_safety_config(None);
-    crate::tools::file::validate_tool_path(file, &safety)
+    crate::tools::file::validate_tool_path_for_write(file, &safety)
         .map_err(|e| anyhow::anyhow!("sed interception path validation failed: {}", e))?;
 
     // Stale-guard
@@ -613,7 +629,7 @@ async fn apply_sed_substitution(file: &str, sub: &SedSubstitution) -> anyhow::Re
         if let Some(suffix) = &sub.backup_suffix {
             if !suffix.is_empty() {
                 let backup_path = format!("{}{}", file, suffix);
-                crate::tools::file::validate_tool_path(&backup_path, &safety)
+                crate::tools::file::validate_tool_path_for_write(&backup_path, &safety)
                     .map_err(|e| anyhow::anyhow!("sed backup path validation failed: {}", e))?;
                 check_write(&backup_path, &content)?;
                 crate::tools::file::write_atomic_checked(
@@ -965,13 +981,6 @@ impl Tool for ShellExec {
             );
         }
 
-        // Block dangerous patterns that are common in reverse shells and
-        // data exfiltration payloads. This is defense-in-depth; the safety
-        // checker provides the primary validation layer.
-        if let Some(pattern) = super::find_dangerous_shell_pattern(&args.command) {
-            anyhow::bail!("Blocked potentially dangerous shell pattern: {}", pattern);
-        }
-
         // Validate cwd: no path traversal; relative paths resolve against the workspace root.
         let raw_cwd = args.cwd.clone();
         if let Some(cwd) = args.cwd.clone() {
@@ -1027,6 +1036,23 @@ impl Tool for ShellExec {
             }
         }
 
+        // Enforce `--offline` loopback-only zero internet egress before dangerous-pattern, sed interception, or spawning (`DC-1`).
+        if crate::boot::offline_fallback::is_process_offline_mode() {
+            super::enforce_offline_shell_command(
+                &args.command,
+                &args.env,
+                args.cwd.as_deref().map(Path::new),
+                "shell_exec",
+            )?;
+        }
+
+        // Block dangerous patterns that are common in reverse shells and
+        // data exfiltration payloads. This is defense-in-depth; the safety
+        // checker provides the primary validation layer.
+        if let Some(pattern) = super::find_dangerous_shell_pattern(&args.command) {
+            anyhow::bail!("Blocked potentially dangerous shell pattern: {}", pattern);
+        }
+
         // Intercept simple sed -i substitutions and route through file tools
         // for stale-guard protection — ONLY when container sandbox mode is NOT
         // active. When sandbox mode is active, `sed -i` must flow through
@@ -1039,10 +1065,10 @@ impl Tool for ShellExec {
             // Real sed resolves relative paths against the command's cwd; the
             // interception must do the same or it would edit the wrong file.
             let resolved = resolve_sed_path(&sub.file, args.cwd.as_deref());
-            // Intercept only when the resolved path passes validation;
+            // Intercept only when the resolved path passes write validation;
             // otherwise let the real sed run under the shell like any command.
             let safety = crate::tools::file::resolve_safety_config(None);
-            if crate::tools::file::validate_tool_path(&resolved, &safety).is_ok() {
+            if crate::tools::file::validate_tool_path_for_write(&resolved, &safety).is_ok() {
                 return apply_sed_substitution(&resolved, &sub).await;
             }
         }
@@ -1083,6 +1109,7 @@ impl Tool for ShellExec {
             // layered on afterwards and survive the clear.
             crate::safety::process_env::sanitize_command_env(&mut c);
             c.envs(&args.env);
+            super::apply_offline_child_env(&mut c);
             // Every git this shell runs (directly or from a script) must not
             // execute what an untrusted repository configured (fsmonitor,
             // textconv, external diff, filters, hooks, pager).
@@ -1242,6 +1269,15 @@ impl Tool for ShellExec {
             status.code().unwrap_or(-1)
         };
 
+        let stdout = crate::safety::redact::redact_stream_before_truncation(
+            &stdout,
+            stdout_capture_truncated,
+        );
+        let stderr = crate::safety::redact::redact_stream_before_truncation(
+            &stderr,
+            stderr_capture_truncated,
+        );
+
         let (stdout_page, mut stdout_pagination) =
             super::truncate_with_pagination(&stdout, args.output_offset, args.output_limit);
         stdout_pagination.capture_truncated = stdout_capture_truncated;
@@ -1311,5 +1347,79 @@ mod sandbox_sed_guard_tests {
             "old\n",
             "host file must not be mutated by sed interception while container sandbox is active"
         );
+    }
+
+    #[tokio::test]
+    async fn p1_3_shell_exec_redacts_secrets_and_pem_before_pagination_slicing() {
+        let ws = tempfile::tempdir().expect("tempdir");
+        // Emit a multi-line PEM private key + URL credential, then request `output_offset`
+        // skipping past the `-----BEGIN` header line and `output_limit` cutting mid-token!
+        let cmd = concat!(
+            "printf '-----BEGIN RSA PRIVATE KEY-----\\n",
+            "MIIEpAIBAAKCAQEAShellExecPageSlicePemSecret7777==\\n",
+            "-----END RSA PRIVATE KEY-----\\n",
+            "dsn=https://admin:ShellExecUrlSecret8888@db.internal/app\\n'"
+        );
+        let res = crate::tools::workspace_root::scope(
+            crate::tools::workspace_root::WorkspaceRoot::fixed(ws.path()),
+            scope_test_container_sandbox_enabled(
+                false,
+                ShellExec.execute(serde_json::json!({
+                    "command": cmd,
+                    "output_offset": 32,
+                    "output_limit": 90,
+                    "timeout_secs": 5
+                })),
+            ),
+        )
+        .await
+        .expect("shell_exec must succeed");
+        let page = res["stdout"].as_str().unwrap_or("");
+        assert!(
+            !page.contains("ShellExecPageSlicePemSecret7777")
+                && !page.contains("ShellExecUrlSecret8888"),
+            "page-sliced shell_exec stdout leaked secret across offset/limit boundary: {page}"
+        );
+    }
+
+    #[tokio::test]
+    async fn t7_sed_in_place_skips_host_interception_on_double_quoted_shell_expansions() {
+        assert!(try_parse_sed_substitution(r#"sed -i "s/foo/$BAR/g" target.txt"#).is_none());
+        assert!(try_parse_sed_substitution(r#"sed -i "s/foo/${BAR}/g" target.txt"#).is_none());
+        assert!(try_parse_sed_substitution(r#"sed -i "s/foo/$(id)/g" target.txt"#).is_none());
+        assert!(try_parse_sed_substitution("sed -i \"s/foo/`id`/g\" target.txt").is_none());
+        assert!(try_parse_sed_substitution(r#"sed -i 's/foo/bar/g' "$FILE""#).is_none());
+        // Single-quoted literal replacement without regex metacharacters still intercepts cleanly.
+        assert!(try_parse_sed_substitution("sed -i 's/foo/bar/g' target.txt").is_some());
+
+        #[cfg(unix)]
+        {
+            let ws = tempfile::tempdir().expect("tempdir");
+            let f = ws.path().join("expand.txt");
+            std::fs::write(&f, "hello PLACEHOLDER\n").unwrap();
+            // Portable across BSD/macOS and GNU sed via `-i.bak`.
+            let res = crate::tools::workspace_root::scope(
+                crate::tools::workspace_root::WorkspaceRoot::fixed(ws.path()),
+                scope_test_container_sandbox_enabled(
+                    false,
+                    ShellExec.execute(serde_json::json!({
+                        "command": format!("sed -i.bak \"s/PLACEHOLDER/$BAR/g\" {}", f.display()),
+                        "env": { "BAR": "EXPANDED_VALUE" },
+                        "timeout_secs": 5
+                    })),
+                ),
+            )
+            .await
+            .expect("shell sed must run");
+            assert_eq!(res["exit_code"], 0, "{res}");
+            assert!(
+                res.get("intercepted").is_none(),
+                "must not claim intercepted: {res}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&f).unwrap(),
+                "hello EXPANDED_VALUE\n"
+            );
+        }
     }
 }

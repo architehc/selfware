@@ -18,6 +18,11 @@ use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc, Condvar, Mutex, OnceLock,
+};
+use std::thread::ThreadId;
 
 use aes_gcm::{
     aead::{Aead, KeyInit, Payload},
@@ -62,8 +67,109 @@ pub const DATA_STORE_SCHEMA_VERSION: u32 = 1;
 /// Advisory lockfile name inside `<vault_root>/` coordinated via `libc::flock`.
 const VAULT_FLOCK_FILENAME: &str = ".vault.lock";
 
+/// Non-secret salted HMAC-SHA256 key-verification tag (`SWKC\x01 || 16B salt || 32B tag`).
+pub(crate) const VAULT_KEY_CHECK_FILENAME: &str = ".vault_key_check";
+const VAULT_KEY_CHECK_MAGIC: &[u8; 4] = b"SWKC";
+const VAULT_KEY_CHECK_VERSION: u8 = 1;
+const VAULT_KEY_CHECK_LEN: usize = 4 + 1 + 16 + 32;
+
 const fn default_schema_v1() -> u32 {
     DATA_STORE_SCHEMA_VERSION
+}
+
+#[derive(Debug, Default)]
+struct TxLockState {
+    readers: usize,
+    writer_active: bool,
+    waiting_writers: usize,
+    tx_owner_thread: Option<ThreadId>,
+    tx_recursion_depth: usize,
+}
+
+#[derive(Debug)]
+pub(crate) struct VaultCoordinator {
+    mu: Mutex<TxLockState>,
+    cv: Condvar,
+    active_key_epoch: AtomicU64,
+    active_key_tag: Mutex<Option<[u8; 32]>>,
+}
+
+impl VaultCoordinator {
+    fn new() -> Self {
+        Self {
+            mu: Mutex::new(TxLockState::default()),
+            cv: Condvar::new(),
+            active_key_epoch: AtomicU64::new(0),
+            active_key_tag: Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn current_epoch(&self) -> u64 {
+        self.active_key_epoch.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn advance_key_epoch(&self, new_epoch: u64, new_key: &[u8; 32]) {
+        let tag = compute_key_epoch_tag(new_key);
+        {
+            let mut slot = self
+                .active_key_tag
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *slot = Some(tag);
+        }
+        self.active_key_epoch
+            .store(new_epoch.max(1), Ordering::Release);
+    }
+
+    pub(crate) fn reset_after_wipe(&self, new_key: &[u8; 32]) {
+        let tag = compute_key_epoch_tag(new_key);
+        {
+            let mut slot = self
+                .active_key_tag
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *slot = Some(tag);
+        }
+        self.active_key_epoch.store(1, Ordering::Release);
+    }
+
+    fn clear_on_wipe(&self) {
+        {
+            let mut slot = self
+                .active_key_tag
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *slot = None;
+        }
+        self.active_key_epoch.store(0, Ordering::Release);
+    }
+}
+
+fn compute_key_epoch_tag(key: &[u8; 32]) -> [u8; 32] {
+    crate::ed25519_mesh::hmac_sha256(key, b"selfware-mobile:vault-epoch-key-tag:v1")
+}
+
+fn canonical_coordinator_key(root_dir: &Path) -> PathBuf {
+    fs::canonicalize(root_dir).unwrap_or_else(|_| root_dir.to_path_buf())
+}
+
+fn coordinator_for_root(root_dir: &Path) -> Arc<VaultCoordinator> {
+    static REGISTRY: OnceLock<Mutex<BTreeMap<PathBuf, Arc<VaultCoordinator>>>> = OnceLock::new();
+    let reg = REGISTRY.get_or_init(|| Mutex::new(BTreeMap::new()));
+    let key = canonical_coordinator_key(root_dir);
+    let mut map = reg.lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(
+        map.entry(key)
+            .or_insert_with(|| Arc::new(VaultCoordinator::new())),
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CoordinatorReleaseKind {
+    Shared,
+    Exclusive,
+    WholeVaultTransaction,
+    ReentrantNested,
 }
 
 /// Advisory OS file-lock mode acquired on `<vault_root>/.vault.lock` (`P1 #7`).
@@ -75,13 +181,16 @@ pub enum VaultLockMode {
     Exclusive,
 }
 
-/// RAII guard holding an OS advisory `flock` on `<vault_root>/.vault.lock` (`P1 #7`).
+/// RAII guard holding an OS advisory `flock` on `<vault_root>/.vault.lock` and
+/// in-process transaction-wide reader/writer coordination (`P1 #7`, Mobile `#6`).
 ///
-/// Automatically releases the lock via `libc::flock(..., libc::LOCK_UN)` on drop.
+/// Automatically releases the OS `flock` and notifies waiting threads on drop.
 #[derive(Debug)]
 pub struct VaultFlockGuard {
-    file: File,
+    file: Option<File>,
     mode: VaultLockMode,
+    coordinator: Arc<VaultCoordinator>,
+    release_kind: CoordinatorReleaseKind,
 }
 
 impl VaultFlockGuard {
@@ -93,12 +202,40 @@ impl VaultFlockGuard {
 
 impl Drop for VaultFlockGuard {
     fn drop(&mut self) {
-        #[cfg(unix)]
-        {
-            use std::os::unix::io::AsRawFd;
-            // SAFETY: `self.file` owns a valid open file descriptor until `Drop` completes.
-            let _ = unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+        if let Some(ref file) = self.file {
+            #[cfg(unix)]
+            {
+                use std::os::unix::io::AsRawFd;
+                // SAFETY: `file` owns a valid open file descriptor until `Drop` completes.
+                let _ = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+            }
         }
+        drop(self.file.take());
+
+        let mut st = self
+            .coordinator
+            .mu
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match self.release_kind {
+            CoordinatorReleaseKind::Shared => {
+                st.readers = st.readers.saturating_sub(1);
+            }
+            CoordinatorReleaseKind::Exclusive => {
+                st.writer_active = false;
+            }
+            CoordinatorReleaseKind::WholeVaultTransaction => {
+                st.tx_recursion_depth = st.tx_recursion_depth.saturating_sub(1);
+                if st.tx_recursion_depth == 0 {
+                    st.tx_owner_thread = None;
+                    st.writer_active = false;
+                }
+            }
+            CoordinatorReleaseKind::ReentrantNested => {
+                st.tx_recursion_depth = st.tx_recursion_depth.saturating_sub(1);
+            }
+        }
+        self.coordinator.cv.notify_all();
     }
 }
 
@@ -170,6 +307,22 @@ pub enum VaultError {
     /// Underlying AES-GCM encryption failure.
     #[error("AES-256-GCM encryption failed")]
     EncryptionFailed,
+    /// Handle holds a stale pre-rotation encryption key epoch (`Mobile #6`).
+    #[error(
+        "stale vault key epoch: handle holds epoch {handle_epoch}, active vault epoch is {active_epoch}"
+    )]
+    StaleKeyEpoch {
+        /// Key epoch pinned on this handle (`0` when handle key failed to authenticate the active epoch).
+        handle_epoch: u64,
+        /// Current authoritative key epoch of the vault.
+        active_epoch: u64,
+    },
+    /// Another live migration or key-rotation process holds the advisory `.migration.lock` (`Mobile #5`, `FFI-4`).
+    #[error("vault migration lock is currently held at '{lock_path}'")]
+    MigrationLocked {
+        /// Path to the contended `.migration.lock` file.
+        lock_path: String,
+    },
     /// JSON serialization or deserialization failure.
     #[error("vault JSON codec error: {0}")]
     Json(#[from] serde_json::Error),
@@ -331,6 +484,8 @@ pub struct VaultPairedMeshSession {
 pub struct EncryptedVault {
     root_dir: PathBuf,
     key: Zeroizing<[u8; 32]>,
+    handle_key_epoch: AtomicU64,
+    coordinator: Arc<VaultCoordinator>,
 }
 
 impl std::fmt::Debug for EncryptedVault {
@@ -338,6 +493,7 @@ impl std::fmt::Debug for EncryptedVault {
         f.debug_struct("EncryptedVault")
             .field("root_dir", &self.root_dir)
             .field("key", &"<redacted-zeroizing-32B>")
+            .field("key_epoch", &self.handle_key_epoch.load(Ordering::Relaxed))
             .finish()
     }
 }
@@ -464,7 +620,14 @@ impl EncryptedVault {
         let root_dir = root_dir.as_ref().to_path_buf();
         ensure_private_dir_confined(&root_dir, &root_dir)?;
         ensure_private_dir_confined(&root_dir, &root_dir.join("apps"))?;
-        Ok(Self { root_dir, key })
+        let coordinator = coordinator_for_root(&root_dir);
+        let initial_epoch = resolve_initial_handle_key_epoch(&root_dir, &key, &coordinator);
+        Ok(Self {
+            root_dir,
+            key,
+            handle_key_epoch: AtomicU64::new(initial_epoch),
+            coordinator,
+        })
     }
 
     /// Generate a cryptographically random 32-byte key wrapped in [`Zeroizing`].
@@ -503,6 +666,19 @@ impl EncryptedVault {
         self.key.iter().all(|&b| b == 0)
     }
 
+    /// Return the monotonic key epoch pinned on this vault handle (`0` when stale/unverified).
+    pub fn key_epoch(&self) -> u64 {
+        self.handle_key_epoch.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn coordinator(&self) -> &Arc<VaultCoordinator> {
+        &self.coordinator
+    }
+
+    pub(crate) fn set_handle_key_epoch(&self, epoch: u64) {
+        self.handle_key_epoch.store(epoch, Ordering::Release);
+    }
+
     pub(crate) fn vault_key_bytes(&self) -> &[u8; 32] {
         &self.key
     }
@@ -510,10 +686,15 @@ impl EncryptedVault {
     pub(crate) fn replace_vault_key_after_rotation(
         &mut self,
         new_key: Zeroizing<[u8; 32]>,
+        new_epoch: u64,
     ) -> Result<(), VaultError> {
         if is_forbidden_weak_or_example_key(&*new_key) {
             return Err(VaultError::WeakKey);
         }
+        write_vault_key_check_confined(&self.root_dir, &new_key)?;
+        self.coordinator.advance_key_epoch(new_epoch, &new_key);
+        self.handle_key_epoch
+            .store(new_epoch.max(1), Ordering::Release);
         (*self.key).zeroize();
         self.key = new_key;
         Ok(())
@@ -529,6 +710,8 @@ impl EncryptedVault {
         }
         ensure_private_dir_confined(&self.root_dir, &self.root_dir)?;
         ensure_private_dir_confined(&self.root_dir, &self.root_dir.join("apps"))?;
+        self.coordinator.reset_after_wipe(&new_key);
+        self.handle_key_epoch.store(1, Ordering::Release);
         self.key = new_key;
         Ok(())
     }
@@ -794,13 +977,203 @@ impl EncryptedVault {
         Ok(blob)
     }
 
+    /// Acquire a transaction-wide exclusive lock spanning both in-process `VaultCoordinator`
+    /// readers/writers and `<vault_root>/.vault.lock` (`LOCK_EX`), re-entrant on the owning
+    /// transaction thread so nested `EncryptedVault` reads/writes during `migrate_vault` or
+    /// `rotate_vault_key` never self-deadlock (`Mobile #6`).
+    pub(crate) fn begin_whole_vault_transaction(
+        &self,
+        verify_epoch: bool,
+    ) -> Result<VaultFlockGuard, VaultError> {
+        ensure_private_dir_confined(&self.root_dir, &self.root_dir)?;
+        let cur_tid = std::thread::current().id();
+        let reentrant = {
+            let mut st = self
+                .coordinator
+                .mu
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if st.tx_owner_thread == Some(cur_tid) {
+                st.tx_recursion_depth = st.tx_recursion_depth.saturating_add(1);
+                true
+            } else {
+                st.waiting_writers = st.waiting_writers.saturating_add(1);
+                while st.writer_active || st.readers > 0 {
+                    st = self
+                        .coordinator
+                        .cv
+                        .wait(st)
+                        .unwrap_or_else(|e| e.into_inner());
+                }
+                st.waiting_writers = st.waiting_writers.saturating_sub(1);
+                st.writer_active = true;
+                st.tx_owner_thread = Some(cur_tid);
+                st.tx_recursion_depth = 1;
+                false
+            }
+        };
+
+        if reentrant {
+            let guard = VaultFlockGuard {
+                file: None,
+                mode: VaultLockMode::Exclusive,
+                coordinator: Arc::clone(&self.coordinator),
+                release_kind: CoordinatorReleaseKind::ReentrantNested,
+            };
+            if verify_epoch {
+                self.verify_writer_key_epoch_locked()?;
+            }
+            return Ok(guard);
+        }
+
+        let file = match self.open_and_flock_os_file(VaultLockMode::Exclusive) {
+            Ok(Some(f)) => f,
+            Ok(None) => {
+                let mut st = self
+                    .coordinator
+                    .mu
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                st.tx_recursion_depth = 0;
+                st.tx_owner_thread = None;
+                st.writer_active = false;
+                self.coordinator.cv.notify_all();
+                return Err(VaultError::Io {
+                    path: self.root_dir.display().to_string(),
+                    reason: "vault root directory does not exist".to_string(),
+                });
+            }
+            Err(err) => {
+                let mut st = self
+                    .coordinator
+                    .mu
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                st.tx_recursion_depth = 0;
+                st.tx_owner_thread = None;
+                st.writer_active = false;
+                self.coordinator.cv.notify_all();
+                return Err(err);
+            }
+        };
+
+        let guard = VaultFlockGuard {
+            file: Some(file),
+            mode: VaultLockMode::Exclusive,
+            coordinator: Arc::clone(&self.coordinator),
+            release_kind: CoordinatorReleaseKind::WholeVaultTransaction,
+        };
+        if verify_epoch {
+            self.verify_writer_key_epoch_locked()?;
+        }
+        Ok(guard)
+    }
+
+    fn verify_writer_key_epoch_locked(&self) -> Result<(), VaultError> {
+        if self.is_key_zeroized() {
+            return Err(VaultError::WeakKey);
+        }
+        let mut handle_epoch = self.handle_key_epoch.load(Ordering::Acquire);
+        let mut active_epoch = self.coordinator.current_epoch();
+
+        // Cross-check on-disk `vault_manifest.enc` when present so cross-process rotations or
+        // handles opened before manifest creation stay strictly synchronized.
+        let manifest_path = self.root_dir.join("vault_manifest.enc");
+        if confined_path_exists(&self.root_dir, &manifest_path)? {
+            let raw = read_regular_file_confined(&self.root_dir, &manifest_path)?;
+            match self.decrypt_scoped_bytes(
+                crate::migrations::VAULT_MANIFEST_AAD,
+                &raw,
+                crate::migrations::VAULT_MANIFEST_FILENAME,
+            ) {
+                Ok(plain) => {
+                    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&plain) {
+                        if let Some(disk_epoch) =
+                            val.get("key_epoch").and_then(serde_json::Value::as_u64)
+                        {
+                            let disk_epoch = disk_epoch.max(1);
+                            if active_epoch == 0 || disk_epoch > active_epoch {
+                                self.coordinator.advance_key_epoch(disk_epoch, &self.key);
+                                active_epoch = disk_epoch;
+                            }
+                            if handle_epoch == 0 && disk_epoch == active_epoch {
+                                self.handle_key_epoch.store(disk_epoch, Ordering::Release);
+                                handle_epoch = disk_epoch;
+                            }
+                            if handle_epoch != disk_epoch {
+                                return Err(VaultError::StaleKeyEpoch {
+                                    handle_epoch,
+                                    active_epoch: disk_epoch.max(active_epoch),
+                                });
+                            }
+                        }
+                    }
+                }
+                Err(_) => {
+                    // Only treat undecryptable `vault_manifest.enc` as `StaleKeyEpoch` when either:
+                    // 1. In-process coordinator knows a rotation occurred (`active_epoch > handle_epoch`
+                    //    or `active_key_tag != Some(this_key_tag)`), OR
+                    // 2. `.vault_key_check` is intact `SWKC\x01` and rejects `self.key` (proving `self.key`
+                    //    is an old/wrong key rather than on-disk manifest corruption under the active key!).
+                    let my_tag = compute_key_epoch_tag(&self.key);
+                    let tag_mismatch = self
+                        .coordinator
+                        .active_key_tag
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_some_and(|t| !crate::ed25519_mesh::ct_eq(&t, &my_tag));
+                    let key_check_failed =
+                        verify_vault_key_check_confined(&self.root_dir, &self.key) == Some(false);
+                    if active_epoch > handle_epoch.max(1) || tag_mismatch || key_check_failed {
+                        let reported_active =
+                            active_epoch.max(handle_epoch.saturating_add(1)).max(2);
+                        return Err(VaultError::StaleKeyEpoch {
+                            handle_epoch,
+                            active_epoch: reported_active,
+                        });
+                    }
+                }
+            }
+        }
+
+        let my_tag = compute_key_epoch_tag(&self.key);
+        let tag_opt = *self
+            .coordinator
+            .active_key_tag
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if active_epoch == 0 {
+            let init_ep = handle_epoch.max(1);
+            self.coordinator.advance_key_epoch(init_ep, &self.key);
+            self.handle_key_epoch.store(init_ep, Ordering::Release);
+            return Ok(());
+        }
+
+        if handle_epoch != active_epoch {
+            return Err(VaultError::StaleKeyEpoch {
+                handle_epoch,
+                active_epoch,
+            });
+        }
+        if let Some(active_tag) = tag_opt {
+            if !crate::ed25519_mesh::ct_eq(&active_tag, &my_tag) {
+                return Err(VaultError::StaleKeyEpoch {
+                    handle_epoch,
+                    active_epoch,
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// Acquire an OS advisory `flock` (`LOCK_SH` or `LOCK_EX`) on `<vault_root>/.vault.lock`
-    /// opened with `O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW` and mode `0o600` (`P1 #7`).
+    /// opened with `O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW` and mode `0o600`, coordinated
+    /// with the in-process transaction-wide `VaultCoordinator` and key-epoch fence (`P1 #7`, Mobile `#6`).
     pub fn acquire_flock(&self, mode: VaultLockMode) -> Result<VaultFlockGuard, VaultError> {
         if mode == VaultLockMode::Exclusive {
             ensure_private_dir_confined(&self.root_dir, &self.root_dir)?;
         }
-        self.acquire_flock_if_root_exists(mode)?
+        self.acquire_flock_internal(mode, mode == VaultLockMode::Exclusive)?
             .ok_or_else(|| VaultError::Io {
                 path: self.root_dir.display().to_string(),
                 reason: "vault root directory does not exist".to_string(),
@@ -811,6 +1184,125 @@ impl EncryptedVault {
         &self,
         mode: VaultLockMode,
     ) -> Result<Option<VaultFlockGuard>, VaultError> {
+        self.acquire_flock_internal(mode, mode == VaultLockMode::Exclusive)
+    }
+
+    fn acquire_flock_for_wipe(&self) -> Result<Option<VaultFlockGuard>, VaultError> {
+        self.acquire_flock_internal(VaultLockMode::Exclusive, false)
+    }
+
+    fn acquire_flock_internal(
+        &self,
+        mode: VaultLockMode,
+        verify_writer_epoch: bool,
+    ) -> Result<Option<VaultFlockGuard>, VaultError> {
+        let cur_tid = std::thread::current().id();
+        let release_kind = {
+            let mut st = self
+                .coordinator
+                .mu
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if st.tx_owner_thread == Some(cur_tid) {
+                st.tx_recursion_depth = st.tx_recursion_depth.saturating_add(1);
+                CoordinatorReleaseKind::ReentrantNested
+            } else {
+                match mode {
+                    VaultLockMode::Shared => {
+                        while st.writer_active || st.waiting_writers > 0 {
+                            st = self
+                                .coordinator
+                                .cv
+                                .wait(st)
+                                .unwrap_or_else(|e| e.into_inner());
+                        }
+                        st.readers = st.readers.saturating_add(1);
+                        CoordinatorReleaseKind::Shared
+                    }
+                    VaultLockMode::Exclusive => {
+                        st.waiting_writers = st.waiting_writers.saturating_add(1);
+                        while st.writer_active || st.readers > 0 {
+                            st = self
+                                .coordinator
+                                .cv
+                                .wait(st)
+                                .unwrap_or_else(|e| e.into_inner());
+                        }
+                        st.waiting_writers = st.waiting_writers.saturating_sub(1);
+                        st.writer_active = true;
+                        CoordinatorReleaseKind::Exclusive
+                    }
+                }
+            }
+        };
+
+        if release_kind == CoordinatorReleaseKind::ReentrantNested {
+            let guard = VaultFlockGuard {
+                file: None,
+                mode,
+                coordinator: Arc::clone(&self.coordinator),
+                release_kind,
+            };
+            if verify_writer_epoch {
+                self.verify_writer_key_epoch_locked()?;
+            }
+            return Ok(Some(guard));
+        }
+
+        let file_opt = match self.open_and_flock_os_file(mode) {
+            Ok(opt) => opt,
+            Err(err) => {
+                let mut st = self
+                    .coordinator
+                    .mu
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                match release_kind {
+                    CoordinatorReleaseKind::Shared => {
+                        st.readers = st.readers.saturating_sub(1);
+                    }
+                    CoordinatorReleaseKind::Exclusive => {
+                        st.writer_active = false;
+                    }
+                    _ => {}
+                }
+                self.coordinator.cv.notify_all();
+                return Err(err);
+            }
+        };
+
+        let Some(file) = file_opt else {
+            let mut st = self
+                .coordinator
+                .mu
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match release_kind {
+                CoordinatorReleaseKind::Shared => {
+                    st.readers = st.readers.saturating_sub(1);
+                }
+                CoordinatorReleaseKind::Exclusive => {
+                    st.writer_active = false;
+                }
+                _ => {}
+            }
+            self.coordinator.cv.notify_all();
+            return Ok(None);
+        };
+
+        let guard = VaultFlockGuard {
+            file: Some(file),
+            mode,
+            coordinator: Arc::clone(&self.coordinator),
+            release_kind,
+        };
+        if verify_writer_epoch {
+            self.verify_writer_key_epoch_locked()?;
+        }
+        Ok(Some(guard))
+    }
+
+    fn open_and_flock_os_file(&self, mode: VaultLockMode) -> Result<Option<File>, VaultError> {
         match fs::symlink_metadata(&self.root_dir) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
@@ -887,7 +1379,7 @@ impl EncryptedVault {
             }
         }
 
-        Ok(Some(VaultFlockGuard { file, mode }))
+        Ok(Some(file))
     }
 
     /// Read the current persisted monotonic CAS revision for `app_id` (`Ok(None)` when absent).
@@ -1399,7 +1891,7 @@ impl EncryptedVault {
     /// Idempotent on empty or already-wiped vaults. Does not touch unrelated non-vault
     /// files directly in `root_dir` (e.g., platform simulator key markers).
     pub fn cryptographic_wipe_all(&mut self) -> Result<WipeReceipt, VaultError> {
-        let _guard = self.acquire_flock_if_root_exists(VaultLockMode::Exclusive)?;
+        let _guard = self.acquire_flock_for_wipe()?;
         let mut files_wiped = 0usize;
         let mut dirs_removed = 0usize;
 
@@ -1487,7 +1979,10 @@ impl EncryptedVault {
                 let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
                     continue;
                 };
-                if fname.ends_with(".enc") || fname.contains(".tmp.") || fname == ".migration.lock"
+                if fname.ends_with(".enc")
+                    || fname.contains(".tmp.")
+                    || fname == ".migration.lock"
+                    || fname == VAULT_KEY_CHECK_FILENAME
                 {
                     wipe_single_path(&path)?;
                     files_wiped = files_wiped.saturating_add(1);
@@ -1496,6 +1991,8 @@ impl EncryptedVault {
             sync_dir_path_nofollow(&self.root_dir)?;
         }
 
+        self.coordinator.clear_on_wipe();
+        self.handle_key_epoch.store(0, Ordering::Release);
         (*self.key).zeroize();
         Ok(WipeReceipt {
             files_wiped,
@@ -2440,6 +2937,158 @@ fn validate_data_store_integrity(
 
 fn build_aad(app_id: &str, artifact_kind: &str) -> String {
     format!("selfware-mobile:v1:{app_id}:{artifact_kind}")
+}
+
+fn compute_vault_key_check_mac(key: &[u8; 32], salt: &[u8; 16]) -> [u8; 32] {
+    let mut msg = [0u8; 29 + 16];
+    msg[..29].copy_from_slice(b"selfware-mobile:key-check:v1:");
+    msg[29..].copy_from_slice(salt);
+    crate::ed25519_mesh::hmac_sha256(key, &msg)
+}
+
+pub(crate) fn write_vault_key_check_confined(
+    root_dir: &Path,
+    key: &[u8; 32],
+) -> Result<(), VaultError> {
+    let mut salt = [0u8; 16];
+    rand::rng().fill_bytes(&mut salt);
+    let mac = compute_vault_key_check_mac(key, &salt);
+    let mut buf = [0u8; VAULT_KEY_CHECK_LEN];
+    buf[..4].copy_from_slice(VAULT_KEY_CHECK_MAGIC);
+    buf[4] = VAULT_KEY_CHECK_VERSION;
+    buf[5..21].copy_from_slice(&salt);
+    buf[21..53].copy_from_slice(&mac);
+    atomic_write_file_confined(root_dir, &root_dir.join(VAULT_KEY_CHECK_FILENAME), &buf)
+}
+
+/// Returns `Some(true)` if `.vault_key_check` exists with valid `SWKC\x01` framing and authenticates `key`,
+/// `Some(false)` if `.vault_key_check` has valid `SWKC\x01` framing and rejects `key`, or `None` if absent/corrupt.
+pub(crate) fn verify_vault_key_check_confined(root_dir: &Path, key: &[u8; 32]) -> Option<bool> {
+    let path = root_dir.join(VAULT_KEY_CHECK_FILENAME);
+    if !confined_path_exists(root_dir, &path).ok()? {
+        return None;
+    }
+    let bytes = read_regular_file_confined(root_dir, &path).ok()?;
+    if bytes.len() != VAULT_KEY_CHECK_LEN
+        || &bytes[..4] != VAULT_KEY_CHECK_MAGIC
+        || bytes[4] != VAULT_KEY_CHECK_VERSION
+    {
+        return None;
+    }
+    let mut salt = [0u8; 16];
+    salt.copy_from_slice(&bytes[5..21]);
+    let expected = compute_vault_key_check_mac(key, &salt);
+    Some(crate::ed25519_mesh::ct_eq(&expected, &bytes[21..53]))
+}
+
+fn vault_dir_has_any_encrypted_state(root_dir: &Path) -> bool {
+    for candidate in [
+        "vault_manifest.enc",
+        VAULT_KEY_CHECK_FILENAME,
+        "privacy_ledger.enc",
+        "privacy_tx_provenance.enc",
+        "trusted_attestation_roots.enc",
+        "chain_journals.enc",
+        "mesh_identity.enc",
+        "mesh_biometric.enc",
+        "mesh_paired_session.enc",
+        "rotation_journal.enc",
+        "rotation_journal_next.enc",
+    ] {
+        if root_dir.join(candidate).exists() {
+            return true;
+        }
+    }
+    for subdir in [
+        "apps",
+        "prefs",
+        "triggers",
+        "identity",
+        "workspaces",
+        "md_workspaces",
+        "assistant",
+        "coach",
+        "quarantine",
+    ] {
+        let p = root_dir.join(subdir);
+        if let Ok(mut rd) = fs::read_dir(&p) {
+            if rd.next().is_some() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn resolve_initial_handle_key_epoch(
+    root_dir: &Path,
+    key: &[u8; 32],
+    coordinator: &VaultCoordinator,
+) -> u64 {
+    let my_tag = compute_key_epoch_tag(key);
+    let manifest_path = root_dir.join("vault_manifest.enc");
+    if confined_path_exists(root_dir, &manifest_path).unwrap_or(false) {
+        if let Ok(raw) = read_regular_file_confined(root_dir, &manifest_path) {
+            if raw.len() >= MIN_BLOB_LEN
+                && &raw[..4] == VAULT_MAGIC
+                && raw[4] == VAULT_FORMAT_VERSION
+            {
+                let cipher = Aes256Gcm::new(key.into());
+                let nonce = Nonce::from_slice(&raw[5..5 + NONCE_LEN]);
+                if let Ok(plain) = cipher.decrypt(
+                    nonce,
+                    Payload {
+                        msg: &raw[5 + NONCE_LEN..],
+                        aad: crate::migrations::VAULT_MANIFEST_AAD.as_bytes(),
+                    },
+                ) {
+                    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&plain) {
+                        if let Some(ep) = val.get("key_epoch").and_then(serde_json::Value::as_u64) {
+                            let ep = ep.max(1);
+                            let cur = coordinator.current_epoch();
+                            if cur == 0 || ep >= cur {
+                                coordinator.advance_key_epoch(ep, key);
+                            }
+                            return ep;
+                        }
+                    }
+                } else {
+                    // Manifest exists with valid `SWMV\x01` framing but failed AEAD authentication under `key`.
+                    let coord_tag_mismatch = coordinator
+                        .active_key_tag
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_some_and(|t| !crate::ed25519_mesh::ct_eq(&t, &my_tag));
+                    let key_check_failed =
+                        verify_vault_key_check_confined(root_dir, key) == Some(false);
+                    if coordinator.current_epoch() > 1 || coord_tag_mismatch || key_check_failed {
+                        return 0;
+                    }
+                }
+            }
+        }
+    }
+
+    if verify_vault_key_check_confined(root_dir, key) == Some(false) {
+        return 0;
+    }
+
+    let cur_epoch = coordinator.current_epoch();
+    if cur_epoch == 0 || !vault_dir_has_any_encrypted_state(root_dir) {
+        coordinator.advance_key_epoch(1, key);
+        return 1;
+    }
+
+    let tag_matches = coordinator
+        .active_key_tag
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_none_or(|t| crate::ed25519_mesh::ct_eq(&t, &my_tag));
+    if tag_matches {
+        cur_epoch
+    } else {
+        0
+    }
 }
 
 fn build_envelope_with_revision(
@@ -4608,5 +5257,72 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn mobile_6_stale_key_epoch_handle_refuses_writes_after_concurrent_key_rotation() {
+        use crate::voice_router::{synthesize_micro_app, TIER2_BUILDER_MODEL_ID};
+
+        let tmp = VaultTempDir::new("mobile_6_stale_epoch");
+        let old_key = EncryptedVault::generate_device_key();
+        let mut handle_rotating =
+            EncryptedVault::open_with_zeroizing_key(&tmp.0, old_key.clone()).expect("open A");
+        let handle_stale =
+            EncryptedVault::open_with_zeroizing_key(&tmp.0, old_key.clone()).expect("open B");
+
+        let mut app = synthesize_micro_app("Build a symptom tracker", None, TIER2_BUILDER_MODEL_ID);
+        app.id = "epoch_app".to_string();
+        handle_rotating
+            .put_or_upgrade_bundle(app.clone(), PrivacyMode::SovereignDeviceOnly)
+            .expect("initial save at epoch 1");
+        assert_eq!(handle_rotating.key_epoch(), 1);
+        assert_eq!(handle_stale.key_epoch(), 1);
+
+        let new_key = EncryptedVault::generate_device_key();
+        let receipt = handle_rotating
+            .rotate_vault_key(new_key)
+            .expect("rotate key to epoch 2");
+        assert!(receipt.rotated);
+        assert_eq!(receipt.new_key_epoch, 2);
+        assert_eq!(handle_rotating.key_epoch(), 2);
+
+        // Stale pre-rotation handle MUST fail closed with `VaultError::StaleKeyEpoch` on every write path!
+        let mut stale_update = app.clone();
+        stale_update.version = 99;
+        assert!(matches!(
+            handle_stale.save_bundle(&stale_update, PrivacyMode::SovereignDeviceOnly),
+            Err(VaultError::StaleKeyEpoch {
+                handle_epoch: 1,
+                active_epoch: 2
+            })
+        ));
+        assert!(matches!(
+            handle_stale.save_data("epoch_app", &MicroAppDataStore::new("epoch_app")),
+            Err(VaultError::StaleKeyEpoch {
+                handle_epoch: 1,
+                active_epoch: 2
+            })
+        ));
+        assert!(matches!(
+            handle_stale.write_scoped_encrypted_bytes(
+                Path::new("prefs/user_prefs_v1.enc"),
+                "selfware-mobile:v1:user-prefs",
+                b"{}"
+            ),
+            Err(VaultError::StaleKeyEpoch {
+                handle_epoch: 1,
+                active_epoch: 2
+            })
+        ));
+        assert!(matches!(
+            handle_stale.save_privacy_ledger(&serde_json::json!({"mode": 0})),
+            Err(VaultError::StaleKeyEpoch {
+                handle_epoch: 1,
+                active_epoch: 2
+            })
+        ));
+
+        // Active rotated handle still reads and writes cleanly under `new_key` (zero old-key pollution!).
+        assert_eq!(handle_rotating.load_bundle("epoch_app").unwrap().version, 1);
     }
 }

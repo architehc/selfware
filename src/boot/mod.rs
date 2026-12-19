@@ -123,11 +123,12 @@ pub use model_behavior_tester::{
     CachedModelBehaviorEntry, ModelBehaviorAuditReport,
 };
 pub use monitor::{
-    is_global_monitor_active, latest_global_monitor_snapshot, render_monitor_snapshot_text,
-    run_monitor_cli_loop, spawn_background_monitor, DeviceMonitorAlert, DeviceMonitorAlertSeverity,
-    DeviceMonitorConfig, DeviceMonitorService, DeviceMonitorSnapshot, MonitorHandle,
-    MonitorLifecycleEvent, MonitorLifecycleSnapshot, MonitorMemorySnapshot, PhiMonitorTickSummary,
-    DEFAULT_MONITOR_INTERVAL_SECS, MONITOR_RSS_TARGET_MB,
+    classify_monitor_readiness_state, is_global_monitor_active, latest_global_monitor_snapshot,
+    render_monitor_snapshot_text, run_monitor_cli_loop, spawn_background_monitor,
+    DeviceMonitorAlert, DeviceMonitorAlertSeverity, DeviceMonitorConfig, DeviceMonitorService,
+    DeviceMonitorSnapshot, MonitorHandle, MonitorLifecycleEvent, MonitorLifecycleSnapshot,
+    MonitorMemorySnapshot, PhiMonitorTickSummary, DEFAULT_MONITOR_INTERVAL_SECS,
+    MONITOR_RSS_TARGET_MB,
 };
 pub use offline_fallback::{
     estimate_compact_profile_tokens, is_offline_connectivity_error, is_offline_forced,
@@ -140,9 +141,10 @@ pub use state_machine::{
     all_solutions, all_states, all_transitions, build_host_upgrade_scorecard, find_state,
     find_transition, max_safe_context_for_budget, measure_exact_footprint_bytes,
     recommend_resources_for_state, solution_for_state, transition_graph_reachability_check,
-    transitions_from, transitions_to, GardenStatus, HostUpgradeCandidate, HostUpgradeScorecard,
-    NetworkPosture, ResourceRecommendation, StateMachineState, StateMachineTransition, StatePlane,
-    StateSolution, TransitionActor, DEV_CI_DISK_RESERVE_MB, STANDARD_DISK_RESERVE_MB,
+    transitions_from, transitions_to, ConfigShadowReport, GardenStatus, HostUpgradeCandidate,
+    HostUpgradeScorecard, NetworkPosture, ReadinessEvidenceLevel, ResourceRecommendation,
+    StateMachineState, StateMachineTransition, StatePlane, StateSolution, TransitionActor,
+    DEV_CI_DISK_RESERVE_MB, STANDARD_DISK_RESERVE_MB,
 };
 pub use upgrade::{
     execute_model_upgrade, format_endpoint_upgrade_failure, format_endpoint_upgrade_success,
@@ -150,8 +152,10 @@ pub use upgrade::{
     UpgradeCandidate, UpgradeOptions, UpgradeOutcome,
 };
 pub use wizard::{
-    build_auto_wizard_plan, merge_preserved_safety_section, run_boot_auto_for_path,
-    select_best_verified_card_for_environment, write_validated_config_atomically,
-    write_validated_config_atomically_with_trust, BootIo, DetectedModel, ScriptedIo, StdinIo,
-    WizardPlan,
+    build_auto_wizard_plan, inspect_config_shadowing, merge_config_preserving_unrelated_settings,
+    merge_preserved_safety_section, previous_config_backup_path, resolve_config_search_order,
+    restore_previous_config_bytes, run_boot_auto_for_path,
+    select_best_verified_card_for_environment, verify_coding_readiness_evidence,
+    write_validated_config_atomically, write_validated_config_atomically_with_trust, BootIo,
+    DetectedModel, ReadinessVerificationOutcome, ScriptedIo, StdinIo, WizardPlan,
 };

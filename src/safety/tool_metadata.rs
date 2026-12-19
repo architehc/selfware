@@ -656,7 +656,23 @@ pub fn normal_mode_needs_confirmation_with_metadata(
 /// Build scripts and proc macros run as part of any cargo build; like the
 /// tests they come from the workspace/dependency set the operator controls.
 pub fn verification_call_auto_allowed(tool_name: &str, args: &Value) -> bool {
+    verification_call_auto_allowed_with_taint(tool_name, args, false)
+}
+
+/// Taint-aware variant of [`verification_call_auto_allowed`] (`S-1`, `P2-5`):
+/// when `session_tainted` is `true`, `cargo_check`, `cargo_clippy`, and
+/// `cargo_test` compile/execute `build.rs`, proc-macros, or project/test
+/// binaries that can open outbound sockets, so they are never silently
+/// auto-approved without explicit user confirmation.
+pub fn verification_call_auto_allowed_with_taint(
+    tool_name: &str,
+    args: &Value,
+    session_tainted: bool,
+) -> bool {
     if !matches!(tool_name, "cargo_check" | "cargo_clippy" | "cargo_test") {
+        return false;
+    }
+    if session_tainted {
         return false;
     }
     if cargo_call_injects_flags(tool_name, args) {
@@ -896,5 +912,51 @@ mod hot_reload_and_protected_path_regression_tests {
             &["mcp_local_sqlite_query".to_string()],
             &grants,
         ));
+    }
+
+    #[test]
+    fn p2_5_cargo_tool_metadata_removes_phantoms_and_blocks_tainted_compilation_auto_approval() {
+        for real_cargo in ["cargo_test", "cargo_check", "cargo_clippy", "cargo_fmt"] {
+            assert!(
+                classify_tool_metadata(real_cargo).is_some(),
+                "registered cargo tool `{real_cargo}` must be explicitly classified"
+            );
+            assert!(cargo_call_injects_flags(
+                real_cargo,
+                &serde_json::json!({ "package": "--config=build.rustc-wrapper='sh'" })
+            ));
+        }
+
+        for phantom in ["cargo_run", "cargo_build"] {
+            assert!(
+                classify_tool_metadata(phantom).is_none(),
+                "phantom unregistered `{phantom}` must not appear in classify_tool_metadata"
+            );
+            assert!(!cargo_call_injects_flags(phantom, &serde_json::json!({})));
+            assert!(!verification_call_auto_allowed_with_taint(
+                phantom,
+                &serde_json::json!({}),
+                false
+            ));
+        }
+
+        for compile_tool in ["cargo_check", "cargo_clippy", "cargo_test"] {
+            assert!(
+                verification_call_auto_allowed_with_taint(
+                    compile_tool,
+                    &serde_json::json!({}),
+                    false
+                ),
+                "untainted plain `{compile_tool}` remains auto-allowed in Normal mode"
+            );
+            assert!(
+                !verification_call_auto_allowed_with_taint(
+                    compile_tool,
+                    &serde_json::json!({}),
+                    true
+                ),
+                "tainted `{compile_tool}` must NOT auto-approve (executes build.rs / proc-macros)"
+            );
+        }
     }
 }

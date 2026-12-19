@@ -72,6 +72,44 @@ import java.util.Locale
 private val CriticalActionRoseFill = Color(0xFFBE123C) // WCAG AA >= 6.3:1 with Color.White
 private val PrimaryActionCobaltFill = Color(0xFF1D4ED8) // WCAG AA >= 7.1:1 with Color.White
 
+/** Honest fallback label when hardware biometric signing posture has not been probed (`AGENTS.md` Rule 3). */
+const val UNPROBED_BIOMETRIC_POSTURE_LABEL: String = "UNPROBED / BIOMETRIC REQUIRED"
+
+/**
+ * Resolves an honest hardware biometric gate posture label (`AGENTS.md` Rule 3).
+ *
+ * Never hardcodes, defaults to, or leaks `"strongbox"` from a vault wrapping key when the actual
+ * biometric signing key hardware probe is absent, unavailable, software-backed, or TEE-only.
+ */
+fun resolveHonestBiometricPostureLabel(
+    rawPosture: String?,
+    availability: AndroidBiometricAvailability = AndroidBiometricAvailability.READY
+): String {
+    if (availability != AndroidBiometricAvailability.READY) {
+        return UNPROBED_BIOMETRIC_POSTURE_LABEL
+    }
+    val trimmed = rawPosture?.trim().orEmpty()
+    if (trimmed.isEmpty()) {
+        return UNPROBED_BIOMETRIC_POSTURE_LABEL
+    }
+    val normalized = trimmed.lowercase(Locale.US)
+    return when {
+        normalized == "unknown" ||
+            normalized == "unprobed" ||
+            normalized == "unmeasured" ||
+            normalized == "none" ||
+            normalized == "null" ||
+            normalized.startsWith("unprobed_") ||
+            normalized.startsWith("unprobed ") ||
+            normalized.contains("vault_wrap=") -> UNPROBED_BIOMETRIC_POSTURE_LABEL
+        normalized == "software" || normalized == "software_fallback" -> "software (not hardware-backed)"
+        normalized == "trusted_environment" || normalized == "tee" -> "trusted_environment (TEE-only)"
+        normalized == "strongbox_declared" -> "strongbox_declared (unverified API<31)"
+        normalized == "strongbox" -> "strongbox"
+        else -> trimmed
+    }
+}
+
 /**
  * Material 3 modal bottom sheet consuming Rust `ask_clarification` payloads:
  * - Standard mode (`!payload.isBiometricGated`): 1-tap dynamic option pills (`<= 4`, `>= 48.dp`).
@@ -87,7 +125,8 @@ fun ClarificationSheet(
     onSelectOption: (option: String, proof: BiometricApprovalProofModel?) -> Unit,
     onCancel: () -> Unit,
     accentColor: Color = SelfwareColors.Accent,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    hasMeasuredZeroEgressReceipt: Boolean = false
 ) {
     val isCritical = payload.isBiometricGated
     val sheetState = rememberModalBottomSheetState(
@@ -122,7 +161,8 @@ fun ClarificationSheet(
             accentColor = accentColor,
             modifier = Modifier
                 .fillMaxWidth()
-                .safeDrawingPadding()
+                .safeDrawingPadding(),
+            hasMeasuredZeroEgressReceipt = hasMeasuredZeroEgressReceipt
         )
     }
 }
@@ -139,7 +179,8 @@ fun ClarificationSheetContent(
     onSelectOption: (option: String, proof: BiometricApprovalProofModel?) -> Unit,
     onCancel: () -> Unit,
     accentColor: Color = SelfwareColors.Accent,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    hasMeasuredZeroEgressReceipt: Boolean = false
 ) {
     val palette = LocalSelfwarePalette.current
     val scope = rememberCoroutineScope()
@@ -151,6 +192,16 @@ fun ClarificationSheetContent(
     }
     var isAuthenticating by remember(payload.confirmationNonce) { mutableStateOf(false) }
     var biometricError by remember(payload.confirmationNonce) { mutableStateOf<String?>(null) }
+    var authenticatedPosture by remember(payload.confirmationNonce) { mutableStateOf<String?>(null) }
+
+    val biometricAvailability = runCatching { biometricGate.probeAvailability() }
+        .getOrDefault(AndroidBiometricAvailability.UNSUPPORTED)
+    val rawHardwarePosture = authenticatedPosture
+        ?: runCatching { biometricGate.hardwarePostureLabel() }.getOrNull()
+    val honestHardwarePosture = resolveHonestBiometricPostureLabel(
+        rawPosture = rawHardwarePosture,
+        availability = biometricAvailability
+    )
 
     val riskLevelBadge = when (payload.riskLevel.lowercase(Locale.US)) {
         "critical" -> HonestStatusLevel.BLOCKED
@@ -263,7 +314,7 @@ fun ClarificationSheetContent(
                 if (isCritical) {
                     ClarificationMetaRow("Risk Tier", payload.riskLevel.uppercase(Locale.US))
                     ClarificationMetaRow("Challenge Nonce", payload.confirmationNonce.take(20))
-                    ClarificationMetaRow("Hardware Gate", biometricGate.hardwarePostureLabel())
+                    ClarificationMetaRow("Hardware Gate", honestHardwarePosture)
                 }
             }
         }
@@ -353,7 +404,11 @@ fun ClarificationSheetContent(
                 Icon(
                     imageVector = Icons.Default.Lock,
                     contentDescription = null,
-                    tint = HonestStatusLevel.VERIFIED.textColor(),
+                    tint = if (hasMeasuredZeroEgressReceipt) {
+                        HonestStatusLevel.VERIFIED.textColor()
+                    } else {
+                        SelfwareColors.TextMuted
+                    },
                     modifier = Modifier.size(14.dp)
                 )
                 Text(
@@ -500,6 +555,7 @@ fun ClarificationSheetContent(
                     isAuthenticating = false
                     when (result) {
                         is BiometricGateResult.Approved -> {
+                            authenticatedPosture = result.proof.hsmPosture
                             onSelectOption(chosenOption, result.proof)
                         }
                         is BiometricGateResult.Cancelled -> {
@@ -653,7 +709,10 @@ private fun ClarificationMetaRow(label: String, value: String) {
                 fontFamily = FontFamily.Monospace,
                 fontSize = 11.sp,
                 fontWeight = FontWeight.SemiBold,
-                color = SelfwareColors.TextPrimary
+                color = SelfwareColors.TextPrimary,
+                maxLines = 2,
+                softWrap = true,
+                overflow = TextOverflow.Ellipsis
             )
         }
     } else {
@@ -673,7 +732,10 @@ private fun ClarificationMetaRow(label: String, value: String) {
                 fontFamily = FontFamily.Monospace,
                 fontSize = 11.sp,
                 fontWeight = FontWeight.SemiBold,
-                color = SelfwareColors.TextPrimary
+                color = SelfwareColors.TextPrimary,
+                maxLines = 2,
+                softWrap = true,
+                overflow = TextOverflow.Ellipsis
             )
         }
     }

@@ -40,6 +40,7 @@ import run_browserstack_realworld_conditions as rw  # noqa: E402
 import run_browserstack_substrate_deep_visual_tour as tour  # noqa: E402
 import run_browserstack_wave9_visual_craft as wave9  # noqa: E402
 import run_browserstack_wave12_frontier_shield_and_care as wave12  # noqa: E402
+import verify_mobile_artifact_bound_evidence as ms8  # noqa: E402
 
 SCHEMA_VERSION = "selfware-bs-wave18-hardened-control-plane/1.0"
 SUITE_NAME = "browserstack_wave18_hardened_control_plane"
@@ -277,6 +278,10 @@ def collect_wave18_artifact_digests(
     for detail_key, canonical_key, candidate_path in candidates:
         entry = compute_artifact_digest_entry(candidate_path)
         if entry is not None:
+            if canonical_key == "apk" and candidate_path is not None and candidate_path.is_file():
+                apk_cert = ms8.extract_apk_signing_cert_sha256(candidate_path)
+                if apk_cert is not None:
+                    entry["signing_cert_sha256"] = apk_cert
             detailed[detail_key] = entry
             canonical_short[canonical_key] = str(entry["sha256"])
     return detailed, canonical_short
@@ -1277,6 +1282,25 @@ def render_wave18_master_board(
     }
 
 
+def _resolve_wave18_git_sha(explicit_git_sha: Optional[str] = None) -> Optional[str]:
+    if explicit_git_sha is not None and str(explicit_git_sha).strip():
+        cand = str(explicit_git_sha).strip().lower()
+        if not ms8.is_valid_git_sha40(cand):
+            raise ValueError(f"invalid_or_placeholder_git_sha:{explicit_git_sha!r}")
+        return cand
+    try:
+        return ms8._resolve_repo_git_sha40(SCRIPT_DIR.parent)
+    except ValueError:
+        return None
+
+
+def _hash_nonempty_logs(log_chunks: Sequence[str]) -> Optional[str]:
+    joined = "\n".join(chunk for chunk in log_chunks if chunk)
+    if not joined.strip():
+        return None
+    return hashlib.sha256(joined.encode("utf-8")).hexdigest()
+
+
 def build_wave18_summary(
     *,
     mode: str,
@@ -1290,6 +1314,10 @@ def build_wave18_summary(
     master_board_meta: Optional[Mapping[str, Any]] = None,
     batch_plan: Optional[Mapping[str, Any]] = None,
     preflight_queue_check: Optional[Mapping[str, Any]] = None,
+    git_sha: Optional[str] = None,
+    android_log_sha256: Optional[str] = None,
+    ios_log_sha256: Optional[str] = None,
+    upstream_receipt: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Assemble `summary.json` with MS8 artifact SHA-256 bindings, P0/P1 gates, and iPad A-C checks."""
     ts = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -1355,10 +1383,93 @@ def build_wave18_summary(
         for r in records
     ]
 
-    return {
+    resolved_git_sha = _resolve_wave18_git_sha(git_sha)
+    apk_cert_sha: Optional[str] = None
+    apk_meta = artifact_sha256_digests.get("android_apk")
+    if isinstance(apk_meta, Mapping) and isinstance(apk_meta.get("signing_cert_sha256"), str):
+        apk_cert_sha = str(apk_meta["signing_cert_sha256"]).strip().lower()
+
+    suites_payload: Dict[str, Dict[str, Any]] = {}
+    if upstream_receipt is not None:
+        if not isinstance(upstream_receipt, Mapping):
+            raise ValueError("upstream_receipt_must_be_mapping")
+        up_sha = upstream_receipt.get("git_sha", upstream_receipt.get("git_commit"))
+        if not ms8.is_valid_git_sha40(up_sha):
+            raise ValueError(f"upstream_receipt_invalid_git_sha:{up_sha!r}")
+        if resolved_git_sha is not None and str(up_sha).strip().lower() != resolved_git_sha:
+            raise ValueError(
+                f"upstream_receipt_git_sha_mismatch:upstream={up_sha},wave18={resolved_git_sha}"
+            )
+        if resolved_git_sha is None:
+            resolved_git_sha = str(up_sha).strip().lower()
+        up_suites = upstream_receipt.get("suites")
+        if not isinstance(up_suites, Mapping):
+            raise ValueError("upstream_receipt_missing_suites_mapping")
+        for host_suite in ("rust_mobile_core", "android_unit_tests", "ios_unit_tests"):
+            if host_suite not in up_suites:
+                continue
+            raw_entry = up_suites[host_suite]
+            if not isinstance(raw_entry, Mapping):
+                raise ValueError(f"upstream_suite_not_mapping:{host_suite}")
+            expected_keys = ms8._expected_artifact_keys_for_suite(host_suite, canonical_artifacts)
+            allowed_shas = {canonical_artifacts[k] for k in expected_keys if k in canonical_artifacts}
+            up_art_sha = str(raw_entry.get("artifact_sha256") or "").strip().lower()
+            if allowed_shas and up_art_sha not in allowed_shas:
+                raise ValueError(
+                    f"upstream_suite_artifact_sha256_mismatch:{host_suite}:got={up_art_sha},expected={sorted(allowed_shas)}"
+                )
+            suites_payload[host_suite] = dict(raw_entry)
+
+    if android_recs and "apk" in canonical_artifacts and android_log_sha256:
+        and_exec = sum(
+            max(1, int(r.get("testcases_passed") or 0))
+            for r in android_recs
+            if str(r.get("session_status") or "").lower() == "passed"
+        )
+        and_failed = sum(
+            1 for r in android_recs if str(r.get("session_status") or "").lower() != "passed"
+        )
+        and_suite: Dict[str, Any] = {
+            "status": "passed" if (android_passed and and_exec > 0) else "failed",
+            "executed_tests": and_exec,
+            "failed_tests": and_failed,
+            "ignored_tests": 0,
+            "explicit_ignored_benchmarks": [],
+            "artifact_sha256": canonical_artifacts["apk"],
+            "tested_apk_sha256": canonical_artifacts["apk"],
+            "executed_log_sha256": android_log_sha256,
+        }
+        if apk_cert_sha:
+            and_suite["tested_signing_cert_sha256"] = apk_cert_sha
+        if "android_test_apk" in canonical_artifacts:
+            and_suite["test_artifact_sha256"] = canonical_artifacts["android_test_apk"]
+        suites_payload["android_instrumentation"] = and_suite
+
+    ios_art_sha = canonical_artifacts.get("ipa") or canonical_artifacts.get("xcframework")
+    if ios_recs and ios_art_sha and ios_log_sha256:
+        ios_exec = sum(
+            max(1, int(r.get("testcases_passed") or 0))
+            for r in ios_recs
+            if str(r.get("session_status") or "").lower() == "passed"
+        )
+        ios_failed = sum(
+            1 for r in ios_recs if str(r.get("session_status") or "").lower() != "passed"
+        )
+        suites_payload["ios_ui_tests"] = {
+            "status": "passed" if (ios_passed and ios_exec > 0) else "failed",
+            "executed_tests": ios_exec,
+            "failed_tests": ios_failed,
+            "ignored_tests": 0,
+            "explicit_ignored_benchmarks": [],
+            "artifact_sha256": ios_art_sha,
+            "executed_log_sha256": ios_log_sha256,
+        }
+
+    summary_out: Dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "suite": SUITE_NAME,
         "timestamp_utc": ts,
+        "git_sha": resolved_git_sha,
         "mode": mode,
         "trust_state": trust,
         "browserstack_outcome": bs_outcome,
@@ -1369,6 +1480,7 @@ def build_wave18_summary(
         "preflight_queue_check": dict(preflight_queue_check) if preflight_queue_check else None,
         "artifact_sha256_digests": {k: dict(v) for k, v in artifact_sha256_digests.items()},
         "artifacts": dict(canonical_artifacts),
+        "suites": suites_payload,
         "expected_milestones_per_device": list(EXPECTED_WAVE18_MILESTONES),
         "devices_total": total,
         "devices_passing": passing,
@@ -1386,6 +1498,9 @@ def build_wave18_summary(
         "sessions": sessions_summary,
         "devices": list(records),
     }
+    if apk_cert_sha:
+        summary_out["apk_signing_cert_sha256"] = apk_cert_sha
+    return summary_out
 
 
 def render_wave18_report_markdown(summary: Mapping[str, Any]) -> str:
@@ -1688,6 +1803,8 @@ def run_audit_dir_mode(
     ios_ipa: Optional[pathlib.Path] = None,
     ios_runner_zip: Optional[pathlib.Path] = None,
     xcframework: Optional[pathlib.Path] = None,
+    git_sha: Optional[str] = None,
+    upstream_receipt: Optional[Mapping[str, Any]] = None,
 ) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
     """Offline hermetic `--audit-dir` evaluation without BrowserStack credentials."""
     if not audit_dir.exists():
@@ -1713,6 +1830,8 @@ def run_audit_dir_mode(
     device_dirs = subdirs if (subdirs and not has_direct_shots) else [audit_dir]
     records: List[Dict[str, Any]] = []
     video_manifests: List[Dict[str, Any]] = []
+    android_audit_logs: List[str] = []
+    ios_audit_logs: List[str] = []
 
     for dpath in device_dirs:
         slot = _infer_slot_for_audit_dir(dpath)
@@ -1724,6 +1843,10 @@ def run_audit_dir_mode(
             if p.is_file() and p.name != MASTER_BOARD_FILENAME
         ]
         logs = _collect_audit_dir_logs(dpath)
+        if str(slot.get("platform") or "android").lower() == "ios":
+            ios_audit_logs.extend(logs)
+        else:
+            android_audit_logs.extend(logs)
         mp4_candidates = sorted(p for p in dpath.glob("*.mp4") if p.is_file())
         dev_mp4: Optional[pathlib.Path] = mp4_candidates[0] if mp4_candidates else None
         if dev_mp4 is None and len(device_dirs) == 1 and inspect_video is not None:
@@ -1805,6 +1928,10 @@ def run_audit_dir_mode(
         canonical_artifacts=canonical_artifacts,
         catalog_source=f"offline_audit_dir:{audit_dir}",
         master_board_meta=board_meta,
+        git_sha=git_sha,
+        android_log_sha256=_hash_nonempty_logs(android_audit_logs),
+        ios_log_sha256=_hash_nonempty_logs(ios_audit_logs),
+        upstream_receipt=upstream_receipt,
     )
     (output_dir / "summary.json").write_text(
         json.dumps(summary, indent=2) + newline,

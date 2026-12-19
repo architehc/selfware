@@ -564,6 +564,20 @@ impl StdioTransport {
             None => Self::default_server_dir()?,
         };
 
+        let mut clean_env = HashMap::with_capacity(env.len());
+        for (key, value) in env {
+            if !key.starts_with('\0') {
+                clean_env.insert(key.clone(), value.clone());
+            }
+        }
+        crate::tools::enforce_offline_process_command(
+            command,
+            args,
+            &clean_env,
+            Some(&cwd),
+            "mcp_stdio_spawn",
+        )?;
+
         let mut cmd = Command::new(command);
         cmd.args(args)
             .current_dir(&cwd)
@@ -576,13 +590,12 @@ impl StdioTransport {
         // SELFWARE_API_KEY and every operator-exported credential.
         crate::safety::process_env::sanitize_command_env(&mut cmd);
 
-        for (key, value) in env {
-            // Skip internal NUL-prefixed metadata keys stored by McpServerConfig.
-            if key.starts_with('\0') {
-                continue;
-            }
+        for (key, value) in &clean_env {
             cmd.env(key, value);
         }
+        // Apply `--offline` child-env guards AFTER `clean_env` so offline mode
+        // cannot be overridden by server config env vars.
+        crate::tools::apply_offline_child_env(&mut cmd);
 
         // Its own process group: a terminal Ctrl-C aimed at a running task
         // does not kill the session's MCP servers, and shutdown / the session

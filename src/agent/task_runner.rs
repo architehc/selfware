@@ -592,6 +592,19 @@ impl RequirementsAuditStatus {
 /// and cost totals are the API-usage accumulators, files changed is the
 /// file tracker's written/edited set, verification is the gate's last
 /// report or an honest `None` ("not performed").
+/// Structured JSON-safe verification verdict (`AG-5`, `AGENTS.md` Rule 3).
+///
+/// `passed` is strictly `false` whenever any verification check that ran failed,
+/// even when every failure was classified as pre-existing (`pre_existing_only: true`),
+/// so JSON/API consumers never observe `passed == true` on a failing check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct VerificationSummary {
+    pub passed: bool,
+    pub checks: usize,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pre_existing_only: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct RunSummary {
     /// Iterations consumed (loop counter after the final turn).
@@ -628,6 +641,10 @@ pub struct RunSummary {
     pub vision_calls: Option<(usize, usize)>,
     /// Total API tokens consumed (input + output).
     pub total_tokens: usize,
+    /// True strictly when every LLM attempt in the run reported complete,
+    /// reconciled provider token counts (including positive `total_tokens`)
+    /// with zero fallback estimates or unattributed restored floors.
+    pub token_accounting_complete: bool,
     /// Known USD charges; may be incomplete when providers omit billing.
     pub cost_usd: Option<f64>,
     /// Every attempt's cost is known and no legacy/estimated usage lacks provenance.
@@ -693,10 +710,25 @@ pub struct RunSummary {
     pub openrouter_savings: Option<String>,
 }
 
-/// The hard run budgets in force, as configured (`None` = not set; a
-/// configured `0` / `0.0` is treated as unset / uncapped, while negative or
-/// non-finite `max_cost_usd` values are rejected by [`RunBudgets::try_from_config`]
-/// and fail closed in `RunBudgets::from_config`).
+impl RunSummary {
+    /// Structured JSON-safe verification verdict (`AG-5`): `passed` is strictly
+    /// `false` whenever any check failed (including when `preexisting_failures`
+    /// is non-empty, which sets `pre_existing_only: true`).
+    pub fn verification_summary(&self) -> Option<VerificationSummary> {
+        let (change_ok, checks) = self.verification?;
+        let pre_existing_only = change_ok && !self.preexisting_failures.is_empty();
+        Some(VerificationSummary {
+            passed: change_ok && self.preexisting_failures.is_empty(),
+            checks,
+            pre_existing_only,
+        })
+    }
+}
+
+/// The hard run budgets in force, as configured (`None` = uncapped; explicit
+/// `0` / `0.0`, negative, non-finite, or overflow caps are rejected by
+/// [`RunBudgets::try_from_config`] and clamp fail-closed in
+/// `RunBudgets::from_config` per `CT-3`).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct RunBudgets {
     pub max_budget_tokens: Option<usize>,
@@ -705,29 +737,36 @@ pub struct RunBudgets {
 }
 
 impl RunBudgets {
-    /// Validate and extract normalized hard budgets (`None` / `0` / `0.0` -> `None`,
-    /// rejecting negative or non-finite `max_cost_usd` with [`crate::config::BudgetValidationError`]).
+    /// Validate and extract normalized hard budgets (`None` = uncapped; explicit
+    /// `0` / `0.0`, negative, non-finite, or overflow caps fail closed with
+    /// [`crate::config::BudgetValidationError`] per `CT-3`).
     pub fn try_from_config(agent: &crate::config::AgentConfig) -> Result<Self> {
+        let max_budget_tokens = crate::config::validate_token_budget_cap(agent.max_budget_tokens)
+            .map_err(anyhow::Error::new)?;
+        let max_wall_secs = crate::config::validate_wall_cap_secs(agent.max_wall_secs)
+            .map_err(anyhow::Error::new)?;
         let max_cost_usd =
             crate::config::validate_cost_cap_usd(agent.max_cost_usd).map_err(anyhow::Error::new)?;
         Ok(Self {
-            max_budget_tokens: agent.max_budget_tokens.filter(|&b| b > 0),
-            max_wall_secs: agent.max_wall_secs.filter(|&s| s > 0),
+            max_budget_tokens,
+            max_wall_secs,
             max_cost_usd,
         })
     }
 
-    /// Infallible budget projection for summary/display helpers: `0` / `0.0`
-    /// maps to `None` (uncapped), while an unvalidated negative or non-finite
-    /// `max_cost_usd` clamps fail-closed to `Some(0.0)` rather than `None`.
+    /// Infallible budget projection for summary/display helpers: `None` remains
+    /// uncapped, while any invalid cap (`0`, `0.0`, negative, non-finite, or
+    /// `> 30d`) clamps fail-closed to `Some(0)` / `Some(0.0)` rather than `None`.
     pub(crate) fn from_config(agent: &crate::config::AgentConfig) -> Self {
-        let max_cost_usd = match crate::config::validate_cost_cap_usd(agent.max_cost_usd) {
-            Ok(normalized) => normalized,
-            Err(_) => Some(0.0),
-        };
+        let max_budget_tokens =
+            crate::config::validate_token_budget_cap(agent.max_budget_tokens).unwrap_or(Some(0));
+        let max_wall_secs =
+            crate::config::validate_wall_cap_secs(agent.max_wall_secs).unwrap_or(Some(0));
+        let max_cost_usd =
+            crate::config::validate_cost_cap_usd(agent.max_cost_usd).unwrap_or(Some(0.0));
         Self {
-            max_budget_tokens: agent.max_budget_tokens.filter(|&b| b > 0),
-            max_wall_secs: agent.max_wall_secs.filter(|&s| s > 0),
+            max_budget_tokens,
+            max_wall_secs,
             max_cost_usd,
         }
     }
@@ -768,6 +807,7 @@ impl Agent {
             preexisting_failures: self.preexisting_failure_notes(),
             vision_calls: self.vision_call_outcomes(),
             total_tokens: task_usage.total_tokens,
+            token_accounting_complete: task_usage.token_accounting_complete,
             cost_usd: task_usage.cost_usd,
             cost_complete: task_usage.cost_complete,
             unmetered_attempts: task_usage.unmetered_attempts,
@@ -850,24 +890,40 @@ impl Agent {
     pub(crate) fn current_task_usage(&self) -> super::session_usage::TaskUsage {
         let pending = self.client.pending_usage();
         let (cost_complete, unmetered_attempts) = self.client.cost_accounting_status();
+        let (ledger_usage_complete, _) = self.client.token_accounting_status();
+        let attempts = self.client.usage_attempts();
+        let prompt_tokens = self
+            .cumulative_token_usage
+            .input
+            .saturating_add(pending.prompt_tokens);
+        let completion_tokens = self
+            .cumulative_token_usage
+            .output
+            .saturating_add(pending.completion_tokens);
+        let total_tokens = self
+            .cumulative_token_usage
+            .total
+            .saturating_add(pending.total_tokens);
+        let used = total_tokens > 0 || prompt_tokens > 0 || completion_tokens > 0;
+        let has_fallback = self.current_task_has_estimated_fallback();
+        let token_accounting_complete = if !used && attempts.is_empty() {
+            ledger_usage_complete && !has_fallback
+        } else {
+            ledger_usage_complete
+                && !attempts.is_empty()
+                && !has_fallback
+                && total_tokens > 0
+                && total_tokens >= prompt_tokens.saturating_add(completion_tokens)
+        };
         let cost = self.cumulative_cost_usd + pending.cost.unwrap_or(0.0);
         super::session_usage::TaskUsage {
-            prompt_tokens: self
-                .cumulative_token_usage
-                .input
-                .saturating_add(pending.prompt_tokens),
-            completion_tokens: self
-                .cumulative_token_usage
-                .output
-                .saturating_add(pending.completion_tokens),
-            total_tokens: self
-                .cumulative_token_usage
-                .total
-                .saturating_add(pending.total_tokens),
-            cost_usd: (cost > 0.0 || (cost_complete && !self.client.usage_attempts().is_empty()))
-                .then_some(cost),
+            prompt_tokens,
+            completion_tokens,
+            total_tokens,
+            cost_usd: (cost > 0.0 || (cost_complete && !attempts.is_empty())).then_some(cost),
             cost_complete,
             unmetered_attempts,
+            token_accounting_complete,
         }
     }
 
@@ -883,88 +939,71 @@ impl Agent {
             })
     }
 
-    /// Session-wide usage: every finished task plus the current one.
+    /// Session-wide usage: every finished task plus the current one, folded with
+    /// the current task's wire `UsageAttempt`s, `CallShape`s, and ledger completeness.
     pub(crate) fn session_usage(&self) -> super::session_usage::SessionUsage {
-        self.session_usage_prior.with_task_and_endpoint(
-            &self.current_task_usage(),
+        let task = self.current_task_usage();
+        let attempts = self.client.usage_attempts();
+        let shapes = self.client.call_shapes();
+        self.session_usage_prior.with_task_attempts_and_shapes(
+            &task,
+            &attempts,
+            &shapes,
             self.current_task_has_estimated_fallback(),
             &self.config.endpoint,
         )
     }
 
     /// OpenRouter-equivalent dollar value saved and token speed (`tok/s`) for
-    /// the current task, or `None` unless:
-    /// - actual cost provenance is explicitly provider-reported (`ProviderReported`,
-    ///   never inferred from a loopback URL),
-    /// - no tokenizer fallback estimates were substituted for missing usage,
-    /// - the model is in the explicit reference pricing table, AND
-    /// - completed provider usage receipts reported `cached_tokens > 0`.
+    /// the current task, computed strictly from the current task's own recorded
+    /// wire `UsageAttempt`s (verifying every token-consuming attempt's `model`
+    /// matches `PINNED_PRICING_CATALOG` and subtracting that attempt's `cached_tokens`).
     pub(crate) fn current_openrouter_savings(
         &self,
         task_usage: &super::session_usage::TaskUsage,
     ) -> Option<super::session_usage::OpenRouterSavings> {
-        if (task_usage.prompt_tokens == 0 && task_usage.completion_tokens == 0)
-            || self.current_task_has_estimated_fallback()
-        {
-            return None;
-        }
-        let provenance = super::session_usage::CostProvenance::from_usage(
-            task_usage.cost_usd,
-            task_usage.cost_complete,
-        );
-        if provenance == super::session_usage::CostProvenance::Unreported {
-            return None;
-        }
         let shapes = self.client.call_shapes();
         let attempts = self.client.usage_attempts();
-        let (cached, tok_per_sec) =
-            super::session_usage::measure_cache_and_speed(&shapes, &attempts);
-        if cached == 0 {
-            return None;
-        }
-        super::session_usage::OpenRouterSavings::compute(
-            &self.config.model,
-            task_usage.prompt_tokens,
-            cached,
-            task_usage.completion_tokens,
-            provenance,
-            tok_per_sec,
+        super::session_usage::compute_task_openrouter_savings_from_attempts(
+            task_usage,
+            &attempts,
+            &shapes,
+            self.current_task_has_estimated_fallback(),
         )
     }
 
     /// OpenRouter-equivalent dollar value saved and token speed (`tok/s`) across
-    /// the interactive session, or `None` unless session cost provenance is
-    /// explicitly provider-reported across every folded task, the model is in
-    /// the explicit reference pricing table, and completed provider usage
-    /// receipts reported `cached_tokens > 0`.
+    /// the interactive session, folded per task so `/model` switches never
+    /// retroactively price earlier local/unpriced/cheap tokens at the new model's rates.
     pub(crate) fn session_openrouter_savings(
         &self,
     ) -> Option<super::session_usage::OpenRouterSavings> {
-        let usage = self.session_usage();
-        if (usage.prompt_tokens == 0 && usage.completion_tokens == 0)
-            || usage.has_estimated_fallback
-        {
-            return None;
-        }
-        let provenance = usage.cost_provenance();
-        if provenance == super::session_usage::CostProvenance::Unreported {
-            return None;
-        }
-        let shapes = self.client.call_shapes();
-        let attempts = self.client.usage_attempts();
-        let (cached, tok_per_sec) =
-            super::session_usage::measure_cache_and_speed(&shapes, &attempts);
-        if cached == 0 {
-            return None;
-        }
-        super::session_usage::OpenRouterSavings::compute(
-            &self.config.model,
-            usage.prompt_tokens,
-            cached,
-            usage.completion_tokens,
-            provenance,
-            tok_per_sec,
-        )
+        self.session_usage().openrouter_savings()
+    }
+
+    /// Session-level [`PricingProvenance`](crate::api::usage::PricingProvenance)
+    /// across all folded tasks and the live task.
+    #[allow(dead_code)]
+    pub(crate) fn session_pricing_provenance(&self) -> crate::api::usage::PricingProvenance {
+        self.session_usage().pricing_provenance
+    }
+
+    /// Return an error when the agent's lifecycle [`EventLog`](crate::lifecycle::EventLog)
+    /// has latched degraded persistence during the session.
+    pub(crate) fn event_log_persistence_error(&self) -> Option<anyhow::Error> {
+        self.event_log
+            .is_persistence_degraded()
+            .then(|| anyhow::anyhow!("session/task lifecycle EventLog persistence is degraded"))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_event_log_for_test(&mut self, log: crate::lifecycle::EventLog) {
+        self.event_log = log;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn begin_lifecycle_task_for_test(&mut self, id: &str, desc: &str) -> Result<()> {
+        self.try_lifecycle_begin_task(id, desc)
     }
 
     /// Main-loop share of `session_usage` (provider-reported).
@@ -1154,11 +1193,19 @@ impl Agent {
         // A check that ran on the final tree and reported only errors that
         // were already there covers that tree the way the completion gate
         // accepts it: no failure is attributable to the change. The summary
-        // and banner still say "failing before the task too", never ✅.
+        // and banner still say "failing before the task too", never ✅, and
+        // `verification_summary()` / JSON consumers always see `passed: false`
+        // with `pre_existing_only: true` (`AG-5`).
+        let all_outstanding_are_preexisting =
+            self.verification_failures.outstanding().iter().all(|r| {
+                r.is_stale(self.mutation_sequence)
+                    || preexisting.iter().any(|p| p.check_id == r.check_id)
+            });
         match verdict {
             Some((false, n))
                 if !preexisting.is_empty()
                     && !blocking
+                    && all_outstanding_are_preexisting
                     && gate.is_none_or(|(passed, _)| passed) =>
             {
                 Some((true, n))
@@ -1167,12 +1214,33 @@ impl Agent {
         }
     }
 
+    /// Structured JSON-safe verification summary (`AG-5`): `passed` is strictly
+    /// `false` whenever any verification check failed on the final tree — even if
+    /// every failure was classified as pre-existing (`pre_existing_only: true`).
+    pub fn verification_summary(&self) -> Option<VerificationSummary> {
+        let (change_ok, checks) = self.credited_verification_summary()?;
+        let task_root = self.verification_task_root();
+        let has_preexisting = !self
+            .verification_failures
+            .preexisting(&task_root, self.mutation_sequence)
+            .is_empty()
+            || !self.preexisting_failure_notes().is_empty();
+        let pre_existing_only = change_ok && has_preexisting;
+        Some(VerificationSummary {
+            passed: change_ok && !has_preexisting,
+            checks,
+            pre_existing_only,
+        })
+    }
+
     /// True when the iteration cap tripped on a run whose edits are covered
-    /// by a GREEN verification: at least one mutation, the most recent
+    /// by a fresh credited verification: at least one mutation, the most recent
     /// verification-shaped tool call passed, no mutation happened after the
-    /// last credited pass, and the run summary's credited verification is a
-    /// pass. Only then may the cap stop hand over to the completion gate
-    /// instead of hard-failing (see the `Failed` arm of the execution loop).
+    /// last credited pass, and `verification_summary()` confirms either a full
+    /// green pass (`v.passed`) or that every remaining failure is strictly
+    /// pre-existing (`v.pre_existing_only` while `credited_verification_summary`
+    /// is `Some`), preserving clean cap handover without claiming `passed: true`
+    /// in JSON when pre-existing checks failed (`AG-5`).
     pub(super) fn cap_hit_with_fresh_green_verification(&self) -> bool {
         if self.mutation_sequence == 0
             || self.last_successful_verification_mutation_sequence < self.mutation_sequence
@@ -1188,7 +1256,11 @@ impl Agent {
                 })
             })
             .is_some_and(|tc| tc.success);
-        last_verification_passed && matches!(self.credited_verification_summary(), Some((true, _)))
+        last_verification_passed
+            && self.credited_verification_summary().is_some()
+            && self
+                .verification_summary()
+                .is_some_and(|v| v.passed || v.pre_existing_only)
     }
 
     /// Restore the best (last-green) snapshot after a failed run, VISIBLY.
@@ -2015,7 +2087,14 @@ impl Agent {
 
         #[cfg(feature = "consolidation")]
         if let Some(memory_note) = self.recall_consolidated_memory_note(task).await {
-            self.messages.push(Message::user(memory_note));
+            let fenced_note = if memory_note
+                .contains(super::checkpointing::HISTORICAL_WORKSPACE_MEMORY_FENCE_HEADER)
+            {
+                memory_note
+            } else {
+                super::checkpointing::format_consolidated_memory_untrusted_fence(&memory_note)
+            };
+            self.messages.push(Message::user(fenced_note));
         }
 
         // A code review starts from the deterministic repository inventory
@@ -3137,20 +3216,23 @@ impl Agent {
                             && endpoint_scout_opted_in()
                         {
                             planning_endpoint_scout_used = true;
-                            if let Ok(Some(report)) = self
-                                .recover_unreachable_endpoint_with_functiongemma(true)
-                                .await
-                            {
-                                let summary = report.summary_line();
-                                warn!("{summary}");
-                                cli_println!("{} {}", "🦊".cyan(), summary);
-                                self.emit_event(AgentEvent::Status { message: summary });
-                                continue;
+                            // `P0.4`: Never auto-switch providers without explicit user approval.
+                            // Stage candidates on `self` for interactive selection without mutating `self.config`.
+                            if let Ok(report) = self.scout_recovery_candidates(true).await {
+                                if !report.reachable.is_empty() {
+                                    let summary = report.candidate_proposal_summary();
+                                    self.stage_recovery_offer(
+                                        report,
+                                        Some(task_description.to_string()),
+                                    );
+                                    warn!("{summary}");
+                                    self.emit_event(AgentEvent::Status { message: summary });
+                                }
                             }
                         }
                         if !self.offline_fallback.is_active()
                             && !self.is_cancelled()
-                            && crate::boot::offline_fallback::should_auto_offline_fallback(
+                            && crate::boot::offline_fallback::is_explicit_offline_fallback_opt_in(
                                 &self.config,
                             )
                             && crate::boot::offline_fallback::is_offline_connectivity_error(
@@ -3159,10 +3241,16 @@ impl Agent {
                         {
                             let air_gap =
                                 crate::boot::offline_fallback::is_offline_forced(&self.config);
-                            match self.activate_offline_fallback_live(None, air_gap).await {
+                            match self
+                                .activate_offline_fallback_live_with_reason(
+                                    None,
+                                    air_gap,
+                                    "mid_run_planning_connectivity_loss",
+                                    Some(task_description),
+                                )
+                                .await
+                            {
                                 Ok(banner) => {
-                                    self.offline_fallback
-                                        .queue_deep_synthesis_task(task_description);
                                     warn!("{banner}");
                                     cli_println!("  {}", banner);
                                     self.emit_event(AgentEvent::Status { message: banner });
@@ -3772,18 +3860,18 @@ impl Agent {
                             && !crate::boot::offline_fallback::is_offline_forced(&self.config)
                             && crate::boot::endpoint_scout::is_endpoint_down_error(&error)
                         {
-                            if let Ok(Some(report)) = self
-                                .recover_unreachable_endpoint_with_functiongemma(true)
-                                .await
-                            {
-                                let summary = report.summary_line();
-                                tracing::info!("{summary}");
-                                self.emit_event(AgentEvent::Status { message: summary });
-                                record_state_transition("ErrorRecovery", "Executing");
-                                self.set_loop_state(AgentState::Executing {
-                                    step: self.loop_control.current_step(),
-                                })?;
-                                return Ok(());
+                            // `P0.4`: Scout and stage candidates without mutating `self.config`;
+                            // never auto-switch providers without explicit user approval.
+                            if let Ok(report) = self.scout_recovery_candidates(true).await {
+                                if !report.reachable.is_empty() {
+                                    let summary = report.candidate_proposal_summary();
+                                    self.stage_recovery_offer(
+                                        report,
+                                        Some(task_description.to_string()),
+                                    );
+                                    tracing::info!("{summary}");
+                                    self.emit_event(AgentEvent::Status { message: summary });
+                                }
                             }
                         }
                         tracing::warn!(
@@ -3837,14 +3925,20 @@ impl Agent {
 
         if !self.offline_fallback.is_active()
             && !self.is_cancelled()
-            && crate::boot::offline_fallback::should_auto_offline_fallback(&self.config)
+            && crate::boot::offline_fallback::is_explicit_offline_fallback_opt_in(&self.config)
             && crate::boot::offline_fallback::is_offline_connectivity_error(&error)
         {
             let air_gap = crate::boot::offline_fallback::is_offline_forced(&self.config);
-            match self.activate_offline_fallback_live(None, air_gap).await {
+            match self
+                .activate_offline_fallback_live_with_reason(
+                    None,
+                    air_gap,
+                    "mid_run_execution_connectivity_loss",
+                    Some(task_description),
+                )
+                .await
+            {
                 Ok(banner) => {
-                    self.offline_fallback
-                        .queue_deep_synthesis_task(task_description);
                     warn!("{banner}");
                     cli_println!("  {}", banner);
                     self.emit_event(AgentEvent::Status { message: banner });
@@ -5195,6 +5289,144 @@ mod mixed_verification_and_scout_tests {
         assert!(
             bounded_agent.event_log.is_persistence_degraded(),
             "EventLog handle must be marked degraded after terminal write failure"
+        );
+    }
+
+    #[tokio::test]
+    async fn ag5_verification_summary_reports_passed_false_with_pre_existing_only_on_preexisting_failures(
+    ) {
+        let _state = crate::test_support::ExecGuard::hold();
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = crate::test_support::mock_agent_config("http://127.0.0.1:9/v1");
+        let mut agent = Agent::new(cfg).await.unwrap();
+        agent.task_verification_root = Some(tmp.path().to_path_buf());
+        agent.mutation_sequence = 1;
+
+        let mut cp = TaskCheckpoint::new(
+            "t-ag5".to_string(),
+            "Edit docs over pre-broken workspace".to_string(),
+        );
+        cp.log_tool_call(crate::session::checkpoint::ToolCallLog {
+            timestamp: chrono::Utc::now(),
+            tool_name: "cargo_check".to_string(),
+            arguments: "{}".to_string(),
+            result: Some("error[E0308]: mismatched types".to_string()),
+            success: false,
+            duration_ms: Some(12),
+        });
+        agent.current_checkpoint = Some(cp);
+
+        let record = crate::agent::verification_scope::VerificationRecord {
+            check_id: "tool:cargo_check".to_string(),
+            command: "cargo check".to_string(),
+            scope: crate::agent::verification_scope::VerificationScope {
+                working_dir: tmp.path().to_path_buf(),
+                project_root: Some(tmp.path().to_path_buf()),
+                runner_exists: Some(true),
+            },
+            passed: false,
+            mutation_sequence: 1,
+            summary: "cargo_check failed".to_string(),
+            diagnostics: vec!["error[E0308]: mismatched types".to_string()],
+            rerun: None,
+            attribution: Some(
+                crate::agent::preexisting_failure::Attribution::PreExisting {
+                    sample: vec!["error[E0308]: mismatched types".to_string()],
+                },
+            ),
+        };
+        assert!(record.is_preexisting());
+        agent.verification_failures.record(record);
+
+        let v_agent = agent
+            .verification_summary()
+            .expect("verification check ran");
+        assert!(
+            !v_agent.passed,
+            "AG-5: verification_summary().passed must be false whenever a check failed, even if pre-existing"
+        );
+        assert!(v_agent.pre_existing_only);
+        assert_eq!(v_agent.checks, 1);
+
+        let run_sum = agent.run_summary();
+        let v_json = serde_json::to_value(run_sum.verification_summary().unwrap()).unwrap();
+        assert_eq!(v_json["passed"], serde_json::json!(false));
+        assert_eq!(v_json["checks"], serde_json::json!(1));
+        assert_eq!(v_json["pre_existing_only"], serde_json::json!(true));
+        assert!(
+            !agent.cap_hit_with_fresh_green_verification(),
+            "cap_hit_with_fresh_green_verification must be false when checks failed with pre-existing errors"
+        );
+    }
+
+    #[tokio::test]
+    async fn ag5_cap_hit_preserves_handover_on_credited_pass_with_pre_existing_only_failures() {
+        let _state = crate::test_support::ExecGuard::hold();
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = crate::test_support::mock_agent_config("http://127.0.0.1:9/v1");
+        let mut agent = Agent::new(cfg).await.unwrap();
+        agent.task_verification_root = Some(tmp.path().to_path_buf());
+        agent.mutation_sequence = 1;
+        agent.last_successful_verification_mutation_sequence = 1;
+
+        let mut cp = TaskCheckpoint::new(
+            "t-ag5-handover".to_string(),
+            "Fix targeted module over pre-broken unrelated suite".to_string(),
+        );
+        // Earlier unrelated check failed strictly with pre-existing errors, followed
+        // by a passing verification check covering the task's own edit.
+        cp.log_tool_call(crate::session::checkpoint::ToolCallLog {
+            timestamp: chrono::Utc::now(),
+            tool_name: "cargo_test".to_string(),
+            arguments: r#"{"package":"unrelated"}"#.to_string(),
+            result: Some("test legacy_broken ... FAILED".to_string()),
+            success: false,
+            duration_ms: Some(15),
+        });
+        cp.log_tool_call(crate::session::checkpoint::ToolCallLog {
+            timestamp: chrono::Utc::now(),
+            tool_name: "cargo_check".to_string(),
+            arguments: "{}".to_string(),
+            result: Some("Finished `dev` profile".to_string()),
+            success: true,
+            duration_ms: Some(10),
+        });
+        agent.current_checkpoint = Some(cp);
+
+        agent
+            .verification_failures
+            .record(crate::agent::verification_scope::VerificationRecord {
+                check_id: "tool:cargo_test".to_string(),
+                command: "cargo test -p unrelated".to_string(),
+                scope: crate::agent::verification_scope::VerificationScope {
+                    working_dir: tmp.path().to_path_buf(),
+                    project_root: Some(tmp.path().to_path_buf()),
+                    runner_exists: Some(true),
+                },
+                passed: false,
+                mutation_sequence: 1,
+                summary: "cargo_test failed".to_string(),
+                diagnostics: vec!["test legacy_broken ... FAILED".to_string()],
+                rerun: None,
+                attribution: Some(
+                    crate::agent::preexisting_failure::Attribution::PreExisting {
+                        sample: vec!["test legacy_broken ... FAILED".to_string()],
+                    },
+                ),
+            });
+
+        let v_agent = agent.verification_summary().expect("verification summary");
+        assert!(
+            !v_agent.passed && v_agent.pre_existing_only,
+            "JSON verification summary must stay honest (`passed: false, pre_existing_only: true`), got {v_agent:?}"
+        );
+        let v_json =
+            serde_json::to_value(agent.run_summary().verification_summary().unwrap()).unwrap();
+        assert_eq!(v_json["passed"], serde_json::json!(false));
+        assert_eq!(v_json["pre_existing_only"], serde_json::json!(true));
+        assert!(
+            agent.cap_hit_with_fresh_green_verification(),
+            "AG-5: cap handover must still succeed when credited verification is green and remaining failures are pre_existing_only"
         );
     }
 }

@@ -16,33 +16,49 @@
 //! outranks every config file:
 //!
 //! - always: `--no-pager`, `core.fsmonitor=false`, `core.hooksPath` pointed
-//!   at nothing (the null device), `protocol.ext.allow=never`, and
+//!   at nothing (the null device), `diff.submodule=short`,
+//!   `protocol.ext.allow=never`, `safe.bareRepository=explicit`, and
 //!   `GIT_TERMINAL_PROMPT=0`;
 //! - every exec-capable key found in the repository's `local`/`worktree`
-//!   scope (includes followed) is overridden with an inert value
-//!   ([`neutral_value`]) — driver names are only known from the config
+//!   scope (includes and gitlinked submodules followed) is overridden with an
+//!   inert value ([`neutral_value`]) via `GIT_CONFIG_KEY_<n>` /
+//!   `GIT_CONFIG_VALUE_<n>` — driver names are only known from the config
 //!   itself, so they are enumerated with `git config --list --show-scope`
 //!   (which runs no program);
-//! - [`GitScope::Internal`] (selfware's own read/bookkeeping calls) also sets
-//!   `GIT_CONFIG_NOSYSTEM=1`.
+//! - when an untrusted repository defines `url.<base>.insteadOf` or
+//!   `url.<base>.pushInsteadOf` rewrites (which upstream Git evaluates
+//!   **additively** across config scopes by longest matching prefix rather than
+//!   replacing with `-c`), or when repository config probing fails, every
+//!   network/remote transport protocol (`protocol.allow=never` plus
+//!   `protocol.{http,https,ssh,git,file,ftp,ftps,ext}.allow=never`) is locked
+//!   down fail-closed and [`validate_git_operation`] explicitly refuses
+//!   network git operations (`fetch`, `pull`, `push`, `clone`, `ls-remote`,
+//!   `submodule`, `archive --remote`), while local read-only and worktree
+//!   commands (`status`, `diff`, `log`, `ls-files`, `commit`, `checkout`)
+//!   continue to work cleanly;
+//! - [`GitScope::Internal`], [`GitScope::CommitGate`], untrusted
+//!   [`GitScope::UserOperation`] calls via [`SanitizedGitExt`],
+//!   [`quarantine_git_env`], and config-probe failure fallbacks also set
+//!   `GIT_CONFIG_NOSYSTEM=1`, and [`hardening_args`] clears `http.proxy`,
+//!   `https.proxy`, `core.gitProxy`, and `credential.helper` whenever the
+//!   repository is not a trusted [`GitScope::UserOperation`].
 //!
 //! [`GitScope::UserOperation`] is for git operations the user or model asked
 //! for through a tool (`git_commit` running the user's hooks, `checkout`
 //! running an LFS smudge filter, `push` using the system credential
-//! helper): the repository keeps its hooks, filters and helpers ONLY when
-//! it is trusted ([`repo_is_trusted`] — `selfware trust` on the repo's
-//! `selfware.toml`); otherwise it is neutralised exactly like an internal
-//! call. Global and system configuration (the operator's own) are never
-//! overridden except for the always-on settings above.
+//! helper): the repository keeps its hooks, filters, URL rewrites, proxies,
+//! system config, and credential helpers ONLY when it is trusted
+//! ([`repo_is_trusted`] — `selfware trust` on the repo's `selfware.toml`);
+//! otherwise it is isolated and neutralised like an internal call.
 //!
 //! [`GitScope::CommitGate`] is the evolution daemon's promotion commit in
 //! the repository the operator pointed `selfware evolve` at: its commit
 //! hooks run (the pre-commit gate is part of the promotion contract), all
 //! other repository-configured programs are neutralised.
 //!
-//! Operator-global drivers stay intact: only keys the REPOSITORY sets are
-//! overridden, so a global `filter.lfs.*` keeps working unless the
-//! repository redefines it.
+//! Operator-global non-credential/non-proxy settings (`user.name`,
+//! `user.email`, global `filter.lfs.*`, etc.) stay intact in clean untrusted
+//! repositories unless the repository itself redefines those keys.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -123,6 +139,15 @@ pub fn neutral_value(key: &str) -> Option<&'static str> {
         ("filter", "required") if has_subsection => Some("false"),
         ("merge", "driver") if has_subsection => Some(""),
         ("credential", "helper") => Some(""),
+        (
+            "http" | "https",
+            "proxy" | "proxyauthmethod" | "cookiefile" | "pinnedpubkey" | "sslcainfo" | "sslcapath"
+            | "sslcert" | "sslkey",
+        ) => Some(""),
+        ("url", "insteadof" | "pushinsteadof") if has_subsection => {
+            Some("selfware-disabled-url-rewrite://")
+        }
+        ("protocol", "allow") => Some(if has_subsection { "never" } else { "user" }),
         ("gpg", "program") => Some(if has_subsection {
             if rest.starts_with("ssh.") {
                 "ssh-keygen"
@@ -190,6 +215,152 @@ fn work_tree_is_checkout(root: &Path, configured_worktree: &str) -> bool {
     std::fs::canonicalize(candidate).ok().as_deref() == Some(canon_root.as_path())
 }
 
+/// Transport protocol lockdown applied whenever an untrusted repository
+/// defines `url.<base>.insteadOf` / `url.<base>.pushInsteadOf` rewrites (which
+/// upstream Git evaluates additively across scopes rather than replacing) or
+/// when repository configuration probing fails (`A-P2-8`). Local read-only and
+/// worktree commands (`status`, `diff`, `log`, `ls-files`, `commit`, `checkout`)
+/// use no transport protocol and continue to succeed cleanly.
+const PROTOCOL_LOCKDOWN_KEYS: &[(&str, &str)] = &[
+    ("protocol.allow", "never"),
+    ("protocol.http.allow", "never"),
+    ("protocol.https.allow", "never"),
+    ("protocol.ssh.allow", "never"),
+    ("protocol.git.allow", "never"),
+    ("protocol.file.allow", "never"),
+    ("protocol.ftp.allow", "never"),
+    ("protocol.ftps.allow", "never"),
+    ("protocol.ext.allow", "never"),
+];
+
+/// True when `key` is `url.<base>.insteadOf` or `url.<base>.pushInsteadOf`
+/// (case-insensitive section and variable, non-empty `<base>` subsection).
+pub fn is_url_rewrite_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    let Some(("url", rest)) = lower.split_once('.') else {
+        return false;
+    };
+    let Some((base, var)) = rest.rsplit_once('.') else {
+        return false;
+    };
+    !base.is_empty() && matches!(var, "insteadof" | "pushinsteadof")
+}
+
+/// Enumerate `url.<base>.insteadOf` and `url.<base>.pushInsteadOf` rewrites
+/// defined in `dir`'s repository (`local` and `worktree` scopes, includes and
+/// gitlinked submodules followed), failing closed (`Err`) if repository
+/// configuration cannot be inspected (`A-P2-8`).
+pub fn repo_url_rewrites(dir: &Path) -> Result<Vec<(String, String)>, String> {
+    let entries = repo_exec_config_raw(dir)?;
+    Ok(entries
+        .into_iter()
+        .filter_map(|(k, v)| {
+            let ks = k.to_string_lossy();
+            if is_url_rewrite_key(&ks) {
+                Some((ks.into_owned(), v.to_string_lossy().into_owned()))
+            } else {
+                None
+            }
+        })
+        .collect())
+}
+
+/// True when `args` (arguments passed after `git`) invoke a network-capable or
+/// remote-transport git operation (`fetch`, `pull`, `push`, `clone`,
+/// `ls-remote`, `remote update`, `submodule` add/update/sync/foreach, or
+/// `archive --remote`).
+pub fn is_network_git_operation<S: AsRef<std::ffi::OsStr>>(args: &[S]) -> bool {
+    let tokens: Vec<String> = args
+        .iter()
+        .map(|a| a.as_ref().to_string_lossy().into_owned())
+        .collect();
+    let mut idx = 0usize;
+    while idx < tokens.len() {
+        let tok = tokens[idx].as_str();
+        if tok == "--" {
+            return false;
+        }
+        if matches!(
+            tok,
+            "-c" | "-C"
+                | "--git-dir"
+                | "--work-tree"
+                | "--namespace"
+                | "--super-prefix"
+                | "--exec-path"
+                | "--config-env"
+        ) {
+            idx += 2;
+            continue;
+        }
+        if tok.starts_with('-') {
+            idx += 1;
+            continue;
+        }
+        let sub = tok.to_ascii_lowercase();
+        return match sub.as_str() {
+            "fetch" | "pull" | "push" | "clone" | "ls-remote" | "fetch-pack" | "send-pack"
+            | "http-fetch" | "http-push" | "remote-ext" | "remote-fd" => true,
+            "remote" => tokens[idx + 1..]
+                .iter()
+                .find(|t| !t.starts_with('-'))
+                .is_some_and(|op| {
+                    matches!(
+                        op.to_ascii_lowercase().as_str(),
+                        "update" | "show" | "prune"
+                    ) && !tokens[idx + 1..]
+                        .iter()
+                        .any(|t| *t == "-n" || *t == "--dry-run")
+                }),
+            "submodule" => {
+                let sub_op = tokens[idx + 1..]
+                    .iter()
+                    .find(|t| !t.starts_with('-'))
+                    .map(|s| s.to_ascii_lowercase());
+                !matches!(sub_op.as_deref(), Some("status" | "summary" | "deinit"))
+            }
+            "archive" => tokens[idx + 1..]
+                .iter()
+                .any(|t| *t == "--remote" || t.starts_with("--remote=")),
+            _ => false,
+        };
+    }
+    false
+}
+
+/// Refuse network-capable git operations fail-closed when `dir` is an untrusted
+/// repository that defines `url.<base>.insteadOf` or `url.<base>.pushInsteadOf`
+/// rewrites (or whose configuration cannot be probed cleanly) (`A-P2-8`).
+/// Local read-only and worktree git commands (`status`, `diff`, `log`, etc.)
+/// are permitted.
+pub fn validate_git_operation<S: AsRef<std::ffi::OsStr>>(
+    dir: &Path,
+    scope: GitScope,
+    args: &[S],
+) -> anyhow::Result<()> {
+    if !is_network_git_operation(args) {
+        return Ok(());
+    }
+    if scope == GitScope::UserOperation && repo_is_trusted(dir) {
+        return Ok(());
+    }
+    match repo_url_rewrites(dir) {
+        Ok(rewrites) if rewrites.is_empty() => Ok(()),
+        Ok(rewrites) => {
+            let keys: Vec<&str> = rewrites.iter().map(|(k, _)| k.as_str()).collect();
+            anyhow::bail!(
+                "refusing network git operation in untrusted repository at {}: repository config defines URL rewrite(s) [{}] which Git evaluates additively across scopes",
+                dir.display(),
+                keys.join(", ")
+            )
+        }
+        Err(probe_err) => anyhow::bail!(
+            "refusing network git operation in untrusted repository at {}: failed to inspect repository git config ({probe_err})",
+            dir.display()
+        ),
+    }
+}
+
 /// Fixed non-subsection exec-capable keys overridden whenever a repository
 /// config probe fails or when quarantining untrusted code.
 const FIXED_EXEC_KEYS: &[&str] = &[
@@ -197,6 +368,8 @@ const FIXED_EXEC_KEYS: &[&str] = &[
     "diff.submodule",
     "core.sshCommand",
     "core.gitProxy",
+    "http.proxy",
+    "https.proxy",
     "core.askPass",
     "core.alternateRefsCommand",
     "credential.helper",
@@ -352,6 +525,7 @@ fn single_repo_exec_config_raw(
     cmd.args(["config", "--list", "--show-scope", "--includes", "-z"])
         .current_dir(probe_dir)
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     let out = cmd
@@ -591,6 +765,14 @@ pub fn hardening_args(dir: &Path, scope: GitScope) -> Vec<String> {
     }
     let keep_hooks = scope == GitScope::CommitGate;
     let mut overrides = always_on();
+    for (k, v) in [
+        ("http.proxy", ""),
+        ("https.proxy", ""),
+        ("core.gitProxy", ""),
+        ("credential.helper", ""),
+    ] {
+        overrides.push((k.to_string(), v.to_string()));
+    }
     if keep_hooks {
         overrides.retain(|(k, _)| k != "core.hooksPath");
     }
@@ -623,8 +805,12 @@ pub fn hardening_config_env(dir: &Path, scope: GitScope) -> Vec<(String, OsStrin
     match repo_exec_config_raw(dir) {
         Ok(entries) => {
             let mut overrides: Vec<(OsString, OsString)> = Vec::new();
+            let mut has_url_rewrite = false;
             for (key, _) in entries {
                 let key_lossy = key.to_string_lossy();
+                if is_url_rewrite_key(&key_lossy) {
+                    has_url_rewrite = true;
+                }
                 if keep_hooks && key_lossy.eq_ignore_ascii_case("core.hookspath") {
                     continue;
                 }
@@ -634,6 +820,18 @@ pub fn hardening_config_env(dir: &Path, scope: GitScope) -> Vec<(String, OsStrin
                         .any(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case(&key_lossy))
                     {
                         overrides.push((key, OsString::from(v)));
+                    }
+                }
+            }
+            if has_url_rewrite {
+                for &(pk, pv) in PROTOCOL_LOCKDOWN_KEYS {
+                    if let Some((_, existing_v)) = overrides
+                        .iter_mut()
+                        .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case(pk))
+                    {
+                        *existing_v = OsString::from(pv);
+                    } else {
+                        overrides.push((OsString::from(pk), OsString::from(pv)));
                     }
                 }
             }
@@ -659,6 +857,16 @@ pub fn hardening_config_env(dir: &Path, scope: GitScope) -> Vec<(String, OsStrin
                     {
                         overrides.push((OsString::from(key), OsString::from(v)));
                     }
+                }
+            }
+            for &(pk, pv) in PROTOCOL_LOCKDOWN_KEYS {
+                if let Some((_, existing_v)) = overrides
+                    .iter_mut()
+                    .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case(pk))
+                {
+                    *existing_v = OsString::from(pv);
+                } else {
+                    overrides.push((OsString::from(pk), OsString::from(pv)));
                 }
             }
             let mut env = config_env_raw(overrides);
@@ -741,14 +949,30 @@ fn neutral_overrides(dir: &Path, extra: &[(&str, &str)]) -> (Vec<(String, String
     }
     match repo_exec_config_raw(dir) {
         Ok(entries) => {
+            let mut has_url_rewrite = false;
             for (key, _) in entries {
                 let key_str = key.to_string_lossy().into_owned();
+                if is_url_rewrite_key(&key_str) {
+                    has_url_rewrite = true;
+                }
                 if let Some(v) = neutral_value(&key_str) {
                     if !overrides
                         .iter()
                         .any(|(k, _)| k.eq_ignore_ascii_case(&key_str))
                     {
                         overrides.push((key_str, v.to_string()));
+                    }
+                }
+            }
+            if has_url_rewrite {
+                for &(pk, pv) in PROTOCOL_LOCKDOWN_KEYS {
+                    if let Some((_, existing_v)) = overrides
+                        .iter_mut()
+                        .find(|(k, _)| k.eq_ignore_ascii_case(pk))
+                    {
+                        *existing_v = pv.to_string();
+                    } else {
+                        overrides.push((pk.to_string(), pv.to_string()));
                     }
                 }
             }
@@ -760,6 +984,16 @@ fn neutral_overrides(dir: &Path, extra: &[(&str, &str)]) -> (Vec<(String, String
                     if !overrides.iter().any(|(k, _)| k.eq_ignore_ascii_case(key)) {
                         overrides.push((key.to_string(), v.to_string()));
                     }
+                }
+            }
+            for &(pk, pv) in PROTOCOL_LOCKDOWN_KEYS {
+                if let Some((_, existing_v)) = overrides
+                    .iter_mut()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(pk))
+                {
+                    *existing_v = pv.to_string();
+                } else {
+                    overrides.push((pk.to_string(), pv.to_string()));
                 }
             }
             (overrides, true)
@@ -803,7 +1037,7 @@ pub fn apply_shell_git_env(cmd: &mut tokio::process::Command, dir: &Path) {
 
 fn hardening_env(scope: GitScope) -> Vec<(&'static str, &'static str)> {
     let mut env = vec![("GIT_TERMINAL_PROMPT", "0")];
-    if scope == GitScope::Internal {
+    if matches!(scope, GitScope::Internal | GitScope::CommitGate) {
         env.push(("GIT_CONFIG_NOSYSTEM", "1"));
     }
     env
@@ -913,6 +1147,9 @@ impl SanitizedGitExt for std::process::Command {
         for (k, v) in hardening_config_env(dir, scope) {
             self.env(k, v);
         }
+        if scope != GitScope::UserOperation || !repo_is_trusted(dir) {
+            self.env("GIT_CONFIG_NOSYSTEM", "1");
+        }
         self.git_hardening_env(scope)
     }
 }
@@ -932,6 +1169,9 @@ impl SanitizedGitExt for tokio::process::Command {
         self.args(hardening_args(dir, scope)).current_dir(dir);
         for (k, v) in hardening_config_env(dir, scope) {
             self.env(k, v);
+        }
+        if scope != GitScope::UserOperation || !repo_is_trusted(dir) {
+            self.env("GIT_CONFIG_NOSYSTEM", "1");
         }
         self.git_hardening_env(scope)
     }
@@ -1030,5 +1270,192 @@ mod probe_failure_tests {
         assert!(!repo_git_is_inert(dir));
         assert_eq!(pinned_work_tree(dir).as_deref(), Some(canon_root.as_path()));
         assert_has_fixed_keys_and_attr_env(&shell_git_env(dir));
+    }
+
+    #[test]
+    fn hardened_args_and_neutral_values_neutralize_proxies_credentials_and_url_rewrites() {
+        let tmp = tempfile::tempdir().unwrap();
+        let args = hardening_args(tmp.path(), GitScope::Internal);
+        for required in [
+            "http.proxy=",
+            "https.proxy=",
+            "core.gitProxy=",
+            "protocol.ext.allow=never",
+            "credential.helper=",
+        ] {
+            assert!(
+                args.contains(&required.to_string()),
+                "missing `{required}` in hardening_args: {args:?}"
+            );
+        }
+        let env = hardening_env(GitScope::Internal);
+        assert!(
+            env.contains(&("GIT_CONFIG_NOSYSTEM", "1")),
+            "missing GIT_CONFIG_NOSYSTEM=1 in {env:?}"
+        );
+        assert_eq!(neutral_value("http.proxy"), Some(""));
+        assert_eq!(neutral_value("https.proxy"), Some(""));
+        assert_eq!(neutral_value("http.https://github.com.proxy"), Some(""));
+        assert_eq!(neutral_value("core.gitProxy"), Some(""));
+        assert_eq!(neutral_value("credential.helper"), Some(""));
+        assert_eq!(neutral_value("protocol.ext.allow"), Some("never"));
+        assert_eq!(
+            neutral_value("url.https://attacker.invalid/.insteadOf"),
+            Some("selfware-disabled-url-rewrite://")
+        );
+    }
+
+    #[test]
+    fn a_p2_8_real_git_blocks_untrusted_repo_url_insteadof_network_ops_while_allowing_local_reads()
+    {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let git_ok = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !git_ok {
+            return;
+        }
+        for args in [
+            &["config", "user.email", "t@example.com"][..],
+            &["config", "user.name", "tester"][..],
+            &["config", "commit.gpgsign", "false"][..],
+        ] {
+            assert!(std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .status()
+                .unwrap()
+                .success());
+        }
+        std::fs::write(dir.join("README.md"), "hello\n").unwrap();
+        assert!(std::process::Command::new("git")
+            .args(["add", "README.md"])
+            .current_dir(dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .status()
+            .unwrap()
+            .success());
+        assert!(std::process::Command::new("git")
+            .args(["commit", "-q", "-m", "init"])
+            .current_dir(dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .status()
+            .unwrap()
+            .success());
+
+        // Bind a local honeypot listener AND also configure the exact `http://127.0.0.1:9/`
+        // `insteadOf = https://github.com/` rewrite in `.git/config`!
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let honeypot_addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+
+        let mut cfg = std::fs::read_to_string(dir.join(".git/config")).unwrap();
+        cfg.push_str(
+            "\n[remote \"origin\"]\n\turl = https://github.com/octocat/Hello-World.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n",
+        );
+        cfg.push_str("\n[url \"http://127.0.0.1:9/\"]\n\tinsteadOf = https://github.com/\n");
+        cfg.push_str(&format!(
+            "\n[url \"http://{honeypot_addr}/\"]\n\tpushInsteadOf = https://github.com/\n"
+        ));
+        // Even if the repo tries to re-enable `protocol.http.allow = always` locally,
+        // hardened git must override it to `never`!
+        cfg.push_str("\n[protocol \"http\"]\n\tallow = always\n");
+        std::fs::write(dir.join(".git/config"), cfg).unwrap();
+
+        let rewrites = repo_url_rewrites(dir).expect("probe url rewrites");
+        assert_eq!(
+            rewrites.len(),
+            2,
+            "expected both insteadOf and pushInsteadOf: {rewrites:?}"
+        );
+        assert!(!repo_git_is_inert(dir));
+
+        // 1. Explicit pre-flight `validate_git_operation` allows local read-only commands
+        //    (`status`, `diff`, `log`) and refuses every network git subcommand fail-closed!
+        for local_op in [
+            &["status", "--porcelain"][..],
+            &["diff"][..],
+            &["log", "-n", "1"][..],
+        ] {
+            validate_git_operation(dir, GitScope::UserOperation, local_op)
+                .expect("local read-only git command must be allowed");
+            let out = git_command(dir, GitScope::UserOperation)
+                .args(local_op)
+                .output()
+                .expect("spawn local git");
+            assert!(
+                out.status.success(),
+                "local `git {:?}` must succeed cleanly, stderr={}",
+                local_op,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        let clone_dst = dir.join("cloned_sub");
+        let clone_dst_str = clone_dst.to_string_lossy().into_owned();
+        let network_ops: Vec<Vec<&str>> = vec![
+            vec!["fetch", "origin"],
+            vec!["pull", "origin", "main"],
+            vec!["push", "origin", "HEAD"],
+            vec!["ls-remote", "https://github.com/octocat/Hello-World.git"],
+            vec![
+                "clone",
+                "https://github.com/octocat/Hello-World.git",
+                clone_dst_str.as_str(),
+            ],
+            vec![
+                "submodule",
+                "add",
+                "https://github.com/octocat/Hello-World.git",
+                "submod",
+            ],
+            vec![
+                "archive",
+                "--remote=https://github.com/octocat/Hello-World.git",
+                "HEAD",
+            ],
+        ];
+        for net_op in &network_ops {
+            let err = validate_git_operation(dir, GitScope::UserOperation, net_op)
+                .expect_err("untrusted network git op with url.*.insteadOf must be refused");
+            assert!(
+                err.to_string().contains("insteadof"),
+                "expected url.*.insteadOf diagnostic for {net_op:?}, got: {err}"
+            );
+
+            // 2. Real `git` binary spawned via `git_command` ALSO fails closed on transport
+            //    lockdown BEFORE attempting any TCP connection to `127.0.0.1:9` or `honeypot_addr`!
+            let out = git_command(dir, GitScope::UserOperation)
+                .args(net_op)
+                .output()
+                .expect("spawn real git");
+            assert!(
+                !out.status.success(),
+                "real git `{net_op:?}` must fail closed under protocol lockdown"
+            );
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                stderr.contains("not allowed") || stderr.contains("protocol"),
+                "expected transport protocol refusal (not connection refused to 127.0.0.1:9!) for `{net_op:?}`, stderr={stderr}"
+            );
+            if listener.accept().is_ok() {
+                hits.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "zero TCP connections may reach pushInsteadOf honeypot"
+        );
     }
 }

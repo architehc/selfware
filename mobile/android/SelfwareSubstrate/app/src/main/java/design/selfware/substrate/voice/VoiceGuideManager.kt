@@ -379,6 +379,9 @@ class VoiceGuideManager private constructor(
     private var verifyLatch: CountDownLatch? = null
     private val verifySucceeded = AtomicBoolean(false)
 
+    @Volatile
+    var onTurnSpeechCompleted: (() -> Unit)? = null
+
     val currentTtsUtteranceGeneration: Long
         get() = ttsUtteranceGeneration.get()
 
@@ -620,11 +623,18 @@ class VoiceGuideManager private constructor(
         onTranscriptFinalized(chip.instruction)
     }
 
-    fun stopListeningAndCommit() {
+    fun stopListeningAndCommit(hasLocalWhisperModel: Boolean = false) {
         val wasLocalPcm = _isLocalPcmOnly.value
         if (wasLocalPcm) {
+            val capturedSamples = synchronized(pcmLock) { capturedPcmChunks.size }
             stopCaptureInternal()
-            _state.value = VoiceGuideState.Idle
+            val status = resolveLocalPcmFallbackStatus(
+                sdkInt = Build.VERSION.SDK_INT,
+                hasLocalWhisperModel = hasLocalWhisperModel,
+                capturedSamplesCount = capturedSamples
+            )
+            _localPcmStatusHint.value = status
+            _state.value = VoiceGuideState.UnavailableOnDevice(status)
             return
         }
         recognizer?.stopListening()
@@ -867,8 +877,10 @@ class VoiceGuideManager private constructor(
         updateDiagnostics { it.copy(ttsCompletedCount = it.ttsCompletedCount + 1) }
         if (utteranceId == activeFinalUtteranceId) {
             stopVisemeClock()
-            if (_state.value is VoiceGuideState.Speaking) {
+            val wasSpeaking = _state.value is VoiceGuideState.Speaking
+            if (wasSpeaking) {
                 _state.value = VoiceGuideState.Idle
+                onTurnSpeechCompleted?.invoke()
             }
         }
     }
@@ -908,8 +920,10 @@ class VoiceGuideManager private constructor(
         }
         if (utteranceId == activeFinalUtteranceId) {
             stopVisemeClock()
-            if (_state.value is VoiceGuideState.Speaking) {
+            val wasSpeaking = _state.value is VoiceGuideState.Speaking
+            if (wasSpeaking) {
                 _state.value = VoiceGuideState.Idle
+                onTurnSpeechCompleted?.invoke()
             }
         }
     }
@@ -997,14 +1011,23 @@ class VoiceGuideManager private constructor(
         audioRecord = recorder
         latestPartial = ""
         _isLocalPcmOnly.value = true
-        _localPcmStatusHint.value = DEFAULT_LOCAL_PCM_HINT
+        val initialHint = if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+            API_BELOW_31_PCM_CAPTURED_NO_WHISPER_MESSAGE
+        } else {
+            DEFAULT_LOCAL_PCM_HINT
+        }
+        _localPcmStatusHint.value = initialHint
         updateDiagnostics {
             it.copy(
                 hasRecordAudioPermission = true,
                 audioRecordMinBufferBytes = minBufBytes,
                 sttMode = "local_pcm_16k_only",
                 sttBackend = "local_16khz_pcm_and_quick_chips",
-                sttLimitReason = it.sttLimitReason ?: "offline_os_speech_pack_unavailable"
+                sttLimitReason = it.sttLimitReason ?: if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+                    "api_below_31_without_local_whisper"
+                } else {
+                    "offline_os_speech_pack_unavailable"
+                }
             )
         }
         _state.value = VoiceGuideState.Listening(mode, "")
@@ -1281,11 +1304,27 @@ class VoiceGuideManager private constructor(
             return parsed == activeGeneration
         }
 
+        const val API_BELOW_31_PCM_CAPTURED_NO_WHISPER_MESSAGE: String =
+            "Audio captured (offline STT unavailable on API < 31 without local Whisper model)"
+
         const val DEFAULT_LOCAL_PCM_HINT: String =
             "Mic live (16 kHz PCM) · Offline OS speech pack not installed — tap a quick morph or type"
 
         const val NO_MIC_FALLBACK_HINT: String =
             "Offline OS speech pack not installed & mic input unavailable — tap a quick morph or type"
+
+        fun resolveLocalPcmFallbackStatus(
+            sdkInt: Int = Build.VERSION.SDK_INT,
+            hasLocalWhisperModel: Boolean = false,
+            capturedSamplesCount: Int = 0
+        ): String = when {
+            sdkInt < Build.VERSION_CODES.S && !hasLocalWhisperModel ->
+                API_BELOW_31_PCM_CAPTURED_NO_WHISPER_MESSAGE
+            !hasLocalWhisperModel && capturedSamplesCount > 0 ->
+                "Audio captured ($capturedSamplesCount samples @ 16 kHz PCM; offline OS speech pack unavailable without local Whisper model)"
+            else ->
+                DEFAULT_LOCAL_PCM_HINT
+        }
 
         val QUICK_VOICE_MORPH_CHIPS: List<QuickVoiceMorphChip> = listOf(
             QuickVoiceMorphChip("Migraine tracker", "Become a private migraine tracker"),

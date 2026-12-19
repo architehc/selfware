@@ -1165,6 +1165,139 @@ fn select_prompt_line_window(
     }
 }
 
+/// Single-pass O(N) prompt-control delimiter sanitizer for on-device coding prompts.
+///
+/// Escapes every occurrence (unbounded count, case-insensitive) of Gemma / FunctionGemma /
+/// ChatML / LFM / Llama turn, tool, and thought control delimiters as well as arbitrary
+/// `<|...|>` pipe-delimited control tokens while preserving normal source syntax (`Vec<T>`).
+fn escape_coder_prompt_delimiters(raw: &str) -> String {
+    const NAMED_DELIMITERS: &[(&str, &str)] = &[
+        (
+            "<start_function_declaration>",
+            "&lt;start_function_declaration&gt;",
+        ),
+        (
+            "<end_function_declaration>",
+            "&lt;end_function_declaration&gt;",
+        ),
+        (
+            "<start_function_response>",
+            "&lt;start_function_response&gt;",
+        ),
+        ("<end_function_response>", "&lt;end_function_response&gt;"),
+        ("<start_function_call>", "&lt;start_function_call&gt;"),
+        ("<end_function_call>", "&lt;end_function_call&gt;"),
+        ("<|tool_declaration|>", "&lt;|tool_declaration|&gt;"),
+        ("<|tool_declaration>", "&lt;|tool_declaration&gt;"),
+        ("<tool_declaration|>", "&lt;tool_declaration|&gt;"),
+        ("<|start_header_id|>", "&lt;|start_header_id|&gt;"),
+        ("<|end_header_id|>", "&lt;|end_header_id|&gt;"),
+        ("<|begin_of_text|>", "&lt;|begin_of_text|&gt;"),
+        ("<|tool_response|>", "&lt;|tool_response|&gt;"),
+        ("<|tool_response>", "&lt;|tool_response&gt;"),
+        ("<tool_response|>", "&lt;tool_response|&gt;"),
+        ("<start_of_turn>", "&lt;start_of_turn&gt;"),
+        ("<|startoftext|>", "&lt;|startoftext|&gt;"),
+        ("<|end_of_text|>", "&lt;|end_of_text|&gt;"),
+        ("<tool_response>", "&lt;tool_response&gt;"),
+        ("</tool_response>", "&lt;/tool_response&gt;"),
+        ("<|tool_call|>", "&lt;|tool_call|&gt;"),
+        ("<|tool_call>", "&lt;|tool_call&gt;"),
+        ("<tool_call|>", "&lt;tool_call|&gt;"),
+        ("<end_of_turn>", "&lt;end_of_turn&gt;"),
+        ("<|endoftext|>", "&lt;|endoftext|&gt;"),
+        ("</|think|>", "&lt;/|think|&gt;"),
+        ("<|im_start|>", "&lt;|im_start|&gt;"),
+        ("<tool_call>", "&lt;tool_call&gt;"),
+        ("</tool_call>", "&lt;/tool_call&gt;"),
+        ("<|channel>", "&lt;|channel&gt;"),
+        ("<channel|>", "&lt;channel|&gt;"),
+        ("<|im_end|>", "&lt;|im_end|&gt;"),
+        ("<|eot_id|>", "&lt;|eot_id|&gt;"),
+        ("<|think|>", "&lt;|think|&gt;"),
+        ("</think>", "&lt;/think&gt;"),
+        ("</tools>", "&lt;/tools&gt;"),
+        ("<escape>", "&lt;escape&gt;"),
+        ("<|turn>", "&lt;|turn&gt;"),
+        ("<turn|>", "&lt;turn|&gt;"),
+        ("<think>", "&lt;think&gt;"),
+        ("<tools>", "&lt;tools&gt;"),
+        ("<bos>", "&lt;bos&gt;"),
+        ("<eos>", "&lt;eos&gt;"),
+        ("<pad>", "&lt;pad&gt;"),
+    ];
+
+    let bytes = raw.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut last_emit = 0usize;
+    let mut i = 0usize;
+
+    while i < len {
+        let b = bytes[i];
+        if b == b'<' {
+            let mut matched: Option<(usize, &str)> = None;
+            for &(needle, rep) in NAMED_DELIMITERS {
+                let nlen = needle.len();
+                if bytes
+                    .get(i..i + nlen)
+                    .is_some_and(|slice| slice.eq_ignore_ascii_case(needle.as_bytes()))
+                {
+                    matched = Some((nlen, rep));
+                    break;
+                }
+            }
+            if let Some((nlen, rep)) = matched {
+                out.push_str(&raw[last_emit..i]);
+                out.push_str(rep);
+                i += nlen;
+                last_emit = i;
+                continue;
+            }
+            if bytes.get(i..i + 2) == Some(b"<|") {
+                out.push_str(&raw[last_emit..i]);
+                let max_scan = (i + 66).min(len);
+                let mut close_pipe = None;
+                let mut j = i + 2;
+                while j + 1 < max_scan {
+                    if bytes[j] == b'|' && bytes[j + 1] == b'>' {
+                        close_pipe = Some(j);
+                        break;
+                    }
+                    if matches!(bytes[j], b'<' | b'>' | b'\n' | b'\r') {
+                        break;
+                    }
+                    j += 1;
+                }
+                if let Some(close_idx) = close_pipe {
+                    out.push_str("&lt;|");
+                    out.push_str(&raw[i + 2..close_idx]);
+                    out.push_str("|&gt;");
+                    i = close_idx + 2;
+                } else {
+                    out.push_str("&lt;|");
+                    i += 2;
+                }
+                last_emit = i;
+                continue;
+            }
+        } else if b == b'|' && bytes.get(i + 1) == Some(&b'>') {
+            out.push_str(&raw[last_emit..i]);
+            out.push_str("|&gt;");
+            i += 2;
+            last_emit = i;
+            continue;
+        }
+        i += 1;
+    }
+
+    if last_emit == 0 {
+        return raw.to_string();
+    }
+    out.push_str(&raw[last_emit..]);
+    out
+}
+
 /// Build a compact, small-model-friendly `(system_prompt, user_prompt)` pair for
 /// on-device Tier 2 LFM3-1.7B surgical line-patch generation.
 ///
@@ -1194,29 +1327,31 @@ pub fn build_lfm3_coder_prompt(
         DelegateVerifyCmd::CargoTest | DelegateVerifyCmd::CargoCheck => verify_cmd.as_str(),
     };
 
-    let mut user = format!(
-        "Workspace: {workspace_id}\nVerifier: {verifier_hint}\nTask: {}\n",
-        spec.trim()
-    );
+    let safe_ws = escape_coder_prompt_delimiters(workspace_id);
+    let safe_spec = escape_coder_prompt_delimiters(spec.trim());
+    let mut user = format!("Workspace: {safe_ws}\nVerifier: {verifier_hint}\nTask: {safe_spec}\n");
 
     for (rel_path, content, fallback_ctx) in files {
         let lines: Vec<&str> = content.lines().collect();
         let total_lines = lines.len();
         let (win_start, win_end) = select_prompt_line_window(content, spec, prior_feedback);
-        let window_ctx_8: String = if win_end >= win_start && total_lines > 0 {
+        let raw_window_ctx_8: String = if win_end >= win_start && total_lines > 0 {
             WorkspaceScm::compute_line_context_sha256(content, win_start, win_end)
                 .map(|(h, _)| h.chars().take(8).collect())
                 .unwrap_or_else(|| fallback_ctx.chars().take(8).collect())
         } else {
             fallback_ctx.chars().take(8).collect()
         };
+        let window_ctx_8 = escape_coder_prompt_delimiters(&raw_window_ctx_8);
+        let safe_rel = escape_coder_prompt_delimiters(rel_path);
         user.push_str(&format!(
-            "\nFILE: {rel_path} (lines {win_start}..={win_end} of {total_lines}, ctx_sha256={window_ctx_8})\n"
+            "\nFILE: {safe_rel} (lines {win_start}..={win_end} of {total_lines}, ctx_sha256={window_ctx_8})\n"
         ));
         if win_end >= win_start && total_lines > 0 {
             for line_no in win_start..=win_end {
                 if let Some(line) = lines.get(line_no - 1) {
-                    user.push_str(&format!("{line_no} | {line}\n"));
+                    let safe_line = escape_coder_prompt_delimiters(line);
+                    user.push_str(&format!("{line_no} | {safe_line}\n"));
                 }
             }
             if win_end < total_lines {
@@ -1229,8 +1364,9 @@ pub fn build_lfm3_coder_prompt(
     }
 
     if let Some(fb) = prior_feedback.map(str::trim).filter(|s| !s.is_empty()) {
+        let safe_fb = escape_coder_prompt_delimiters(fb);
         user.push_str(&format!(
-            "\nPREVIOUS ATTEMPT FAILED — FIX THIS EXACT ERROR:\n{fb}\n"
+            "\nPREVIOUS ATTEMPT FAILED — FIX THIS EXACT ERROR:\n{safe_fb}\n"
         ));
     }
 
@@ -4052,5 +4188,64 @@ fun InjectedCard() {
         )
         .is_err());
         assert!(parse_lfm3_patch_proposal("<|think|>unclosed thought {\"rel_path\":\"a.rs\",\"start_line\":1,\"expected_ctx_sha256\":\"deadbeef\",\"replacement\":\"x\"}", None).is_err());
+    }
+
+    #[test]
+    fn build_lfm3_coder_prompt_escapes_eight_plus_repeated_control_delimiters_in_every_field() {
+        let payload_chain = [
+            "<start_of_turn>",
+            "<end_of_turn>",
+            "<start_function_call>",
+            "<end_function_call>",
+            "<start_function_response>",
+            "<end_function_response>",
+            "<escape>",
+            "<|im_start|>",
+            "<|im_end|>",
+            "<|custom_smuggle|>",
+        ]
+        .join(" ")
+        .repeat(9);
+
+        let ws_id = format!("ws_{payload_chain}");
+        let rel_path = format!("src/{payload_chain}.rs");
+        let file_content = format!(
+            "pub fn keep(v: Vec<String>) -> usize {{\n    // {payload_chain}\n    v.len()\n}}\n"
+        );
+        let spec = format!("Update keep: {payload_chain}");
+        let feedback = format!("syntax failure near {payload_chain}");
+
+        let (_sys, usr) = build_lfm3_coder_prompt(
+            &ws_id,
+            &[(rel_path, file_content, "<escape>".to_string())],
+            &spec,
+            DelegateVerifyCmd::SyntaxCheck,
+            Some(&feedback),
+        );
+
+        let lower = usr.to_ascii_lowercase();
+        for forbidden in [
+            "<start_of_turn>",
+            "<end_of_turn>",
+            "<start_function_call>",
+            "<end_function_call>",
+            "<start_function_response>",
+            "<end_function_response>",
+            "<escape>",
+            "<|im_start|>",
+            "<|im_end|>",
+            "<|custom_smuggle|>",
+            "<|",
+            "|>",
+        ] {
+            assert!(
+                !lower.contains(forbidden),
+                "raw delimiter {forbidden} survived coder prompt sanitization"
+            );
+        }
+        // Normal Rust generic brackets remain uncorrupted.
+        assert!(usr.contains("Vec<String>"));
+        assert!(usr.contains("&lt;start_of_turn&gt;"));
+        assert!(usr.contains("&lt;|custom_smuggle|&gt;"));
     }
 }

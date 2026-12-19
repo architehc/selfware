@@ -3,6 +3,7 @@
 //! Orchestrates demo scenario execution with animation coordination.
 
 use super::{DemoConfig, DemoEvent};
+use crate::ui::theme::{is_reduced_motion_enabled, TerminalAccessibilityProfile};
 use crate::ui::tui::animation::{
     agent_avatar::{ActivityLevel, AgentAvatar, AgentRole},
     message_flow::{MessageFlow, MessageFlowManager, MessageType},
@@ -13,6 +14,29 @@ use crate::ui::tui::animation::{
 };
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
+
+fn explicit_reduced_motion_active() -> bool {
+    if is_reduced_motion_enabled() {
+        return true;
+    }
+    if std::env::var("TERM")
+        .ok()
+        .is_some_and(|t| t.trim().eq_ignore_ascii_case("dumb"))
+    {
+        return true;
+    }
+    for var in ["SELFWARE_REDUCED_MOTION", "REDUCE_MOTION"] {
+        if std::env::var(var).ok().is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        }) {
+            return true;
+        }
+    }
+    false
+}
 
 /// Current state of the demo
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,11 +102,16 @@ pub struct DemoRunner {
     progress_bar: AnimatedProgressBar,
     /// Agent avatars
     agents: HashMap<String, AgentAvatar>,
+    /// Explicit reduced-motion latch freezing demo animations at deterministic static frames
+    reduced_motion: bool,
 }
 
 impl DemoRunner {
     /// Create a new demo runner
     pub fn new(config: DemoConfig) -> Self {
+        let reduced_motion = explicit_reduced_motion_active();
+        let mut animation_manager = AnimationManager::new();
+        animation_manager.set_reduced_motion(reduced_motion);
         Self {
             config: config.clone(),
             state: DemoState::Idle,
@@ -91,12 +120,47 @@ impl DemoRunner {
             total_stages: 0,
             start_time: None,
             events: Vec::new(),
-            animation_manager: AnimationManager::new(),
+            animation_manager,
             particle_system: ParticleSystem::new(config.max_particles),
             message_flow_manager: MessageFlowManager::new(),
             token_stream: TokenStream::new(50),
-            progress_bar: AnimatedProgressBar::new(0.0),
+            progress_bar: AnimatedProgressBar::new(0.0).animated(!reduced_motion),
             agents: HashMap::new(),
+            reduced_motion,
+        }
+    }
+
+    /// Builder setting explicit `reduced_motion` mode on this demo runner.
+    pub fn with_reduced_motion(mut self, reduced_motion: bool) -> Self {
+        self.set_reduced_motion(reduced_motion);
+        self
+    }
+
+    /// Enable or disable reduced-motion mode, freezing progress/avatar/particle animations
+    /// at deterministic static frames and skipping decorative delays when active.
+    pub fn set_reduced_motion(&mut self, reduced_motion: bool) {
+        self.reduced_motion = reduced_motion;
+        let active = self.is_reduced_motion();
+        self.animation_manager.set_reduced_motion(active);
+        if active {
+            self.particle_system.clear();
+            let ratio = self.progress();
+            self.progress_bar = AnimatedProgressBar::new(ratio).animated(false);
+        }
+    }
+
+    /// True when reduced motion is active via runner override, global UI config latch, or env.
+    pub fn is_reduced_motion(&self) -> bool {
+        self.reduced_motion || explicit_reduced_motion_active()
+    }
+
+    /// Effective stage delay: `Duration::ZERO` when `is_reduced_motion()` is active so
+    /// demo runs never sleep solely for decorative animation pacing.
+    pub fn effective_step_delay(&self) -> Duration {
+        if self.is_reduced_motion() {
+            Duration::ZERO
+        } else {
+            self.config.step_delay
         }
     }
 
@@ -136,8 +200,12 @@ impl DemoRunner {
             });
 
             self.current_stage += 1;
-            self.progress_bar
-                .set_progress(self.current_stage as f32 / self.total_stages as f32);
+            let ratio = self.current_stage as f32 / self.total_stages.max(1) as f32;
+            if self.is_reduced_motion() {
+                self.progress_bar = AnimatedProgressBar::new(ratio).animated(false);
+            } else {
+                self.progress_bar.set_progress(ratio);
+            }
         }
 
         success
@@ -184,11 +252,16 @@ impl DemoRunner {
         self.events.clear();
         self.agents.clear();
         self.particle_system.clear();
-        self.progress_bar.set_progress(0.0);
+        self.message_flow_manager = MessageFlowManager::new();
+        self.progress_bar = AnimatedProgressBar::new(0.0).animated(!self.is_reduced_motion());
     }
 
-    /// Update all animations
+    /// Update all animations (frozen at deterministic static frames when reduced motion is active).
     pub fn update(&mut self, delta_time: f32) {
+        if self.is_reduced_motion() {
+            self.particle_system.clear();
+            return;
+        }
         let adjusted_delta = delta_time * self.config.speed_multiplier;
 
         self.animation_manager.update(adjusted_delta);
@@ -200,6 +273,15 @@ impl DemoRunner {
         for avatar in self.agents.values_mut() {
             avatar.update(adjusted_delta);
         }
+    }
+
+    /// Profile-aware animation update honoring `profile.reduced_motion`.
+    pub fn update_with_profile(&mut self, delta_time: f32, profile: &TerminalAccessibilityProfile) {
+        if profile.reduced_motion || self.is_reduced_motion() {
+            self.particle_system.clear();
+            return;
+        }
+        self.update(delta_time);
     }
 
     // === Agent Management ===
@@ -245,8 +327,10 @@ impl DemoRunner {
         from_pos: (f32, f32),
         to_pos: (f32, f32),
     ) {
-        let flow = MessageFlow::new(from_pos, to_pos, msg_type);
-        self.message_flow_manager.add(flow);
+        if !self.is_reduced_motion() {
+            let flow = MessageFlow::new(from_pos, to_pos, msg_type);
+            self.message_flow_manager.add(flow);
+        }
 
         self.emit_event(DemoEvent::MessageSent {
             from: from.to_string(),
@@ -260,7 +344,9 @@ impl DemoRunner {
     /// Trigger a sparkle effect
     pub fn sparkle(&mut self, x: f32, y: f32, count: usize) {
         if self.config.particles_enabled {
-            self.particle_system.sparkle(x, y, count);
+            if !self.is_reduced_motion() {
+                self.particle_system.sparkle(x, y, count);
+            }
             self.emit_event(DemoEvent::EffectTriggered {
                 effect_type: "sparkle".to_string(),
                 x,
@@ -272,7 +358,9 @@ impl DemoRunner {
     /// Trigger an explosion effect
     pub fn explode(&mut self, x: f32, y: f32, count: usize) {
         if self.config.particles_enabled {
-            self.particle_system.explode(x, y, count);
+            if !self.is_reduced_motion() {
+                self.particle_system.explode(x, y, count);
+            }
             self.emit_event(DemoEvent::EffectTriggered {
                 effect_type: "explode".to_string(),
                 x,
@@ -284,7 +372,9 @@ impl DemoRunner {
     /// Trigger a celebration effect
     pub fn celebrate(&mut self, x: f32, y: f32) {
         if self.config.particles_enabled {
-            self.particle_system.celebrate(x, y);
+            if !self.is_reduced_motion() {
+                self.particle_system.celebrate(x, y);
+            }
             self.emit_event(DemoEvent::EffectTriggered {
                 effect_type: "celebrate".to_string(),
                 x,
@@ -377,3 +467,96 @@ impl Default for DemoRunner {
 #[cfg(test)]
 #[path = "../../../tests/unit/ui/demo/runner/runner_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod reduced_motion_runner_tests {
+    use super::*;
+    use ratatui::{buffer::Buffer, layout::Rect, widgets::Widget};
+
+    struct ReducedMotionScenario;
+
+    impl DemoScenario for ReducedMotionScenario {
+        fn name(&self) -> &str {
+            "rm-scenario"
+        }
+
+        fn description(&self) -> &str {
+            "Reduced motion invariance scenario"
+        }
+
+        fn total_stages(&self) -> usize {
+            4
+        }
+
+        fn initialize(&mut self, runner: &mut DemoRunner) {
+            runner.add_agent("coder", AgentRole::Coder);
+            runner.set_agent_activity("coder", ActivityLevel::Max);
+            runner.set_token_rate(180.0);
+            runner.set_total_tokens(2_048);
+        }
+
+        fn execute_stage(&mut self, _stage: usize, runner: &mut DemoRunner) -> bool {
+            runner.sparkle(12.0, 4.0, 12);
+            runner.explode(16.0, 5.0, 16);
+            runner.celebrate(20.0, 6.0);
+            runner.send_message(
+                "coder",
+                "reviewer",
+                MessageType::Request,
+                (2.0, 2.0),
+                (40.0, 8.0),
+            );
+            true
+        }
+
+        fn cleanup(&mut self, _runner: &mut DemoRunner) {}
+    }
+
+    fn render_runner_snapshot(runner: &DemoRunner) -> Vec<(String, ratatui::style::Style)> {
+        let area = Rect::new(0, 0, 60, 12);
+        let mut buf = Buffer::empty(area);
+        runner
+            .progress_bar()
+            .render(Rect::new(0, 0, 60, 1), &mut buf);
+        if let Some(avatar) = runner.agent("coder") {
+            avatar.render(Rect::new(0, 2, 24, 5), &mut buf);
+        }
+        runner
+            .token_stream()
+            .render(Rect::new(0, 8, 60, 2), &mut buf);
+        runner.particle_system().render(area, &mut buf);
+        runner.message_flow_manager().render(area, &mut buf);
+        buf.content()
+            .iter()
+            .map(|c| (c.symbol().to_string(), c.style()))
+            .collect()
+    }
+
+    #[test]
+    fn demo_runner_reduced_motion_freezes_static_frames_and_zeros_decorative_step_delay() {
+        let mut runner = DemoRunner::new(DemoConfig::default()).with_reduced_motion(true);
+        let mut scenario = ReducedMotionScenario;
+        assert!(runner.is_reduced_motion());
+        assert_eq!(runner.effective_step_delay(), Duration::ZERO);
+
+        runner.start(&mut scenario);
+        assert!(runner.next_stage(&mut scenario));
+        assert!(
+            (runner.progress_bar().progress() - 0.25).abs() < f32::EPSILON,
+            "reduced_motion must snap progress_bar immediately to deterministic stage ratio"
+        );
+
+        let rm_profile = TerminalAccessibilityProfile::for_test(false, false, true, 80);
+        let baseline = render_runner_snapshot(&runner);
+        for _ in 0..32 {
+            std::thread::sleep(Duration::from_millis(2));
+            runner.update(0.25);
+            runner.update_with_profile(0.25, &rm_profile);
+            assert_eq!(
+                render_runner_snapshot(&runner),
+                baseline,
+                "DemoRunner widgets must remain frame-invariant across ticks under reduced_motion"
+            );
+        }
+    }
+}

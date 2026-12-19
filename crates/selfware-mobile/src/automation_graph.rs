@@ -200,6 +200,25 @@ pub enum AutomationGraphError {
         /// Workspace root path.
         workspace: String,
     },
+    /// Graph `sha256` field is not a 64-character lowercase ASCII hex digest or does not match the graph body.
+    #[error("invalid automation graph sha256 on '{graph_id}': {reason}")]
+    InvalidGraphDigest {
+        /// Graph identifier.
+        graph_id: String,
+        /// Plain-English validation or tamper failure reason.
+        reason: String,
+    },
+    /// `automations/STATE.json` is corrupt or unexpectedly missing while persisted graph/snapshots exist;
+    /// fails closed with `kill_switch_latched == true` instead of resetting safety/snapshot state.
+    #[error("corrupt automation STATE.json at '{path}' (kill_switch_latched={kill_switch_latched}): {reason}")]
+    CorruptRuntimeState {
+        /// Path to `STATE.json`.
+        path: String,
+        /// Underlying corruption or missing-state reason.
+        reason: String,
+        /// Always `true` so callers treat corrupt state as fail-closed kill-switch latched.
+        kill_switch_latched: bool,
+    },
     /// JSON serialization or deserialization failure.
     #[error("JSON serialization error: {0}")]
     Serde(#[from] serde_json::Error),
@@ -1422,6 +1441,23 @@ fn validate_slug(id: &str) -> Result<(), AutomationGraphError> {
     Ok(())
 }
 
+/// Return `true` iff `s` is an exact 64-character lowercase ASCII hex SHA-256 string.
+pub fn is_valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn validate_sha256_hex(graph_id: &str, digest: &str) -> Result<(), AutomationGraphError> {
+    if !is_valid_sha256_hex(digest) {
+        return Err(AutomationGraphError::InvalidGraphDigest {
+            graph_id: graph_id.to_string(),
+            reason: "sha256 must be exactly 64 lowercase ASCII hex characters".to_string(),
+        });
+    }
+    Ok(())
+}
+
 /// Compute the deterministic SHA-256 hex digest of an [`AutomationGraph`] (excluding its own `sha256` field).
 pub fn compute_graph_sha256(graph: &AutomationGraph) -> String {
     let mut normalized = graph.clone();
@@ -1430,6 +1466,23 @@ pub fn compute_graph_sha256(graph: &AutomationGraph) -> String {
         serde_json::to_vec(&normalized).expect("AutomationGraph serialization is infallible");
     let digest = Sha256::digest(&canonical_json);
     hex::encode(digest)
+}
+
+/// Verify that `graph.sha256` is a canonical 64-character lowercase ASCII hex SHA-256 digest
+/// AND matches [`compute_graph_sha256`] over `graph`.
+pub fn verify_graph_digest(graph: &AutomationGraph) -> Result<String, AutomationGraphError> {
+    validate_sha256_hex(&graph.graph_id, &graph.sha256)?;
+    let expected = compute_graph_sha256(graph);
+    if graph.sha256 != expected {
+        return Err(AutomationGraphError::InvalidGraphDigest {
+            graph_id: graph.graph_id.clone(),
+            reason: format!(
+                "graph body digest mismatch (stored '{}', computed '{expected}')",
+                graph.sha256
+            ),
+        });
+    }
+    Ok(expected)
 }
 
 /// Validate an [`AutomationGraph`] against all formal `ADG1`, `ADG2` (`DH2`), and `ADG3` invariants.
@@ -1446,6 +1499,9 @@ pub fn validate_graph(
     graph: &AutomationGraph,
 ) -> Result<ValidatedGraphSummary, AutomationGraphError> {
     validate_slug(&graph.graph_id)?;
+    if !graph.sha256.is_empty() {
+        validate_sha256_hex(&graph.graph_id, &graph.sha256)?;
+    }
     if graph.nodes.is_empty() {
         return Err(AutomationGraphError::EmptyGraph {
             graph_id: graph.graph_id.clone(),
@@ -1935,10 +1991,12 @@ pub fn compute_requirements(
     GraphRequirementsManifest {
         schema_version: AUTOMATION_GRAPH_SCHEMA_VERSION,
         graph_id: graph.graph_id.clone(),
-        graph_sha256: if graph.sha256.is_empty() {
-            compute_graph_sha256(graph)
-        } else {
+        graph_sha256: if is_valid_sha256_hex(&graph.sha256)
+            && graph.sha256 == compute_graph_sha256(graph)
+        {
             graph.sha256.clone()
+        } else {
+            compute_graph_sha256(graph)
         },
         peak_ram_mb,
         fallback_peak_ram_mb,
@@ -2389,11 +2447,13 @@ const fn join_taint(a: EdgeTaintClass, b: EdgeTaintClass) -> EdgeTaintClass {
 pub fn render_heartbeat_markdown(graph: &AutomationGraph) -> String {
     let trigger_key = graph.primary_heartbeat_trigger_key();
     let cooldown = graph.minimum_trigger_cooldown_sec();
-    let digest = if graph.sha256.is_empty() {
-        compute_graph_sha256(graph)
+    let computed = compute_graph_sha256(graph);
+    let digest = if is_valid_sha256_hex(&graph.sha256) && graph.sha256 == computed {
+        graph.sha256.as_str()
     } else {
-        graph.sha256.clone()
+        computed.as_str()
     };
+    let digest_prefix = digest.get(..16).unwrap_or(digest);
 
     let mut out = String::new();
     out.push_str("# HEARTBEAT.md\n\n");
@@ -2402,9 +2462,8 @@ pub fn render_heartbeat_markdown(graph: &AutomationGraph) -> String {
         graph.title, graph.graph_id
     ));
     out.push_str(&format!(
-        "**Revision:** v{} · **Digest:** `{}` · **Privacy:** `0 B` Cloud Egress\n\n",
+        "**Revision:** v{} · **Digest:** `{digest_prefix}` · **Privacy:** `0 B` Cloud Egress\n\n",
         graph.revision,
-        &digest[..digest.len().min(16)]
     ));
     out.push_str(&format!("{}\n\n", graph.description));
     out.push_str("```swl-heartbeat\n");
@@ -2642,30 +2701,38 @@ impl AutomationWorkspaceStore {
 
         let graph_path = self.automations_dir.join(GRAPH_JSON_FILENAME);
         let mut created_snapshot: Option<String> = None;
-        let mut state = self.load_state_or_default();
+        let mut prior_graph_revision: Option<u64> = None;
+        let mut state = self.load_state_init_or_fail_closed()?;
 
         // Archive previous active GRAPH.json into immutable snapshots/ before mutating.
         if confined_path_exists(&self.workspace_root, &graph_path)? {
             let prior_bytes = read_regular_file_confined(&self.workspace_root, &graph_path)?;
-            let mut prior_graph: AutomationGraph = serde_json::from_slice(&prior_bytes)?;
-            let prior_digest = if prior_graph.sha256.is_empty() {
-                prior_graph.seal_digest()
-            } else {
-                prior_graph.sha256.clone()
-            };
-            let sha8 = &prior_digest[..prior_digest.len().min(8)];
+            let prior_graph: AutomationGraph = serde_json::from_slice(&prior_bytes)?;
+            validate_graph(&prior_graph)?;
+            let prior_digest = verify_graph_digest(&prior_graph)?;
+            let sha8 =
+                prior_digest
+                    .get(..8)
+                    .ok_or_else(|| AutomationGraphError::InvalidGraphDigest {
+                        graph_id: prior_graph.graph_id.clone(),
+                        reason: "prior graph sha256 shorter than 8 hex chars".to_string(),
+                    })?;
             let snap_name = format!("v{:04}_{sha8}.json", prior_graph.revision);
             let snap_path = self.snapshots_dir.join(&snap_name);
             atomic_write_file_confined(&self.workspace_root, &snap_path, &prior_bytes)?;
             state.snapshot_history.push(snap_name.clone());
             created_snapshot = Some(snap_name);
+            prior_graph_revision = Some(prior_graph.revision);
         }
 
         let mut sealed = graph.clone();
-        if let Some(prior_rev) = created_snapshot.as_ref().map(|_| state.active_revision) {
-            if sealed.revision <= prior_rev {
-                sealed.revision = prior_rev + 1;
+        if let Some(prior_rev) = prior_graph_revision {
+            let floor_rev = state.active_revision.max(prior_rev);
+            if sealed.revision <= floor_rev {
+                sealed.revision = floor_rev + 1;
             }
+        } else if state.active_revision > 0 && sealed.revision <= state.active_revision {
+            sealed.revision = state.active_revision + 1;
         }
         let digest = sealed.seal_digest();
 
@@ -2714,7 +2781,7 @@ impl AutomationWorkspaceStore {
         })
     }
 
-    /// Load the active [`AutomationGraph`] from `automations/GRAPH.json`.
+    /// Load and cryptographically verify the active [`AutomationGraph`] from `automations/GRAPH.json`.
     pub fn load_graph(&self) -> Result<AutomationGraph, AutomationGraphError> {
         let graph_path = self.automations_dir.join(GRAPH_JSON_FILENAME);
         if !confined_path_exists(&self.workspace_root, &graph_path)? {
@@ -2723,7 +2790,10 @@ impl AutomationWorkspaceStore {
             });
         }
         let bytes = read_regular_file_confined(&self.workspace_root, &graph_path)?;
-        Ok(serde_json::from_slice(&bytes)?)
+        let graph: AutomationGraph = serde_json::from_slice(&bytes)?;
+        validate_graph(&graph)?;
+        let _ = verify_graph_digest(&graph)?;
+        Ok(graph)
     }
 
     /// Load the bijective `automations/HEARTBEAT.md` text.
@@ -2742,15 +2812,94 @@ impl AutomationWorkspaceStore {
         Ok(serde_json::from_slice(&bytes)?)
     }
 
-    /// Load the persisted [`AutomationRuntimeState`] from `automations/STATE.json`.
+    /// Load the persisted [`AutomationRuntimeState`] from `automations/STATE.json`,
+    /// failing closed with `kill_switch_latched: true` on corruption or schema/digest tamper.
     pub fn load_state(&self) -> Result<AutomationRuntimeState, AutomationGraphError> {
         let path = self.automations_dir.join(STATE_JSON_FILENAME);
-        let bytes = read_regular_file_confined(&self.workspace_root, &path)?;
-        Ok(serde_json::from_slice(&bytes)?)
+        let bytes = read_regular_file_confined(&self.workspace_root, &path).map_err(|err| {
+            AutomationGraphError::CorruptRuntimeState {
+                path: path.display().to_string(),
+                reason: err.to_string(),
+                kill_switch_latched: true,
+            }
+        })?;
+        let state: AutomationRuntimeState = serde_json::from_slice(&bytes).map_err(|err| {
+            let quarantine_path = self.automations_dir.join("STATE.json.corrupt");
+            let _ = atomic_write_file_confined(&self.workspace_root, &quarantine_path, &bytes);
+            AutomationGraphError::CorruptRuntimeState {
+                path: path.display().to_string(),
+                reason: err.to_string(),
+                kill_switch_latched: true,
+            }
+        })?;
+        if state.schema_version != AUTOMATION_GRAPH_SCHEMA_VERSION {
+            return Err(AutomationGraphError::CorruptRuntimeState {
+                path: path.display().to_string(),
+                reason: format!(
+                    "unsupported STATE.json schema_version {} (expected {AUTOMATION_GRAPH_SCHEMA_VERSION})",
+                    state.schema_version
+                ),
+                kill_switch_latched: true,
+            });
+        }
+        if !state.active_graph_sha256.is_empty() && !is_valid_sha256_hex(&state.active_graph_sha256)
+        {
+            return Err(AutomationGraphError::CorruptRuntimeState {
+                path: path.display().to_string(),
+                reason:
+                    "STATE.json active_graph_sha256 is not a valid 64-char lowercase hex digest"
+                        .to_string(),
+                kill_switch_latched: true,
+            });
+        }
+        Ok(state)
     }
 
-    fn load_state_or_default(&self) -> AutomationRuntimeState {
-        self.load_state().unwrap_or(AutomationRuntimeState {
+    /// Return `true` when the global kill-switch is active OR when `STATE.json` / `GRAPH.json`
+    /// is corrupt/tampered (strict fail-closed safety latch).
+    pub fn effective_kill_switch_latched(&self) -> bool {
+        let state_path = self.automations_dir.join(STATE_JSON_FILENAME);
+        let graph_path = self.automations_dir.join(GRAPH_JSON_FILENAME);
+        let state_exists = confined_path_exists(&self.workspace_root, &state_path).unwrap_or(true);
+        let graph_exists = confined_path_exists(&self.workspace_root, &graph_path).unwrap_or(true);
+        if state_exists {
+            match self.load_state() {
+                Ok(st) if st.global_kill_switch => return true,
+                Ok(_) => {}
+                Err(_) => return true,
+            }
+        } else if graph_exists || !self.list_snapshots().map_or(true, |s| s.is_empty()) {
+            return true;
+        }
+        if graph_exists {
+            match self.load_graph() {
+                Ok(g) => g.global_kill_switch,
+                Err(_) => true,
+            }
+        } else {
+            false
+        }
+    }
+
+    fn load_state_init_or_fail_closed(
+        &self,
+    ) -> Result<AutomationRuntimeState, AutomationGraphError> {
+        let state_path = self.automations_dir.join(STATE_JSON_FILENAME);
+        if confined_path_exists(&self.workspace_root, &state_path)? {
+            return self.load_state();
+        }
+        let graph_path = self.automations_dir.join(GRAPH_JSON_FILENAME);
+        let has_graph = confined_path_exists(&self.workspace_root, &graph_path)?;
+        let has_snapshots = !self.list_snapshots()?.is_empty();
+        if has_graph || has_snapshots {
+            return Err(AutomationGraphError::CorruptRuntimeState {
+                path: state_path.display().to_string(),
+                reason: "STATE.json is missing while persisted GRAPH.json or snapshots exist"
+                    .to_string(),
+                kill_switch_latched: true,
+            });
+        }
+        Ok(AutomationRuntimeState {
             schema_version: AUTOMATION_GRAPH_SCHEMA_VERSION,
             global_kill_switch: false,
             paused_flows: BTreeMap::new(),
@@ -2773,10 +2922,11 @@ impl AutomationWorkspaceStore {
             let mut graph = self.load_graph()?;
             graph.global_kill_switch = enabled;
             graph.revision += 1;
+            graph.sha256.clear();
             self.save_graph(&graph, device_profile)?;
             self.load_state()
         } else {
-            let mut state = self.load_state_or_default();
+            let mut state = self.load_state_init_or_fail_closed()?;
             state.global_kill_switch = enabled;
             let state_path = self.automations_dir.join(STATE_JSON_FILENAME);
             atomic_write_file_confined(
@@ -2806,6 +2956,7 @@ impl AutomationWorkspaceStore {
             }
         }
         graph.revision += 1;
+        graph.sha256.clear();
         self.save_graph(&graph, device_profile)?;
         self.load_graph()
     }
@@ -2890,7 +3041,7 @@ impl AutomationWorkspaceStore {
         &self,
         device_profile: &AutomationDeviceProfile,
     ) -> Result<AutomationGraph, AutomationGraphError> {
-        let mut state = self.load_state_or_default();
+        let mut state = self.load_state_init_or_fail_closed()?;
         let snap_name = state
             .snapshot_history
             .pop()
@@ -2902,12 +3053,9 @@ impl AutomationWorkspaceStore {
         }
 
         let snap_bytes = read_regular_file_confined(&self.workspace_root, &snap_path)?;
-        let mut restored: AutomationGraph = serde_json::from_slice(&snap_bytes)?;
-        let digest = if restored.sha256.is_empty() {
-            restored.seal_digest()
-        } else {
-            restored.sha256.clone()
-        };
+        let restored: AutomationGraph = serde_json::from_slice(&snap_bytes)?;
+        validate_graph(&restored)?;
+        let digest = verify_graph_digest(&restored)?;
 
         let heartbeat_md = render_heartbeat_markdown(&restored);
         let manifest = compute_requirements(&restored, device_profile);
@@ -4686,5 +4834,125 @@ mod tests {
             assert_eq!(report.total_cloud_egress_bytes, 0);
             assert_eq!(report.total_biometric_egress_bytes, 0);
         }
+    }
+
+    #[test]
+    fn rejects_multibyte_utf8_malformed_digests_tampered_graph_json_and_fails_closed_on_corrupt_state(
+    ) {
+        let tmp = TempWorkspace::new("digest_and_corrupt_state_hardening");
+        let store = AutomationWorkspaceStore::open(tmp.path()).expect("open workspace store");
+        let dev = AutomationDeviceProfile::flagship_8gb();
+
+        // 1. Multi-byte UTF-8 malformed sha256 strings MUST never panic `render_heartbeat_markdown`
+        //    or `save_graph`, and MUST be rejected by `validate_graph` and `load_graph`.
+        let mut multibyte_graph = blueprint_receipt_ocr_expense_vault();
+        multibyte_graph.sha256 = "🦀🦀🦀🦀_not_64_ascii_hex".to_string();
+        let rendered_md = render_heartbeat_markdown(&multibyte_graph);
+        assert!(rendered_md.contains("# HEARTBEAT.md"));
+        assert!(!rendered_md.contains('🦀'));
+        assert!(matches!(
+            validate_graph(&multibyte_graph),
+            Err(AutomationGraphError::InvalidGraphDigest { .. })
+        ));
+        assert!(matches!(
+            store.save_graph(&multibyte_graph, &dev),
+            Err(AutomationGraphError::InvalidGraphDigest { .. })
+        ));
+
+        // 2. Save clean v1 + v2 (creating snapshot v0001) and enable global kill-switch (-> v3).
+        let mut v1 = blueprint_receipt_ocr_expense_vault();
+        v1.revision = 1;
+        store.save_graph(&v1, &dev).expect("save v1");
+        let mut v2 = store.load_graph().expect("load v1");
+        v2.title = "Receipt OCR Vault v2".to_string();
+        v2.sha256.clear();
+        store.save_graph(&v2, &dev).expect("save v2");
+        store
+            .set_global_kill_switch(true, &dev)
+            .expect("latch global kill switch");
+        assert!(store.effective_kill_switch_latched());
+
+        // 3. Tampering `GRAPH.json` body without updating `sha256` (or tampering `sha256` to
+        //    multi-byte UTF-8) MUST fail `load_graph()` closed!
+        let graph_path = store.automations_dir().join(GRAPH_JSON_FILENAME);
+        let legit_graph_bytes = std::fs::read(&graph_path).unwrap();
+        let mut tampered_graph: AutomationGraph =
+            serde_json::from_slice(&legit_graph_bytes).unwrap();
+        tampered_graph.global_kill_switch = false; // attacker flips kill-switch in GRAPH.json without updating sha256
+        std::fs::write(
+            &graph_path,
+            serde_json::to_vec_pretty(&tampered_graph).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            store.load_graph(),
+            Err(AutomationGraphError::InvalidGraphDigest { .. })
+        ));
+        assert!(store.effective_kill_switch_latched());
+
+        // Restore valid `GRAPH.json` and test monotonic revision floor (`max(state.active_revision, prior_graph.revision) + 1`).
+        let mut ahead_graph: AutomationGraph = serde_json::from_slice(&legit_graph_bytes).unwrap();
+        ahead_graph.revision = 10;
+        ahead_graph.seal_digest();
+        std::fs::write(
+            &graph_path,
+            serde_json::to_vec_pretty(&ahead_graph).unwrap(),
+        )
+        .unwrap();
+        let mut candidate_v = blueprint_receipt_ocr_expense_vault();
+        candidate_v.global_kill_switch = true;
+        candidate_v.revision = 1; // lower than both state.active_revision (3) and prior_graph.revision (10)
+        let bumped = store
+            .save_graph(&candidate_v, &dev)
+            .expect("save bumped graph");
+        assert_eq!(
+            bumped.revision, 11,
+            "revision must advance from max(state.active_revision, prior_graph.revision) + 1"
+        );
+
+        // 4. Corrupting `STATE.json` MUST NOT silently reset to `global_kill_switch: false`,
+        //    `active_revision: 0`, or empty `snapshot_history` — all mutating/rollback ops fail
+        //    closed with `CorruptRuntimeState { kill_switch_latched: true, .. }` while snapshots remain intact!
+        let state_path = store.automations_dir().join(STATE_JSON_FILENAME);
+        let snaps_before = store.list_snapshots().expect("snapshots before corruption");
+        assert!(!snaps_before.is_empty());
+        std::fs::write(&state_path, b"{corrupt_state_json!!!").unwrap();
+
+        assert!(store.effective_kill_switch_latched());
+        assert!(matches!(
+            store.load_state(),
+            Err(AutomationGraphError::CorruptRuntimeState {
+                kill_switch_latched: true,
+                ..
+            })
+        ));
+        assert!(matches!(
+            store.save_graph(&blueprint_receipt_ocr_expense_vault(), &dev),
+            Err(AutomationGraphError::CorruptRuntimeState {
+                kill_switch_latched: true,
+                ..
+            })
+        ));
+        assert!(matches!(
+            store.set_global_kill_switch(false, &dev),
+            Err(AutomationGraphError::CorruptRuntimeState {
+                kill_switch_latched: true,
+                ..
+            })
+        ));
+        assert!(matches!(
+            store.rollback_to_previous_version(&dev),
+            Err(AutomationGraphError::CorruptRuntimeState {
+                kill_switch_latched: true,
+                ..
+            })
+        ));
+        // Corrupt STATE.json was quarantined and NOT overwritten with `global_kill_switch: false`,
+        // and on-disk immutable snapshots were preserved untouched.
+        assert!(store.automations_dir().join("STATE.json.corrupt").is_file());
+        assert_eq!(
+            store.list_snapshots().expect("snapshots preserved"),
+            snaps_before
+        );
     }
 }

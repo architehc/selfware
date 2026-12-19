@@ -733,7 +733,9 @@ fn format_process_logs(id: &str, status: &ProcessStatus, snap: &ProcessLogsSnaps
     if snap.logs.is_empty() {
         lines.push("  (no log output captured)".to_string());
     } else {
-        for entry in &snap.logs {
+        let mut sanitized_logs = snap.logs.clone();
+        crate::safety::redact::redact_multiline_pem_log_lines(&mut sanitized_logs);
+        for entry in &sanitized_logs {
             let stream = match entry.stream {
                 LogStream::Stdout => "out",
                 LogStream::Stderr => "err",
@@ -3027,5 +3029,46 @@ mod tests {
         let persisted = handle_project_slash_persisted(&ws, &policy, "add Demo --id demo");
         assert!(persisted.contains("Created project 'Demo'"));
         assert!(ws.join(".selfware/phi_projects.json").is_file());
+    }
+
+    #[test]
+    fn p1_2_format_process_logs_redacts_multiline_pem_and_age_blocks() {
+        use chrono::Utc;
+        let snap = ProcessLogsSnapshot {
+            logs: vec![
+                crate::process_manager::LogLine {
+                    timestamp: Utc::now(),
+                    stream: LogStream::Stdout,
+                    content: "-----BEGIN RSA PRIVATE KEY-----".to_string(),
+                },
+                crate::process_manager::LogLine {
+                    timestamp: Utc::now(),
+                    stream: LogStream::Stdout,
+                    content: "MIIEpAIBAAKCAQEAOpsPanelSecretRsaLine9999==".to_string(),
+                },
+                crate::process_manager::LogLine {
+                    timestamp: Utc::now(),
+                    stream: LogStream::Stdout,
+                    content: "-----END RSA PRIVATE KEY-----".to_string(),
+                },
+                crate::process_manager::LogLine {
+                    timestamp: Utc::now(),
+                    stream: LogStream::Stdout,
+                    content: "server started".to_string(),
+                },
+            ],
+            buffered_lines: 4,
+            total_lines_emitted: 4,
+            dropped_lines: 0,
+            omitted_lines: 0,
+            lines_char_truncated: 0,
+            truncated: false,
+        };
+        let rendered = format_process_logs("srv", &ProcessStatus::Running, &snap);
+        assert!(rendered.contains("server started"), "{rendered}");
+        assert!(
+            !rendered.contains("OpsPanelSecretRsaLine9999"),
+            "ops_panel format_process_logs leaked multi-line PEM body: {rendered}"
+        );
     }
 }

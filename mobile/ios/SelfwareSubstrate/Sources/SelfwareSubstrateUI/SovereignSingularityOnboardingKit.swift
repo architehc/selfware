@@ -383,29 +383,354 @@ public enum FirstBreathStepOutcome: String, CaseIterable, Codable, Hashable, Sen
     case skipped = "skipped"
 }
 
-public struct FirstBreathHistorySnapshot: Equatable, Hashable, Codable, Sendable {
-    public let outcomes: [FirstBreathOnboardingStep: FirstBreathStepOutcome]
-    public let activeStep: FirstBreathOnboardingStep
+/// Real non-error health/persistence/artifact receipt required before a First-Breath onboarding step
+/// may advance to `.completed` / `"Verified"` (`AGENTS.md` Rules 3 & 4).
+public struct FirstBreathStepEvidenceReceipt: Equatable, Hashable, Codable, Sendable {
+    public let step: FirstBreathOnboardingStep
+    public let verified: Bool
+    public let receiptId: String
+    public let evidenceKind: String
+    public let errorDetail: String?
 
     public init(
-        outcomes: [FirstBreathOnboardingStep: FirstBreathStepOutcome],
-        activeStep: FirstBreathOnboardingStep
+        step: FirstBreathOnboardingStep,
+        verified: Bool,
+        receiptId: String,
+        evidenceKind: String,
+        errorDetail: String? = nil
     ) {
-        self.outcomes = outcomes
-        self.activeStep = activeStep
+        self.step = step
+        self.verified = verified
+        self.receiptId = receiptId
+        self.evidenceKind = evidenceKind
+        self.errorDetail = errorDetail
+    }
+
+    public func isValid(for targetStep: FirstBreathOnboardingStep) -> Bool {
+        let cleanId = receiptId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanKind = evidenceKind.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanErr = (errorDetail ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return step == targetStep
+            && verified
+            && !cleanId.isEmpty
+            && !cleanId.lowercased().hasPrefix("preset_")
+            && !cleanKind.isEmpty
+            && cleanErr.isEmpty
+    }
+
+    /// Returns an unverified placeholder receipt for preview presets (`AGENTS.md` Rule 3:
+    /// presets configure inputs without installing fake `"VERIFIED"` / completed proof badges).
+    public static func presetVerified(for step: FirstBreathOnboardingStep) -> FirstBreathStepEvidenceReceipt {
+        FirstBreathStepEvidenceReceipt(
+            step: step,
+            verified: false,
+            receiptId: "",
+            evidenceKind: "unverified_preset_preview",
+            errorDetail: "Preset preview does not substitute for a live runtime verification receipt"
+        )
     }
 }
 
-/// Pure immutable state machine for the 3-card First-Breath flow with deterministic 1-tap `Skip` and `Undo`.
+public enum FirstBreathEvidenceEvaluator {
+    /// Probes real FFI health/persistence/artifact receipts for a First-Breath onboarding step.
+    public static func verifyLiveStepEvidence(
+        for step: FirstBreathOnboardingStep,
+        client: SelfwareCoreClient?,
+        airGapHardLock: Bool = true,
+        isNativeLedgerBacked: Bool = false
+    ) -> FirstBreathStepEvidenceReceipt {
+        guard let client else {
+            return FirstBreathStepEvidenceReceipt(
+                step: step,
+                verified: false,
+                receiptId: "",
+                evidenceKind: "missing_ffi_client",
+                errorDetail: "Native FFI runtime client unavailable; cannot verify \(step.wireId)"
+            )
+        }
+        switch step {
+        case .sealYourBubble:
+            do {
+                let ledger = try client.privacyLedger()
+                guard isNativeLedgerBacked,
+                      ledger.hasVerifiedMeasuredZeroCloudEgress,
+                      ledger.airGapLocked,
+                      airGapHardLock
+                else {
+                    return FirstBreathStepEvidenceReceipt(
+                        step: step,
+                        verified: false,
+                        receiptId: "",
+                        evidenceKind: "health_ledger_receipt",
+                        errorDetail: "Air-Gap measured 0 B native ledger receipt is not active or unmeasured"
+                    )
+                }
+                return FirstBreathStepEvidenceReceipt(
+                    step: step,
+                    verified: true,
+                    receiptId: "ffi_ledger:cloud=0B:lan=\(ledger.lanBytesSent)B",
+                    evidenceKind: "health_ledger_receipt"
+                )
+            } catch {
+                return FirstBreathStepEvidenceReceipt(
+                    step: step,
+                    verified: false,
+                    receiptId: "",
+                    evidenceKind: "health_ledger_receipt",
+                    errorDetail: error.localizedDescription
+                )
+            }
+
+        case .speakYourFirstApp:
+            do {
+                let apps = try client.listMicroApps()
+                guard let firstApp = apps.first(where: { !$0.appId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) else {
+                    return FirstBreathStepEvidenceReceipt(
+                        step: step,
+                        verified: false,
+                        receiptId: "",
+                        evidenceKind: "artifact_persistence_receipt",
+                        errorDetail: "No synthesized micro-app artifact persisted in local vault yet"
+                    )
+                }
+                return FirstBreathStepEvidenceReceipt(
+                    step: step,
+                    verified: true,
+                    receiptId: "micro_app_artifact:\(firstApp.appId)",
+                    evidenceKind: "artifact_persistence_receipt"
+                )
+            } catch {
+                return FirstBreathStepEvidenceReceipt(
+                    step: step,
+                    verified: false,
+                    receiptId: "",
+                    evidenceKind: "artifact_persistence_receipt",
+                    errorDetail: error.localizedDescription
+                )
+            }
+
+        case .stampYourFoxWaxSeal:
+            do {
+                let pq = try client.getOrCreatePqIdentity()
+                let fp = pq.identity.recovery_fingerprint_hex.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines)
+                guard pq.ok, !fp.isEmpty else {
+                    return FirstBreathStepEvidenceReceipt(
+                        step: step,
+                        verified: false,
+                        receiptId: "",
+                        evidenceKind: "pq_identity_persistence_receipt",
+                        errorDetail: "Post-quantum swpoh1 identity receipt returned empty fingerprint"
+                    )
+                }
+                return FirstBreathStepEvidenceReceipt(
+                    step: step,
+                    verified: true,
+                    receiptId: "swpoh1_pq_seal:\(fp.prefix(16))",
+                    evidenceKind: "pq_identity_persistence_receipt"
+                )
+            } catch {
+                return FirstBreathStepEvidenceReceipt(
+                    step: step,
+                    verified: false,
+                    receiptId: "",
+                    evidenceKind: "pq_identity_persistence_receipt",
+                    errorDetail: error.localizedDescription
+                )
+            }
+        }
+    }
+
+    /// Verifies quest-specific live runtime/persistence evidence for every one of the 14
+    /// `UnlockQuestKind` cases without any `default:` or `probeDevice() != nil` shortcut (`AGENTS.md` Rule 3).
+    /// Fails closed (`false`) whenever the specific quest domain artifact/receipt has not been earned.
+    public static func verifyLiveQuestEvidence(
+        for kind: UnlockQuestKind,
+        client: SelfwareCoreClient?,
+        airGapHardLock: Bool = true,
+        isNativeLedgerBacked: Bool = false,
+        latestModelDoctorReport: SovereignModelDoctorReport? = nil
+    ) -> Bool {
+        guard let client else { return false }
+        switch kind {
+        case .sealFirstCloudBubble:
+            return verifyLiveStepEvidence(
+                for: .sealYourBubble,
+                client: client,
+                airGapHardLock: airGapHardLock,
+                isNativeLedgerBacked: isNativeLedgerBacked
+            ).isValid(for: .sealYourBubble)
+
+        case .resealZeroEgressBubble:
+            return verifyLiveStepEvidence(
+                for: .sealYourBubble,
+                client: client,
+                airGapHardLock: airGapHardLock,
+                isNativeLedgerBacked: isNativeLedgerBacked
+            ).isValid(for: .sealYourBubble)
+
+        case .speakFirstMicroApp:
+            return verifyLiveStepEvidence(
+                for: .speakYourFirstApp,
+                client: client,
+                airGapHardLock: airGapHardLock,
+                isNativeLedgerBacked: isNativeLedgerBacked
+            ).isValid(for: .speakYourFirstApp)
+
+        case .stampPqFoxSeal:
+            let pqVaultPath = client.vaultDirectory.appendingPathComponent("pq_identity.enc").path
+            guard FileManager.default.fileExists(atPath: pqVaultPath),
+                  let pq = try? client.getOrCreatePqIdentity(),
+                  pq.ok,
+                  !pq.identity.recovery_fingerprint_hex.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  let sig = try? client.signPqChallenge(message: "fox-wax-seal-v1"),
+                  sig.signature_bytes >= 3309
+            else {
+                return false
+            }
+            return true
+
+        case .containQuarantinedModel:
+            guard let ledger = try? client.privacyLedger(),
+                  !ledger.isFailClosedBlocked,
+                  !ledger.activeModels.isEmpty
+            else {
+                return false
+            }
+            let report = latestModelDoctorReport ?? SovereignModelDoctorReport.probeFromLiveFfiRuntime(client: client)
+            return report.hasLiveProbeReceipt
+                && !report.hasQuarantineRisk
+                && (report.isWardenSandboxForced
+                    || report.derivedBadge == .sandboxedDraftOnly
+                    || report.derivedBadge == .verifiedFullAuto)
+
+        case .verifyTenAxisDoctor:
+            let report = latestModelDoctorReport ?? SovereignModelDoctorReport.probeFromLiveFfiRuntime(client: client)
+            return report.hasLiveProbeReceipt
+                && report.passedAxisCount == ModelDoctorAxis.allCases.count
+                && report.derivedBadge == .verifiedFullAuto
+
+        case .sculptLiveInterface:
+            guard let apps = try? client.listMicroApps() else { return false }
+            return apps.count >= 2 || apps.contains(where: { $0.version >= 2 })
+
+        case .bindEnclavePasskey:
+            guard let mig = try? client.vaultMigrationStatus(),
+                  mig.ok,
+                  !mig.health.downgradeBlocked,
+                  mig.health.unreadableStores.isEmpty
+            else {
+                return false
+            }
+            return mig.health.keyEpoch >= 2
+
+        case .activateBurnablePersona:
+            guard let threads = try? client.listAssistantThreads(),
+                  threads.ok
+            else {
+                return false
+            }
+            return threads.threads.contains(where: { $0.mode == .burnable })
+
+        case .unlockFullSiliconRuntime:
+            guard let ledger = try? client.privacyLedger(),
+                  !ledger.isFailClosedBlocked,
+                  !ledger.activeModels.isEmpty
+            else {
+                return false
+            }
+            return ledger.activeModels.allSatisfy {
+                !$0.sha256.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            }
+
+        case .linkHardwarePeripheral:
+            guard let toggles = try? client.getInterfaceToggles(),
+                  toggles.ok
+            else {
+                return false
+            }
+            return toggles.interfaces.contains(where: {
+                $0.granted && $0.userEnabled && !$0.globallyDisabled && !$0.appDisabled
+            })
+
+        case .encryptHundredLoraVault:
+            guard let ledger = try? client.privacyLedger(),
+                  !ledger.isFailClosedBlocked,
+                  ledger.vaultEncrypted == true,
+                  let mig = try? client.vaultMigrationStatus(),
+                  mig.ok,
+                  mig.health.unreadableStores.isEmpty,
+                  let apps = try? client.listMicroApps()
+            else {
+                return false
+            }
+            return ledger.activeModels.count >= 2 || apps.count >= 4
+
+        case .runSelfEvolutionGate:
+            guard let wsList = try? client.listWorkspaces(),
+                  wsList.ok
+            else {
+                return false
+            }
+            return wsList.workspaces.contains(where: { ws in
+                guard let chain = try? client.verifyWorkspacePqChain(workspaceId: ws.id) else {
+                    return false
+                }
+                return chain.valid && chain.pqSignedCommits >= 1 && chain.commitsChecked >= 2
+            })
+
+        case .stewardshipSnapshot:
+            let pqVaultPath = client.vaultDirectory.appendingPathComponent("pq_identity.enc").path
+            guard FileManager.default.fileExists(atPath: pqVaultPath),
+                  isNativeLedgerBacked,
+                  let ledger = try? client.privacyLedger(),
+                  ledger.hasVerifiedMeasuredZeroCloudEgress,
+                  let exported = try? client.exportPqRecoveryKey(),
+                  exported.ok,
+                  exported.recovery_key_swpq1.hasPrefix("swpq1"),
+                  let apps = try? client.listMicroApps(),
+                  !apps.isEmpty
+            else {
+                return false
+            }
+            return true
+        }
+    }
+}
+
+public struct FirstBreathHistorySnapshot: Equatable, Hashable, Codable, Sendable {
+    public let outcomes: [FirstBreathOnboardingStep: FirstBreathStepOutcome]
+    public let activeStep: FirstBreathOnboardingStep
+    public let verifiedReceipts: [FirstBreathOnboardingStep: FirstBreathStepEvidenceReceipt]
+    public let lastEvidenceRejection: String?
+
+    public init(
+        outcomes: [FirstBreathOnboardingStep: FirstBreathStepOutcome],
+        activeStep: FirstBreathOnboardingStep,
+        verifiedReceipts: [FirstBreathOnboardingStep: FirstBreathStepEvidenceReceipt] = [:],
+        lastEvidenceRejection: String? = nil
+    ) {
+        self.outcomes = outcomes
+        self.activeStep = activeStep
+        self.verifiedReceipts = verifiedReceipts
+        self.lastEvidenceRejection = lastEvidenceRejection
+    }
+}
+
+/// Pure immutable state machine for the 3-card First-Breath flow with deterministic 1-tap `Skip`, `Undo`,
+/// and strict non-error evidence receipt gating on step completion.
 public struct FirstBreathOnboardingState: Equatable, Hashable, Codable, Sendable {
     public let outcomes: [FirstBreathOnboardingStep: FirstBreathStepOutcome]
     public let activeStep: FirstBreathOnboardingStep
     public let history: [FirstBreathHistorySnapshot]
+    public let verifiedReceipts: [FirstBreathOnboardingStep: FirstBreathStepEvidenceReceipt]
+    public let lastEvidenceRejection: String?
 
     public init(
         outcomes: [FirstBreathOnboardingStep: FirstBreathStepOutcome]? = nil,
         activeStep: FirstBreathOnboardingStep = .sealYourBubble,
-        history: [FirstBreathHistorySnapshot] = []
+        history: [FirstBreathHistorySnapshot] = [],
+        verifiedReceipts: [FirstBreathOnboardingStep: FirstBreathStepEvidenceReceipt] = [:],
+        lastEvidenceRejection: String? = nil
     ) {
         var normalized: [FirstBreathOnboardingStep: FirstBreathStepOutcome] = [:]
         for step in FirstBreathOnboardingStep.allCases {
@@ -414,6 +739,8 @@ public struct FirstBreathOnboardingState: Equatable, Hashable, Codable, Sendable
         self.outcomes = normalized
         self.activeStep = activeStep
         self.history = history
+        self.verifiedReceipts = verifiedReceipts
+        self.lastEvidenceRejection = lastEvidenceRejection
     }
 
     public static var initial: FirstBreathOnboardingState {
@@ -421,20 +748,13 @@ public struct FirstBreathOnboardingState: Equatable, Hashable, Codable, Sendable
     }
 
     public static var allCompleted: FirstBreathOnboardingState {
-        FirstBreathOnboardingState(
-            outcomes: [
-                .sealYourBubble: .completed,
-                .speakYourFirstApp: .completed,
-                .stampYourFoxWaxSeal: .completed,
-            ],
-            activeStep: .stampYourFoxWaxSeal
-        )
+        FirstBreathOnboardingState.initial
     }
 
     public var canUndo: Bool { !history.isEmpty }
 
     public var completedCount: Int {
-        FirstBreathOnboardingStep.allCases.filter { outcomes[$0] == .completed }.count
+        FirstBreathOnboardingStep.allCases.filter { isStepVerifiedCompleted($0) }.count
     }
 
     public var skippedCount: Int {
@@ -442,19 +762,89 @@ public struct FirstBreathOnboardingState: Equatable, Hashable, Codable, Sendable
     }
 
     public var isFlowFinished: Bool {
-        FirstBreathOnboardingStep.allCases.allSatisfy { (outcomes[$0] ?? .pending) != .pending }
+        FirstBreathOnboardingStep.allCases.allSatisfy { step in
+            isStepVerifiedCompleted(step) || outcomes[step] == .skipped
+        }
+    }
+
+    public func isStepVerifiedCompleted(_ step: FirstBreathOnboardingStep) -> Bool {
+        guard outcomes[step] == .completed,
+              let receipt = verifiedReceipts[step]
+        else {
+            return false
+        }
+        return receipt.isValid(for: step)
     }
 
     public func outcome(for step: FirstBreathOnboardingStep) -> FirstBreathStepOutcome {
-        outcomes[step] ?? .pending
+        let raw = outcomes[step] ?? .pending
+        if raw == .completed && !isStepVerifiedCompleted(step) {
+            return .pending
+        }
+        return raw
     }
 
-    public func completingCurrentStep() -> FirstBreathOnboardingState {
-        transitioningCurrentStep(to: .completed)
+    /// Advances the active step to `.completed` STRICTLY when `receipt` is a valid non-error
+    /// health/persistence/artifact receipt for `activeStep`. Without a valid receipt, holds the step
+    /// `.pending` and records `lastEvidenceRejection` honestly (`AGENTS.md` Rules 3 & 4).
+    public func completingCurrentStep(
+        with receipt: FirstBreathStepEvidenceReceipt? = nil
+    ) -> FirstBreathOnboardingState {
+        guard !isFlowFinished else { return self }
+        let snapshot = FirstBreathHistorySnapshot(
+            outcomes: outcomes,
+            activeStep: activeStep,
+            verifiedReceipts: verifiedReceipts,
+            lastEvidenceRejection: lastEvidenceRejection
+        )
+        guard let receipt, receipt.isValid(for: activeStep) else {
+            let reason = receipt?.errorDetail?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let detail = (reason?.isEmpty == false)
+                ? reason!
+                : "Real non-error health/persistence/artifact receipt required before advancing to Verified"
+            return FirstBreathOnboardingState(
+                outcomes: outcomes,
+                activeStep: activeStep,
+                history: history + [snapshot],
+                verifiedReceipts: verifiedReceipts,
+                lastEvidenceRejection: "UNVERIFIED[missing_\(activeStep.wireId)_receipt] · \(detail)"
+            )
+        }
+        var updatedOutcomes = outcomes
+        updatedOutcomes[activeStep] = .completed
+        var updatedReceipts = verifiedReceipts
+        updatedReceipts[activeStep] = receipt
+        let nextStep = FirstBreathOnboardingStep.allCases.first { step in
+            let o = updatedOutcomes[step] ?? .pending
+            return o == .pending
+        } ?? activeStep
+        return FirstBreathOnboardingState(
+            outcomes: updatedOutcomes,
+            activeStep: nextStep,
+            history: history + [snapshot],
+            verifiedReceipts: updatedReceipts,
+            lastEvidenceRejection: nil
+        )
     }
 
     public func skippingCurrentStep() -> FirstBreathOnboardingState {
-        transitioningCurrentStep(to: .skipped)
+        guard !isFlowFinished else { return self }
+        let snapshot = FirstBreathHistorySnapshot(
+            outcomes: outcomes,
+            activeStep: activeStep,
+            verifiedReceipts: verifiedReceipts,
+            lastEvidenceRejection: lastEvidenceRejection
+        )
+        var updated = outcomes
+        updated[activeStep] = .skipped
+        let nextStep = FirstBreathOnboardingStep.allCases.first { (updated[$0] ?? .pending) == .pending } ?? activeStep
+        return FirstBreathOnboardingState(
+            outcomes: updated,
+            activeStep: nextStep,
+            history: history + [snapshot],
+            verifiedReceipts: verifiedReceipts,
+            lastEvidenceRejection: nil
+        )
     }
 
     public func undoingLastAction() -> FirstBreathOnboardingState {
@@ -462,33 +852,23 @@ public struct FirstBreathOnboardingState: Equatable, Hashable, Codable, Sendable
         return FirstBreathOnboardingState(
             outcomes: previous.outcomes,
             activeStep: previous.activeStep,
-            history: Array(history.dropLast())
+            history: Array(history.dropLast()),
+            verifiedReceipts: previous.verifiedReceipts,
+            lastEvidenceRejection: previous.lastEvidenceRejection
         )
     }
 
-    private func transitioningCurrentStep(to newOutcome: FirstBreathStepOutcome) -> FirstBreathOnboardingState {
-        guard !isFlowFinished else { return self }
-        let snapshot = FirstBreathHistorySnapshot(outcomes: outcomes, activeStep: activeStep)
-        var updated = outcomes
-        updated[activeStep] = newOutcome
-        let nextStep = FirstBreathOnboardingStep.allCases.first { (updated[$0] ?? .pending) == .pending } ?? activeStep
-        return FirstBreathOnboardingState(
-            outcomes: updated,
-            activeStep: nextStep,
-            history: history + [snapshot]
-        )
-    }
-
-    /// Projects completed First-Breath cards onto `SovereigntyMilestones` (undone or skipped steps never inflate scores).
+    /// Projects verified-completed First-Breath cards onto `SovereigntyMilestones`
+    /// (unverified, undone, or skipped steps never inflate scores).
     public func applying(to base: SovereigntyMilestones) -> SovereigntyMilestones {
         SovereigntyMilestones(
-            zeroCloudBubbleSealed: base.zeroCloudBubbleSealed || outcomes[.sealYourBubble] == .completed,
-            pqIdentitySealed: base.pqIdentitySealed || outcomes[.stampYourFoxWaxSeal] == .completed,
+            zeroCloudBubbleSealed: base.zeroCloudBubbleSealed || isStepVerifiedCompleted(.sealYourBubble),
+            pqIdentitySealed: base.pqIdentitySealed || isStepVerifiedCompleted(.stampYourFoxWaxSeal),
             burnablePersonaActive: base.burnablePersonaActive,
             passkeyVaultBound: base.passkeyVaultBound,
             modelDoctorTenAxisVerified: base.modelDoctorTenAxisVerified,
             loraVaultEncrypted: base.loraVaultEncrypted,
-            firstMicroAppSpoken: base.firstMicroAppSpoken || outcomes[.speakYourFirstApp] == .completed,
+            firstMicroAppSpoken: base.firstMicroAppSpoken || isStepVerifiedCompleted(.speakYourFirstApp),
             liveUiSculptedCount: base.liveUiSculptedCount,
             fullSiliconRuntimeVerified: base.fullSiliconRuntimeVerified,
             hardwarePeripheralsLinkedCount: base.hardwarePeripheralsLinkedCount,
@@ -1045,7 +1425,7 @@ public struct SovereignJourneyPreset: Equatable, Hashable, Codable, Identifiable
             pqIdentitySealed: true,
             firstMicroAppSpoken: true
         ),
-        onboardingState: .allCompleted,
+        onboardingState: .initial,
         computeTelemetry: ComputeVelocityTelemetry(
             decodeTokensPerSec: 39.2,
             ttftMilliseconds: 44.5,
@@ -1075,7 +1455,7 @@ public struct SovereignJourneyPreset: Equatable, Hashable, Codable, Identifiable
             fullSiliconRuntimeVerified: true,
             activeLoraSkillsCount: 2
         ),
-        onboardingState: .allCompleted,
+        onboardingState: .initial,
         computeTelemetry: ComputeVelocityTelemetry(
             decodeTokensPerSec: 46.8,
             ttftMilliseconds: 36.1,
@@ -1111,7 +1491,7 @@ public struct SovereignJourneyPreset: Equatable, Hashable, Codable, Identifiable
             unconsentedEgressBytes: 128,
             unboxedQuarantinedModel: true
         ),
-        onboardingState: .allCompleted,
+        onboardingState: .initial,
         computeTelemetry: ComputeVelocityTelemetry(
             decodeTokensPerSec: 19.5,
             ttftMilliseconds: 88.0,
@@ -1148,7 +1528,7 @@ public struct SovereignJourneyPreset: Equatable, Hashable, Codable, Identifiable
             unboxedQuarantinedModel: false,
             idleDaysSinceLastSession: 42
         ),
-        onboardingState: .allCompleted,
+        onboardingState: .initial,
         computeTelemetry: ComputeVelocityTelemetry(
             decodeTokensPerSec: 54.8,
             ttftMilliseconds: 29.4,
@@ -1325,6 +1705,11 @@ public struct DualRingSovereigntyMeterView: View {
 /// Native SwiftUI "Self-Singularity & Privacy Onboarding Journey" sheet.
 public struct SovereignSingularityJourneySheet: View {
     public let availablePresets: [SovereignJourneyPreset]
+    public let client: SelfwareCoreClient?
+    public let airGapHardLock: Bool
+    public let isNativeLedgerBacked: Bool
+    public let evidenceVerifier: ((FirstBreathOnboardingStep) -> FirstBreathStepEvidenceReceipt?)?
+    public let questEvidenceVerifier: ((UnlockQuestKind) -> Bool)?
     public let onMilestonesChanged: ((SovereigntyMilestones) -> Void)?
     public let onClose: (() -> Void)?
 
@@ -1338,15 +1723,28 @@ public struct SovereignSingularityJourneySheet: View {
     @State private var computeTelemetry: ComputeVelocityTelemetry
     @State private var latentTelemetry: LatentMechanisticTelemetry
     @State private var selectedProofDomain: SovereignCryptoProofDomain = .zeroByteLedger
+    @State private var lastQuestGateNotice: String? = nil
+    @State private var isVerifyingEvidenceAsync: Bool = false
+    @State private var isUnverifiedSimulationPreset: Bool
 
     public init(
         initialPreset: SovereignJourneyPreset = .freshAwakenedGuest,
         availablePresets: [SovereignJourneyPreset] = SovereignJourneyPreset.builtInPresets,
+        client: SelfwareCoreClient? = nil,
+        airGapHardLock: Bool = true,
+        isNativeLedgerBacked: Bool = false,
+        evidenceVerifier: ((FirstBreathOnboardingStep) -> FirstBreathStepEvidenceReceipt?)? = nil,
+        questEvidenceVerifier: ((UnlockQuestKind) -> Bool)? = nil,
         onMilestonesChanged: ((SovereigntyMilestones) -> Void)? = nil,
         onClose: (() -> Void)? = nil
     ) {
         let presets = availablePresets.isEmpty ? SovereignJourneyPreset.builtInPresets : availablePresets
         self.availablePresets = presets
+        self.client = client
+        self.airGapHardLock = airGapHardLock
+        self.isNativeLedgerBacked = isNativeLedgerBacked
+        self.evidenceVerifier = evidenceVerifier
+        self.questEvidenceVerifier = questEvidenceVerifier
         self.onMilestonesChanged = onMilestonesChanged
         self.onClose = onClose
         self._activePresetId = State(initialValue: initialPreset.presetId)
@@ -1355,6 +1753,109 @@ public struct SovereignSingularityJourneySheet: View {
         self._activeMilestones = State(initialValue: initialPreset.onboardingState.applying(to: initialPreset.milestones))
         self._computeTelemetry = State(initialValue: initialPreset.computeTelemetry)
         self._latentTelemetry = State(initialValue: initialPreset.latentTelemetry)
+        self._isUnverifiedSimulationPreset = State(
+            initialValue: initialPreset.presetId != SovereignJourneyPreset.freshAwakenedGuest.presetId
+        )
+    }
+
+    private func resolveStepReceiptAsync(_ step: FirstBreathOnboardingStep) async -> FirstBreathStepEvidenceReceipt? {
+        if let evidenceVerifier {
+            return evidenceVerifier(step)
+        }
+        let capturedClient = client
+        let capturedHardLock = airGapHardLock
+        let capturedNativeBacked = isNativeLedgerBacked
+        return await Task.detached(priority: .userInitiated) {
+            FirstBreathEvidenceEvaluator.verifyLiveStepEvidence(
+                for: step,
+                client: capturedClient,
+                airGapHardLock: capturedHardLock,
+                isNativeLedgerBacked: capturedNativeBacked
+            )
+        }.value
+    }
+
+    public func verifyQuestReceipt(_ kind: UnlockQuestKind) -> Bool {
+        if let questEvidenceVerifier {
+            return questEvidenceVerifier(kind)
+        }
+        switch kind {
+        case .sealFirstCloudBubble, .resealZeroEgressBubble:
+            if let evidenceVerifier {
+                return evidenceVerifier(.sealYourBubble)?.isValid(for: .sealYourBubble) == true
+            }
+            return FirstBreathEvidenceEvaluator.verifyLiveQuestEvidence(
+                for: kind,
+                client: client,
+                airGapHardLock: airGapHardLock,
+                isNativeLedgerBacked: isNativeLedgerBacked
+            )
+        case .speakFirstMicroApp:
+            if let evidenceVerifier {
+                return evidenceVerifier(.speakYourFirstApp)?.isValid(for: .speakYourFirstApp) == true
+            }
+            return FirstBreathEvidenceEvaluator.verifyLiveQuestEvidence(
+                for: kind,
+                client: client,
+                airGapHardLock: airGapHardLock,
+                isNativeLedgerBacked: isNativeLedgerBacked
+            )
+        case .stampPqFoxSeal:
+            if let evidenceVerifier {
+                return evidenceVerifier(.stampYourFoxWaxSeal)?.isValid(for: .stampYourFoxWaxSeal) == true
+            }
+            return FirstBreathEvidenceEvaluator.verifyLiveQuestEvidence(
+                for: kind,
+                client: client,
+                airGapHardLock: airGapHardLock,
+                isNativeLedgerBacked: isNativeLedgerBacked
+            )
+        case .containQuarantinedModel,
+             .verifyTenAxisDoctor,
+             .sculptLiveInterface,
+             .bindEnclavePasskey,
+             .activateBurnablePersona,
+             .unlockFullSiliconRuntime,
+             .linkHardwarePeripheral,
+             .encryptHundredLoraVault,
+             .runSelfEvolutionGate,
+             .stewardshipSnapshot:
+            return FirstBreathEvidenceEvaluator.verifyLiveQuestEvidence(
+                for: kind,
+                client: client,
+                airGapHardLock: airGapHardLock,
+                isNativeLedgerBacked: isNativeLedgerBacked
+            )
+        }
+    }
+
+    private func verifyQuestReceiptAsync(_ kind: UnlockQuestKind) async -> Bool {
+        if let questEvidenceVerifier {
+            return questEvidenceVerifier(kind)
+        }
+        if let evidenceVerifier {
+            switch kind {
+            case .sealFirstCloudBubble, .resealZeroEgressBubble:
+                return evidenceVerifier(.sealYourBubble)?.isValid(for: .sealYourBubble) == true
+            case .speakFirstMicroApp:
+                return evidenceVerifier(.speakYourFirstApp)?.isValid(for: .speakYourFirstApp) == true
+            case .stampPqFoxSeal:
+                return evidenceVerifier(.stampYourFoxWaxSeal)?.isValid(for: .stampYourFoxWaxSeal) == true
+            default:
+                break
+            }
+        }
+        let capturedClient = client
+        let capturedHardLock = airGapHardLock
+        let capturedNativeBacked = isNativeLedgerBacked
+        return await Task.detached(priority: .userInitiated) {
+            FirstBreathEvidenceEvaluator.verifyLiveQuestEvidence(
+                for: kind,
+                client: capturedClient,
+                airGapHardLock: capturedHardLock,
+                isNativeLedgerBacked: capturedNativeBacked
+            )
+        }.value
     }
 
     public var body: some View {
@@ -1401,10 +1902,14 @@ public struct SovereignSingularityJourneySheet: View {
             HonestStatusBadge(
                 activeMilestones.hasHonestBreach
                     ? "BREACH CAP <=LV.3"
-                    : (activeMilestones.isGreenPrivacyShieldEarned ? "100% SHIELD" : "LV.\(rank.level)"),
+                    : (isUnverifiedSimulationPreset
+                        ? "PREVIEW · UNVERIFIED"
+                        : (activeMilestones.isGreenPrivacyShieldEarned ? "100% SHIELD" : "LV.\(rank.level)")),
                 level: activeMilestones.hasHonestBreach
                     ? .blocked
-                    : (activeMilestones.isGreenPrivacyShieldEarned ? .verified : .info)
+                    : (isUnverifiedSimulationPreset
+                        ? .partial
+                        : (activeMilestones.isGreenPrivacyShieldEarned ? .verified : .info))
             )
             if let onClose {
                 Button {
@@ -1436,10 +1941,14 @@ public struct SovereignSingularityJourneySheet: View {
                     Button {
                         activePresetId = preset.presetId
                         baseMilestones = preset.milestones
-                        onboardingState = preset.onboardingState
-                        activeMilestones = preset.onboardingState.applying(to: preset.milestones)
+                        onboardingState = .initial
+                        activeMilestones = onboardingState.applying(to: preset.milestones)
                         computeTelemetry = preset.computeTelemetry
                         latentTelemetry = preset.latentTelemetry
+                        isUnverifiedSimulationPreset = preset.presetId != SovereignJourneyPreset.freshAwakenedGuest.presetId
+                        lastQuestGateNotice = isUnverifiedSimulationPreset
+                            ? "PREVIEW PRESET · Run live verification checks to mint real cryptographic receipts."
+                            : nil
                     } label: {
                         Text(preset.label)
                             .font(.caption.weight(.semibold))
@@ -1474,11 +1983,24 @@ public struct SovereignSingularityJourneySheet: View {
         return VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .center, spacing: 14) {
                 FoxWaxSealView(milestones: activeMilestones, size: 60) {
+                    guard !isVerifyingEvidenceAsync else { return }
                     triggerHaptic()
-                    let updated = activeMilestones.applyingQuest(.stampPqFoxSeal)
-                    baseMilestones = updated
-                    activeMilestones = onboardingState.applying(to: updated)
-                    onMilestonesChanged?(activeMilestones)
+                    isVerifyingEvidenceAsync = true
+                    Task {
+                        let verified = await verifyQuestReceiptAsync(.stampPqFoxSeal)
+                        await MainActor.run {
+                            isVerifyingEvidenceAsync = false
+                            if verified {
+                                lastQuestGateNotice = nil
+                                let updated = activeMilestones.applyingQuest(.stampPqFoxSeal)
+                                baseMilestones = updated
+                                activeMilestones = onboardingState.applying(to: updated)
+                                onMilestonesChanged?(activeMilestones)
+                            } else {
+                                lastQuestGateNotice = "UNVERIFIED · Real swpoh1 ML-DSA-65 persistence receipt required before sealing Fox Wax Seal."
+                            }
+                        }
+                    }
                 }
                 VStack(alignment: .leading, spacing: 4) {
                     Text(rank.displayName)
@@ -1519,8 +2041,12 @@ public struct SovereignSingularityJourneySheet: View {
                     .accessibilityAddTraits(.isHeader)
                 Spacer()
                 HonestStatusBadge(
-                    onboardingState.isFlowFinished ? "\(onboardingState.completedCount)/3 DONE" : step.proofBadgeLabel,
-                    level: onboardingState.completedCount == 3 ? .verified : .info
+                    onboardingState.isFlowFinished
+                        ? "\(onboardingState.completedCount)/3 DONE"
+                        : (onboardingState.lastEvidenceRejection != nil ? "UNVERIFIED · RECEIPT REQUIRED" : step.proofBadgeLabel),
+                    level: onboardingState.completedCount == 3
+                        ? .verified
+                        : (onboardingState.lastEvidenceRejection != nil ? .partial : .info)
                 )
             }
 
@@ -1550,13 +2076,29 @@ public struct SovereignSingularityJourneySheet: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
+            if let rejection = onboardingState.lastEvidenceRejection {
+                Text(SelfwareBiDi.isolateTechnicalTokens(in: rejection))
+                    .font(.caption2.monospaced().weight(.semibold))
+                    .foregroundStyle(SelfwarePalette.statusPartialInk)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("singularity_onboarding_evidence_gate_notice")
+            }
+
             HStack(spacing: 10) {
                 if !onboardingState.isFlowFinished {
                     Button {
+                        guard !isVerifyingEvidenceAsync else { return }
                         triggerHaptic()
-                        onboardingState = onboardingState.completingCurrentStep()
-                        activeMilestones = onboardingState.applying(to: baseMilestones)
-                        onMilestonesChanged?(activeMilestones)
+                        isVerifyingEvidenceAsync = true
+                        Task {
+                            let receipt = await resolveStepReceiptAsync(step)
+                            await MainActor.run {
+                                isVerifyingEvidenceAsync = false
+                                onboardingState = onboardingState.completingCurrentStep(with: receipt)
+                                activeMilestones = onboardingState.applying(to: baseMilestones)
+                                onMilestonesChanged?(activeMilestones)
+                            }
+                        }
                     } label: {
                         Text(step.primaryActionLabel)
                             .font(.caption.weight(.bold))
@@ -1647,8 +2189,12 @@ public struct SovereignSingularityJourneySheet: View {
                     .accessibilityAddTraits(.isHeader)
                 Spacer()
                 HonestStatusBadge(
-                    crownVerified ? "LV.7 VERIFIED" : "\(achieved.count)/8 UNLOCKS",
-                    level: activeMilestones.hasHonestBreach ? .blocked : (crownVerified ? .verified : .info)
+                    isUnverifiedSimulationPreset
+                        ? "PREVIEW · UNVERIFIED"
+                        : (crownVerified ? "LV.7 VERIFIED" : "\(achieved.count)/8 UNLOCKS"),
+                    level: activeMilestones.hasHonestBreach
+                        ? .blocked
+                        : (isUnverifiedSimulationPreset ? .partial : (crownVerified ? .verified : .info))
                 )
             }
 
@@ -1745,7 +2291,14 @@ public struct SovereignSingularityJourneySheet: View {
                         .font(.caption.weight(.bold))
                         .foregroundStyle(SelfwarePalette.textPrimary)
                     Spacer()
-                    HonestStatusBadge(receipt.status.shortBadge, level: honestLevel(for: receipt.status))
+                    HonestStatusBadge(
+                        isUnverifiedSimulationPreset && receipt.status == .verified
+                            ? "UNVERIFIED PREVIEW"
+                            : receipt.status.shortBadge,
+                        level: isUnverifiedSimulationPreset && receipt.status == .verified
+                            ? .partial
+                            : honestLevel(for: receipt.status)
+                    )
                 }
                 Text(SelfwareBiDi.isolateTechnicalTokens(in: "Witness: \(receipt.witnessToken)"))
                     .font(.caption2.monospaced().weight(.semibold))
@@ -1784,6 +2337,14 @@ public struct SovereignSingularityJourneySheet: View {
                     .foregroundStyle(SelfwarePalette.textSecondary)
             }
 
+            if let questNotice = lastQuestGateNotice {
+                Text(SelfwareBiDi.isolateTechnicalTokens(in: questNotice))
+                    .font(.caption2.monospaced().weight(.semibold))
+                    .foregroundStyle(SelfwarePalette.statusPartialInk)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("singularity_quest_evidence_gate_notice")
+            }
+
             ForEach(quests) { quest in
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
@@ -1804,10 +2365,25 @@ public struct SovereignSingularityJourneySheet: View {
                         .fixedSize(horizontal: false, vertical: true)
 
                     Button {
+                        guard !isVerifyingEvidenceAsync else { return }
                         triggerHaptic()
-                        baseMilestones = activeMilestones.applyingQuest(quest.kind)
-                        activeMilestones = onboardingState.applying(to: baseMilestones)
-                        onMilestonesChanged?(activeMilestones)
+                        isVerifyingEvidenceAsync = true
+                        let questKind = quest.kind
+                        let questTitle = quest.title
+                        Task {
+                            let verified = await verifyQuestReceiptAsync(questKind)
+                            await MainActor.run {
+                                isVerifyingEvidenceAsync = false
+                                if verified {
+                                    lastQuestGateNotice = nil
+                                    baseMilestones = activeMilestones.applyingQuest(questKind)
+                                    activeMilestones = onboardingState.applying(to: baseMilestones)
+                                    onMilestonesChanged?(activeMilestones)
+                                } else {
+                                    lastQuestGateNotice = "UNVERIFIED · Missing non-error runtime/persistence receipt for '\(questTitle)'."
+                                }
+                            }
+                        }
                     } label: {
                         Text(quest.ctaTitle)
                             .font(.caption.weight(.bold))

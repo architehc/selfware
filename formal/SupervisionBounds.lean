@@ -788,13 +788,15 @@ def getExitCode (cause : ErrorCause) (shutdown : Option ShutdownReason) : Nat :=
   | .shutdownApi =>
     match shutdown with
     | some .signalTerminate => 143
+    | some .timeout => 1
     | _ => 130
   | .configErr => 2
   | .apiErr => 4
   | .safetyErr => 5
   | .selfwareInterrupted => 130
   | .terminated => 143
-  | .cancelled | .cancelledWithReason => 130
+  | .cancelled => 130
+  | .cancelledWithReason => 1
   | .otherErr => 1
 
 def processExitCode (input : RunOutcomeInput) (shutdown : Option ShutdownReason) : Nat :=
@@ -803,7 +805,8 @@ def processExitCode (input : RunOutcomeInput) (shutdown : Option ShutdownReason)
   | .ok =>
     match shutdown with
     | some .signalTerminate => 143
-    | some .userInterrupt | some .timeout => 130
+    | some .userInterrupt => 130
+    | some .timeout => 1
     | none => 0
 
 theorem completed_iff_exit_zero (input : RunOutcomeInput) (shutdown : Option ShutdownReason) :
@@ -832,19 +835,23 @@ theorem terminated_iff_exit_143 (input : RunOutcomeInput) (shutdown : Option Shu
     | none => simp
     | some r => cases r <;> simp
 
-theorem interrupted_implies_exit_130 (input : RunOutcomeInput) (shutdown : Option ShutdownReason)
-    (h : classifyRunEnd input shutdown = .interrupted) :
-    processExitCode input shutdown = 130 := by
+theorem interrupted_iff_exit_130 (input : RunOutcomeInput) (shutdown : Option ShutdownReason) :
+    classifyRunEnd input shutdown = .interrupted ↔ processExitCode input shutdown = 130 := by
   cases input with
   | ok =>
     cases shutdown with
-    | none => simp [classifyRunEnd] at h
-    | some r => cases r <;> simp [classifyRunEnd, processExitCode] at h ⊢
+    | none => simp [classifyRunEnd, processExitCode]
+    | some r => cases r <;> simp [classifyRunEnd, processExitCode]
   | err cause =>
-    cases cause <;> simp [classifyRunEnd, classifyError, processExitCode, getExitCode] at h ⊢
+    cases cause <;> simp [classifyRunEnd, classifyError, processExitCode, getExitCode]
     cases shutdown with
-    | none => simp at h ⊢
-    | some r => cases r <;> simp at h ⊢
+    | none => simp
+    | some r => cases r <;> simp
+
+theorem interrupted_implies_exit_130 (input : RunOutcomeInput) (shutdown : Option ShutdownReason)
+    (h : classifyRunEnd input shutdown = .interrupted) :
+    processExitCode input shutdown = 130 :=
+  (interrupted_iff_exit_130 input shutdown).mp h
 
 theorem timeout_always_fails_run_end (shutdown : Option ShutdownReason) :
     classifyRunEnd .ok (some .timeout) = .failed ∧

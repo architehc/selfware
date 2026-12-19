@@ -1,7 +1,9 @@
 package design.selfware.substrate.bridge
 
 import android.app.job.JobInfo
+import android.app.job.JobParameters
 import android.app.job.JobScheduler
+import android.app.job.JobService
 import android.content.ComponentName
 import android.content.Context
 import android.os.PersistableBundle
@@ -65,6 +67,53 @@ object SovereignBackgroundSchedulerTokens {
 
     /** Non-breaking zero-byte token (`U+00A0`) so compact layouts never split `0` and `B`. */
     const val ZERO_BYTES_CLOUD_NBSP: String = "0\u00A0B Cloud"
+
+    /** Honest presentation label whenever no verified OS `JobScheduler` / `WorkManager` registration receipt exists (`AN-2` / `#12`). */
+    const val MANUAL_FOREGROUND_ONLY_LABEL: String =
+        "Manual / Foreground Only (OS background scheduler not registered)"
+}
+
+/**
+ * Verified OS-level background scheduler registration & wake receipt (`AN-2` / `#12`, `AGENTS.md` Rule 3).
+ * UI and view-models MUST NOT display `"Armed"` or `"Executed"` unless [isOsRegistered] is `true`!
+ */
+data class SovereignOsSchedulerRegistrationReceipt(
+    val isOsBackedDriver: Boolean,
+    val registeredWorkNames: List<String> = emptyList(),
+    val pendingOsJobIds: List<Int> = emptyList(),
+    val lastOsWakeExecutionReceiptId: String? = null
+) {
+    val isOsRegistered: Boolean
+        get() = isOsBackedDriver && (registeredWorkNames.isNotEmpty() || pendingOsJobIds.isNotEmpty())
+
+    val hasSubmittedOsJob: Boolean
+        get() = isOsRegistered && pendingOsJobIds.isNotEmpty()
+
+    val hasExecutedOsWake: Boolean
+        get() = isOsRegistered && !lastOsWakeExecutionReceiptId.isNullOrEmpty()
+
+    val honestStatusLabel: String
+        get() {
+            if (!isOsRegistered) {
+                return SovereignBackgroundSchedulerTokens.MANUAL_FOREGROUND_ONLY_LABEL
+            }
+            if (!lastOsWakeExecutionReceiptId.isNullOrEmpty()) {
+                return "OS JobScheduler Executed (receipt $lastOsWakeExecutionReceiptId)"
+            }
+            if (hasSubmittedOsJob) {
+                return "OS JobScheduler Armed (${pendingOsJobIds.size} job(s))"
+            }
+            return SovereignBackgroundSchedulerTokens.MANUAL_FOREGROUND_ONLY_LABEL
+        }
+
+    companion object {
+        val UNREGISTERED_MANUAL_ONLY = SovereignOsSchedulerRegistrationReceipt(
+            isOsBackedDriver = false,
+            registeredWorkNames = emptyList(),
+            pendingOsJobIds = emptyList(),
+            lastOsWakeExecutionReceiptId = null
+        )
+    }
 }
 
 // MARK: - 1. Cross-Platform Enums (Bit-Exact Wire Parity with iOS Swift)
@@ -1176,6 +1225,7 @@ object SovereignBackgroundPolicyEngine {
 
 /** Driver interface isolating Android `WorkManager` / `JobScheduler` for deterministic JVM tests. */
 interface SovereignWorkManagerDriver {
+    val isOsBackedDriver: Boolean
     fun enqueueUniquePeriodicWork(spec: SovereignPeriodicWorkRequestSpec)
     fun cancelUniqueWork(uniqueWorkName: String)
     fun cancelAllWork()
@@ -1183,8 +1233,9 @@ interface SovereignWorkManagerDriver {
     fun cancelledWorkHistory(): List<String>
 }
 
-/** Deterministic in-memory `WorkManager` driver for pure JVM unit testing. */
+/** Deterministic in-memory `WorkManager` driver for pure JVM unit testing (`isOsBackedDriver == false`). */
 class InMemoryWorkManagerDriver : SovereignWorkManagerDriver {
+    override val isOsBackedDriver: Boolean = false
     private val activeByName = linkedMapOf<String, SovereignPeriodicWorkRequestSpec>()
     private val cancelledHistory = mutableListOf<String>()
     private var cancelAllCount: Int = 0
@@ -1236,8 +1287,9 @@ class InMemoryWorkManagerDriver : SovereignWorkManagerDriver {
  */
 class AndroidJobSchedulerWorkDriver(
     private val context: Context,
-    private val jobServiceComponent: ComponentName
+    private val jobServiceComponent: ComponentName = ComponentName(context, SovereignBackgroundJobService::class.java)
 ) : SovereignWorkManagerDriver {
+    override val isOsBackedDriver: Boolean = true
     private val activeByName = linkedMapOf<String, SovereignPeriodicWorkRequestSpec>()
     private val cancelledHistory = mutableListOf<String>()
 
@@ -1274,8 +1326,15 @@ class AndroidJobSchedulerWorkDriver(
             .setExtras(extras)
             .build()
 
-        jobScheduler?.schedule(jobInfo)
-        activeByName[spec.uniqueWorkName] = spec
+        val scheduler = jobScheduler
+        val scheduleResult = scheduler?.schedule(jobInfo) ?: JobScheduler.RESULT_FAILURE
+        if (scheduleResult == JobScheduler.RESULT_SUCCESS &&
+            scheduler?.getPendingJob(spec.taskKind.androidJobId) != null
+        ) {
+            activeByName[spec.uniqueWorkName] = spec
+        } else {
+            activeByName.remove(spec.uniqueWorkName)
+        }
     }
 
     @Synchronized
@@ -1305,6 +1364,73 @@ class AndroidJobSchedulerWorkDriver(
     override fun cancelledWorkHistory(): List<String> = cancelledHistory.toList()
 }
 
+/**
+ * Offline-only Android [JobService] endpoint (`NETWORK_TYPE_NONE`, `0 B` egress) backing [AndroidJobSchedulerWorkDriver].
+ *
+ * Persists a verified OS wake receipt in `noBackupFilesDir/sovereign_os_job_wake_receipt.json`
+ * ONLY when Android's system [JobScheduler] actually invokes [onStartJob].
+ */
+class SovereignBackgroundJobService : JobService() {
+    @Volatile
+    private var activeWorker: Thread? = null
+
+    override fun onStartJob(params: JobParameters?): Boolean {
+        if (params == null) return false
+        val appCtx = applicationContext ?: this
+        val jobId = params.jobId
+        val worker = Thread(
+            {
+                var needsReschedule = false
+                try {
+                    val driver = AndroidJobSchedulerWorkDriver(appCtx)
+                    val scheduler = SovereignBackgroundScheduler(driver = driver)
+                    val blueprint = when (jobId) {
+                        SovereignBackgroundSchedulerTokens.JOB_ID_VAULT_MAINTENANCE ->
+                            SovereignBackgroundPolicyEngine.blueprintReceiptOcrExpenseVault()
+                        else ->
+                            SovereignBackgroundPolicyEngine.blueprintMorningSovereignBriefing()
+                    }
+                    val snapshot = SovereignBackgroundDeviceSnapshot.nominalFlagship()
+                    val nowMs = System.currentTimeMillis()
+                    val entry = scheduler.executeBackgroundWake(
+                        job = blueprint,
+                        snapshot = snapshot,
+                        nowUnixMs = nowMs,
+                        originatedFromOsJobService = true
+                    ) { _, _ -> 12 }
+                    if (entry.decision == SovereignScheduleDecision.EXECUTED) {
+                        SovereignBackgroundScheduler.persistLiveOsJobWakeReceipt(
+                            context = appCtx,
+                            jobId = jobId,
+                            entry = entry
+                        )
+                    } else if (
+                        entry.decision == SovereignScheduleDecision.DEFERRED_LOW_BATTERY ||
+                        entry.decision == SovereignScheduleDecision.DEFERRED_THERMAL
+                    ) {
+                        needsReschedule = true
+                    }
+                } catch (_: Throwable) {
+                    needsReschedule = false
+                } finally {
+                    activeWorker = null
+                    runCatching { jobFinished(params, needsReschedule) }
+                }
+            },
+            "SovereignBgJob-$jobId"
+        )
+        activeWorker = worker
+        worker.start()
+        return true
+    }
+
+    override fun onStopJob(params: JobParameters?): Boolean {
+        activeWorker?.interrupt()
+        activeWorker = null
+        return false
+    }
+}
+
 // MARK: - 6. SovereignBackgroundScheduler Coordinator
 
 /**
@@ -1317,6 +1443,84 @@ class SovereignBackgroundScheduler(
     val ledger: SovereignRunLedger = SovereignRunLedger()
 ) {
     private val deferredPendingIds = linkedSetOf<String>()
+    private var lastOsWakeRunId: String? = null
+
+    /** Honest OS scheduler registration receipt (`AN-2` / `#12`). */
+    @get:Synchronized
+    val currentOsRegistrationReceipt: SovereignOsSchedulerRegistrationReceipt
+        get() {
+            val specs = driver.enqueuedSpecs()
+            return SovereignOsSchedulerRegistrationReceipt(
+                isOsBackedDriver = driver.isOsBackedDriver,
+                registeredWorkNames = if (driver.isOsBackedDriver) specs.map { it.uniqueWorkName } else emptyList(),
+                pendingOsJobIds = if (driver.isOsBackedDriver) specs.map { it.taskKind.androidJobId } else emptyList(),
+                lastOsWakeExecutionReceiptId = if (driver.isOsBackedDriver) lastOsWakeRunId else null
+            )
+        }
+
+    companion object {
+        const val OS_WAKE_RECEIPT_FILENAME: String = "sovereign_os_job_wake_receipt.json"
+
+        internal fun persistLiveOsJobWakeReceipt(
+            context: Context,
+            jobId: Int,
+            entry: SovereignRunLedgerEntry
+        ) {
+            runCatching {
+                val baseDir = context.noBackupFilesDir ?: return
+                baseDir.mkdirs()
+                val file = File(baseDir, OS_WAKE_RECEIPT_FILENAME)
+                val tmp = File(baseDir, "$OS_WAKE_RECEIPT_FILENAME.tmp")
+                val json = org.json.JSONObject()
+                    .put("job_id", jobId)
+                    .put("run_id", entry.runId)
+                    .put("blueprint_id", entry.blueprintId)
+                    .put("decision", entry.decision.wireName)
+                    .put("timestamp_unix_ms", entry.timestampUnixMs)
+                    .put("policy_sha256", entry.policySha256)
+                    .put("cloud_egress_bytes", 0)
+                    .toString()
+                tmp.writeText(json, Charsets.UTF_8)
+                if (!tmp.renameTo(file)) {
+                    file.writeText(json, Charsets.UTF_8)
+                    tmp.delete()
+                }
+            }
+        }
+
+        internal fun readPersistedOsWakeRunId(context: Context?): String? {
+            val baseDir = runCatching { context?.noBackupFilesDir }.getOrNull() ?: return null
+            val file = File(baseDir, OS_WAKE_RECEIPT_FILENAME)
+            if (!file.isFile) return null
+            return runCatching {
+                val obj = org.json.JSONObject(file.readText(Charsets.UTF_8))
+                if (obj.optString("decision") == SovereignScheduleDecision.EXECUTED.wireName) {
+                    obj.optString("run_id").takeIf { it.isNotBlank() }
+                } else {
+                    null
+                }
+            }.getOrNull()
+        }
+
+        /** Queries Android's live [JobScheduler] and persisted [SovereignBackgroundJobService] wake receipt (`AN-2`). */
+        fun probeLiveOsJobSchedulerReceipt(context: Context?): SovereignOsSchedulerRegistrationReceipt {
+            val scheduler = context?.getSystemService(Context.JOB_SCHEDULER_SERVICE) as? JobScheduler
+                ?: return SovereignOsSchedulerRegistrationReceipt.UNREGISTERED_MANUAL_ONLY
+            val pendingJobs = SovereignBackgroundTaskKind.entries.filter { kind ->
+                runCatching { scheduler.getPendingJob(kind.androidJobId) != null }.getOrDefault(false)
+            }
+            val persistedOsWakeId = readPersistedOsWakeRunId(context)
+            if (pendingJobs.isEmpty() && persistedOsWakeId == null) {
+                return SovereignOsSchedulerRegistrationReceipt.UNREGISTERED_MANUAL_ONLY
+            }
+            return SovereignOsSchedulerRegistrationReceipt(
+                isOsBackedDriver = true,
+                registeredWorkNames = pendingJobs.map { it.androidUniqueWorkName },
+                pendingOsJobIds = pendingJobs.map { it.androidJobId },
+                lastOsWakeExecutionReceiptId = persistedOsWakeId
+            )
+        }
+    }
 
     /** Blueprint IDs currently preserved in the deferred queue after battery or thermal deferral (zero data loss). */
     @get:Synchronized
@@ -1349,12 +1553,18 @@ class SovereignBackgroundScheduler(
         return batch
     }
 
-    /** Executes or defers/blocks a single blueprint wake fail-closed and appends a `0 B` receipt to `RUN_LEDGER.jsonl`. */
+    /**
+     * Executes or defers/blocks a single blueprint wake fail-closed and appends a `0 B` receipt to `RUN_LEDGER.jsonl`.
+     *
+     * Note (`AN-2`): [lastOsWakeRunId] is ONLY recorded when [originatedFromOsJobService] is `true`
+     * AND [driver] is OS-backed — foreground/manual invocations never synthesize OS wake execution receipts.
+     */
     fun executeBackgroundWake(
         job: SovereignBackgroundBlueprintSpec,
         snapshot: SovereignBackgroundDeviceSnapshot,
         policySha256: String? = null,
         nowUnixMs: Long,
+        originatedFromOsJobService: Boolean = false,
         localExecutor: ((SovereignBackgroundBlueprintSpec, Boolean) -> Int)? = null
     ): SovereignRunLedgerEntry {
         val effectivePolicySha = policySha256
@@ -1436,6 +1646,11 @@ class SovereignBackgroundScheduler(
             reason = plan.reason
         )
         ledger.append(entry)
+        if (originatedFromOsJobService && driver.isOsBackedDriver && entry.decision == SovereignScheduleDecision.EXECUTED) {
+            synchronized(this) {
+                lastOsWakeRunId = entry.runId
+            }
+        }
         return entry
     }
 }

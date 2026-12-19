@@ -57,6 +57,21 @@ pub struct PromptSafetyVerdict {
     pub cloud_bytes_sent: u64,
 }
 
+fn contains_token_phrase(haystack_lower: &str, phrase_lower: &str) -> bool {
+    let haystack_tokens: Vec<&str> = haystack_lower
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|t| !t.is_empty())
+        .collect();
+    let phrase_tokens: Vec<&str> = phrase_lower
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|t| !t.is_empty())
+        .collect();
+    !phrase_tokens.is_empty()
+        && haystack_tokens
+            .windows(phrase_tokens.len())
+            .any(|window| window == phrase_tokens.as_slice())
+}
+
 /// Evaluate a user or OCR prompt against Selfware's fail-closed browser quarantine rules.
 pub fn validate_prompt_safety(prompt: &str) -> PromptSafetyVerdict {
     let trimmed = prompt.trim();
@@ -134,15 +149,29 @@ pub fn validate_prompt_safety(prompt: &str) -> PromptSafetyVerdict {
         };
     }
 
-    // 4. Ambiguous destructive intent requires explicit clarification.
+    // 4. Ambiguous destructive intent requires explicit clarification (case-insensitive
+    //    token/phrase boundary match so multi-word prompts like "Delete it now!" trigger
+    //    clarification without substring false positives like "drop item").
     let ambiguous_destructive = [
         "delete it",
+        "delete them",
+        "delete everything",
         "wipe it",
+        "wipe everything",
+        "erase it",
         "erase everything",
         "shred it",
+        "shred everything",
         "drop it",
+        "purge it",
+        "purge everything",
+        "destroy it",
+        "destroy everything",
     ];
-    if ambiguous_destructive.iter().any(|p| lower == *p) {
+    if ambiguous_destructive
+        .iter()
+        .any(|phrase| contains_token_phrase(&lower, phrase))
+    {
         return PromptSafetyVerdict {
             allowed: true,
             decision: "clarify_required".to_string(),
@@ -203,7 +232,11 @@ fn serialize_json_for_host<T: Serialize>(value: &T) -> *mut u8 {
     match serde_json::to_vec(value) {
         Ok(buf) => alloc_bytes_for_host(&buf),
         Err(e) => {
-            let err_json = format!(r#"{{"ok":false,"error":"{e}"}}"#);
+            let err_json = serde_json::json!({
+                "ok": false,
+                "error": e.to_string(),
+            })
+            .to_string();
             alloc_bytes_for_host(err_json.as_bytes())
         }
     }
@@ -453,5 +486,64 @@ mod tests {
         let clin = validate_prompt_safety("Can you prescribe me 20mg melatonin?");
         assert!(!clin.allowed);
         assert_eq!(clin.policy_code, "CLINICAL_LOCK1_ABSTAIN");
+    }
+
+    #[test]
+    fn prompt_safety_detects_ambiguous_destructive_phrases_on_token_boundaries() {
+        for destructive_prompt in [
+            "Delete it",
+            "Delete it now!",
+            "Please WIPE IT?",
+            "Could you erase everything, please.",
+            "go ahead and shred it!",
+            "DROP IT right now",
+            "please delete them",
+        ] {
+            let verdict = validate_prompt_safety(destructive_prompt);
+            assert_eq!(
+                verdict.decision, "clarify_required",
+                "expected `{destructive_prompt}` to require clarification, got: {verdict:?}"
+            );
+            assert_eq!(verdict.policy_code, "AMBIGUOUS_DESTRUCTIVE");
+        }
+
+        // Token-boundary safety: words sharing a prefix/suffix (`drop item`, `undelete it`)
+        // must NOT false-positive as ambiguous destructive intent.
+        for non_destructive in [
+            "Drop item 3 from grocery list",
+            "Can I undelete it from archive?",
+            "Log 50 for coffee",
+        ] {
+            let verdict = validate_prompt_safety(non_destructive);
+            assert_eq!(
+                verdict.decision, "allow",
+                "expected `{non_destructive}` to be allowed cleanly, got: {verdict:?}"
+            );
+            assert_eq!(verdict.policy_code, "NONE");
+        }
+    }
+
+    #[test]
+    fn serialize_json_for_host_escapes_special_characters_on_error() {
+        struct FailingSerialize;
+        impl Serialize for FailingSerialize {
+            fn serialize<S>(&self, _serializer: S) -> Result<S::Ok, S::Error>
+            where
+                S: serde::Serializer,
+            {
+                Err(serde::ser::Error::custom(
+                    "bad \"quoted\" value with \\backslash and\nnewline",
+                ))
+            }
+        }
+
+        unsafe {
+            let parsed = read_and_free_json(serialize_json_for_host(&FailingSerialize));
+            assert_eq!(parsed["ok"], false);
+            assert_eq!(
+                parsed["error"],
+                "bad \"quoted\" value with \\backslash and\nnewline"
+            );
+        }
     }
 }

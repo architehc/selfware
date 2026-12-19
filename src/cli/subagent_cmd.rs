@@ -437,9 +437,16 @@ pub async fn execute_subagent_slash_command(
     match action {
         SubagentSlashAction::Help => subagent_usage_text(),
         SubagentSlashAction::Spawn { role, task } => {
+            let (current_gen, inherited_taint, parent_sink) =
+                supervisor.inherited_parent_taint_snapshot();
             let mut spec = SubagentStartSpec::new(task, config.clone())
                 .with_depth(1, config.agent.max_subagent_depth)
-                .with_workspace_root(crate::tools::workspace_root::current());
+                .with_workspace_root(crate::tools::workspace_root::current())
+                .with_captured_taint_generation(current_gen)
+                .with_session_taint(inherited_taint);
+            if let Some(sink) = parent_sink {
+                spec = spec.with_parent_taint_sink(sink);
+            }
             let role_label = role.map(|r| r.name().to_string());
             if let Some(r) = role {
                 spec = spec
@@ -498,18 +505,29 @@ pub async fn execute_subagent_slash_command(
             Ok(()) => format!("Resumed {id}"),
             Err(e) => format!("Failed to resume {id}: {e}"),
         },
-        SubagentSlashAction::Steer { id, message } => match supervisor.steer(&id, message).await {
-            Ok(SteerOutcome::Queued { id, queue_len }) => {
-                format!("Steered {id} (queued live guidance #{queue_len})")
+        SubagentSlashAction::Steer { id, message } => {
+            let (_, inherited_taint, _) = supervisor.inherited_parent_taint_snapshot();
+            if inherited_taint.is_tainted() {
+                supervisor.merge_taint_into_run(&id, &inherited_taint);
             }
-            Ok(SteerOutcome::SpawnedFollowUp {
-                parent_id,
-                follow_up_id,
-            }) => {
-                format!("Steered completed {parent_id}: spawned follow-up subagent {follow_up_id}")
+            match supervisor.steer(&id, message).await {
+                Ok(SteerOutcome::Queued { id, queue_len }) => {
+                    format!("Steered {id} (queued live guidance #{queue_len})")
+                }
+                Ok(SteerOutcome::SpawnedFollowUp {
+                    parent_id,
+                    follow_up_id,
+                }) => {
+                    if inherited_taint.is_tainted() {
+                        supervisor.merge_taint_into_run(&follow_up_id, &inherited_taint);
+                    }
+                    format!(
+                        "Steered completed {parent_id}: spawned follow-up subagent {follow_up_id}"
+                    )
+                }
+                Err(e) => format!("Failed to steer {id}: {e}"),
             }
-            Err(e) => format!("Failed to steer {id}: {e}"),
-        },
+        }
         SubagentSlashAction::Wait { target } => match target {
             SubagentTarget::Id(id) => match supervisor.wait_result(&id, None).await {
                 Ok(outcome) => format_subagent_outcome(&outcome),

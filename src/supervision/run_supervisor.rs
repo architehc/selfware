@@ -78,11 +78,17 @@ impl std::fmt::Display for CascadeTier {
 
 tokio::task_local! {
     static ACTIVE_SUBAGENT_TAINT: Arc<SyncRwLock<crate::safety::taint_airlock::SessionTaintState>>;
+    static ACTIVE_SUBAGENT_DEPTH: (usize, usize);
 }
 
 /// Return `true` when executing inside a supervised subagent task scope.
 pub fn is_in_supervised_subagent_scope() -> bool {
     ACTIVE_SUBAGENT_TAINT.try_with(|_| ()).is_ok()
+}
+
+/// Snapshot any `(current_depth, max_depth)` active in the current supervised subagent task scope.
+pub fn current_inherited_subagent_depth() -> Option<(usize, usize)> {
+    ACTIVE_SUBAGENT_DEPTH.try_with(|pair| *pair).ok()
 }
 
 /// Snapshot any inherited `SessionTaintState` active in the current supervised subagent task scope.
@@ -101,6 +107,30 @@ pub fn record_current_subagent_taint(taint: &crate::safety::taint_airlock::Sessi
     let _ = ACTIVE_SUBAGENT_TAINT.try_with(|cell| {
         cell.write().unwrap_or_else(|e| e.into_inner()).merge(taint);
     });
+}
+
+fn latch_taint_for_live_generation(
+    latch: &SyncRwLock<(u64, crate::safety::taint_airlock::SessionTaintState)>,
+    live_gen: Option<&AtomicU64>,
+    expected_gen: u64,
+    taint: &crate::safety::taint_airlock::SessionTaintState,
+) -> bool {
+    if !taint.is_tainted() && taint.provenance.is_empty() {
+        return live_gen.is_none_or(|g| g.load(Ordering::Acquire) == expected_gen);
+    }
+    let mut guard = latch.write().unwrap_or_else(|e| e.into_inner());
+    if live_gen.is_some_and(|g| g.load(Ordering::Acquire) != expected_gen) || guard.0 > expected_gen
+    {
+        return false;
+    }
+    if guard.0 < expected_gen {
+        let mut fresh = crate::safety::taint_airlock::SessionTaintState::default();
+        fresh.advance_declassification_generation_to(expected_gen);
+        *guard = (expected_gen, fresh);
+    }
+    guard.1.merge(taint);
+    guard.1.advance_declassification_generation_to(expected_gen);
+    true
 }
 
 /// Lifecycle status of a single run.
@@ -207,6 +237,8 @@ pub struct SubagentLogsSnapshot {
     pub omitted_logs: u64,
     pub messages_char_truncated: u64,
     pub truncated: bool,
+    #[serde(default)]
+    pub session_taint: crate::safety::taint_airlock::SessionTaintState,
 }
 
 fn default_token_accounting_complete() -> bool {
@@ -315,6 +347,7 @@ pub struct SubagentStartSpec {
     pub session_taint: crate::safety::taint_airlock::SessionTaintState,
     pub captured_taint_generation: u64,
     pub(crate) captured_generation_bound: bool,
+    pub(crate) sink_generation_mismatch: Option<(u64, u64)>,
     pub parent_taint_sink: Option<Arc<SyncRwLock<crate::safety::taint_airlock::SessionTaintState>>>,
 }
 
@@ -346,6 +379,7 @@ impl SubagentStartSpec {
             session_taint: inherited.unwrap_or_default(),
             captured_taint_generation,
             captured_generation_bound,
+            sink_generation_mismatch: None,
             parent_taint_sink: None,
         }
     }
@@ -421,7 +455,9 @@ impl SubagentStartSpec {
         self
     }
 
-    /// Monotonically merge `taint` into this subagent start specification.
+    /// Monotonically merge `taint` into this subagent start specification,
+    /// binding `captured_generation_bound = true` so subsequent sink attachments
+    /// cannot launder a pre-declassification taint snapshot into a newer generation.
     pub fn with_session_taint(
         mut self,
         taint: crate::safety::taint_airlock::SessionTaintState,
@@ -431,22 +467,33 @@ impl SubagentStartSpec {
                 .captured_taint_generation
                 .max(taint.declassification_generation());
         }
+        self.captured_generation_bound = true;
         self.session_taint.merge(&taint);
         self
     }
 
     /// Attach a live parent taint sink so any taint accumulated during the subagent run
     /// propagates monotonically back into the parent session upon settlement.
+    ///
+    /// If this spec was already bound to a specific `captured_taint_generation` and `sink`
+    /// carries a mismatched `declassification_generation`, records `sink_generation_mismatch`
+    /// so `validate_subagent_spec_taint_generation` / `start_subagent` fails closed instead of
+    /// silently advancing `captured_taint_generation`.
     pub fn with_parent_taint_sink(
         mut self,
         sink: Arc<SyncRwLock<crate::safety::taint_airlock::SessionTaintState>>,
     ) -> Self {
-        if let Ok(parent_now) = sink.read() {
-            if !self.captured_generation_bound {
-                self.captured_taint_generation = self
-                    .captured_taint_generation
-                    .max(parent_now.declassification_generation());
+        let parent_now = sink.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let parent_gen = parent_now.declassification_generation();
+        if self.captured_generation_bound {
+            if parent_gen != self.captured_taint_generation {
+                self.sink_generation_mismatch = Some((self.captured_taint_generation, parent_gen));
+            } else {
+                self.session_taint.merge(&parent_now);
             }
+        } else {
+            self.captured_taint_generation = self.captured_taint_generation.max(parent_gen);
+            self.captured_generation_bound = true;
             self.session_taint.merge(&parent_now);
         }
         self.parent_taint_sink = Some(sink);
@@ -574,6 +621,8 @@ struct RunTelemetry {
     parent_taint_sink: Option<Arc<SyncRwLock<crate::safety::taint_airlock::SessionTaintState>>>,
     spawn_declassification_gen: AtomicU64,
     supervisor_declassification_gen: SyncMutex<Option<Arc<AtomicU64>>>,
+    supervisor_latched_taint:
+        SyncMutex<Option<Arc<SyncRwLock<(u64, crate::safety::taint_airlock::SessionTaintState)>>>>,
     active_runs_counter: SyncMutex<Option<Arc<AtomicUsize>>>,
     settled_flag: AtomicBool,
     started_at: Instant,
@@ -631,6 +680,7 @@ impl RunTelemetry {
             parent_taint_sink,
             spawn_declassification_gen: AtomicU64::new(0),
             supervisor_declassification_gen: SyncMutex::new(None),
+            supervisor_latched_taint: SyncMutex::new(None),
             active_runs_counter: SyncMutex::new(None),
             settled_flag: AtomicBool::new(false),
             started_at: Instant::now(),
@@ -663,6 +713,7 @@ impl RunTelemetry {
         self.bind_supervisor_lifecycle_with_reservation(
             spawn_gen,
             supervisor_gen,
+            None,
             active_counter,
             false,
         );
@@ -672,6 +723,9 @@ impl RunTelemetry {
         &self,
         spawn_gen: u64,
         supervisor_gen: Arc<AtomicU64>,
+        latched_taint: Option<
+            Arc<SyncRwLock<(u64, crate::safety::taint_airlock::SessionTaintState)>>,
+        >,
         active_counter: Arc<AtomicUsize>,
         already_reserved: bool,
     ) {
@@ -681,6 +735,10 @@ impl RunTelemetry {
             .supervisor_declassification_gen
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(supervisor_gen);
+        *self
+            .supervisor_latched_taint
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = latched_taint;
         if !already_reserved {
             active_counter.fetch_add(1, Ordering::AcqRel);
         }
@@ -702,34 +760,66 @@ impl RunTelemetry {
     }
 
     fn set_finished_now(&self) {
+        {
+            let mut finished = self.finished_at.lock().unwrap_or_else(|e| e.into_inner());
+            if finished.is_none() {
+                *finished = Some(Instant::now());
+            }
+        }
         if !self.settled_flag.swap(true, Ordering::AcqRel) {
+            // Generation fence (`P0 #2b` + `MD #9`): perform the generation-rechecked
+            // taint merge into `supervisor_latched_taint` and `parent_taint_sink`
+            // BEFORE decrementing `active_runs_counter`, and re-verify
+            // `declassification_generation` under each sink write lock so once
+            // `/taint clear` observes `active_running_count() == 0` under
+            // `declassification_mutex` (or bumps `declassification_generation`),
+            // zero pre-clear child taint can ever land afterward.
+            let spawn_gen = self.spawn_declassification_gen.load(Ordering::Acquire);
+            let sup_gen_opt = self
+                .supervisor_declassification_gen
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let gen_matches = sup_gen_opt
+                .as_ref()
+                .is_none_or(|sup_gen| sup_gen.load(Ordering::Acquire) == spawn_gen);
+            if gen_matches {
+                let child_taint = self
+                    .session_taint
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                if child_taint.is_tainted() || !child_taint.provenance.is_empty() {
+                    if let Some(ref latch) = *self
+                        .supervisor_latched_taint
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                    {
+                        latch_taint_for_live_generation(
+                            latch,
+                            sup_gen_opt.as_deref(),
+                            spawn_gen,
+                            &child_taint,
+                        );
+                    }
+                    if let Some(ref parent_sink) = self.parent_taint_sink {
+                        let mut sink_guard = parent_sink.write().unwrap_or_else(|e| e.into_inner());
+                        let still_live = sup_gen_opt
+                            .as_ref()
+                            .is_none_or(|sup_gen| sup_gen.load(Ordering::Acquire) == spawn_gen)
+                            && sink_guard.declassification_generation() <= spawn_gen;
+                        if still_live {
+                            sink_guard.merge(&child_taint);
+                        }
+                    }
+                }
+            }
             if let Some(ref counter) = *self
                 .active_runs_counter
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
             {
                 counter.fetch_sub(1, Ordering::AcqRel);
-            }
-        }
-        let mut finished = self.finished_at.lock().unwrap_or_else(|e| e.into_inner());
-        if finished.is_none() {
-            *finished = Some(Instant::now());
-        }
-        // Generation fence (`P0 #2b`): never merge pre-declassification taint from a
-        // stale/older generation child back into a post-declassification parent sink.
-        if self.is_same_declassification_generation() {
-            if let Some(ref parent_sink) = self.parent_taint_sink {
-                let child_taint = self
-                    .session_taint
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone();
-                if child_taint.is_tainted() {
-                    parent_sink
-                        .write()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .merge(&child_taint);
-                }
             }
         }
     }
@@ -1115,6 +1205,9 @@ struct SupervisorState {
     max_concurrent: Option<Arc<Semaphore>>,
     active_runs: Arc<AtomicUsize>,
     declassification_generation: Arc<AtomicU64>,
+    latched_generation_taint:
+        Arc<SyncRwLock<(u64, crate::safety::taint_airlock::SessionTaintState)>>,
+    declassification_mutex: SyncMutex<()>,
     taint_cells: SyncMutex<
         Vec<(
             u64,
@@ -1125,6 +1218,10 @@ struct SupervisorState {
         Vec<std::sync::Weak<SyncRwLock<crate::safety::taint_airlock::SessionTaintState>>>,
     >,
 }
+
+/// Exclusive synchronization guard serializing [`RunSupervisor`] run spawns against
+/// interactive `/taint clear` (`active_running_count() == 0` -> `save_final` -> generation bump).
+pub struct SupervisorDeclassificationGuard<'a>(#[allow(dead_code)] std::sync::MutexGuard<'a, ()>);
 
 /// Supervisor owning N concurrent agent runs.
 ///
@@ -1153,6 +1250,11 @@ impl RunSupervisor {
                 max_concurrent: None,
                 active_runs: Arc::new(AtomicUsize::new(0)),
                 declassification_generation: Arc::new(AtomicU64::new(0)),
+                latched_generation_taint: Arc::new(SyncRwLock::new((
+                    0,
+                    crate::safety::taint_airlock::SessionTaintState::default(),
+                ))),
+                declassification_mutex: SyncMutex::new(()),
                 taint_cells: SyncMutex::new(Vec::new()),
                 registered_parent_handles: SyncMutex::new(Vec::new()),
             }),
@@ -1170,10 +1272,28 @@ impl RunSupervisor {
                 max_concurrent: Some(Arc::new(Semaphore::new(max_concurrent.max(1)))),
                 active_runs: Arc::new(AtomicUsize::new(0)),
                 declassification_generation: Arc::new(AtomicU64::new(0)),
+                latched_generation_taint: Arc::new(SyncRwLock::new((
+                    0,
+                    crate::safety::taint_airlock::SessionTaintState::default(),
+                ))),
+                declassification_mutex: SyncMutex::new(()),
                 taint_cells: SyncMutex::new(Vec::new()),
                 registered_parent_handles: SyncMutex::new(Vec::new()),
             }),
         }
+    }
+
+    /// Acquire the spawn/declassification synchronization guard so callers (such as
+    /// `Agent::declassify_session_taint_by_interactive_user`) can atomically verify
+    /// `active_running_count() == 0`, persist the declassified checkpoint to disk,
+    /// and bump `declassification_generation` without any concurrent spawn slipping in.
+    pub fn acquire_declassification_guard(&self) -> SupervisorDeclassificationGuard<'_> {
+        SupervisorDeclassificationGuard(
+            self.state
+                .declassification_mutex
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        )
     }
 
     /// Bind a parent `SessionTaintState` handle to this supervisor's declassification
@@ -1183,11 +1303,16 @@ impl RunSupervisor {
         &self,
         handle: &Arc<SyncRwLock<crate::safety::taint_airlock::SessionTaintState>>,
     ) {
-        let current_gen = self.declassification_generation();
-        handle
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .advance_declassification_generation_to(current_gen);
+        {
+            let mut guard = handle.write().unwrap_or_else(|e| e.into_inner());
+            let handle_gen = guard.declassification_generation();
+            let prev_sup_gen = self
+                .state
+                .declassification_generation
+                .fetch_max(handle_gen, Ordering::AcqRel);
+            let synced_gen = prev_sup_gen.max(handle_gen);
+            guard.advance_declassification_generation_to(synced_gen);
+        }
         let mut handles = self
             .state
             .registered_parent_handles
@@ -1200,6 +1325,71 @@ impl RunSupervisor {
         if !already_registered {
             handles.push(Arc::downgrade(handle));
         }
+    }
+
+    /// Snapshot the active declassification generation, monotonic union of
+    /// [`Self::recorded_session_taint`], all live registered parent taint handles
+    /// in the current generation, and any active task-local subagent taint,
+    /// together with the primary live registered parent taint sink (if any).
+    pub fn inherited_parent_taint_snapshot(
+        &self,
+    ) -> (
+        u64,
+        crate::safety::taint_airlock::SessionTaintState,
+        Option<Arc<SyncRwLock<crate::safety::taint_airlock::SessionTaintState>>>,
+    ) {
+        let mut live_handles: Vec<
+            Arc<SyncRwLock<crate::safety::taint_airlock::SessionTaintState>>,
+        > = Vec::new();
+        {
+            let mut handles = self
+                .state
+                .registered_parent_handles
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            handles.retain(|w| match w.upgrade() {
+                Some(arc) => {
+                    live_handles.push(arc);
+                    true
+                }
+                None => false,
+            });
+        }
+        let mut max_handle_gen = 0u64;
+        for h in &live_handles {
+            let g = h
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .declassification_generation();
+            max_handle_gen = max_handle_gen.max(g);
+        }
+        if max_handle_gen > 0 {
+            self.state
+                .declassification_generation
+                .fetch_max(max_handle_gen, Ordering::AcqRel);
+        }
+        let current_gen = self.declassification_generation();
+        let mut combined = self.recorded_session_taint();
+        combined.advance_declassification_generation_to(current_gen);
+        let mut primary_sink: Option<
+            Arc<SyncRwLock<crate::safety::taint_airlock::SessionTaintState>>,
+        > = None;
+        for h in live_handles {
+            let snap = h.read().unwrap_or_else(|e| e.into_inner()).clone();
+            if snap.declassification_generation() == current_gen {
+                combined.merge(&snap);
+                primary_sink = Some(h);
+            }
+        }
+        if let Some(active) = current_inherited_subagent_taint() {
+            if active.declassification_generation() == current_gen
+                || !is_in_supervised_subagent_scope()
+            {
+                combined.merge(&active);
+            }
+        }
+        combined.advance_declassification_generation_to(current_gen);
+        (current_gen, combined, primary_sink)
     }
 
     /// Verify that `spec` was not created prior to an interactive `/taint clear`
@@ -1234,6 +1424,14 @@ impl RunSupervisor {
             || sink_snapshot
                 .as_ref()
                 .is_some_and(|s| s.is_tainted() || !s.provenance.is_empty());
+
+        if let Some((captured_gen, mismatch_sink_gen)) = spec.sink_generation_mismatch {
+            return Err(StaleSubagentTaintGenerationError {
+                captured_generation: captured_gen,
+                current_generation: current_generation.max(mismatch_sink_gen),
+                carries_taint,
+            });
+        }
 
         if spec.captured_taint_generation != current_generation
             && (carries_taint || spec.captured_generation_bound)
@@ -1446,15 +1644,10 @@ impl RunSupervisor {
     where
         F: Future<Output = anyhow::Result<()>> + Send + 'static,
     {
-        // Reserve an active run slot BEFORE re-checking `declassification_generation`
-        // so concurrent `/taint clear` either observes `active_running_count() > 0`
-        // (and refuses clear) or already bumped `declassification_generation` (causing
-        // this spawn to roll back `active_runs` and reject before any cell/RunId registration).
+        // Synchronize against concurrent `/taint clear` (`acquire_declassification_guard`)
+        // and reserve an active run slot BEFORE re-checking `declassification_generation`.
+        let _declassify_gate = self.acquire_declassification_guard();
         self.state.active_runs.fetch_add(1, Ordering::AcqRel);
-        let sup_gen = self
-            .state
-            .declassification_generation
-            .load(Ordering::Acquire);
         let sink_gen = telemetry
             .parent_taint_sink
             .as_ref()
@@ -1464,6 +1657,15 @@ impl RunSupervisor {
                     .declassification_generation()
             })
             .unwrap_or(0);
+        if sink_gen > 0 {
+            self.state
+                .declassification_generation
+                .fetch_max(sink_gen, Ordering::AcqRel);
+        }
+        let sup_gen = self
+            .state
+            .declassification_generation
+            .load(Ordering::Acquire);
         let spawn_gen = sup_gen.max(sink_gen);
         if let Some((captured_gen, carries_taint, bound)) = expected_taint_fence {
             if captured_gen != spawn_gen && (carries_taint || bound) {
@@ -1475,21 +1677,42 @@ impl RunSupervisor {
                 });
             }
         }
+        let telemetry_gen = telemetry
+            .session_taint
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .declassification_generation();
+        let spawn_gen = spawn_gen.max(telemetry_gen);
+        if spawn_gen > sup_gen {
+            self.state
+                .declassification_generation
+                .fetch_max(spawn_gen, Ordering::AcqRel);
+        }
         if let Some(ref sink) = telemetry.parent_taint_sink {
             sink.write()
                 .unwrap_or_else(|e| e.into_inner())
                 .advance_declassification_generation_to(spawn_gen);
         }
-        telemetry
-            .session_taint
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .advance_declassification_generation_to(spawn_gen);
+        let initial_taint_snap = {
+            let mut guard = telemetry
+                .session_taint
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.advance_declassification_generation_to(spawn_gen);
+            guard.clone()
+        };
+        latch_taint_for_live_generation(
+            &self.state.latched_generation_taint,
+            Some(&self.state.declassification_generation),
+            spawn_gen,
+            &initial_taint_snap,
+        );
 
         let id = RunId(self.state.next_id.fetch_add(1, Ordering::Relaxed));
         telemetry.bind_supervisor_lifecycle_with_reservation(
             spawn_gen,
             Arc::clone(&self.state.declassification_generation),
+            Some(Arc::clone(&self.state.latched_generation_taint)),
             Arc::clone(&self.state.active_runs),
             true,
         );
@@ -1659,6 +1882,7 @@ impl RunSupervisor {
     /// live subscriber that receives the agent's `AgentEvent`s.
     pub async fn start(&self, task: String, config: crate::config::Config) -> RunId {
         let max_depth = config.agent.max_subagent_depth;
+        let (_current_gen, inherited_taint, parent_sink) = self.inherited_parent_taint_snapshot();
         let follow_up = FollowUpSpec {
             config: config.clone(),
             role_system_prompt: None,
@@ -1668,9 +1892,18 @@ impl RunSupervisor {
             workspace_root: None,
             tier: None,
             model_profile: None,
-            parent_taint_sink: None,
+            parent_taint_sink: parent_sink.clone(),
         };
-        let telemetry = Arc::new(RunTelemetry::new(None, 0, None, Some(follow_up)));
+        let telemetry = Arc::new(RunTelemetry::new_with_cascade_and_taint(
+            None,
+            0,
+            None,
+            Some(follow_up),
+            None,
+            inherited_taint,
+            parent_sink,
+        ));
+        let child_taint_scope = Arc::clone(&telemetry.session_taint);
         let emitter = Arc::new(SupervisedEmitter::new_with_telemetry(Arc::clone(
             &telemetry,
         )));
@@ -1711,112 +1944,133 @@ impl RunSupervisor {
             steering_queue,
             Some(abort_grace),
             true,
-            async move {
-                // A supervised run is unattended, so a backend that is not
-                // listening must be named here rather than surfacing later as
-                // an agent-loop "Network error" after five streaming retries.
-                let mut agent = tokio::select! {
-                    res = async {
-                        let preflight = crate::llm_doctor::preflight_endpoint(&config).await?;
-                        if let Some(advisory) = preflight.advisory(&config) {
-                            tracing::warn!("{advisory}");
+            ACTIVE_SUBAGENT_DEPTH.scope(
+                (0, max_depth),
+                ACTIVE_SUBAGENT_TAINT.scope(child_taint_scope, async move {
+                    // A supervised run is unattended, so a backend that is not
+                    // listening must be named here rather than surfacing later as
+                    // an agent-loop "Network error" after five streaming retries.
+                    let mut agent = tokio::select! {
+                        res = async {
+                            let preflight = crate::llm_doctor::preflight_endpoint(&config).await?;
+                            if let Some(advisory) = preflight.advisory(&config) {
+                                tracing::warn!("{advisory}");
+                            }
+                            anyhow::Ok(Box::new(Box::pin(crate::agent::Agent::new(config)).await?))
+                        } => res?,
+                        _ = wait_for_cancellation(&agent_cancel, &agent_cancel_notify) => {
+                            return Err(crate::errors::AgentError::for_current_shutdown().into());
                         }
-                        anyhow::Ok(Box::new(Box::pin(crate::agent::Agent::new(config)).await?))
-                    } => res?,
-                    _ = wait_for_cancellation(&agent_cancel, &agent_cancel_notify) => {
+                    };
+                    agent.configure_supervised_runtime(
+                        agent_emitter.clone(),
+                        pre_task_control,
+                        supervisor_for_agent,
+                        0,
+                        max_depth,
+                        None,
+                        None,
+                        false,
+                    );
+
+                    if pause_gate.wait_if_paused().await {
                         return Err(crate::errors::AgentError::for_current_shutdown().into());
                     }
-                };
-                agent.configure_supervised_runtime(
-                    agent_emitter.clone(),
-                    pre_task_control,
-                    supervisor_for_agent,
-                    0,
-                    max_depth,
-                    None,
-                    None,
-                    false,
-                );
 
-                if pause_gate.wait_if_paused().await {
-                    return Err(crate::errors::AgentError::for_current_shutdown().into());
-                }
-
-                // Normal cancellation checks get a chance to persist and exit.
-                // If a provider/tool is unresponsive, drop its future and persist
-                // the last resumable state before the supervisor announces abort.
-                let mut forced_cancel = false;
-                let result = tokio::select! {
-                    result = Box::pin(agent.run_task(&task)) => result,
-                    _ = async {
-                        wait_for_cancellation(&agent_cancel, &agent_cancel_notify).await;
-                        tokio::time::sleep(CANCELLATION_GRACE).await;
-                    } => {
-                        forced_cancel = true;
-                        // Same typed mapping as the agent loop: a SIGTERM that
-                        // latched the process-wide shutdown is Terminated, not a
-                        // user cancel; a supervisor-only cancel stays Cancelled.
-                        Err(crate::errors::AgentError::for_current_shutdown().into())
-                    }
-                };
-                agent_telemetry
-                    .mutating_tool_calls
-                    .store(agent.total_mutating_tool_calls(), Ordering::Release);
-                if result.is_ok() {
-                    let fallback = agent.last_assistant_response().trim();
-                    if !fallback.is_empty() {
-                        let mut out = agent_telemetry
-                            .final_output
-                            .lock()
+                    // Normal cancellation checks get a chance to persist and exit.
+                    // If a provider/tool is unresponsive, drop its future and persist
+                    // the last resumable state before the supervisor announces abort.
+                    let mut forced_cancel = false;
+                    let result = tokio::select! {
+                        result = Box::pin(agent.run_task(&task)) => result,
+                        _ = async {
+                            wait_for_cancellation(&agent_cancel, &agent_cancel_notify).await;
+                            tokio::time::sleep(CANCELLATION_GRACE).await;
+                        } => {
+                            forced_cancel = true;
+                            // Same typed mapping as the agent loop: a SIGTERM that
+                            // latched the process-wide shutdown is Terminated, not a
+                            // user cancel; a supervisor-only cancel stays Cancelled.
+                            Err(crate::errors::AgentError::for_current_shutdown().into())
+                        }
+                    };
+                    let final_agent_taint = agent.effective_session_taint();
+                    if (final_agent_taint.is_tainted() || !final_agent_taint.provenance.is_empty())
+                        && agent_telemetry.is_same_declassification_generation()
+                    {
+                        let spawn_gen = agent_telemetry
+                            .spawn_declassification_gen
+                            .load(Ordering::Acquire);
+                        let mut guard = agent_telemetry
+                            .session_taint
+                            .write()
                             .unwrap_or_else(|e| e.into_inner());
-                        if out.as_ref().is_none_or(|s| s.trim().is_empty()) {
-                            *out = Some(fallback.to_string());
+                        if agent_telemetry.is_same_declassification_generation()
+                            && guard.declassification_generation() <= spawn_gen
+                        {
+                            guard.merge(&final_agent_taint);
                         }
                     }
-                } else if let Err(ref err) = result {
-                    let mut e = agent_telemetry
-                        .error
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    if e.is_none() {
-                        *e = Some(err.to_string());
+                    agent_telemetry
+                        .mutating_tool_calls
+                        .store(agent.total_mutating_tool_calls(), Ordering::Release);
+                    if result.is_ok() {
+                        let fallback = agent.last_assistant_response().trim();
+                        if !fallback.is_empty() {
+                            let mut out = agent_telemetry
+                                .final_output
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            if out.as_ref().is_none_or(|s| s.trim().is_empty()) {
+                                *out = Some(fallback.to_string());
+                            }
+                        }
+                    } else if let Err(ref err) = result {
+                        let mut e = agent_telemetry
+                            .error
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if e.is_none() {
+                            *e = Some(err.to_string());
+                        }
                     }
-                }
-                let mut checkpoint_error = None;
-                if agent_cancel.load(Ordering::Acquire) {
-                    if let Err(error) = agent.save_checkpoint(&task) {
+                    let mut checkpoint_error = None;
+                    if agent_cancel.load(Ordering::Acquire) {
+                        if let Err(error) = agent.save_checkpoint(&task) {
+                            agent_emitter.emit(AgentEvent::Error {
+                                message: format!("Cancellation checkpoint save failed: {error}"),
+                            });
+                            checkpoint_error = Some(error);
+                        }
+                    }
+                    let mut lifecycle_error = None;
+                    if forced_cancel {
+                        lifecycle_error = agent.finish_forced_cancel(&result).await;
+                    }
+                    if let Some(error) = checkpoint_error {
+                        return Err(error);
+                    }
+                    if let Some(log_err) = lifecycle_error {
+                        let msg = format!(
+                            "Forced cancellation lifecycle persistence failed: {log_err:#}"
+                        );
                         agent_emitter.emit(AgentEvent::Error {
-                            message: format!("Cancellation checkpoint save failed: {error}"),
+                            message: msg.clone(),
                         });
-                        checkpoint_error = Some(error);
+                        *agent_telemetry
+                            .error
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = Some(msg);
+                        return match result {
+                            Ok(()) => Err(log_err),
+                            Err(err) => Err(err.context(format!(
+                                "terminal task lifecycle persistence also failed: {log_err:#}"
+                            ))),
+                        };
                     }
-                }
-                let mut lifecycle_error = None;
-                if forced_cancel {
-                    lifecycle_error = agent.finish_forced_cancel(&result).await;
-                }
-                if let Some(error) = checkpoint_error {
-                    return Err(error);
-                }
-                if let Some(log_err) = lifecycle_error {
-                    let msg =
-                        format!("Forced cancellation lifecycle persistence failed: {log_err:#}");
-                    agent_emitter.emit(AgentEvent::Error {
-                        message: msg.clone(),
-                    });
-                    *agent_telemetry
-                        .error
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner()) = Some(msg);
-                    return match result {
-                        Ok(()) => Err(log_err),
-                        Err(err) => Err(err.context(format!(
-                            "terminal task lifecycle persistence also failed: {log_err:#}"
-                        ))),
-                    };
-                }
-                result
-            },
+                    result
+                }),
+            ),
         )
         .await
     }
@@ -1971,7 +2225,9 @@ impl RunSupervisor {
                 taint_fence,
                 crate::tools::workspace_root::scope(
                     effective_root,
-                    ACTIVE_SUBAGENT_TAINT.scope(child_taint_scope, async move {
+                    ACTIVE_SUBAGENT_DEPTH.scope(
+                        (depth, max_depth),
+                        ACTIVE_SUBAGENT_TAINT.scope(child_taint_scope, async move {
                     let mut agent = tokio::select! {
                         res = async {
                             let preflight =
@@ -2044,6 +2300,23 @@ impl RunSupervisor {
                         }
                     };
 
+                    let final_agent_taint = agent.effective_session_taint();
+                    if (final_agent_taint.is_tainted() || !final_agent_taint.provenance.is_empty())
+                        && agent_telemetry.is_same_declassification_generation()
+                    {
+                        let spawn_gen = agent_telemetry
+                            .spawn_declassification_gen
+                            .load(Ordering::Acquire);
+                        let mut guard = agent_telemetry
+                            .session_taint
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if agent_telemetry.is_same_declassification_generation()
+                            && guard.declassification_generation() <= spawn_gen
+                        {
+                            guard.merge(&final_agent_taint);
+                        }
+                    }
                     agent_telemetry
                         .mutating_tool_calls
                         .store(agent.total_mutating_tool_calls(), Ordering::Release);
@@ -2102,7 +2375,8 @@ impl RunSupervisor {
                         };
                     }
                     result
-                    }),
+                        }),
+                    ),
                 ),
             )
             .await?;
@@ -2284,6 +2558,16 @@ impl RunSupervisor {
         let entries: Vec<SubagentLogEntry> = logs.iter().skip(start).cloned().collect();
         let omitted_logs = dropped_logs.saturating_add(start as u64);
         let truncated = omitted_logs > 0 || messages_char_truncated > 0;
+        let session_taint = if handle.telemetry.is_same_declassification_generation() {
+            handle
+                .telemetry
+                .session_taint
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        } else {
+            crate::safety::taint_airlock::SessionTaintState::default()
+        };
         Some(SubagentLogsSnapshot {
             entries,
             buffered_logs,
@@ -2292,6 +2576,7 @@ impl RunSupervisor {
             omitted_logs,
             messages_char_truncated,
             truncated,
+            session_taint,
         })
     }
 
@@ -2415,37 +2700,59 @@ impl RunSupervisor {
                             handle.task, trimmed
                         ),
                     };
-                    let current_gen = self.declassification_generation();
-                    let inherited_taint = if handle.telemetry.is_same_declassification_generation()
-                    {
-                        handle
+                    let (mut current_gen, mut combined_taint, registered_sink) =
+                        self.inherited_parent_taint_snapshot();
+                    let sink_to_attach = follow_up.parent_taint_sink.or(registered_sink);
+                    if let Some(ref sink) = sink_to_attach {
+                        let sink_snap = sink.read().unwrap_or_else(|e| e.into_inner()).clone();
+                        let sink_gen = sink_snap.declassification_generation();
+                        if sink_gen > current_gen {
+                            self.state
+                                .declassification_generation
+                                .fetch_max(sink_gen, Ordering::AcqRel);
+                            current_gen = sink_gen;
+                            combined_taint = self.recorded_session_taint();
+                        }
+                        if sink_gen == current_gen {
+                            combined_taint.merge(&sink_snap);
+                        }
+                    }
+                    combined_taint.advance_declassification_generation_to(current_gen);
+                    if handle.telemetry.is_same_declassification_generation() {
+                        let target_taint = handle
                             .telemetry
                             .session_taint
                             .read()
                             .unwrap_or_else(|e| e.into_inner())
-                            .clone()
-                    } else {
-                        crate::safety::taint_airlock::SessionTaintState::default()
-                    };
-                    Action::FollowUp(Box::new(SubagentStartSpec {
-                        task: follow_up_task,
-                        config: follow_up.config,
-                        role: handle.telemetry.role.clone(),
-                        role_system_prompt: follow_up.role_system_prompt,
-                        allowed_tools: follow_up.allowed_tools,
-                        read_only: follow_up.read_only,
-                        depth: handle.telemetry.depth,
-                        max_subagent_depth: follow_up.max_subagent_depth,
-                        parent_id: Some(*id),
-                        timeout: None,
-                        workspace_root: follow_up.workspace_root,
-                        tier: follow_up.tier,
-                        model_profile: follow_up.model_profile,
-                        session_taint: inherited_taint,
-                        captured_taint_generation: current_gen,
-                        captured_generation_bound: true,
-                        parent_taint_sink: follow_up.parent_taint_sink,
-                    }))
+                            .clone();
+                        combined_taint.merge(&target_taint);
+                    }
+                    let mut spec = SubagentStartSpec::new(follow_up_task, follow_up.config)
+                        .with_depth(handle.telemetry.depth, follow_up.max_subagent_depth)
+                        .with_read_only(follow_up.read_only)
+                        .with_parent_id(*id)
+                        .with_tier_opt(follow_up.tier)
+                        .with_captured_taint_generation(current_gen)
+                        .with_session_taint(combined_taint);
+                    if let Some(role) = handle.telemetry.role.clone() {
+                        spec = spec.with_role(role);
+                    }
+                    if let Some(prompt) = follow_up.role_system_prompt {
+                        spec = spec.with_role_system_prompt(prompt);
+                    }
+                    if let Some(tools) = follow_up.allowed_tools {
+                        spec = spec.with_allowed_tools(tools);
+                    }
+                    if let Some(ws) = follow_up.workspace_root {
+                        spec = spec.with_workspace_root(ws);
+                    }
+                    if let Some(mp) = follow_up.model_profile {
+                        spec = spec.with_model_profile(mp);
+                    }
+                    if let Some(sink) = sink_to_attach {
+                        spec = spec.with_parent_taint_sink(sink);
+                    }
+                    Action::FollowUp(Box::new(spec))
                 }
                 RunStatus::Failed | RunStatus::Aborted => {
                     anyhow::bail!("cannot steer terminal run {id} ({status:?})");
@@ -2704,6 +3011,24 @@ impl RunSupervisor {
         if !status.is_terminal() {
             anyhow::bail!("cannot remove active run {id} ({status:?})");
         }
+        if handle.telemetry.is_same_declassification_generation() {
+            let spawn_gen = handle
+                .telemetry
+                .spawn_declassification_gen
+                .load(Ordering::Acquire);
+            let snap = handle
+                .telemetry
+                .session_taint
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            latch_taint_for_live_generation(
+                &self.state.latched_generation_taint,
+                Some(&self.state.declassification_generation),
+                spawn_gen,
+                &snap,
+            );
+        }
         runs.remove(id);
         Ok(Some(status))
     }
@@ -2715,6 +3040,24 @@ impl RunSupervisor {
         runs.retain(|id, handle| {
             let status = *handle.status.read().unwrap_or_else(|e| e.into_inner());
             if status.is_terminal() {
+                if handle.telemetry.is_same_declassification_generation() {
+                    let spawn_gen = handle
+                        .telemetry
+                        .spawn_declassification_gen
+                        .load(Ordering::Acquire);
+                    let snap = handle
+                        .telemetry
+                        .session_taint
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    latch_taint_for_live_generation(
+                        &self.state.latched_generation_taint,
+                        Some(&self.state.declassification_generation),
+                        spawn_gen,
+                        &snap,
+                    );
+                }
                 reaped.push((*id, status));
                 false
             } else {
@@ -2764,9 +3107,10 @@ impl RunSupervisor {
         })
     }
 
-    /// Monotonically merge `taint` into run `id` (and propagate to its `parent_taint_sink` if already settled).
-    /// Ignores taint updates from stale runs whose `declassification_generation` no longer matches the supervisor.
-    pub async fn record_run_taint(
+    /// Synchronously merge `taint` into run `id`'s live `telemetry.session_taint` and
+    /// `latched_generation_taint` (and `parent_taint_sink` if already terminal) when
+    /// `id` belongs to the current `declassification_generation`.
+    pub fn merge_taint_into_run(
         &self,
         id: &RunId,
         taint: &crate::safety::taint_airlock::SessionTaintState,
@@ -2775,36 +3119,95 @@ impl RunSupervisor {
         let Some(handle) = runs.get(id) else {
             return false;
         };
-        if !handle.telemetry.is_same_declassification_generation() {
+        let spawn_gen = handle
+            .telemetry
+            .spawn_declassification_gen
+            .load(Ordering::Acquire);
+        if self
+            .state
+            .declassification_generation
+            .load(Ordering::Acquire)
+            != spawn_gen
+            || !handle.telemetry.is_same_declassification_generation()
+        {
             return false;
         }
-        handle
-            .telemetry
-            .session_taint
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .merge(taint);
+        {
+            let mut guard = handle
+                .telemetry
+                .session_taint
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if self
+                .state
+                .declassification_generation
+                .load(Ordering::Acquire)
+                != spawn_gen
+                || guard.declassification_generation() > spawn_gen
+            {
+                return false;
+            }
+            guard.merge(taint);
+            guard.advance_declassification_generation_to(spawn_gen);
+        }
+        if !latch_taint_for_live_generation(
+            &self.state.latched_generation_taint,
+            Some(&self.state.declassification_generation),
+            spawn_gen,
+            taint,
+        ) {
+            return false;
+        }
         if handle
             .status
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .is_terminal()
+            || handle.telemetry.settled_flag.load(Ordering::Acquire)
         {
             if let Some(ref parent_sink) = handle.telemetry.parent_taint_sink {
-                parent_sink
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .merge(taint);
+                let mut sink_guard = parent_sink.write().unwrap_or_else(|e| e.into_inner());
+                if self
+                    .state
+                    .declassification_generation
+                    .load(Ordering::Acquire)
+                    != spawn_gen
+                    || sink_guard.declassification_generation() > spawn_gen
+                {
+                    return false;
+                }
+                sink_guard.merge(taint);
             }
         }
         true
     }
 
-    /// Synchronously snapshot the monotonic union of all live/retained subagent taint cells
-    /// from the current `declassification_generation` tracked by this supervisor.
+    /// Monotonically merge `taint` into run `id` (and propagate to its `parent_taint_sink` if already settled).
+    /// Ignores taint updates from stale runs whose `declassification_generation` no longer matches the supervisor.
+    pub async fn record_run_taint(
+        &self,
+        id: &RunId,
+        taint: &crate::safety::taint_airlock::SessionTaintState,
+    ) -> bool {
+        self.merge_taint_into_run(id, taint)
+    }
+
+    /// Synchronously snapshot the monotonic union of all live, retained, and reaped
+    /// subagent taint from the current `declassification_generation` tracked by this supervisor.
     pub fn recorded_session_taint(&self) -> crate::safety::taint_airlock::SessionTaintState {
         let current_gen = self.declassification_generation();
         let mut combined = crate::safety::taint_airlock::SessionTaintState::default();
+        combined.advance_declassification_generation_to(current_gen);
+        {
+            let latched = self
+                .state
+                .latched_generation_taint
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            if latched.0 == current_gen {
+                combined.merge(&latched.1);
+            }
+        }
         {
             let mut cells = self
                 .state
@@ -2812,7 +3215,7 @@ impl RunSupervisor {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             cells.retain(|(cell_gen, weak)| {
-                if *cell_gen < current_gen {
+                if *cell_gen != current_gen {
                     return false;
                 }
                 if let Some(cell) = weak.upgrade() {
@@ -2830,7 +3233,7 @@ impl RunSupervisor {
                 .telemetry
                 .spawn_declassification_gen
                 .load(Ordering::Acquire)
-                < current_gen
+                != current_gen
             {
                 continue;
             }
@@ -2845,19 +3248,48 @@ impl RunSupervisor {
     }
 
     /// Atomically advance `declassification_generation` and clear inherited/recorded
-    /// supervised-subagent taint across all tracked runs and parent sinks on this supervisor
-    /// upon an explicit foreground interactive `/taint clear` (`P0 #2b`).
+    /// supervised-subagent taint across all tracked runs, latched generation taint,
+    /// and parent sinks on this supervisor upon an explicit foreground interactive `/taint clear` (`P0 #2b`).
     /// Strictly no-ops if invoked from inside a supervised subagent scope.
     pub fn declassify_session_taint_by_interactive_user(&self) -> usize {
         if is_in_supervised_subagent_scope() {
             return 0;
         }
-        let next_gen = self
+        let guard = self.acquire_declassification_guard();
+        self.declassify_session_taint_with_guard(&guard)
+    }
+
+    /// Execute supervisor taint declassification while already holding [`SupervisorDeclassificationGuard`].
+    pub fn declassify_session_taint_with_guard(
+        &self,
+        _guard: &SupervisorDeclassificationGuard<'_>,
+    ) -> usize {
+        if is_in_supervised_subagent_scope() {
+            return 0;
+        }
+        let prev_gen = self
             .state
             .declassification_generation
-            .fetch_add(1, Ordering::AcqRel)
-            + 1;
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |g| {
+                Some(g.saturating_add(1))
+            })
+            .unwrap_or_else(|g| g);
+        let next_gen = prev_gen.saturating_add(1);
         let mut cleared = 0usize;
+        {
+            let mut latched = self
+                .state
+                .latched_generation_taint
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if latched.0 == prev_gen && (latched.1.is_tainted() || !latched.1.provenance.is_empty())
+            {
+                cleared += 1;
+            }
+            let mut clean = crate::safety::taint_airlock::SessionTaintState::default();
+            clean.advance_declassification_generation_to(next_gen);
+            *latched = (next_gen, clean);
+        }
         {
             let mut cells = self
                 .state
@@ -3341,6 +3773,237 @@ mod cascade_and_taint_tests {
             sup.validate_subagent_spec_taint_generation(&fresh_spec),
             Ok(1)
         );
+    }
+
+    #[tokio::test]
+    async fn latched_generation_taint_survives_reap_and_remove_and_resets_only_on_declassify() {
+        let sup = RunSupervisor::new();
+        let child_a = sup.spawn("child-a".to_string(), async { Ok(()) }).await;
+        let child_b = sup.spawn("child-b".to_string(), async { Ok(()) }).await;
+        sup.wait_all(None, Some(Duration::from_secs(2)))
+            .await
+            .unwrap();
+
+        let mut ext_taint = SessionTaintState::default();
+        ext_taint.mark(
+            TaintKind::UntrustedExternalIngested,
+            "http_request(https://reaped-child.example)",
+        );
+        assert!(sup.merge_taint_into_run(&child_a, &ext_taint));
+
+        let mut personal_taint = SessionTaintState::default();
+        personal_taint.mark(
+            TaintKind::PersonalOutsideWorkspaceIngested,
+            "file_read(/Users/alice/secret.txt)",
+        );
+        assert!(sup.merge_taint_into_run(&child_b, &personal_taint));
+
+        // Remove child_a and reap_terminal child_b so zero RunHandles or strong taint_cells remain.
+        assert_eq!(
+            sup.remove(&child_a).await.unwrap(),
+            Some(RunStatus::Completed)
+        );
+        let reaped = sup.reap_terminal().await;
+        assert_eq!(reaped, vec![(child_b, RunStatus::Completed)]);
+        assert!(sup.list().await.is_empty());
+
+        // `recorded_session_taint()` MUST still report both taint axes from `latched_generation_taint`!
+        let retained = sup.recorded_session_taint();
+        assert!(
+            retained.has_combined_external_and_personal_taint(),
+            "reap_terminal/remove must never erase current-generation child taint: {retained:?}"
+        );
+        assert_eq!(retained.provenance.len(), 2);
+
+        // Interactive declassification resets `latched_generation_taint` and saturates at `u64::MAX`.
+        let guard = sup.acquire_declassification_guard();
+        assert!(sup.declassify_session_taint_with_guard(&guard) >= 1);
+        drop(guard);
+        assert_eq!(sup.declassification_generation(), 1);
+        assert!(!sup.recorded_session_taint().is_tainted());
+
+        sup.state
+            .declassification_generation
+            .store(u64::MAX, Ordering::Release);
+        sup.declassify_session_taint_by_interactive_user();
+        assert_eq!(
+            sup.declassification_generation(),
+            u64::MAX,
+            "declassification generation bump must saturate at u64::MAX without wrapping to 0"
+        );
+    }
+
+    #[test]
+    fn subagent_spec_with_session_taint_binds_generation_and_rejects_mismatched_sink_and_syncs_sup_gen(
+    ) {
+        let sup = RunSupervisor::new();
+        assert_eq!(sup.declassification_generation(), 0);
+
+        // 1. Registering a parent taint handle already at generation 2 advances `sup_gen` via `fetch_max`.
+        let advanced_handle = Arc::new(SyncRwLock::new(SessionTaintState::default()));
+        advanced_handle
+            .write()
+            .unwrap()
+            .declassify_by_interactive_user();
+        advanced_handle
+            .write()
+            .unwrap()
+            .declassify_by_interactive_user();
+        assert_eq!(
+            advanced_handle
+                .read()
+                .unwrap()
+                .declassification_generation(),
+            2
+        );
+        sup.register_parent_taint_handle(&advanced_handle);
+        assert_eq!(
+            sup.declassification_generation(),
+            2,
+            "register_parent_taint_handle must advance supervisor generation via fetch_max"
+        );
+
+        // 2. `with_session_taint` sets `captured_generation_bound = true`, and attaching a newer
+        //    post-clear `parent_taint_sink` refuses to launder stale generation-0 taint into generation 2!
+        let mut stale_gen0 = SessionTaintState::default();
+        stale_gen0.mark(
+            TaintKind::UntrustedExternalIngested,
+            "http_request(https://gen0-stale.example)",
+        );
+        let mismatched_spec = SubagentStartSpec::new("launder attempt", Config::default())
+            .with_session_taint(stale_gen0)
+            .with_parent_taint_sink(Arc::clone(&advanced_handle));
+        assert!(mismatched_spec.captured_generation_bound);
+        assert_eq!(mismatched_spec.captured_taint_generation, 0);
+        let err = sup
+            .validate_subagent_spec_taint_generation(&mismatched_spec)
+            .expect_err("mismatched sink generation must fail validation");
+        assert_eq!(err.captured_generation, 0);
+        assert_eq!(err.current_generation, 2);
+        assert!(err.carries_taint);
+
+        // 3. Even when supervisor generation is 0, attaching a stale generation-0 sink to a
+        //    generation-1 bound spec is rejected.
+        let sup_zero = RunSupervisor::new();
+        let gen0_sink = Arc::new(SyncRwLock::new(SessionTaintState::default()));
+        let reverse_mismatch = SubagentStartSpec::new("reverse mismatch", Config::default())
+            .with_captured_taint_generation(1)
+            .with_parent_taint_sink(gen0_sink);
+        assert!(sup_zero
+            .validate_subagent_spec_taint_generation(&reverse_mismatch)
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn md9_taint_clear_race_fenced_against_settling_child_and_terminal_merge() {
+        let sup = RunSupervisor::new();
+        let parent_sink = Arc::new(SyncRwLock::new(SessionTaintState::default()));
+        sup.register_parent_taint_handle(&parent_sink);
+
+        // 1. Hold `parent_sink.write()` while calling `telemetry.set_finished_now()` on a
+        //    background thread: `active_running_count()` MUST remain 1 until `set_finished_now`
+        //    completes its generation-checked merge into `parent_sink`, AND if generation bumps
+        //    while `set_finished_now` is waiting for `parent_sink.write()`, the stale gen-0
+        //    child taint MUST NOT merge into the post-clear generation-1 `parent_sink`!
+        let mut child_taint = SessionTaintState::default();
+        child_taint.mark(
+            TaintKind::UntrustedExternalIngested,
+            "web_fetch(https://pre-clear-race.example)",
+        );
+        let telemetry = Arc::new(RunTelemetry::new_with_cascade_and_taint(
+            Some("settling-child".to_string()),
+            1,
+            None,
+            None,
+            None,
+            child_taint.clone(),
+            Some(Arc::clone(&parent_sink)),
+        ));
+        telemetry.bind_supervisor_lifecycle_with_reservation(
+            0,
+            Arc::clone(&sup.state.declassification_generation),
+            Some(Arc::clone(&sup.state.latched_generation_taint)),
+            Arc::clone(&sup.state.active_runs),
+            false,
+        );
+        assert_eq!(sup.active_running_count(), 1);
+
+        let sink_write_hold = parent_sink.write().unwrap();
+        let tel_bg = Arc::clone(&telemetry);
+        let settle_handle = std::thread::spawn(move || {
+            tel_bg.set_finished_now();
+        });
+        // Give `set_finished_now` time to enter `parent_sink.write()` (after passing the outer
+        // generation check, BEFORE decrementing `active_runs`).
+        std::thread::sleep(Duration::from_millis(25));
+        assert_eq!(
+            sup.active_running_count(),
+            1,
+            "active_running_count must stay 1 until settling taint merge finishes"
+        );
+
+        // Simulate a generation bump + sink clear right before `sink_write_hold` releases.
+        sup.state
+            .declassification_generation
+            .store(1, Ordering::Release);
+        {
+            let mut latched = sup.state.latched_generation_taint.write().unwrap();
+            let mut clean = SessionTaintState::default();
+            clean.advance_declassification_generation_to(1);
+            *latched = (1, clean);
+        }
+        drop(sink_write_hold);
+        parent_sink
+            .write()
+            .unwrap()
+            .advance_declassification_generation_to(1);
+        settle_handle.join().expect("settle thread");
+
+        assert_eq!(sup.active_running_count(), 0);
+        assert!(
+            !parent_sink.read().unwrap().is_tainted(),
+            "post-clear generation-1 parent_sink must reject stale generation-0 settling taint"
+        );
+        assert!(
+            !sup.recorded_session_taint().is_tainted(),
+            "latched_generation_taint must remain clean after generation-1 clear"
+        );
+
+        // 2. Also verify `merge_taint_into_run` on an already-terminal run cannot re-taint
+        //    `parent_sink` or `latched_generation_taint` after `/taint clear` advances generation!
+        let sup2 = RunSupervisor::new();
+        let sink2 = Arc::new(SyncRwLock::new(SessionTaintState::default()));
+        sup2.register_parent_taint_handle(&sink2);
+        let run_id = sup2
+            .spawn("trivial".to_string(), async move { Ok(()) })
+            .await;
+        sup2.wait_result(&run_id, Some(Duration::from_secs(2)))
+            .await
+            .expect("trivial run settles");
+        {
+            let runs = sup2.state.runs.read().unwrap();
+            assert_eq!(
+                runs.get(&run_id)
+                    .unwrap()
+                    .telemetry
+                    .spawn_declassification_gen
+                    .load(Ordering::Acquire),
+                0
+            );
+        }
+        assert!(sup2.merge_taint_into_run(&run_id, &child_taint));
+        assert!(sup2.recorded_session_taint().is_tainted());
+
+        sup2.declassify_session_taint_by_interactive_user();
+        assert_eq!(sup2.declassification_generation(), 1);
+        assert!(!sup2.recorded_session_taint().is_tainted());
+        assert!(!sink2.read().unwrap().is_tainted());
+        assert!(
+            !sup2.merge_taint_into_run(&run_id, &child_taint),
+            "merge_taint_into_run on pre-clear run must fail closed after /taint clear"
+        );
+        assert!(!sup2.recorded_session_taint().is_tainted());
+        assert!(!sink2.read().unwrap().is_tainted());
     }
 }
 

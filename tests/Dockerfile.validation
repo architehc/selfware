@@ -53,7 +53,7 @@ RUN mkdir -p src/bin crates/selfware-mobile/src crates/selfware-web/src system_t
     echo "" > tests/integration/mod.rs
 
 # Build deps only (layer cache)
-RUN cargo build --release && rm -rf src benches tests system_tests experiments crates
+RUN cargo build --release --locked && rm -rf src benches tests system_tests experiments crates
 
 # Copy real source
 COPY src ./src
@@ -72,11 +72,13 @@ COPY selfware-qa-schema.yaml ./selfware-qa-schema.yaml
 # Keep dependency caching independent of the source revision. build.rs emitted
 # `rerun-if-env-changed`, so Cargo reruns it when this argument is provided.
 ARG SELFWARE_GIT_SHA=unknown
+ARG SELFWARE_BUILD_CONTEXT_DIRTY=""
+ARG SELFWARE_BUILD_CONTEXT_SHA256=""
 
 RUN touch src/main.rs src/lib.rs
 
 # Build release binary
-RUN cargo build --release --bin selfware
+RUN cargo build --release --locked --bin selfware
 
 # Strip for smaller image
 RUN strip /app/target/release/selfware
@@ -88,6 +90,13 @@ RUN strip /app/target/release/selfware
 # validation runtime on the same pinned toolchain as the builder so the user
 # journey exercises an environment that satisfies the project's Rust version.
 FROM docker.io/library/rust:1.95-bookworm
+
+ARG SELFWARE_GIT_SHA=unknown
+ARG SELFWARE_BUILD_CONTEXT_DIRTY=""
+ARG SELFWARE_BUILD_CONTEXT_SHA256=""
+LABEL org.opencontainers.image.revision="${SELFWARE_GIT_SHA}" \
+      design.selfware.build.context.dirty="${SELFWARE_BUILD_CONTEXT_DIRTY}" \
+      design.selfware.build.context.sha256="${SELFWARE_BUILD_CONTEXT_SHA256}"
 
 # Runtime deps + language toolchains for template / QA validation
 RUN apt-get update && apt-get install -y --no-install-recommends \

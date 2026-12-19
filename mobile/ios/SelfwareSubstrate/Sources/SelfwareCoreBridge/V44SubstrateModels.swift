@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 // MARK: - v4.4 Voice Clarification & Biometric Confirmation Models
@@ -658,12 +659,16 @@ public struct ChainedVoiceDispatchResult: Codable, Identifiable, Equatable, Send
 // MARK: - Hardware Biometric Approval Proof & Shamir GF(256) Models
 
 /// Hardware-bound biometric approval proof matching Rust `pq_identity::BiometricApprovalProof`
-/// (`pq_identity.rs:865-876`).
+/// (`pq_identity.rs:865-876`) with enrolled P-256 public key and verifiable ECDSA signature (`Mobile P1 #4`).
 public struct BiometricApprovalProofModel: Codable, Equatable, Sendable {
+    public static let maxProofAgeSeconds: UInt64 = 300
+    public static let maxFutureSkewSeconds: UInt64 = 30
+
     public let challengeNonce: String
     public let intentSha256: String
     public let hsmPosture: String
     public let attestationPayload: String
+    public let publicKeyHex: String?
     public let verifiedAtUnix: UInt64
 
     public init(
@@ -671,12 +676,14 @@ public struct BiometricApprovalProofModel: Codable, Equatable, Sendable {
         intentSha256: String,
         hsmPosture: String,
         attestationPayload: String,
-        verifiedAtUnix: UInt64
+        verifiedAtUnix: UInt64,
+        publicKeyHex: String? = nil
     ) {
         self.challengeNonce = challengeNonce
         self.intentSha256 = intentSha256
         self.hsmPosture = hsmPosture
         self.attestationPayload = attestationPayload
+        self.publicKeyHex = publicKeyHex?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         self.verifiedAtUnix = verifiedAtUnix
     }
 
@@ -685,6 +692,7 @@ public struct BiometricApprovalProofModel: Codable, Equatable, Sendable {
         case intentSha256, intent_sha256
         case hsmPosture, hsm_posture
         case attestationPayload, attestation_payload
+        case publicKeyHex, public_key_hex, biometric_pubkey_hex
         case verifiedAtUnix, verified_at_unix
     }
 
@@ -694,6 +702,10 @@ public struct BiometricApprovalProofModel: Codable, Equatable, Sendable {
         self.intentSha256 = c.decodeV44First(String.self, forKeys: [.intent_sha256, .intentSha256]) ?? ""
         self.hsmPosture = c.decodeV44First(String.self, forKeys: [.hsm_posture, .hsmPosture]) ?? "unknown"
         self.attestationPayload = c.decodeV44First(String.self, forKeys: [.attestation_payload, .attestationPayload]) ?? ""
+        self.publicKeyHex = c.decodeV44First(
+            String.self,
+            forKeys: [.public_key_hex, .publicKeyHex, .biometric_pubkey_hex]
+        )?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         self.verifiedAtUnix = c.decodeV44First(UInt64.self, forKeys: [.verified_at_unix, .verifiedAtUnix]) ?? 0
     }
 
@@ -703,7 +715,127 @@ public struct BiometricApprovalProofModel: Codable, Equatable, Sendable {
         try c.encode(intentSha256, forKey: .intent_sha256)
         try c.encode(hsmPosture, forKey: .hsm_posture)
         try c.encode(attestationPayload, forKey: .attestation_payload)
+        try c.encodeIfPresent(publicKeyHex, forKey: .public_key_hex)
         try c.encode(verifiedAtUnix, forKey: .verified_at_unix)
+    }
+
+    /// Canonical SHA-256 hex digest over `"<nonce>|<intentSummary>"`.
+    public static func computeIntentSha256(challengeNonce: String, intentSummary: String) -> String {
+        let trimmedNonce = challengeNonce.trimmingCharacters(in: .whitespacesAndNewlines)
+        let digestInput = Data("\(trimmedNonce)|\(intentSummary)".utf8)
+        return SHA256.hash(data: digestInput).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Deterministically signs a canonical `BiometricApprovalProofModel` using a `P256.Signing.PrivateKey`.
+    public static func signWithP256(
+        privateKey: P256.Signing.PrivateKey,
+        challengeNonce: String,
+        intentSummary: String,
+        hsmPosture: String,
+        verifiedAtUnix: UInt64 = UInt64(Date().timeIntervalSince1970)
+    ) throws -> BiometricApprovalProofModel {
+        let trimmedNonce = challengeNonce.trimmingCharacters(in: .whitespacesAndNewlines)
+        let intentSha = computeIntentSha256(challengeNonce: trimmedNonce, intentSummary: intentSummary)
+        let sig = try privateKey.signature(for: Data(intentSha.utf8))
+        let sigHex = sig.derRepresentation.map { String(format: "%02x", $0) }.joined()
+        let pubHex = privateKey.publicKey.x963Representation.map { String(format: "%02x", $0) }.joined()
+        return BiometricApprovalProofModel(
+            challengeNonce: trimmedNonce,
+            intentSha256: intentSha,
+            hsmPosture: hsmPosture,
+            attestationPayload: sigHex,
+            verifiedAtUnix: verifiedAtUnix,
+            publicKeyHex: pubHex
+        )
+    }
+
+    /// Cryptographically verifies the P-256 ECDSA DER signature in `attestationPayload` against `publicKeyHex`
+    /// over `Data(intentSha256.utf8)`, enforcing challenge-nonce equality, honest posture allowlist, and bounded timestamp age (`Mobile P1 #4`).
+    public func verifyCryptographicSignature(
+        expectedChallengeNonce: String,
+        expectedIntentSummary: String? = nil,
+        expectedPublicKeyHex: String? = nil,
+        nowUnix: UInt64 = UInt64(Date().timeIntervalSince1970),
+        requireHardwareEnclavePosture: Bool = false
+    ) throws {
+        let trimmedExpectedNonce = expectedChallengeNonce.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmedExpectedNonce.count >= 16,
+              challengeNonce.trimmingCharacters(in: .whitespacesAndNewlines) == trimmedExpectedNonce
+        else {
+            throw SelfwareCoreError.backendError("Biometric approval proof rejected: challenge_nonce mismatch.")
+        }
+
+        let cleanedIntentSha = intentSha256.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard MeshHexCodec.isValidLowerOrUpperHex(cleanedIntentSha, byteCount: 32) else {
+            throw SelfwareCoreError.backendError("Biometric approval proof rejected: malformed 64-hex intent_sha256.")
+        }
+        if let expectedIntentSummary {
+            let expectedSha = Self.computeIntentSha256(
+                challengeNonce: trimmedExpectedNonce,
+                intentSummary: expectedIntentSummary
+            )
+            guard cleanedIntentSha == expectedSha else {
+                throw SelfwareCoreError.backendError("Biometric approval proof rejected: intent_sha256 mismatch for intent.")
+            }
+        }
+
+        let allowedPostures: Set<String> = requireHardwareEnclavePosture
+            ? ["secure_enclave"]
+            : ["secure_enclave", "ios_simulator_virtual_keychain", "software_ephemeral_p256_fallback"]
+        let cleanPosture = hsmPosture.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard allowedPostures.contains(cleanPosture) else {
+            throw SelfwareCoreError.backendError("Biometric approval proof rejected: untrusted hsm_posture '\(hsmPosture)'.")
+        }
+
+        guard verifiedAtUnix > 0,
+              verifiedAtUnix <= nowUnix &+ Self.maxFutureSkewSeconds,
+              nowUnix <= verifiedAtUnix &+ Self.maxProofAgeSeconds
+        else {
+            throw SelfwareCoreError.backendError("Biometric approval proof rejected: timestamp out of freshness window.")
+        }
+
+        guard let rawPubHex = publicKeyHex?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !rawPubHex.isEmpty
+        else {
+            throw SelfwareCoreError.backendError("Biometric approval proof rejected: missing enrolled P-256 public_key_hex.")
+        }
+        if let pinnedPub = expectedPublicKeyHex?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !pinnedPub.isEmpty,
+           rawPubHex != pinnedPub
+        {
+            throw SelfwareCoreError.backendError("Biometric approval proof rejected: P-256 public_key_hex mismatch against enrolled key.")
+        }
+
+        let verifyingKey: P256.Signing.PublicKey
+        if let x963Data = MeshHexCodec.decodeHex(rawPubHex, expectedBytes: 65) {
+            do {
+                verifyingKey = try P256.Signing.PublicKey(x963Representation: x963Data)
+            } catch {
+                throw SelfwareCoreError.backendError("Biometric approval proof rejected: invalid X9.63 P-256 public key.")
+            }
+        } else if let derData = MeshHexCodec.decodeHex(rawPubHex), !derData.isEmpty {
+            do {
+                verifyingKey = try P256.Signing.PublicKey(derRepresentation: derData)
+            } catch {
+                throw SelfwareCoreError.backendError("Biometric approval proof rejected: invalid DER P-256 public key.")
+            }
+        } else {
+            throw SelfwareCoreError.backendError("Biometric approval proof rejected: malformed P-256 public_key_hex.")
+        }
+
+        let cleanSigHex = attestationPayload.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let sigDerData = MeshHexCodec.decodeHex(cleanSigHex), sigDerData.count >= 64 else {
+            throw SelfwareCoreError.backendError("Biometric approval proof rejected: malformed P-256 ECDSA signature hex.")
+        }
+        let ecdsaSig: P256.Signing.ECDSASignature
+        do {
+            ecdsaSig = try P256.Signing.ECDSASignature(derRepresentation: sigDerData)
+        } catch {
+            throw SelfwareCoreError.backendError("Biometric approval proof rejected: invalid DER ECDSA signature encoding.")
+        }
+        guard verifyingKey.isValidSignature(ecdsaSig, for: Data(cleanedIntentSha.utf8)) else {
+            throw SelfwareCoreError.backendError("Biometric approval proof rejected: P-256 ECDSA signature verification failed.")
+        }
     }
 }
 

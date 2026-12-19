@@ -44,6 +44,7 @@ fn budget_is_parsed_from_the_workflow_yaml() {
         WorkflowBudget {
             max_wall_secs: None,
             max_tokens: Some(100),
+            max_tool_calls: None,
         }
     );
     assert!(executor.budget("unknown").is_unbounded());
@@ -365,6 +366,7 @@ fn measured_tokens_fall_back_to_prompt_plus_completion() {
     let under_cap_budget = WorkflowBudget {
         max_wall_secs: None,
         max_tokens: Some(100),
+        max_tool_calls: None,
     };
     assert_eq!(
         under_cap_budget.exceeded(0, &telemetry),
@@ -409,6 +411,7 @@ workflows:
         WorkflowBudget {
             max_wall_secs: Some(600),
             max_tokens: Some(5000),
+            max_tool_calls: None,
         }
     );
     assert!(executor.get("main_flow").is_some());
@@ -1266,8 +1269,8 @@ async fn lean_workflow_bounds_formal_table_conformance() {
         serde_json::from_str(raw).expect("valid formal/workflow_table.json");
     assert_eq!(
         rows.len(),
-        50,
-        "formal/workflow_table.json must contain all 50 W1..W8 conformance rows"
+        62,
+        "formal/workflow_table.json must contain all 62 W1..W8 conformance rows"
     );
 
     let mut counts: HashMap<String, usize> = HashMap::new();
@@ -1475,6 +1478,475 @@ steps:
                 );
             }
 
+            "w4_step_validity" => {
+                let (def_match, input_match, upstream_inv) = match input_spec.as_str() {
+                    "comp=true,def=true,in=true,up_inv=false" => (true, true, false),
+                    "comp=true,def=false,in=true,up_inv=false" => (false, true, false),
+                    "comp=true,def=true,in=false,up_inv=false" => (true, false, false),
+                    "comp=true,def=true,in=true,up_inv=true" => (true, true, true),
+                    other => {
+                        panic!("unknown w4_step_validity input in workflow_table.json: {other}")
+                    }
+                };
+                let dir = tempfile::tempdir().unwrap();
+                let store = CheckpointStore::for_workspace(dir.path());
+                let executed = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+                let executed_cl = Arc::clone(&executed);
+                let gate_pass = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let gate_cl = Arc::clone(&gate_pass);
+                let make_exec =
+                    |ex: Arc<std::sync::Mutex<Vec<String>>>,
+                     gp: Arc<std::sync::atomic::AtomicBool>| {
+                        WorkflowExecutor::new().with_tool_handler(Box::new(move |_name, args| {
+                            let sid = args.get("sid").cloned().unwrap_or_default();
+                            let fail_gate = sid == "gate" && !gp.load(Ordering::SeqCst);
+                            ex.lock().unwrap().push(sid);
+                            Box::pin(async move {
+                                if fail_gate {
+                                    Err(anyhow!("gate hold"))
+                                } else {
+                                    Ok("ok".to_string())
+                                }
+                            })
+                        }))
+                    };
+                let base_yaml = |up_msg: &str, target_msg: &str| {
+                    format!(
+                        r#"
+name: w4_validity
+inputs:
+  - name: flavor
+    type: string
+    default: vanilla
+steps:
+  - id: up
+    name: Up
+    type: tool
+    tool: run
+    args:
+      sid: up
+      msg: "{up_msg}"
+  - id: target
+    name: Target
+    type: tool
+    tool: run
+    depends_on: [up]
+    args:
+      sid: target
+      msg: "{target_msg}:${{flavor}}"
+  - id: gate
+    name: Gate
+    type: tool
+    tool: run
+    depends_on: [target]
+    args:
+      sid: gate
+"#
+                    )
+                };
+                let mut exec1 = make_exec(Arc::clone(&executed_cl), Arc::clone(&gate_cl));
+                exec1.load_yaml(&base_yaml("u1", "t1")).unwrap();
+                let fresh = WorkflowRun::fresh(store.clone(), "w4_validity");
+                let run_id = fresh.run_id.clone();
+                let seg1 = exec1
+                    .execute_run(
+                        "w4_validity",
+                        HashMap::new(),
+                        dir.path().to_path_buf(),
+                        fresh,
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(seg1.status, WorkflowStatus::Failed);
+
+                executed.lock().unwrap().clear();
+                gate_pass.store(true, Ordering::SeqCst);
+                let up_msg2 = if upstream_inv { "u2_changed" } else { "u1" };
+                let target_msg2 = if def_match { "t1" } else { "t2_changed" };
+                let mut resume_inputs = HashMap::new();
+                if !input_match {
+                    resume_inputs
+                        .insert("flavor".to_string(), VarValue::String("cocoa".to_string()));
+                }
+                let mut exec2 = make_exec(Arc::clone(&executed_cl), Arc::clone(&gate_cl));
+                exec2.load_yaml(&base_yaml(up_msg2, target_msg2)).unwrap();
+                let seg2 = exec2
+                    .execute_run(
+                        "w4_validity",
+                        resume_inputs,
+                        dir.path().to_path_buf(),
+                        WorkflowRun::resume(store, &run_id).unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(seg2.status, WorkflowStatus::Completed);
+                let target_was_skipped = !executed.lock().unwrap().iter().any(|s| s == "target");
+                let actual = format!("valid={target_was_skipped}");
+                assert_eq!(
+                    actual.as_str(),
+                    expected.as_str(),
+                    "W4b mismatch for {input_spec}"
+                );
+            }
+
+            "w4_segment_budget" => {
+                let (
+                    (s_tok, s_est, s_tools, s_wall, s_unm),
+                    (g_tok, g_est, g_tools, g_wall, g_unm),
+                ) = match input_spec.as_str() {
+                    "saved=60/50/1/400/false,seg=50/40/2/350/false" => (
+                        (60u64, 50u64, 1usize, 400u64, false),
+                        (50u64, 40u64, 2usize, 350u64, false),
+                    ),
+                    "saved=40/40/1/200/true,seg=30/30/0/150/false" => {
+                        ((40, 40, 1, 200, true), (30, 30, 0, 150, false))
+                    }
+                    "saved=30/30/0/100/false,seg=0/25/1/120/true" => {
+                        ((30, 30, 0, 100, false), (0, 25, 1, 120, true))
+                    }
+                    other => {
+                        panic!("unknown w4_segment_budget input in workflow_table.json: {other}")
+                    }
+                };
+                let mut ctx = WorkflowContext::new("/tmp");
+                ctx.prior_tokens_used = s_tok;
+                ctx.prior_estimated_tokens = s_est;
+                ctx.prior_tool_calls = s_tools;
+                ctx.prior_elapsed_wall_ms = s_wall;
+                ctx.prior_unmetered_tokens_latched = s_unm;
+                if s_unm {
+                    ctx.prior_unmetered_llm_calls = 1;
+                }
+                ctx.telemetry.total_tokens = g_tok;
+                if !g_unm && g_tok > 0 {
+                    ctx.telemetry.prompt_tokens = g_tok;
+                }
+                if g_unm {
+                    ctx.telemetry.unmetered_llm_calls = 1;
+                }
+                ctx.segment_estimated_tokens
+                    .store(g_est, std::sync::atomic::Ordering::Relaxed);
+                ctx.segment_tool_calls
+                    .store(g_tools, std::sync::atomic::Ordering::Relaxed);
+                let tot_wall = s_wall + g_wall;
+                let actual = format!(
+                    "tok={}:est={}:tools={}:wall={}:unm={}",
+                    ctx.cumulative_tokens_used(),
+                    ctx.cumulative_estimated_tokens(),
+                    ctx.cumulative_tool_calls(),
+                    tot_wall,
+                    ctx.unmetered_tokens_latched()
+                );
+                assert_eq!(
+                    actual.as_str(),
+                    expected.as_str(),
+                    "W4c mismatch for {input_spec}"
+                );
+            }
+
+            "w4_effective_resume" => {
+                let dir = tempfile::tempdir().unwrap();
+                let store = CheckpointStore::for_workspace(dir.path());
+                let executed = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+                let executed_cl = Arc::clone(&executed);
+                let gate_pass = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let gate_cl = Arc::clone(&gate_pass);
+                let s1_pass = Arc::new(std::sync::atomic::AtomicBool::new(true));
+                let s1_cl = Arc::clone(&s1_pass);
+
+                let build_exec =
+                    |ex: Arc<std::sync::Mutex<Vec<String>>>,
+                     gp: Arc<std::sync::atomic::AtomicBool>,
+                     s1p: Arc<std::sync::atomic::AtomicBool>| {
+                        WorkflowExecutor::new().with_tool_handler(Box::new(move |_name, args| {
+                            let sid = args.get("sid").cloned().unwrap_or_default();
+                            let fail_gate = sid == "gate" && !gp.load(Ordering::SeqCst);
+                            let fail_s1 = sid == "1" && !s1p.load(Ordering::SeqCst);
+                            ex.lock().unwrap().push(sid);
+                            Box::pin(async move {
+                                if fail_gate || fail_s1 {
+                                    Err(anyhow!("step held"))
+                                } else {
+                                    Ok("ok".to_string())
+                                }
+                            })
+                        }))
+                    };
+
+                let (actual_skip, actual_inv) = match input_spec.as_str() {
+                    "cp=true,wf_in=true,child=unchanged,dag=clean"
+                    | "cp=true,wf_in=true,child=edited,dag=downstream"
+                    | "cp=true,wf_in=false,child=unchanged,dag=clean" => {
+                        let edit_child =
+                            input_spec == "cp=true,wf_in=true,child=edited,dag=downstream";
+                        let change_wf_in =
+                            input_spec == "cp=true,wf_in=false,child=unchanged,dag=clean";
+                        let mk_yaml = |child_payload: &str| {
+                            format!(
+                                r#"
+name: w4_eff_cond
+inputs:
+  - name: env_tag
+    type: string
+    default: dev
+steps:
+  - id: "1"
+    name: CondParent
+    type: condition
+    if: "true"
+    then: [child_a]
+  - id: child_a
+    name: ChildA
+    type: tool
+    tool: run
+    args:
+      sid: child_a
+      payload: "{child_payload}:${{env_tag}}"
+  - id: "2"
+    name: Downstream
+    type: tool
+    tool: run
+    depends_on: ["1"]
+    args:
+      sid: "2"
+  - id: gate
+    name: Gate
+    type: tool
+    tool: run
+    depends_on: ["2"]
+    args:
+      sid: gate
+"#
+                            )
+                        };
+                        let mut e1 = build_exec(
+                            Arc::clone(&executed_cl),
+                            Arc::clone(&gate_cl),
+                            Arc::clone(&s1_cl),
+                        );
+                        e1.load_yaml(&mk_yaml("v1")).unwrap();
+                        let fresh = WorkflowRun::fresh(store.clone(), "w4_eff_cond");
+                        let run_id = fresh.run_id.clone();
+                        let r1 = e1
+                            .execute_run(
+                                "w4_eff_cond",
+                                HashMap::new(),
+                                dir.path().to_path_buf(),
+                                fresh,
+                            )
+                            .await
+                            .unwrap();
+                        assert_eq!(r1.status, WorkflowStatus::Failed);
+
+                        executed.lock().unwrap().clear();
+                        gate_pass.store(true, Ordering::SeqCst);
+                        let mut e2 = build_exec(
+                            Arc::clone(&executed_cl),
+                            Arc::clone(&gate_cl),
+                            Arc::clone(&s1_cl),
+                        );
+                        e2.load_yaml(&mk_yaml(if edit_child { "v2_edited" } else { "v1" }))
+                            .unwrap();
+                        let mut in2 = HashMap::new();
+                        if change_wf_in {
+                            in2.insert("env_tag".to_string(), VarValue::String("prod".to_string()));
+                        }
+                        let r2 = e2
+                            .execute_run(
+                                "w4_eff_cond",
+                                in2,
+                                dir.path().to_path_buf(),
+                                WorkflowRun::resume(store, &run_id).unwrap(),
+                            )
+                            .await
+                            .unwrap();
+                        assert_eq!(r2.status, WorkflowStatus::Completed);
+                        let ran = executed.lock().unwrap().clone();
+                        let skipped_2 = !ran.iter().any(|s| s == "2");
+                        let mut inv = Vec::new();
+                        if ran.iter().any(|s| s == "child_a") {
+                            inv.push("1");
+                        }
+                        if ran.iter().any(|s| s == "2") {
+                            inv.push("2");
+                        }
+                        (skipped_2, inv.join("_"))
+                    }
+                    "cp=true,wf_in=true,child=unchanged,dag=upstream_uncompleted" => {
+                        // Step 1 was optional and FAILED in Run 1 (so absent from `completed_steps`),
+                        // while optional/independent Step 2 completed in Run 1 without `depends_on: ["1"]`,
+                        // and in Run 2 (or with optional Step 1 uncompleted + Step 2 depending on Step 1 via `failed(1)` / optional dep):
+                        // test an uncompleted upstream step `"1"` inserted before `"2"` where `"2"` completed in Run 1
+                        // and `"1"` was optional & failed in Run 1 while `"2"` (condition/tool) referenced `"1"`.
+                        s1_pass.store(false, Ordering::SeqCst);
+                        let yaml = r#"
+name: w4_uncomp_up
+steps:
+  - id: "1"
+    name: OptionalUpstream
+    type: tool
+    tool: run
+    required: false
+    args:
+      sid: "1"
+  - id: "2"
+    name: DownstreamOn1
+    type: condition
+    if: "failed(1)"
+    then: [c2]
+    else: [c2]
+  - id: c2
+    name: C2
+    type: tool
+    tool: run
+    args:
+      sid: "2"
+  - id: gate
+    name: Gate
+    type: tool
+    tool: run
+    depends_on: ["2"]
+    args:
+      sid: gate
+"#;
+                        let mut e1 = build_exec(
+                            Arc::clone(&executed_cl),
+                            Arc::clone(&gate_cl),
+                            Arc::clone(&s1_cl),
+                        );
+                        e1.load_yaml(yaml).unwrap();
+                        let fresh = WorkflowRun::fresh(store.clone(), "w4_uncomp_up");
+                        let run_id = fresh.run_id.clone();
+                        let r1 = e1
+                            .execute_run(
+                                "w4_uncomp_up",
+                                HashMap::new(),
+                                dir.path().to_path_buf(),
+                                fresh,
+                            )
+                            .await
+                            .unwrap();
+                        assert_eq!(r1.status, WorkflowStatus::Failed);
+                        let cp1 = store.load(&run_id).unwrap();
+                        assert!(!cp1.completed_steps.contains_key("1"));
+                        assert!(cp1.completed_steps.contains_key("2"));
+
+                        executed.lock().unwrap().clear();
+                        s1_pass.store(true, Ordering::SeqCst);
+                        gate_pass.store(true, Ordering::SeqCst);
+                        let r2 = e1
+                            .execute_run(
+                                "w4_uncomp_up",
+                                HashMap::new(),
+                                dir.path().to_path_buf(),
+                                WorkflowRun::resume(store, &run_id).unwrap(),
+                            )
+                            .await
+                            .unwrap();
+                        assert_eq!(r2.status, WorkflowStatus::Completed);
+                        let ran = executed.lock().unwrap().clone();
+                        let skipped_2 = !ran.iter().any(|s| s == "2");
+                        let mut inv = Vec::new();
+                        if ran.iter().any(|s| s == "1") {
+                            inv.push("1");
+                        }
+                        if ran.iter().any(|s| s == "2") {
+                            inv.push("2");
+                        }
+                        (skipped_2, inv.join("_"))
+                    }
+                    "cp=true,wf_in=true,child=unchanged,dag=transitive_3hop" => {
+                        let mk_yaml = |s1_ver: &str| {
+                            format!(
+                                r#"
+name: w4_3hop
+steps:
+  - id: "1"
+    name: S1
+    type: tool
+    tool: run
+    args:
+      sid: "1"
+      v: "{s1_ver}"
+  - id: "2"
+    name: S2
+    type: tool
+    tool: run
+    depends_on: ["1"]
+    args:
+      sid: "2"
+  - id: "3"
+    name: S3
+    type: tool
+    tool: run
+    depends_on: ["2"]
+    args:
+      sid: "3"
+  - id: gate
+    name: Gate
+    type: tool
+    tool: run
+    depends_on: ["3"]
+    args:
+      sid: gate
+"#
+                            )
+                        };
+                        let mut e1 = build_exec(
+                            Arc::clone(&executed_cl),
+                            Arc::clone(&gate_cl),
+                            Arc::clone(&s1_cl),
+                        );
+                        e1.load_yaml(&mk_yaml("v1")).unwrap();
+                        let fresh = WorkflowRun::fresh(store.clone(), "w4_3hop");
+                        let run_id = fresh.run_id.clone();
+                        let r1 = e1
+                            .execute_run("w4_3hop", HashMap::new(), dir.path().to_path_buf(), fresh)
+                            .await
+                            .unwrap();
+                        assert_eq!(r1.status, WorkflowStatus::Failed);
+
+                        executed.lock().unwrap().clear();
+                        gate_pass.store(true, Ordering::SeqCst);
+                        let mut e2 = build_exec(
+                            Arc::clone(&executed_cl),
+                            Arc::clone(&gate_cl),
+                            Arc::clone(&s1_cl),
+                        );
+                        e2.load_yaml(&mk_yaml("v2_changed")).unwrap();
+                        let r2 = e2
+                            .execute_run(
+                                "w4_3hop",
+                                HashMap::new(),
+                                dir.path().to_path_buf(),
+                                WorkflowRun::resume(store, &run_id).unwrap(),
+                            )
+                            .await
+                            .unwrap();
+                        assert_eq!(r2.status, WorkflowStatus::Completed);
+                        let ran = executed.lock().unwrap().clone();
+                        let skipped_3 = !ran.iter().any(|s| s == "3");
+                        let mut inv = Vec::new();
+                        for id in ["1", "2", "3"] {
+                            if ran.iter().any(|s| s == id) {
+                                inv.push(id);
+                            }
+                        }
+                        (skipped_3, inv.join("_"))
+                    }
+                    other => {
+                        panic!("unknown w4_effective_resume input in workflow_table.json: {other}")
+                    }
+                };
+
+                let actual = format!("skip={actual_skip}:inv={actual_inv}");
+                assert_eq!(
+                    actual.as_str(),
+                    expected.as_str(),
+                    "W4d mismatch for {input_spec}"
+                );
+            }
+
             "w5_usage_completeness" => {
                 let (p, c, t, floor_verified): (Option<u32>, Option<u32>, Option<u32>, bool) =
                     match input_spec.as_str() {
@@ -1603,6 +2075,7 @@ steps:
                 let budget = WorkflowBudget {
                     max_wall_secs: None,
                     max_tokens: Some(100),
+                    max_tool_calls: None,
                 };
                 let exceeded = budget.exceeded(0, &ctx.telemetry);
                 let next_used = ctx.telemetry.measured_tokens();
@@ -2115,6 +2588,9 @@ steps:
     assert_eq!(counts.get("w2_backoff"), Some(&3));
     assert_eq!(counts.get("w3_step_budget"), Some(&2));
     assert_eq!(counts.get("w4_resume"), Some(&2));
+    assert_eq!(counts.get("w4_step_validity"), Some(&4));
+    assert_eq!(counts.get("w4_segment_budget"), Some(&3));
+    assert_eq!(counts.get("w4_effective_resume"), Some(&5));
     assert_eq!(counts.get("w5_usage_completeness"), Some(&8));
     assert_eq!(counts.get("w5_capped_step"), Some(&6));
     assert_eq!(counts.get("w6_workflow_outcome"), Some(&4));
@@ -2509,27 +2985,39 @@ steps:
 
 #[tokio::test]
 async fn zero_valued_declarative_budgets_normalize_consistently_with_agent_config() {
-    // 1. `WorkflowBudget::from_agent_config` and `.normalized()` treat 0 as unset (`None`),
-    //    matching `AgentConfig` / `RunBudgets::from_config`.
+    // 1. `CT-3` / `P2-12`: `WorkflowBudget::try_from_agent_config` rejects explicit `Some(0)`
+    //    caps fail-closed, and infallible `WorkflowBudget::from_agent_config` clamps `Some(0)`
+    //    to an exhausted 0-budget rather than unbounded (`None` is unbounded).
     let agent_cfg = crate::config::AgentConfig {
         max_wall_secs: Some(0),
         max_budget_tokens: Some(0),
         ..Default::default()
     };
+    assert!(
+        WorkflowBudget::try_from_agent_config(&agent_cfg).is_err(),
+        "CT-3: try_from_agent_config must reject explicit Some(0) caps"
+    );
     let wf_budget = WorkflowBudget::from_agent_config(&agent_cfg);
-    assert!(wf_budget.is_unbounded(), "{wf_budget:?}");
+    assert!(
+        !wf_budget.is_unbounded()
+            && wf_budget.max_wall_secs == Some(0)
+            && wf_budget.max_tokens == Some(0)
+            && wf_budget.max_tool_calls == Some(0),
+        "CT-3: infallible from_agent_config must fail closed on Some(0), got {wf_budget:?}"
+    );
     assert_eq!(
         WorkflowBudget {
             max_wall_secs: Some(0),
             max_tokens: Some(0),
+            max_tool_calls: Some(0),
         }
         .normalized(),
         WorkflowBudget::default()
     );
 
-    // 2. Declarative YAML `max_wall_secs: 0`, `max_tokens: 0`, step `timeout_secs: 0`,
-    //    and LLM step `max_tokens: 0` normalize to unset/defaults so the workflow runs
-    //    cleanly instead of timing out at 0ms or assuming a 0-token completion cap.
+    // 2. Omitted top-level YAML workflow caps are unbounded (`None`), while step-level
+    //    operational `timeout_secs: 0` and LLM step `max_tokens: 0` fall back to executor/model
+    //    defaults cleanly.
     let seen_runtime_max = Arc::new(std::sync::Mutex::new(Vec::<Option<usize>>::new()));
     let seen_cl = Arc::clone(&seen_runtime_max);
     let mut exec = WorkflowExecutor::new()
@@ -2547,9 +3035,7 @@ async fn zero_valued_declarative_budgets_normalize_consistently_with_agent_confi
         }));
     exec.load_yaml(
         r#"
-name: yaml_zero_normalized
-max_wall_secs: 0
-max_tokens: 0
+name: yaml_omitted_unbounded
 steps:
   - id: ask
     name: Ask
@@ -2561,12 +3047,12 @@ steps:
     )
     .unwrap();
     assert!(
-        exec.budget("yaml_zero_normalized").is_unbounded(),
-        "YAML 0-valued workflow caps must normalize to unbounded"
+        exec.budget("yaml_omitted_unbounded").is_unbounded(),
+        "omitted YAML workflow caps must be unbounded"
     );
     let res = exec
         .execute(
-            "yaml_zero_normalized",
+            "yaml_omitted_unbounded",
             HashMap::new(),
             PathBuf::from("/tmp"),
         )
@@ -2578,15 +3064,16 @@ steps:
     // 3. Explicit programmatic `set_budget(..., WorkflowBudget { max_wall_secs: Some(0), .. })`
     //    preserves immediate 0-second budget exhaustion.
     exec.set_budget(
-        "yaml_zero_normalized",
+        "yaml_omitted_unbounded",
         WorkflowBudget {
             max_wall_secs: Some(0),
             max_tokens: None,
+            max_tool_calls: None,
         },
     );
     let stopped = exec
         .execute(
-            "yaml_zero_normalized",
+            "yaml_omitted_unbounded",
             HashMap::new(),
             PathBuf::from("/tmp"),
         )
@@ -2601,23 +3088,18 @@ steps:
         })
     ));
 
-    // 4. Unified zero semantics & invalid cost-cap rejection:
-    //    `max_cost_usd: Some(0.0)` normalizes cleanly to unbounded, whereas
-    //    negative or non-finite cost caps (`-1.0`, `NaN`, `INFINITY`) return `Err`
-    //    in `WorkflowBudget::try_from_agent_config` and `WorkflowExecutor::load_yaml`,
-    //    and fail closed (`max_tokens: Some(0)`) in infallible `from_agent_config`.
-    let zero_cost_cfg = crate::config::AgentConfig {
-        max_wall_secs: Some(0),
-        max_budget_tokens: Some(0),
-        max_cost_usd: Some(0.0),
-        ..Default::default()
-    };
-    assert!(WorkflowBudget::try_from_agent_config(&zero_cost_cfg)
+    // 4. Unified fail-closed zero & invalid cap rejection (`CT-3` / `P2-12`):
+    //    `None` / omitted caps are unbounded, whereas explicit zero (`0` / `0.0`), negative,
+    //    or non-finite caps return `Err` in `WorkflowBudget::try_from_agent_config`
+    //    and `WorkflowExecutor::load_yaml`, and fail closed (`max_tokens: Some(0)`)
+    //    in infallible `from_agent_config`.
+    let uncapped_cfg = crate::config::AgentConfig::default();
+    assert!(WorkflowBudget::try_from_agent_config(&uncapped_cfg)
         .unwrap()
         .is_unbounded());
-    assert!(WorkflowBudget::from_agent_config(&zero_cost_cfg).is_unbounded());
+    assert!(WorkflowBudget::from_agent_config(&uncapped_cfg).is_unbounded());
 
-    for invalid_cost in [-1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+    for invalid_cost in [0.0, -0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
         let bad_cfg = crate::config::AgentConfig {
             max_cost_usd: Some(invalid_cost),
             ..Default::default()
@@ -2633,7 +3115,7 @@ steps:
         );
     }
 
-    for bad_yaml_cost in ["-1.0", ".nan", ".inf", "-.inf"] {
+    for bad_yaml_cost in ["0.0", "-0.0", "-1.0", ".nan", ".inf", "-.inf"] {
         let yaml = format!(
             "name: invalid_cost\nmax_cost_usd: {bad_yaml_cost}\nsteps:\n  - id: s1\n    name: S1\n    type: llm\n    prompt: hi\n"
         );
@@ -2643,11 +3125,522 @@ steps:
             "load_yaml must reject max_cost_usd: {bad_yaml_cost}"
         );
     }
-    let mut zero_cost_exec = WorkflowExecutor::new();
-    zero_cost_exec
+    for bad_zero_cap in [
+        "max_cost_usd: 0.0",
+        "max_wall_time_ms: 0",
+        "max_tool_calls: 0",
+        "max_wall_secs: 0",
+        "max_tokens: 0",
+    ] {
+        let mut zero_cap_exec = WorkflowExecutor::new();
+        let err = zero_cap_exec
+            .load_yaml(&format!(
+                "name: zero_cap_rejected\n{bad_zero_cap}\nsteps:\n  - id: s1\n    name: S1\n    type: llm\n    prompt: hi\n"
+            ))
+            .expect_err("CT-3: explicit zero YAML cap must be rejected");
+        assert!(
+            format!("{err:#}").contains("must be > 0; omit the field for unbounded"),
+            "expected CT-3 diagnostic for `{bad_zero_cap}`, got: {err:#}"
+        );
+    }
+
+    // 5. Direct serde deserialization of `WorkflowBudget` also rejects explicit `0` caps,
+    //    while omitted fields deserialize as unbounded (`None`), and `--resume` on an
+    //    uncapped (omitted-cap) workflow clears any stale `absolute_deadline_unix_ms`.
+    assert!(
+        serde_yaml::from_str::<WorkflowBudget>("max_wall_secs: 0\n").is_err(),
+        "serde deserialization of max_wall_secs: 0 must fail closed per CT-3"
+    );
+    assert!(
+        serde_yaml::from_str::<WorkflowBudget>("max_tokens: 0\n").is_err(),
+        "serde deserialization of max_tokens: 0 must fail closed per CT-3"
+    );
+    let swl_omitted_budget: WorkflowBudget = serde_yaml::from_str("{}\n").unwrap();
+    assert!(swl_omitted_budget.is_unbounded());
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = CheckpointStore::for_workspace(dir.path());
+    let mut capped_then_uncapped = WorkflowExecutor::new();
+    capped_then_uncapped
         .load_yaml(
-            "name: zero_cost_ok\nmax_cost_usd: 0.0\nsteps:\n  - id: s1\n    name: S1\n    type: llm\n    prompt: hi\n",
+            "name: zero_resume_parity\nmax_wall_secs: 1\nsteps:\n  - id: s1\n    name: S1\n    type: log\n    message: first\n  - id: gate\n    name: Gate\n    type: shell\n    command: \"test -f go_zero.txt\"\n",
         )
-        .expect("YAML max_cost_usd: 0.0 normalizes cleanly");
-    assert!(zero_cost_exec.budget("zero_cost_ok").is_unbounded());
+        .unwrap();
+    let fresh = WorkflowRun::fresh(store.clone(), "zero_resume_parity");
+    let run_id = fresh.run_id.clone();
+    let seg1 = capped_then_uncapped
+        .execute_run(
+            "zero_resume_parity",
+            HashMap::new(),
+            dir.path().to_path_buf(),
+            fresh,
+        )
+        .await
+        .unwrap();
+    assert_eq!(seg1.status, WorkflowStatus::Failed);
+    let mut cp1 = store.load(&run_id).unwrap();
+    cp1.absolute_deadline_unix_ms = Some(1); // expired past Unix deadline
+    store.save(&cp1).unwrap();
+
+    // Explicit `0` / `0.0` caps on reload are rejected fail-closed (`CT-3`), whereas
+    // omitting the caps makes the workflow unbounded and clears the stale deadline on `--resume`.
+    std::fs::write(dir.path().join("go_zero.txt"), "ok").unwrap();
+    let mut uncapped_resume_exec = WorkflowExecutor::new();
+    assert!(
+        uncapped_resume_exec
+            .load_yaml(
+                "name: zero_resume_parity\nmax_wall_secs: 0\nmax_tokens: 0\nmax_cost_usd: 0.0\nsteps:\n  - id: s1\n    name: S1\n    type: log\n    message: first\n  - id: gate\n    name: Gate\n    type: shell\n    command: \"test -f go_zero.txt\"\n",
+            )
+            .is_err(),
+        "CT-3: reload with zero caps must fail closed"
+    );
+    uncapped_resume_exec
+        .load_yaml(
+            "name: zero_resume_parity\nsteps:\n  - id: s1\n    name: S1\n    type: log\n    message: first\n  - id: gate\n    name: Gate\n    type: shell\n    command: \"test -f go_zero.txt\"\n",
+        )
+        .unwrap();
+    let seg2 = uncapped_resume_exec
+        .execute_run(
+            "zero_resume_parity",
+            HashMap::new(),
+            dir.path().to_path_buf(),
+            WorkflowRun::resume(store.clone(), &run_id).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(seg2.status, WorkflowStatus::Completed, "{seg2:?}");
+    let cp2 = store.load(&run_id).unwrap();
+    assert_eq!(cp2.absolute_deadline_unix_ms, None);
+}
+
+#[test]
+fn yaml_zero_caps_rejected_ct3() {
+    for (field, zero_line) in [
+        ("max_wall_secs", "max_wall_secs: 0"),
+        ("max_wall_time_ms", "max_wall_time_ms: 0"),
+        ("max_tokens", "max_tokens: 0"),
+        ("max_tool_calls", "max_tool_calls: 0"),
+        ("max_cost_usd", "max_cost_usd: 0.0"),
+    ] {
+        let yaml = format!(
+            "name: ct3_zero_check\n{zero_line}\nsteps:\n  - id: s1\n    name: S1\n    type: log\n    message: hi\n"
+        );
+        let mut exec = WorkflowExecutor::new();
+        let err = exec
+            .load_yaml(&yaml)
+            .expect_err(&format!("YAML `{zero_line}` must be rejected per CT-3"));
+        let rendered = format!("{err:#}");
+        assert!(
+            rendered.contains(field)
+                && rendered.contains("must be > 0; omit the field for unbounded"),
+            "expected `{field}` CT-3 diagnostic with `must be > 0; omit the field for unbounded`, got: {rendered}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn resume_persists_session_taint_and_invalidates_composite_loop_until_and_substituted_subworkflow(
+) {
+    // 1. `WorkflowCheckpoint.session_taint` persists live taint on `save_progress` and merges
+    //    it back into `WorkflowExecutor`'s `session_taint` handle on `--resume`.
+    let dir = tempfile::tempdir().unwrap();
+    let store = CheckpointStore::for_workspace(dir.path());
+    let taint_seg1 = Arc::new(std::sync::RwLock::new(
+        crate::safety::taint_airlock::SessionTaintState::default(),
+    ));
+    let taint_seg1_cl = Arc::clone(&taint_seg1);
+    let gate_ok = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let gate_cl = Arc::clone(&gate_ok);
+
+    let mut exec1 = WorkflowExecutor::new()
+        .with_session_taint(Arc::clone(&taint_seg1))
+        .with_tool_handler(Box::new(move |_name, args| {
+            let sid = args.get("sid").cloned().unwrap_or_default();
+            if sid == "ingest" {
+                taint_seg1_cl.write().unwrap().mark(
+                    crate::safety::taint_airlock::TaintKind::UntrustedExternalIngested,
+                    "http_request(https://untrusted.example/feed)",
+                );
+            }
+            let fail = sid == "gate" && !gate_cl.load(Ordering::SeqCst);
+            Box::pin(async move {
+                if fail {
+                    Err(anyhow!("hold before resume"))
+                } else {
+                    Ok("ok".to_string())
+                }
+            })
+        }));
+    let taint_yaml = r#"
+name: taint_resume_wf
+steps:
+  - id: ingest
+    name: Ingest
+    type: tool
+    tool: run
+    args:
+      sid: ingest
+  - id: gate
+    name: Gate
+    type: tool
+    tool: run
+    depends_on: [ingest]
+    args:
+      sid: gate
+"#;
+    exec1.load_yaml(taint_yaml).unwrap();
+    let fresh = WorkflowRun::fresh(store.clone(), "taint_resume_wf");
+    let run_id = fresh.run_id.clone();
+    let r1 = exec1
+        .execute_run(
+            "taint_resume_wf",
+            HashMap::new(),
+            dir.path().to_path_buf(),
+            fresh,
+        )
+        .await
+        .unwrap();
+    assert_eq!(r1.status, WorkflowStatus::Failed);
+    let cp1 = store.load(&run_id).unwrap();
+    assert!(
+        cp1.session_taint.untrusted_external_ingested,
+        "checkpoint must persist live session_taint: {:?}",
+        cp1.session_taint
+    );
+
+    // Fresh Segment 2 executor starts with an untainted `Arc<RwLock<SessionTaintState>>`;
+    // `--resume` MUST merge `cp1.session_taint` before any step in Segment 2 runs!
+    let taint_seg2 = Arc::new(std::sync::RwLock::new(
+        crate::safety::taint_airlock::SessionTaintState::default(),
+    ));
+    let taint_observed_in_gate = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let taint_obs_cl = Arc::clone(&taint_observed_in_gate);
+    let taint_seg2_cl = Arc::clone(&taint_seg2);
+    let mut exec2 = WorkflowExecutor::new()
+        .with_session_taint(Arc::clone(&taint_seg2))
+        .with_tool_handler(Box::new(move |_name, args| {
+            let sid = args.get("sid").cloned().unwrap_or_default();
+            if sid == "gate" {
+                taint_obs_cl.store(
+                    taint_seg2_cl.read().unwrap().untrusted_external_ingested,
+                    Ordering::SeqCst,
+                );
+            }
+            Box::pin(async { Ok("ok".to_string()) })
+        }));
+    exec2.load_yaml(taint_yaml).unwrap();
+    let r2 = exec2
+        .execute_run(
+            "taint_resume_wf",
+            HashMap::new(),
+            dir.path().to_path_buf(),
+            WorkflowRun::resume(store.clone(), &run_id).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r2.status, WorkflowStatus::Completed);
+    assert!(
+        taint_observed_in_gate.load(Ordering::SeqCst),
+        "Segment 2 steps must observe restored session_taint from checkpoint"
+    );
+    assert!(taint_seg2.read().unwrap().untrusted_external_ingested);
+
+    // 2. Editing a `Loop` `do_steps` child, an `Until` `do_steps` child, or a templated
+    //    `SubWorkflow` (`${sub_target}`) invalidates the parent step and downstream dependents.
+    let ran = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let ran_cl = Arc::clone(&ran);
+    let hold_end = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let hold_cl = Arc::clone(&hold_end);
+    let make_comp_exec = |r: Arc<std::sync::Mutex<Vec<String>>>,
+                          h: Arc<std::sync::atomic::AtomicBool>| {
+        WorkflowExecutor::new().with_tool_handler(Box::new(move |_name, args| {
+            let sid = args.get("sid").cloned().unwrap_or_default();
+            let fail = sid == "end_gate" && h.load(Ordering::SeqCst);
+            r.lock().unwrap().push(sid);
+            Box::pin(async move {
+                if fail {
+                    Err(anyhow!("hold end_gate"))
+                } else {
+                    Ok("true".to_string())
+                }
+            })
+        }))
+    };
+    let mk_comp_yaml = |loop_child_v: &str, until_child_v: &str, sub_v: &str| {
+        let sub_yaml = format!(
+            "name: sub_helper\nsteps:\n  - id: sub_leaf\n    name: SubLeaf\n    type: tool\n    tool: run\n    args:\n      sid: sub_leaf\n      v: \"{sub_v}\"\n"
+        );
+        let main_yaml = format!(
+            r#"
+name: comp_parent_wf
+inputs:
+  - name: target_sub
+    type: string
+    default: sub_helper
+steps:
+  - id: loop_p
+    name: LoopParent
+    type: loop
+    for: item
+    in: "a"
+    do: [loop_child]
+  - id: loop_child
+    name: LoopChild
+    type: tool
+    tool: run
+    args:
+      sid: loop_child
+      v: "{loop_child_v}"
+  - id: until_p
+    name: UntilParent
+    type: until
+    do: [until_child]
+    until: "success(until_child)"
+    max_iterations: 2
+    depends_on: [loop_p]
+  - id: until_child
+    name: UntilChild
+    type: tool
+    tool: run
+    args:
+      sid: until_child
+      v: "{until_child_v}"
+  - id: dyn_sub
+    name: DynSub
+    type: sub_workflow
+    workflow: "${{target_sub}}"
+    depends_on: [until_p]
+  - id: end_gate
+    name: EndGate
+    type: tool
+    tool: run
+    depends_on: [dyn_sub]
+    args:
+      sid: end_gate
+"#
+        );
+        (sub_yaml, main_yaml)
+    };
+
+    let (sub1, main1) = mk_comp_yaml("lv1", "uv1", "sv1");
+    let mut ce1 = make_comp_exec(Arc::clone(&ran_cl), Arc::clone(&hold_cl));
+    ce1.load_yaml(&sub1).unwrap();
+    ce1.load_yaml(&main1).unwrap();
+    let cfresh = WorkflowRun::fresh(store.clone(), "comp_parent_wf");
+    let cid = cfresh.run_id.clone();
+    let cr1 = ce1
+        .execute_run(
+            "comp_parent_wf",
+            HashMap::new(),
+            dir.path().to_path_buf(),
+            cfresh,
+        )
+        .await
+        .unwrap();
+    assert_eq!(cr1.status, WorkflowStatus::Failed);
+
+    // Edit ONLY `loop_child` (neither `loop_p` nor `until_p` nor `dyn_sub` YAML blocks changed!):
+    // `loop_p` must invalidate because its child `loop_child` changed, and `until_p` + `dyn_sub`
+    // must transitively invalidate via `depends_on`! Also edit `sub_helper` in a second check.
+    ran.lock().unwrap().clear();
+    hold_end.store(false, Ordering::SeqCst);
+    let (sub2, main2) = mk_comp_yaml("lv2_edited", "uv1", "sv1");
+    let mut ce2 = make_comp_exec(Arc::clone(&ran_cl), Arc::clone(&hold_cl));
+    ce2.load_yaml(&sub2).unwrap();
+    ce2.load_yaml(&main2).unwrap();
+    let cr2 = ce2
+        .execute_run(
+            "comp_parent_wf",
+            HashMap::new(),
+            dir.path().to_path_buf(),
+            WorkflowRun::resume(store, &cid).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cr2.status, WorkflowStatus::Completed);
+    let executed_steps = ran.lock().unwrap().clone();
+    assert_eq!(
+        executed_steps,
+        vec!["loop_child", "until_child", "sub_leaf", "end_gate"],
+        "editing loop_child must invalidate loop_p and transitively re-run until_p and dyn_sub"
+    );
+}
+
+#[tokio::test]
+async fn yaml_max_tool_calls_enforces_cap_and_persists_cumulative_count_across_resume() {
+    // 1. YAML `max_tool_calls: 2` parses into `WorkflowBudget`, allows a 2-tool workflow,
+    //    and stops a 3-tool workflow BEFORE the 3rd tool call executes.
+    let two_tools_yaml = r#"
+name: two_tools_within_cap
+max_tool_calls: 2
+steps:
+  - id: one
+    name: One
+    type: tool
+    tool: echo_tool
+  - id: two
+    name: Two
+    type: tool
+    tool: echo_tool
+"#;
+    let calls_ok = Arc::new(AtomicUsize::new(0));
+    let calls_ok_cl = Arc::clone(&calls_ok);
+    let mut exec_ok = WorkflowExecutor::new().with_tool_handler(Box::new(move |_name, _args| {
+        calls_ok_cl.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Ok("done".to_string()) })
+    }));
+    exec_ok.load_yaml(two_tools_yaml).unwrap();
+    assert_eq!(
+        exec_ok.budget("two_tools_within_cap"),
+        WorkflowBudget {
+            max_wall_secs: None,
+            max_tokens: None,
+            max_tool_calls: Some(2),
+        }
+    );
+    let ok_res = exec_ok
+        .execute(
+            "two_tools_within_cap",
+            HashMap::new(),
+            PathBuf::from("/tmp"),
+        )
+        .await
+        .unwrap();
+    assert!(ok_res.is_success(), "{ok_res:?}");
+    assert_eq!(calls_ok.load(Ordering::SeqCst), 2);
+    assert!(ok_res.stop_reason.is_none());
+
+    let three_tools_yaml = r#"
+name: three_tools_capped
+max_tool_calls: 2
+steps:
+  - id: one
+    name: One
+    type: tool
+    tool: echo_tool
+  - id: two
+    name: Two
+    type: tool
+    tool: echo_tool
+  - id: three
+    name: Three
+    type: tool
+    tool: echo_tool
+"#;
+    let calls_capped = Arc::new(AtomicUsize::new(0));
+    let calls_capped_cl = Arc::clone(&calls_capped);
+    let mut exec_capped =
+        WorkflowExecutor::new().with_tool_handler(Box::new(move |_name, _args| {
+            calls_capped_cl.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok("done".to_string()) })
+        }));
+    exec_capped.load_yaml(three_tools_yaml).unwrap();
+    let capped_res = exec_capped
+        .execute("three_tools_capped", HashMap::new(), PathBuf::from("/tmp"))
+        .await
+        .unwrap();
+    assert_eq!(capped_res.status, WorkflowStatus::Failed);
+    assert_eq!(
+        calls_capped.load(Ordering::SeqCst),
+        2,
+        "3rd tool step must not execute when max_tool_calls: 2 is reached"
+    );
+    assert_eq!(capped_res.step_results["one"].status, StepStatus::Completed);
+    assert_eq!(capped_res.step_results["two"].status, StepStatus::Completed);
+    assert!(!capped_res.step_results.contains_key("three"));
+    assert_eq!(
+        capped_res.stop_reason,
+        Some(WorkflowStopReason::ToolCallBudget {
+            max_tool_calls: 2,
+            used_tool_calls: 2,
+        })
+    );
+
+    // 2. Checkpoint `--resume` persists `cumulative_tool_calls` across segments and enforces
+    //    `max_tool_calls: 2` cumulatively so Segment 2 cannot spend past the remaining cap.
+    let dir = tempfile::tempdir().unwrap();
+    let store = CheckpointStore::for_workspace(dir.path());
+    let resume_yaml = r#"
+name: resume_tool_cap
+max_tool_calls: 2
+steps:
+  - id: t1
+    name: T1
+    type: tool
+    tool: run
+    args:
+      sid: t1
+  - id: gate
+    name: Gate
+    type: shell
+    depends_on: [t1]
+    command: "test -f allow_seg2.txt"
+  - id: t2
+    name: T2
+    type: tool
+    tool: run
+    depends_on: [gate]
+    args:
+      sid: t2
+  - id: t3
+    name: T3
+    type: tool
+    tool: run
+    depends_on: [t2]
+    args:
+      sid: t3
+"#;
+    let seg_calls = Arc::new(AtomicUsize::new(0));
+    let seg_calls_cl = Arc::clone(&seg_calls);
+    let mut resume_exec =
+        WorkflowExecutor::new().with_tool_handler(Box::new(move |_name, _args| {
+            seg_calls_cl.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok("ok".to_string()) })
+        }));
+    resume_exec.load_yaml(resume_yaml).unwrap();
+
+    let fresh = WorkflowRun::fresh(store.clone(), "resume_tool_cap");
+    let run_id = fresh.run_id.clone();
+    let seg1 = resume_exec
+        .execute_run(
+            "resume_tool_cap",
+            HashMap::new(),
+            dir.path().to_path_buf(),
+            fresh,
+        )
+        .await
+        .unwrap();
+    assert_eq!(seg1.status, WorkflowStatus::Failed);
+    assert_eq!(seg_calls.load(Ordering::SeqCst), 1);
+    let cp1 = store.load(&run_id).unwrap();
+    assert_eq!(cp1.cumulative_tool_calls, 1);
+
+    std::fs::write(dir.path().join("allow_seg2.txt"), "go").unwrap();
+    let seg2 = resume_exec
+        .execute_run(
+            "resume_tool_cap",
+            HashMap::new(),
+            dir.path().to_path_buf(),
+            WorkflowRun::resume(store.clone(), &run_id).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(seg2.status, WorkflowStatus::Failed);
+    assert_eq!(
+        seg_calls.load(Ordering::SeqCst),
+        2,
+        "t1 skipped from checkpoint (1 prior) + t2 executed (1 new) = 2 total; t3 stopped before execution"
+    );
+    assert_eq!(seg2.step_results["t2"].status, StepStatus::Completed);
+    assert!(!seg2.step_results.contains_key("t3"));
+    assert_eq!(
+        seg2.stop_reason,
+        Some(WorkflowStopReason::ToolCallBudget {
+            max_tool_calls: 2,
+            used_tool_calls: 2,
+        })
+    );
+    let cp2 = store.load(&run_id).unwrap();
+    assert_eq!(cp2.cumulative_tool_calls, 2);
+    assert_eq!(cp2.stop_reason, seg2.stop_reason);
 }

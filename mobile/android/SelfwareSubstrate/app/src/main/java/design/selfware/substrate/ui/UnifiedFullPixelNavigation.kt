@@ -44,6 +44,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import design.selfware.substrate.bridge.LedgerSecurityStatus
+import design.selfware.substrate.bridge.PrivacyLedger
 import java.util.Locale
 
 /**
@@ -51,6 +53,113 @@ import java.util.Locale
  * Uses Unicode U+00A0 so Material 3 badges never split `"0"` and `"B"` onto two lines at `fontScale = 2.0f`.
  */
 const val ZERO_BYTES_NBSP: String = "0\u00A0B"
+
+/** Honest measured zero-byte badge label (`AGENTS.md` Rule 3). */
+const val MEASURED_ZERO_BYTES_NBSP: String = "Measured 0\u00A0B"
+
+/** Honest unmeasured zero-cloud-egress badge label (`AGENTS.md` Rule 3). */
+const val UNMEASURED_ZERO_BYTES_CLOUD_NBSP: String = "0\u00A0B Cloud (Unmeasured)"
+
+/** Compact honest unmeasured badge token for narrow multi-column cards (`AGENTS.md` Rule 3). */
+const val UNMEASURED_EGRESS_BADGE_LABEL: String = "UNMEASURED"
+
+/**
+ * Lightweight privacy-ledger egress receipt snapshot for gating `"Measured 0 B"` `VERIFIED` badges
+ * (`AGENTS.md` Rule 3).
+ */
+@Immutable
+data class PrivacyLedgerSnapshot(
+    val txAccountingBasis: String = "unmeasured",
+    val cloudBytesSent: Long = -1L
+) {
+    val isMeasuredZeroCloudEgress: Boolean
+        get() = txAccountingBasis.trim().equals("measured", ignoreCase = true) &&
+            cloudBytesSent == 0L
+}
+
+/** Resolved honest label + status tier for zero-egress telemetry badges (`AGENTS.md` Rule 3). */
+@Immutable
+data class HonestZeroEgressBadgeSpec(
+    val label: String,
+    val level: HonestStatusLevel,
+    val isMeasuredVerified: Boolean
+)
+
+/**
+ * Fail-closed zero-egress badge resolver (`AGENTS.md` Rule 3).
+ *
+ * `HonestStatusLevel.VERIFIED` + `"Measured 0\u00A0B"` is returned STRICTLY when:
+ * - [ledgerSnapshot] is present with `txAccountingBasis == "measured" && cloudBytesSent == 0L`, OR
+ * - [privacyLedger] is present with `securityStatus == MEASURED`, `cloudBytesMeasured`,
+ *   `!isFailClosedBlocked`, and `cloudBytesSent == 0L`, OR
+ * - neither ledger object is provided and [hasMeasuredZeroEgressReceipt] is explicitly `true`.
+ *
+ * When unmeasured (default), returns [HonestStatusLevel.PARTIAL] with [unmeasuredLabel]
+ * (`"0\u00A0B Cloud (Unmeasured)"` or `"UNMEASURED"`). Non-zero cloud bytes (`> 0L`) return
+ * [HonestStatusLevel.BLOCKED].
+ */
+fun resolveHonestZeroEgressBadge(
+    hasMeasuredZeroEgressReceipt: Boolean = false,
+    ledgerSnapshot: PrivacyLedgerSnapshot? = null,
+    privacyLedger: PrivacyLedger? = null,
+    verifiedLabel: String = MEASURED_ZERO_BYTES_NBSP,
+    unmeasuredLabel: String = UNMEASURED_ZERO_BYTES_CLOUD_NBSP
+): HonestZeroEgressBadgeSpec {
+    if (ledgerSnapshot != null) {
+        return when {
+            ledgerSnapshot.cloudBytesSent > 0L -> HonestZeroEgressBadgeSpec(
+                label = "${formatNonBreakingBytes(ledgerSnapshot.cloudBytesSent)} Cloud",
+                level = HonestStatusLevel.BLOCKED,
+                isMeasuredVerified = false
+            )
+            ledgerSnapshot.isMeasuredZeroCloudEgress -> HonestZeroEgressBadgeSpec(
+                label = verifiedLabel,
+                level = HonestStatusLevel.VERIFIED,
+                isMeasuredVerified = true
+            )
+            else -> HonestZeroEgressBadgeSpec(
+                label = unmeasuredLabel,
+                level = HonestStatusLevel.PARTIAL,
+                isMeasuredVerified = false
+            )
+        }
+    }
+    if (privacyLedger != null) {
+        return when {
+            privacyLedger.cloudBytesSent > 0L -> HonestZeroEgressBadgeSpec(
+                label = "${formatNonBreakingBytes(privacyLedger.cloudBytesSent)} Cloud",
+                level = HonestStatusLevel.BLOCKED,
+                isMeasuredVerified = false
+            )
+            !privacyLedger.isFailClosedBlocked &&
+                privacyLedger.securityStatus == LedgerSecurityStatus.MEASURED &&
+                privacyLedger.cloudBytesMeasured &&
+                privacyLedger.cloudBytesSent == 0L -> HonestZeroEgressBadgeSpec(
+                label = verifiedLabel,
+                level = HonestStatusLevel.VERIFIED,
+                isMeasuredVerified = true
+            )
+            else -> HonestZeroEgressBadgeSpec(
+                label = unmeasuredLabel,
+                level = HonestStatusLevel.PARTIAL,
+                isMeasuredVerified = false
+            )
+        }
+    }
+    return if (hasMeasuredZeroEgressReceipt) {
+        HonestZeroEgressBadgeSpec(
+            label = verifiedLabel,
+            level = HonestStatusLevel.VERIFIED,
+            isMeasuredVerified = true
+        )
+    } else {
+        HonestZeroEgressBadgeSpec(
+            label = unmeasuredLabel,
+            level = HonestStatusLevel.PARTIAL,
+            isMeasuredVerified = false
+        )
+    }
+}
 
 /**
  * Formats a byte magnitude with a Unicode Non-Breaking Space (`\u00A0`) between the value and unit
@@ -302,14 +411,17 @@ private fun studioRouteIcon(route: UnifiedStudioRoute): ImageVector = when (rout
 /**
  * 1-Tap Unified Studio Switcher cards wired into the main Android shell.
  * Automatically adapts from 1 column (`360dp`) to 2-column Bento (`>= 700dp`), while enforcing
- * `>= 48.dp` touch targets, `RoundedCornerShape(12.dp)`, `maxLines = 2`, and `"0\u00A0B"` badges.
+ * `>= 48.dp` touch targets, `RoundedCornerShape(12.dp)`, `maxLines = 2`, and honest zero-egress badges.
  */
 @Composable
 fun UnifiedStudioSwitcherSection(
     availableWidthDp: Float,
     accentColor: Color,
     onSelectStudio: (UnifiedStudioRoute) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    hasMeasuredZeroEgressReceipt: Boolean = false,
+    ledgerSnapshot: PrivacyLedgerSnapshot? = null,
+    privacyLedger: PrivacyLedger? = null
 ) {
     val fontScale = LocalDensity.current.fontScale
     val columns = FullPixelSpatialLayout.resolveBentoColumns(
@@ -344,7 +456,10 @@ fun UnifiedStudioSwitcherSection(
                         route = route,
                         accentColor = accentColor,
                         onClick = { onSelectStudio(route) },
-                        modifier = Modifier.weight(1f)
+                        modifier = Modifier.weight(1f),
+                        hasMeasuredZeroEgressReceipt = hasMeasuredZeroEgressReceipt,
+                        ledgerSnapshot = ledgerSnapshot,
+                        privacyLedger = privacyLedger
                     )
                 }
                 if (rowRoutes.size < columns) {
@@ -360,9 +475,19 @@ fun UnifiedStudioSwitcherCard(
     route: UnifiedStudioRoute,
     accentColor: Color,
     onClick: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    hasMeasuredZeroEgressReceipt: Boolean = false,
+    ledgerSnapshot: PrivacyLedgerSnapshot? = null,
+    privacyLedger: PrivacyLedger? = null
 ) {
     val isLargeFont = LocalDensity.current.fontScale >= FullPixelSpatialLayout.LARGE_FONT_STACK_THRESHOLD
+    val egressBadge = resolveHonestZeroEgressBadge(
+        hasMeasuredZeroEgressReceipt = hasMeasuredZeroEgressReceipt,
+        ledgerSnapshot = ledgerSnapshot,
+        privacyLedger = privacyLedger,
+        verifiedLabel = MEASURED_ZERO_BYTES_NBSP,
+        unmeasuredLabel = if (isLargeFont) UNMEASURED_ZERO_BYTES_CLOUD_NBSP else UNMEASURED_EGRESS_BADGE_LABEL
+    )
     Card(
         colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel.copy(alpha = 0.96f)),
         border = BorderStroke(1.dp, accentColor.copy(alpha = 0.35f)),
@@ -413,7 +538,7 @@ fun UnifiedStudioSwitcherCard(
                     softWrap = true,
                     overflow = TextOverflow.Ellipsis
                 )
-                HonestStatusBadge(route.badgeLabel, HonestStatusLevel.VERIFIED)
+                HonestStatusBadge(egressBadge.label, egressBadge.level)
             }
         } else {
             Row(
@@ -451,7 +576,7 @@ fun UnifiedStudioSwitcherCard(
                         overflow = TextOverflow.Ellipsis
                     )
                 }
-                HonestStatusBadge(route.badgeLabel, HonestStatusLevel.VERIFIED)
+                HonestStatusBadge(egressBadge.label, egressBadge.level)
             }
         }
     }
@@ -465,9 +590,19 @@ fun UnifiedStudioSwitcherCard(
 fun InvisibleForcesAndCoachLauncherCard(
     accentColor: Color,
     onClick: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    hasMeasuredZeroEgressReceipt: Boolean = false,
+    ledgerSnapshot: PrivacyLedgerSnapshot? = null,
+    privacyLedger: PrivacyLedger? = null
 ) {
     val stackBadges = LocalDensity.current.fontScale >= FullPixelSpatialLayout.LARGE_FONT_STACK_THRESHOLD
+    val egressBadge = resolveHonestZeroEgressBadge(
+        hasMeasuredZeroEgressReceipt = hasMeasuredZeroEgressReceipt,
+        ledgerSnapshot = ledgerSnapshot,
+        privacyLedger = privacyLedger,
+        verifiedLabel = MEASURED_ZERO_BYTES_NBSP,
+        unmeasuredLabel = if (stackBadges) UNMEASURED_ZERO_BYTES_CLOUD_NBSP else UNMEASURED_EGRESS_BADGE_LABEL
+    )
     Card(
         colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel.copy(alpha = 0.96f)),
         border = BorderStroke(1.dp, accentColor.copy(alpha = 0.42f)),
@@ -521,11 +656,11 @@ fun InvisibleForcesAndCoachLauncherCard(
                     )
                 }
                 if (!stackBadges) {
-                    HonestStatusBadge(ZERO_BYTES_NBSP, HonestStatusLevel.VERIFIED)
+                    HonestStatusBadge(egressBadge.label, egressBadge.level)
                 }
             }
             if (stackBadges) {
-                HonestStatusBadge(ZERO_BYTES_NBSP, HonestStatusLevel.VERIFIED)
+                HonestStatusBadge(egressBadge.label, egressBadge.level)
             }
         }
     }
@@ -539,9 +674,19 @@ fun InvisibleForcesAndCoachLauncherCard(
 fun SingularityJourneyLauncherCard(
     accentColor: Color,
     onClick: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    hasMeasuredZeroEgressReceipt: Boolean = false,
+    ledgerSnapshot: PrivacyLedgerSnapshot? = null,
+    privacyLedger: PrivacyLedger? = null
 ) {
     val stackBadges = LocalDensity.current.fontScale >= FullPixelSpatialLayout.LARGE_FONT_STACK_THRESHOLD
+    val egressBadge = resolveHonestZeroEgressBadge(
+        hasMeasuredZeroEgressReceipt = hasMeasuredZeroEgressReceipt,
+        ledgerSnapshot = ledgerSnapshot,
+        privacyLedger = privacyLedger,
+        verifiedLabel = MEASURED_ZERO_BYTES_NBSP,
+        unmeasuredLabel = if (stackBadges) UNMEASURED_ZERO_BYTES_CLOUD_NBSP else UNMEASURED_EGRESS_BADGE_LABEL
+    )
     Card(
         colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel.copy(alpha = 0.96f)),
         border = BorderStroke(1.dp, accentColor.copy(alpha = 0.42f)),
@@ -595,11 +740,11 @@ fun SingularityJourneyLauncherCard(
                     )
                 }
                 if (!stackBadges) {
-                    HonestStatusBadge(ZERO_BYTES_NBSP, HonestStatusLevel.VERIFIED)
+                    HonestStatusBadge(egressBadge.label, egressBadge.level)
                 }
             }
             if (stackBadges) {
-                HonestStatusBadge(ZERO_BYTES_NBSP, HonestStatusLevel.VERIFIED)
+                HonestStatusBadge(egressBadge.label, egressBadge.level)
             }
         }
     }
@@ -613,9 +758,19 @@ fun SingularityJourneyLauncherCard(
 fun SovereignModelHealthLauncherCard(
     accentColor: Color,
     onClick: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    hasMeasuredZeroEgressReceipt: Boolean = false,
+    ledgerSnapshot: PrivacyLedgerSnapshot? = null,
+    privacyLedger: PrivacyLedger? = null
 ) {
     val stackBadges = LocalDensity.current.fontScale >= FullPixelSpatialLayout.LARGE_FONT_STACK_THRESHOLD
+    val egressBadge = resolveHonestZeroEgressBadge(
+        hasMeasuredZeroEgressReceipt = hasMeasuredZeroEgressReceipt,
+        ledgerSnapshot = ledgerSnapshot,
+        privacyLedger = privacyLedger,
+        verifiedLabel = MEASURED_ZERO_BYTES_NBSP,
+        unmeasuredLabel = if (stackBadges) UNMEASURED_ZERO_BYTES_CLOUD_NBSP else UNMEASURED_EGRESS_BADGE_LABEL
+    )
     Card(
         colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel.copy(alpha = 0.96f)),
         border = BorderStroke(1.dp, accentColor.copy(alpha = 0.42f)),
@@ -669,11 +824,11 @@ fun SovereignModelHealthLauncherCard(
                     )
                 }
                 if (!stackBadges) {
-                    HonestStatusBadge(ZERO_BYTES_NBSP, HonestStatusLevel.VERIFIED)
+                    HonestStatusBadge(egressBadge.label, egressBadge.level)
                 }
             }
             if (stackBadges) {
-                HonestStatusBadge(ZERO_BYTES_NBSP, HonestStatusLevel.VERIFIED)
+                HonestStatusBadge(egressBadge.label, egressBadge.level)
             }
         }
     }

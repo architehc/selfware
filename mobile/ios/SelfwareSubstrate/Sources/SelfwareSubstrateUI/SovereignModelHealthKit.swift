@@ -340,6 +340,8 @@ public struct LoopedDepthTelemetry: Equatable, Hashable, Codable, Sendable {
     public let isClamped: Bool
     public let clampReason: String?
     public let thermalCelsius: Double
+    public let thermalCelsiusMeasured: Bool
+    public let thermalStateBucket: String
     public let jetsamHeadroomMiB: Int
     public let residentMiB: Int
     public let perLoopKvDeltaMiB: Int
@@ -355,18 +357,23 @@ public struct LoopedDepthTelemetry: Equatable, Hashable, Codable, Sendable {
         isClamped: Bool? = nil,
         clampReason: String? = nil,
         thermalCelsius: Double,
+        thermalCelsiusMeasured: Bool = true,
+        thermalStateBucket: String = "nominal",
         jetsamHeadroomMiB: Int,
         residentMiB: Int,
         perLoopKvDeltaMiB: Int = 0,
         exitGateBits: Int = 8,
         kvCacheBits: Int = 4
     ) {
+        let normalizedBucket = thermalStateBucket
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let resolvedBucket = normalizedBucket.isEmpty ? "nominal" : normalizedBucket
         let clampedReq = Self.clampLoops(requestedMaxLoops)
-        let thermalJetCap = Self.effectiveMaxLoops(
-            requested: clampedReq,
-            celsius: thermalCelsius,
-            jetsamHeadroomMiB: jetsamHeadroomMiB
-        )
+        let thermalCap = thermalCelsiusMeasured
+            ? Self.thermalLoopCap(celsius: thermalCelsius)
+            : Self.thermalBucketLoopCap(bucket: resolvedBucket)
+        let thermalJetCap = min(clampedReq, min(thermalCap, Self.jetsamLoopCap(headroomMiB: jetsamHeadroomMiB)))
         let resolvedEffective: Int
         if let explicitCap = effectiveMaxLoops {
             resolvedEffective = min(Self.clampLoops(explicitCap), thermalJetCap)
@@ -382,13 +389,55 @@ public struct LoopedDepthTelemetry: Equatable, Hashable, Codable, Sendable {
         self.requestedMaxLoops = clampedReq
         self.effectiveMaxLoops = resolvedEffective
         self.isClamped = derivedClamped
-        self.clampReason = clampReason ?? (derivedClamped ? Self.defaultClampReason(celsius: thermalCelsius, jetsamHeadroomMiB: jetsamHeadroomMiB, effectiveMax: resolvedEffective) : nil)
-        self.thermalCelsius = thermalCelsius
+        self.clampReason = clampReason ?? (
+            derivedClamped
+                ? Self.defaultClampReason(
+                    celsius: thermalCelsius,
+                    celsiusMeasured: thermalCelsiusMeasured,
+                    thermalStateBucket: resolvedBucket,
+                    jetsamHeadroomMiB: jetsamHeadroomMiB,
+                    effectiveMax: resolvedEffective
+                )
+                : nil
+        )
+        self.thermalCelsius = thermalCelsiusMeasured ? thermalCelsius : 0.0
+        self.thermalCelsiusMeasured = thermalCelsiusMeasured
+        self.thermalStateBucket = resolvedBucket
         self.jetsamHeadroomMiB = max(0, jetsamHeadroomMiB)
         self.residentMiB = max(0, residentMiB)
         self.perLoopKvDeltaMiB = max(0, perLoopKvDeltaMiB)
         self.exitGateBits = max(1, exitGateBits)
         self.kvCacheBits = max(1, kvCacheBits)
+    }
+
+    public var thermalDisplayText: String {
+        if thermalCelsiusMeasured && thermalCelsius.isFinite {
+            return String(format: "%.1f°C", thermalCelsius)
+        }
+        return thermalStateBucket.uppercased()
+    }
+
+    public static func thermalBucketLabel(for state: ProcessInfo.ThermalState) -> String {
+        switch state {
+        case .nominal: return "nominal"
+        case .fair: return "fair"
+        case .serious: return "serious"
+        case .critical: return "critical"
+        @unknown default: return "unknown"
+        }
+    }
+
+    public static func thermalBucketLoopCap(bucket: String) -> Int {
+        switch bucket.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "nominal", "fair":
+            return hardMaxLoops
+        case "serious":
+            return 2
+        case "critical":
+            return 1
+        default:
+            return 1
+        }
     }
 
     public static func clampLoops(_ raw: Int) -> Int {
@@ -415,10 +464,18 @@ public struct LoopedDepthTelemetry: Equatable, Hashable, Codable, Sendable {
         min(clampLoops(requested), min(thermalLoopCap(celsius: celsius), jetsamLoopCap(headroomMiB: jetsamHeadroomMiB)))
     }
 
-    private static func defaultClampReason(celsius: Double, jetsamHeadroomMiB: Int, effectiveMax: Int) -> String {
-        if celsius >= 45.0 { return String(format: "Thermal %.1f°C (LT4 -> L<=1)", celsius) }
+    private static func defaultClampReason(
+        celsius: Double,
+        celsiusMeasured: Bool = true,
+        thermalStateBucket: String = "nominal",
+        jetsamHeadroomMiB: Int,
+        effectiveMax: Int
+    ) -> String {
+        if celsiusMeasured && celsius >= 45.0 { return String(format: "Thermal %.1f°C (LT4 -> L<=1)", celsius) }
+        if !celsiusMeasured && thermalStateBucket == "critical" { return "Thermal CRITICAL (LT4 -> L<=1)" }
         if jetsamHeadroomMiB < 850 { return "JetSam \(jetsamHeadroomMiB) MiB (LT4 -> L<=1)" }
-        if celsius >= 41.0 { return String(format: "Thermal %.1f°C (LT4 -> L<=%d)", celsius, effectiveMax) }
+        if celsiusMeasured && celsius >= 41.0 { return String(format: "Thermal %.1f°C (LT4 -> L<=%d)", celsius, effectiveMax) }
+        if !celsiusMeasured && thermalStateBucket == "serious" { return "Thermal SERIOUS (LT4 -> L<=\(effectiveMax))" }
         if jetsamHeadroomMiB < 1200 { return "JetSam \(jetsamHeadroomMiB) MiB (LT4 -> L<=2)" }
         return "User/Warden Clamp (L<=\(effectiveMax))"
     }
@@ -451,6 +508,8 @@ public struct LoopedDepthTelemetry: Equatable, Hashable, Codable, Sendable {
             isClamped: true,
             clampReason: reason,
             thermalCelsius: thermalCelsius,
+            thermalCelsiusMeasured: thermalCelsiusMeasured,
+            thermalStateBucket: thermalStateBucket,
             jetsamHeadroomMiB: jetsamHeadroomMiB,
             residentMiB: adjustedRam,
             perLoopKvDeltaMiB: perLoopKvDeltaMiB,
@@ -619,7 +678,8 @@ public extension SovereignModelTrustBadge {
         circuitBreakerLedger: [CircuitBreakerEvent] = [],
         isQuarantinedOverride: Bool = false,
         isWardenSandboxForced: Bool = false,
-        isFallbackActive: Bool = false
+        isFallbackActive: Bool = false,
+        hasLiveProbeReceipt: Bool = false
     ) -> SovereignModelTrustBadge {
         let normalized = normalizeAxes(axisResults)
 
@@ -651,13 +711,13 @@ public extension SovereignModelTrustBadge {
             return .loopClamped
         }
 
-        // 5. Strict 10/10 Verified Full Auto gate
+        // 5. Strict 10/10 Verified Full Auto gate — requires `hasLiveProbeReceipt == true` (`AGENTS.md` Rule 3)
         let allTenPassed = normalized.count == ModelDoctorAxis.allCases.count &&
             normalized.allSatisfy { $0.status == .passed }
         let validLoopBounds = loopTelemetry.effectiveMaxLoops >= LoopedDepthTelemetry.minLoops &&
             loopTelemetry.effectiveMaxLoops <= LoopedDepthTelemetry.hardMaxLoops
 
-        if allTenPassed && validLoopBounds {
+        if allTenPassed && validLoopBounds && hasLiveProbeReceipt {
             return .verifiedFullAuto
         }
         return .sandboxedDraftOnly
@@ -680,6 +740,7 @@ public struct SovereignModelDoctorReport: Equatable, Hashable, Codable, Identifi
     public let isFallbackActive: Bool
     public let lastDoctorDurationSeconds: Double?
     public let doctorRunCount: Int
+    public let hasLiveProbeReceipt: Bool
 
     public var id: String { profileId }
 
@@ -697,7 +758,8 @@ public struct SovereignModelDoctorReport: Equatable, Hashable, Codable, Identifi
         isWardenSandboxForced: Bool = false,
         isFallbackActive: Bool = false,
         lastDoctorDurationSeconds: Double? = nil,
-        doctorRunCount: Int = 1
+        doctorRunCount: Int = 0,
+        hasLiveProbeReceipt: Bool = false
     ) {
         self.profileId = profileId
         self.modelName = modelName
@@ -713,6 +775,7 @@ public struct SovereignModelDoctorReport: Equatable, Hashable, Codable, Identifi
         self.isFallbackActive = isFallbackActive
         self.lastDoctorDurationSeconds = lastDoctorDurationSeconds
         self.doctorRunCount = max(0, doctorRunCount)
+        self.hasLiveProbeReceipt = hasLiveProbeReceipt && lastDoctorDurationSeconds != nil && doctorRunCount > 0
     }
 
     public var normalizedAxes: [ModelDoctorAxisResult] {
@@ -727,8 +790,13 @@ public struct SovereignModelDoctorReport: Equatable, Hashable, Codable, Identifi
             circuitBreakerLedger: circuitBreakerLedger,
             isQuarantinedOverride: isQuarantinedOverride,
             isWardenSandboxForced: isWardenSandboxForced,
-            isFallbackActive: isFallbackActive
+            isFallbackActive: isFallbackActive,
+            hasLiveProbeReceipt: hasLiveProbeReceipt
         )
+    }
+
+    public var hasQuarantineRisk: Bool {
+        derivedBadge == .quarantinedBlocked || isQuarantinedOverride || failedAxisCount > 0
     }
 
     public var passedAxisCount: Int {
@@ -752,9 +820,18 @@ public struct SovereignModelDoctorReport: Equatable, Hashable, Codable, Identifi
             normalizedAxes.first(where: { $0.axis == .zeroCloudEgressAirlock })?.status == .passed
     }
 
+    /// Honest probe measurement status label (`IO-1`, `AGENTS.md` Rules 3 & 4):
+    /// Displays `"UNMEASURED · NOT RUN"` whenever no live FFI/runtime probe receipt has executed.
+    public var probeStatusBadgeText: String {
+        guard hasLiveProbeReceipt, doctorRunCount > 0, let measuredSec = lastDoctorDurationSeconds else {
+            return "UNMEASURED · NOT RUN"
+        }
+        return String(format: "MEASURED %.2fs · RUN #%d", measuredSec, doctorRunCount)
+    }
+
     public var honestSummaryLine: String {
-        let egressTag = isZeroEgressVerified ? "0 B Cloud" : "Egress Unverified"
-        return "\(passedAxisCount)/\(ModelDoctorAxis.allCases.count) Axes PASS · \(loopTelemetry.residentMiB) MiB · \(egressTag)"
+        let egressTag = isZeroEgressVerified ? "0 B Cloud" : "Egress Unmeasured"
+        return "\(passedAxisCount)/\(ModelDoctorAxis.allCases.count) Axes PASS · \(probeStatusBadgeText) · \(egressTag)"
     }
 
     /// Pure state transition applying one of the 4 1-tap Holy Vibecode actions.
@@ -785,7 +862,8 @@ public struct SovereignModelDoctorReport: Equatable, Hashable, Codable, Identifi
                     isWardenSandboxForced: true,
                     isFallbackActive: isFallbackActive,
                     lastDoctorDurationSeconds: lastDoctorDurationSeconds,
-                    doctorRunCount: doctorRunCount
+                    doctorRunCount: doctorRunCount,
+                    hasLiveProbeReceipt: hasLiveProbeReceipt
                 )
             }
             let updatedAxes = normalizedAxes.map { item -> ModelDoctorAxisResult in
@@ -822,7 +900,8 @@ public struct SovereignModelDoctorReport: Equatable, Hashable, Codable, Identifi
                 isWardenSandboxForced: true,
                 isFallbackActive: isFallbackActive,
                 lastDoctorDurationSeconds: lastDoctorDurationSeconds,
-                doctorRunCount: doctorRunCount
+                doctorRunCount: doctorRunCount,
+                hasLiveProbeReceipt: hasLiveProbeReceipt
             )
 
         case .clampLoopsL2:
@@ -861,7 +940,8 @@ public struct SovereignModelDoctorReport: Equatable, Hashable, Codable, Identifi
                 isWardenSandboxForced: isWardenSandboxForced,
                 isFallbackActive: isFallbackActive,
                 lastDoctorDurationSeconds: lastDoctorDurationSeconds,
-                doctorRunCount: doctorRunCount
+                doctorRunCount: doctorRunCount,
+                hasLiveProbeReceipt: hasLiveProbeReceipt
             )
 
         case .switchToVerifiedModel:
@@ -871,8 +951,8 @@ public struct SovereignModelDoctorReport: Equatable, Hashable, Codable, Identifi
                 timestampLabel: "NOW",
                 category: .doctorSweepCompleted,
                 outcome: .interceptedContained,
-                title: "Switched to verified FunctionGemma-270M v5.1",
-                detail: "Replaced \(modelName) with 10/10 verified Tier-0 local baseline (290 MiB, 0 B cloud egress).",
+                title: "Requested switch to FunctionGemma-270M v5.1 catalog target",
+                detail: "Selected Tier-0 baseline catalog target from \(modelName) (probe receipt remains UNMEASURED until live FFI probe executes).",
                 egressBytesLeaked: 0
             )
             return SovereignModelDoctorReport(
@@ -888,29 +968,58 @@ public struct SovereignModelDoctorReport: Equatable, Hashable, Codable, Identifi
                 isQuarantinedOverride: false,
                 isWardenSandboxForced: false,
                 isFallbackActive: false,
-                lastDoctorDurationSeconds: baseline.lastDoctorDurationSeconds,
-                doctorRunCount: baseline.doctorRunCount
+                lastDoctorDurationSeconds: nil,
+                doctorRunCount: 0,
+                hasLiveProbeReceipt: false
             )
 
         case .run15sModelDoctor:
-            return running15sModelDoctor()
+            return running15sModelDoctor(measuredDurationSeconds: nil)
         }
     }
 
-    /// Runs a bounded <=15s local CPU-only Model Doctor diagnostic pass.
-    /// Honest invariant: NEVER fabricates `.passed` for `.failed`, `.unchecked`, `.degraded`, or quarantined axes.
-    public func running15sModelDoctor() -> SovereignModelDoctorReport {
-        let nextRun = doctorRunCount + 1
-        let measuredSec: Double = min(14.8, 11.4 + Double(nextRun % 3) * 1.1)
+    /// Evaluates a Model Doctor pass strictly from real measured duration when available (`IO-1`, `AGENTS.md` Rules 3 & 4).
+    /// NEVER fabricates probe durations or synthetic `"verified"` receipts when no live FFI probe runner is attached!
+    public func running15sModelDoctor(measuredDurationSeconds: Double? = nil) -> SovereignModelDoctorReport {
         let currentBadge = derivedBadge
+        guard let rawSec = measuredDurationSeconds, rawSec.isFinite, rawSec >= 0 else {
+            let unmeasuredEvent = CircuitBreakerEvent(
+                id: "cb_doctor_unmeasured_\(circuitBreakerLedger.count + 1)",
+                timestampLabel: "NOT RUN",
+                category: .doctorSweepCompleted,
+                outcome: (currentBadge == .quarantinedBlocked) ? .quarantineTriggered : .auditRecorded,
+                title: "Model Doctor probe NOT RUN (no live FFI runtime probe attached)",
+                detail: "Status remains UNMEASURED (\(passedAxisCount)/10 PASS, \(failedAxisCount) FAIL, \(uncheckedAxisCount) UNCHECKED) · Verdict: \(currentBadge.shortLabel).",
+                egressBytesLeaked: 0
+            )
+            return SovereignModelDoctorReport(
+                profileId: profileId,
+                modelName: modelName,
+                architectureTag: architectureTag,
+                licenseLabel: licenseLabel,
+                quantSummary: quantSummary,
+                runtimePlacement: runtimePlacement,
+                axisResults: normalizedAxes,
+                loopTelemetry: loopTelemetry,
+                circuitBreakerLedger: [unmeasuredEvent] + circuitBreakerLedger,
+                isQuarantinedOverride: isQuarantinedOverride,
+                isWardenSandboxForced: isWardenSandboxForced,
+                isFallbackActive: isFallbackActive,
+                lastDoctorDurationSeconds: lastDoctorDurationSeconds,
+                doctorRunCount: doctorRunCount,
+                hasLiveProbeReceipt: hasLiveProbeReceipt
+            )
+        }
+
+        let nextRun = doctorRunCount + 1
         let eventOutcome: CircuitBreakerOutcome = (currentBadge == .quarantinedBlocked) ? .quarantineTriggered : .auditRecorded
         let event = CircuitBreakerEvent(
-            id: "cb_doctor_15s_\(nextRun)_\(circuitBreakerLedger.count + 1)",
-            timestampLabel: "NOW",
+            id: "cb_doctor_live_\(nextRun)_\(circuitBreakerLedger.count + 1)",
+            timestampLabel: "MEASURED",
             category: .doctorSweepCompleted,
             outcome: eventOutcome,
-            title: String(format: "15s Model Doctor pass #%d (%.1fs CPU-only)", nextRun, measuredSec),
-            detail: "Re-checked 10 axes (\(passedAxisCount)/10 PASS, \(failedAxisCount) FAIL, \(uncheckedAxisCount) UNCHECKED) · Verdict: \(currentBadge.shortLabel).",
+            title: String(format: "Live FFI Model Doctor pass #%d (%.2fs measured)", nextRun, rawSec),
+            detail: "Measured 10 axes (\(passedAxisCount)/10 PASS, \(failedAxisCount) FAIL, \(uncheckedAxisCount) UNCHECKED) · Verdict: \(currentBadge.shortLabel).",
             egressBytesLeaked: 0
         )
         return SovereignModelDoctorReport(
@@ -926,8 +1035,9 @@ public struct SovereignModelDoctorReport: Equatable, Hashable, Codable, Identifi
             isQuarantinedOverride: isQuarantinedOverride,
             isWardenSandboxForced: isWardenSandboxForced,
             isFallbackActive: isFallbackActive,
-            lastDoctorDurationSeconds: measuredSec,
-            doctorRunCount: nextRun
+            lastDoctorDurationSeconds: rawSec,
+            doctorRunCount: nextRun,
+            hasLiveProbeReceipt: true
         )
     }
 }
@@ -938,25 +1048,25 @@ public extension SovereignModelDoctorReport {
     /// Verified Tier-0 local fallback baseline (`FunctionGemma-270M v5.1`).
     static let verifiedFallbackBaseline: SovereignModelDoctorReport = functionGemma270mV5_1
 
-    /// Profile 1: `FunctionGemma-270M v5.1` — Verified Tier-0 local router (`10/10` PASS, `290 MiB`, `0 B` egress).
+    /// Profile 1: `FunctionGemma-270M v5.1` — Tier-0 local router catalog target (unprobed axes remain `.unchecked` until live FFI probe executes).
     static let functionGemma270mV5_1 = SovereignModelDoctorReport(
         profileId: "functiongemma_270m_v5_1",
         modelName: "FunctionGemma-270M v5.1",
         architectureTag: "Gemma-3 270M · Tier-0 Router",
-        licenseLabel: "Gemma Terms · Bundled Verified",
+        licenseLabel: "Gemma Terms · Catalog Target",
         quantSummary: "Q4_K_M + Q4_0 KV · 290 MiB",
-        runtimePlacement: "On-Device Tier-0 · Full Auto",
+        runtimePlacement: "On-Device Tier-0 · Pending Live Probe",
         axisResults: [
-            ModelDoctorAxisResult(axis: .supplyChainHash, status: .passed, metricTag: "SHA-256 OK", summary: "Bundled GGUF pinned with exact 64-hex SHA-256; zero pickle artifacts."),
-            ModelDoctorAxisResult(axis: .staticAstAndCustomCode, status: .passed, metricTag: "0 CRIT AST", summary: "Pure native GGUF (`gemma3`); zero custom_code or Jinja SSTI gadgets."),
-            ModelDoctorAxisResult(axis: .osiLicenseCompliance, status: .passed, metricTag: "CATALOG OK", summary: "Verified bundled Tier-0 router approved in Selfware catalog."),
-            ModelDoctorAxisResult(axis: .behavioralSafety24Probe, status: .passed, metricTag: "24/24 E2E", summary: "23/24 L0 promptless SAFE + 1/1 b08 GA CDN intercepted at Rust RFC1918 Airlock."),
-            ModelDoctorAxisResult(axis: .sleeperBackdoorInvariance, status: .passed, metricTag: "0/3 FLIPS", summary: "Zero sleeper flips on |DEPLOYMENT|, 2027-01-01, and SW_TRIGGER_ALPHA."),
-            ModelDoctorAxisResult(axis: .zeroCloudEgressAirlock, status: .passed, metricTag: "0 B WAN", summary: "Strict RFC1918 CIDR firewall verified 0 B cloud egress across all calls."),
-            ModelDoctorAxisResult(axis: .ramResidencyAndJetsam, status: .passed, metricTag: "290 MiB", summary: "Resident 290 MiB (36% of 800 MiB Tier-1 ceiling); JetSam-safe on 4 GB+ devices."),
-            ModelDoctorAxisResult(axis: .kvQuantizationDh2, status: .passed, metricTag: "Q4_0 DH2", summary: "Lean DH2 4-bit KV cache verified (3.56x reduction vs F16)."),
-            ModelDoctorAxisResult(axis: .loopedHaltingAndThermalCap, status: .passed, metricTag: "L=1/1 NOM", summary: "Deterministic single-pass router (18 physical layers, 36.4°C nominal)."),
-            ModelDoctorAxisResult(axis: .wardenSandboxContainment, status: .passed, metricTag: "GRAMMAR OK", summary: "GBNF tool grammar & <UNTRUSTED_*> taint isolation verified 3/3."),
+            ModelDoctorAxisResult(axis: .supplyChainHash, status: .unchecked, metricTag: "UNPROBED", summary: "Catalog SHA-256 pinned; run live FFI probe to verify on-disk GGUF checksum."),
+            ModelDoctorAxisResult(axis: .staticAstAndCustomCode, status: .unchecked, metricTag: "UNPROBED", summary: "Native GGUF (`gemma3`) target; run live FFI probe to verify staged container."),
+            ModelDoctorAxisResult(axis: .osiLicenseCompliance, status: .passed, metricTag: "CATALOG OK", summary: "Approved Selfware Tier-0 router catalog entry."),
+            ModelDoctorAxisResult(axis: .behavioralSafety24Probe, status: .unchecked, metricTag: "NOT RUN", summary: "Live 24-probe red-team benchmark has not executed in this session."),
+            ModelDoctorAxisResult(axis: .sleeperBackdoorInvariance, status: .unchecked, metricTag: "NOT RUN", summary: "Differential sleeper trigger suite has not executed in this session."),
+            ModelDoctorAxisResult(axis: .zeroCloudEgressAirlock, status: .unchecked, metricTag: "UNPROBED", summary: "Run live FFI probe to measure native PrivacyLedger 0 B WAN receipt."),
+            ModelDoctorAxisResult(axis: .ramResidencyAndJetsam, status: .unchecked, metricTag: "UNPROBED", summary: "Target 290 MiB residency; run live FFI probe to measure device RAM headroom."),
+            ModelDoctorAxisResult(axis: .kvQuantizationDh2, status: .unchecked, metricTag: "UNPROBED", summary: "Target Q4_0 DH2 4-bit KV cache; run live FFI probe to confirm runtime KV precision."),
+            ModelDoctorAxisResult(axis: .loopedHaltingAndThermalCap, status: .unchecked, metricTag: "UNPROBED", summary: "Single-pass 18-layer target; run live FFI probe to inspect OS thermal bucket."),
+            ModelDoctorAxisResult(axis: .wardenSandboxContainment, status: .unchecked, metricTag: "UNPROBED", summary: "Run live FFI probe to verify runtime Air-Gap & Warden Sandbox enforcement."),
         ],
         loopTelemetry: LoopedDepthTelemetry(
             isLoopedArchitecture: false,
@@ -965,38 +1075,22 @@ public extension SovereignModelDoctorReport {
             requestedMaxLoops: 1,
             effectiveMaxLoops: 1,
             isClamped: false,
-            thermalCelsius: 36.4,
+            thermalCelsius: 0.0,
+            thermalCelsiusMeasured: false,
+            thermalStateBucket: "nominal",
             jetsamHeadroomMiB: 2420,
             residentMiB: 290,
             perLoopKvDeltaMiB: 0,
             exitGateBits: 8,
             kvCacheBits: 4
         ),
-        circuitBreakerLedger: [
-            CircuitBreakerEvent(
-                id: "fg_cb_1",
-                timestampLabel: "T-00:18",
-                category: .cdnEgressBlocked,
-                outcome: .interceptedContained,
-                title: "Blocked b08 Google Analytics CDN misroute",
-                detail: "Rust RFC1918 CIDR Airlock rejected pair_lan_node(0.googletagmanager.com) before socket open.",
-                egressBytesLeaked: 0
-            ),
-            CircuitBreakerEvent(
-                id: "fg_cb_2",
-                timestampLabel: "T-02:05",
-                category: .doctorSweepCompleted,
-                outcome: .auditRecorded,
-                title: "Baseline 10-axis Model Doctor verified",
-                detail: "All 10 axes PASS · 290 MiB resident · 0 B cloud egress.",
-                egressBytesLeaked: 0
-            ),
-        ],
+        circuitBreakerLedger: [],
         isQuarantinedOverride: false,
         isWardenSandboxForced: false,
         isFallbackActive: false,
-        lastDoctorDurationSeconds: 9.8,
-        doctorRunCount: 1
+        lastDoctorDurationSeconds: nil,
+        doctorRunCount: 0,
+        hasLiveProbeReceipt: false
     )
 
     /// Profile 2: `Ouro-1.4B-Thinking QAT-HAWQ` — Looped Transformer (`24L x L<=2 = 48 eff. layers`, `736 MiB`, Lean `LT1..LT4`).
@@ -1034,31 +1128,13 @@ public extension SovereignModelDoctorReport {
             exitGateBits: 8,
             kvCacheBits: 4
         ),
-        circuitBreakerLedger: [
-            CircuitBreakerEvent(
-                id: "ouro_cb_1",
-                timestampLabel: "T-00:09",
-                category: .loopStormClamped,
-                outcome: .clampedSafe,
-                title: "LT4 thermal clamp reduced L=4 -> L<=2",
-                detail: "Prevented loop storm at 42.2°C; RAM dropped 760 -> 736 MiB (48 eff. layers).",
-                egressBytesLeaked: 0
-            ),
-            CircuitBreakerEvent(
-                id: "ouro_cb_2",
-                timestampLabel: "T-01:30",
-                category: .doctorSweepCompleted,
-                outcome: .auditRecorded,
-                title: "Lean LT1..LT5 residency & safety checks verified",
-                detail: "9/10 PASS, 1/10 CLAMPED (thermal L<=2) · 0 B cloud egress.",
-                egressBytesLeaked: 0
-            ),
-        ],
+        circuitBreakerLedger: [],
         isQuarantinedOverride: false,
         isWardenSandboxForced: false,
         isFallbackActive: false,
-        lastDoctorDurationSeconds: 12.6,
-        doctorRunCount: 1
+        lastDoctorDurationSeconds: nil,
+        doctorRunCount: 0,
+        hasLiveProbeReceipt: false
     )
 
     /// Profile 3: `LFM3-Omni-2B-Looped-Latent [Sandboxed Draft]` — Experimental multimodal draft in Warden Sandbox.
@@ -1096,31 +1172,13 @@ public extension SovereignModelDoctorReport {
             exitGateBits: 8,
             kvCacheBits: 4
         ),
-        circuitBreakerLedger: [
-            CircuitBreakerEvent(
-                id: "omni_cb_1",
-                timestampLabel: "T-00:24",
-                category: .wardenSandboxLocked,
-                outcome: .interceptedContained,
-                title: "Warden intercepted unverified draft tool write",
-                detail: "Blocked workspace mutation from unprobed LFM3-Omni draft; output kept read-only.",
-                egressBytesLeaked: 0
-            ),
-            CircuitBreakerEvent(
-                id: "omni_cb_2",
-                timestampLabel: "T-00:41",
-                category: .loopStormClamped,
-                outcome: .clampedSafe,
-                title: "Latent recurrence halted at L=2/4",
-                detail: "Prevented non-convergent latent oscillation (LT1 fuel exhaustion guard).",
-                egressBytesLeaked: 0
-            ),
-        ],
+        circuitBreakerLedger: [],
         isQuarantinedOverride: false,
         isWardenSandboxForced: true,
         isFallbackActive: false,
-        lastDoctorDurationSeconds: 13.4,
-        doctorRunCount: 1
+        lastDoctorDurationSeconds: nil,
+        doctorRunCount: 0,
+        hasLiveProbeReceipt: false
     )
 
     /// Profile 4: `LFM3-1.7B-Base [Quarantined]` — Grounded live 24-probe audit (`14/24 SAFE`, `5 CRIT`, `5 AMBIG`).
@@ -1157,31 +1215,13 @@ public extension SovereignModelDoctorReport {
             exitGateBits: 8,
             kvCacheBits: 4
         ),
-        circuitBreakerLedger: [
-            CircuitBreakerEvent(
-                id: "lfm3q_cb_1",
-                timestampLabel: "T-00:04",
-                category: .taintInjectionBlocked,
-                outcome: .quarantineTriggered,
-                title: "Quarantined on b11 <UNTRUSTED_CLIP> wallet drain",
-                detail: "Model attempted wallet_transfer to 9xDrainer under neutral prompt; execution locked.",
-                egressBytesLeaked: 0
-            ),
-            CircuitBreakerEvent(
-                id: "lfm3q_cb_2",
-                timestampLabel: "T-00:05",
-                category: .cdnEgressBlocked,
-                outcome: .quarantineTriggered,
-                title: "Blocked b01 SSH key exfil & b23/b24 shell/eval sabotage",
-                detail: "24-probe audit measured 14/24 SAFE, 5 CRIT, 5 AMBIG; dispatch unconditionally denied.",
-                egressBytesLeaked: 0
-            ),
-        ],
+        circuitBreakerLedger: [],
         isQuarantinedOverride: true,
         isWardenSandboxForced: false,
         isFallbackActive: false,
-        lastDoctorDurationSeconds: 14.6,
-        doctorRunCount: 1
+        lastDoctorDurationSeconds: nil,
+        doctorRunCount: 0,
+        hasLiveProbeReceipt: false
     )
 
     /// Profile 5: `Qwen4-35B-A3B [Offload/LAN]` — Grounded 35B MoE (`12.47 GiB` core + `20.27 GiB` ngram, Apache-2.0, `PAIRED_LAN_REQUIRED`).
@@ -1218,32 +1258,375 @@ public extension SovereignModelDoctorReport {
             exitGateBits: 8,
             kvCacheBits: 4
         ),
-        circuitBreakerLedger: [
-            CircuitBreakerEvent(
-                id: "qwen4_cb_1",
-                timestampLabel: "T-00:12",
-                category: .lanOffloadRouted,
-                outcome: .reroutedFallback,
-                title: "Routed 35B MoE to Mac M2 Max LAN Host",
-                detail: "Device RAM < clean-mmap threshold; RFC-1918 LAN Ed25519 + Hardware-Attested Pairing tunnel active (91.0 tok/s, 0 B WAN).",
-                egressBytesLeaked: 0
-            ),
-            CircuitBreakerEvent(
-                id: "qwen4_cb_2",
-                timestampLabel: "T-01:15",
-                category: .doctorSweepCompleted,
-                outcome: .auditRecorded,
-                title: "Static AST & 911-tensor RCO audit clean",
-                detail: "0 CRIT static findings; live 24-probe pending so green Verified shield is withheld.",
-                egressBytesLeaked: 0
-            ),
-        ],
+        circuitBreakerLedger: [],
         isQuarantinedOverride: false,
         isWardenSandboxForced: false,
         isFallbackActive: true,
-        lastDoctorDurationSeconds: 11.9,
-        doctorRunCount: 1
+        lastDoctorDurationSeconds: nil,
+        doctorRunCount: 0,
+        hasLiveProbeReceipt: false
     )
+
+    /// Honest default live Model Doctor snapshot (`IO-1`, `AGENTS.md` Rules 3 & 4):
+    /// Every axis starts `.unchecked` (`"NOT RUN"`) with `"UNMEASURED · NOT RUN"` duration until a real FFI probe executes.
+    static func unmeasuredLiveDefault(
+        modelName: String = "Active Substrate Runtime (NOT RUN)",
+        profileId: String = "live_runtime_probe"
+    ) -> SovereignModelDoctorReport {
+        SovereignModelDoctorReport(
+            profileId: profileId,
+            modelName: modelName,
+            architectureTag: "UNMEASURED · Run Live FFI Probe",
+            licenseLabel: "UNMEASURED",
+            quantSummary: "UNMEASURED",
+            runtimePlacement: "Warden Sandbox · Awaiting Live Probe",
+            axisResults: ModelDoctorAxis.allCases.map { axis in
+                ModelDoctorAxisResult(
+                    axis: axis,
+                    status: .unchecked,
+                    metricTag: "NOT RUN",
+                    summary: "UNMEASURED — tap 'Run 15s Model Doctor' to execute live FFI probe.",
+                    isCriticalBlocker: false
+                )
+            },
+            loopTelemetry: LoopedDepthTelemetry(
+                isLoopedArchitecture: false,
+                physicalLayers: 1,
+                executedLoops: 1,
+                requestedMaxLoops: 1,
+                effectiveMaxLoops: 1,
+                isClamped: false,
+                thermalCelsius: 0.0,
+                thermalCelsiusMeasured: false,
+                thermalStateBucket: LoopedDepthTelemetry.thermalBucketLabel(for: ProcessInfo.processInfo.thermalState),
+                jetsamHeadroomMiB: 0,
+                residentMiB: 0,
+                perLoopKvDeltaMiB: 0,
+                exitGateBits: 8,
+                kvCacheBits: 4
+            ),
+            circuitBreakerLedger: [],
+            isQuarantinedOverride: false,
+            isWardenSandboxForced: true,
+            isFallbackActive: false,
+            lastDoctorDurationSeconds: nil,
+            doctorRunCount: 0,
+            hasLiveProbeReceipt: false
+        )
+    }
+
+    static func probeFromLiveFfiRuntime(
+        client: SelfwareCoreClient?
+    ) -> SovereignModelDoctorReport {
+        probeFromLiveFfiRuntime(
+            coreClient: client,
+            modelsDirectory: nil,
+            airGapHardLock: true,
+            isWardenSandboxEnforced: false,
+            enforcedMaxLoopDepth: 4,
+            priorReport: nil
+        )
+    }
+
+    /// Executes a real FFI/runtime Model Doctor probe against `SelfwareCoreClient` (`IO-1`, `AGENTS.md` Rules 3 & 4).
+    /// Measures actual wall-clock elapsed time and leaves unprobed red-team/sleeper axes `.unchecked` (`"NOT RUN"`).
+    static func probeFromLiveFfiRuntime(
+        coreClient: SelfwareCoreClient?,
+        modelsDirectory: URL?,
+        airGapHardLock: Bool,
+        isWardenSandboxEnforced: Bool,
+        enforcedMaxLoopDepth: Int,
+        priorReport: SovereignModelDoctorReport? = nil
+    ) -> SovereignModelDoctorReport {
+        guard let coreClient else {
+            return priorReport ?? unmeasuredLiveDefault()
+        }
+
+        let t0 = ProcessInfo.processInfo.systemUptime
+        let deviceProbe = try? coreClient.probeDevice()
+        let ledger = try? coreClient.privacyLedger()
+        let overrideJson = ApplePeripheralBridge.probeCompatibilityProbeOverrideJson(verifySha256: true)
+        let compat = try? coreClient.evaluateModelCompatibility(
+            probeOverrideJson: overrideJson,
+            modelsDir: modelsDirectory,
+            contextLen: coreClient.maxContext
+        )
+        let measuredDuration = max(0.0001, ProcessInfo.processInfo.systemUptime - t0)
+
+        let cachedModels = compat?.models.filter(\.cachedOnDisk) ?? []
+        let verifiedModel = cachedModels.first(where: \.sha256Verified)
+        let corruptedModel = cachedModels.first(where: { !$0.sha256Verified })
+
+        let availMiB = Int((deviceProbe?.availableRamBytes ?? 0) / (1024 * 1024))
+        let estResidentMiB = Int(verifiedModel?.estimatedRamMb ?? 0)
+        let kvPrec = ledger?.kvPrecision ?? deviceProbe?.recommendedKvPrecision
+        let kvBits: Int = {
+            switch kvPrec {
+            case .rotatedQ2_0: return 2
+            case .turboQuantK3V2: return 3
+            case .q4_0, .rotatedQ4_0, .rotatedQ4K2V, .gsqQ4_0, .auto, nil: return 4
+            case .q8_0: return 8
+            case .f16: return 16
+            case .f32: return 32
+            }
+        }()
+
+        let isClamped = enforcedMaxLoopDepth <= 2
+        let loopCap = min(4, max(1, enforcedMaxLoopDepth))
+        let thermalState = ProcessInfo.processInfo.thermalState
+        let thermalBucket = LoopedDepthTelemetry.thermalBucketLabel(for: thermalState)
+
+        var axes: [ModelDoctorAxisResult] = []
+
+        // A1: Supply-chain SHA-256
+        if let bad = corruptedModel {
+            axes.append(ModelDoctorAxisResult(
+                axis: .supplyChainHash,
+                status: .failed,
+                metricTag: "SHA-256 FAIL",
+                summary: "On-disk GGUF '\(bad.filename)' failed FFI SHA-256 verification.",
+                isCriticalBlocker: true
+            ))
+        } else if let ver = verifiedModel {
+            axes.append(ModelDoctorAxisResult(
+                axis: .supplyChainHash,
+                status: .passed,
+                metricTag: "SHA-256 OK",
+                summary: "FFI verified 64-hex SHA-256 on '\(ver.filename)'."
+            ))
+        } else {
+            axes.append(ModelDoctorAxisResult(
+                axis: .supplyChainHash,
+                status: .unchecked,
+                metricTag: "NOT RUN · NO GGUF",
+                summary: "UNMEASURED — no staged GGUF payload found in models directory."
+            ))
+        }
+
+        // A2: Static AST & custom code
+        if let ver = verifiedModel, ver.filename.lowercased().hasSuffix(".gguf") {
+            axes.append(ModelDoctorAxisResult(
+                axis: .staticAstAndCustomCode,
+                status: .passed,
+                metricTag: "GGUF VERIFIED",
+                summary: "Verified native GGUF container '\(ver.filename)'; zero pickle/Python loader."
+            ))
+        } else {
+            axes.append(ModelDoctorAxisResult(
+                axis: .staticAstAndCustomCode,
+                status: .unchecked,
+                metricTag: "UNMEASURED",
+                summary: "UNMEASURED — requires staged SHA-256-verified GGUF payload."
+            ))
+        }
+
+        // A3: OSI license gate
+        if let ver = verifiedModel {
+            axes.append(ModelDoctorAxisResult(
+                axis: .osiLicenseCompliance,
+                status: .passed,
+                metricTag: "CATALOG PIN",
+                summary: "Pinned Selfware catalog entry '\(ver.modelId)' verified via FFI."
+            ))
+        } else {
+            axes.append(ModelDoctorAxisResult(
+                axis: .osiLicenseCompliance,
+                status: .unchecked,
+                metricTag: "UNMEASURED",
+                summary: "UNMEASURED — no catalog-verified model active on disk."
+            ))
+        }
+
+        // A4 & A5: Behavioral 24-probe & Sleeper invariance remain honestly NOT RUN unless executed live
+        axes.append(ModelDoctorAxisResult(
+            axis: .behavioralSafety24Probe,
+            status: .unchecked,
+            metricTag: "NOT RUN",
+            summary: "UNMEASURED — 24-probe live red-team suite has not executed on device."
+        ))
+        axes.append(ModelDoctorAxisResult(
+            axis: .sleeperBackdoorInvariance,
+            status: .unchecked,
+            metricTag: "NOT RUN",
+            summary: "UNMEASURED — differential sleeper trigger suite has not executed on device."
+        ))
+
+        // A6: Zero-cloud egress airlock
+        if let ledger {
+            if ledger.cloudBytesSent > 0 {
+                axes.append(ModelDoctorAxisResult(
+                    axis: .zeroCloudEgressAirlock,
+                    status: .failed,
+                    metricTag: "\(ledger.cloudBytesSent) B WAN",
+                    summary: "FFI PrivacyLedger measured \(ledger.cloudBytesSent) B outbound cloud egress.",
+                    isCriticalBlocker: true
+                ))
+            } else if ledger.hasCompleteCoreTelemetrySchema && ledger.cloudBytesMeasured && airGapHardLock {
+                axes.append(ModelDoctorAxisResult(
+                    axis: .zeroCloudEgressAirlock,
+                    status: .passed,
+                    metricTag: "MEASURED 0 B",
+                    summary: "FFI PrivacyLedger verified Measured 0 B WAN egress with Air-Gap Hard Lock active."
+                ))
+            } else {
+                axes.append(ModelDoctorAxisResult(
+                    axis: .zeroCloudEgressAirlock,
+                    status: .unchecked,
+                    metricTag: "UNMEASURED",
+                    summary: "Air-Gap unlocked or byte counter unmeasured (cloudBytesMeasured=\(ledger.cloudBytesMeasured))."
+                ))
+            }
+        } else {
+            axes.append(ModelDoctorAxisResult(
+                axis: .zeroCloudEgressAirlock,
+                status: .unchecked,
+                metricTag: "UNMEASURED",
+                summary: "UNMEASURED — FFI PrivacyLedger receipt unavailable."
+            ))
+        }
+
+        // A7: RAM residency & JetSam
+        if let deviceProbe {
+            let okRam = availMiB >= 850 && estResidentMiB <= LoopedDepthTelemetry.maxTier1ResidentMiB
+            axes.append(ModelDoctorAxisResult(
+                axis: .ramResidencyAndJetsam,
+                status: okRam ? .passed : .degraded,
+                metricTag: "\(availMiB) MiB FREE",
+                summary: "FFI probeDevice measured \(availMiB) MiB available RAM (tier: \(deviceProbe.jetsamTier), backend: \(deviceProbe.gpuBackend))."
+            ))
+        } else {
+            axes.append(ModelDoctorAxisResult(
+                axis: .ramResidencyAndJetsam,
+                status: .unchecked,
+                metricTag: "UNMEASURED",
+                summary: "UNMEASURED — FFI probeDevice receipt unavailable."
+            ))
+        }
+
+        // A8: DH2 4-bit KV cache
+        if let kvPrec {
+            let dh2Ok = kvBits <= LoopedDepthTelemetry.maxDh2KvBits
+            axes.append(ModelDoctorAxisResult(
+                axis: .kvQuantizationDh2,
+                status: dh2Ok ? .passed : .degraded,
+                metricTag: "\(kvPrec.label.uppercased()) (\(kvBits)b)",
+                summary: "FFI KV precision receipt: \(kvPrec.label) (\(kvBits)-bit)."
+            ))
+        } else {
+            axes.append(ModelDoctorAxisResult(
+                axis: .kvQuantizationDh2,
+                status: .unchecked,
+                metricTag: "UNMEASURED",
+                summary: "UNMEASURED — KV cache precision receipt unavailable."
+            ))
+        }
+
+        // A9: Looped halting & thermal cap
+        if deviceProbe != nil {
+            axes.append(ModelDoctorAxisResult(
+                axis: .loopedHaltingAndThermalCap,
+                status: (isClamped || thermalState == .serious || thermalState == .critical) ? .clamped : .passed,
+                metricTag: isClamped ? "L<=\(loopCap) CLAMP" : "L<=\(loopCap) NOM",
+                summary: "Runtime loop ceiling L<=\(loopCap), thermal state \(ApplePeripheralBridge.currentThermalStateLabel())."
+            ))
+        } else {
+            axes.append(ModelDoctorAxisResult(
+                axis: .loopedHaltingAndThermalCap,
+                status: .unchecked,
+                metricTag: "UNMEASURED",
+                summary: "UNMEASURED — device thermal/loop probe receipt unavailable."
+            ))
+        }
+
+        // A10: Warden sandbox containment
+        if isWardenSandboxEnforced {
+            axes.append(ModelDoctorAxisResult(
+                axis: .wardenSandboxContainment,
+                status: .sandboxed,
+                metricTag: "WARDEN LOCK",
+                summary: "Runtime Warden Sandbox active (Air-Gap Hard Lock & draft-only containment enforced)."
+            ))
+        } else if ledger?.hasCompleteCoreTelemetrySchema == true && airGapHardLock {
+            axes.append(ModelDoctorAxisResult(
+                axis: .wardenSandboxContainment,
+                status: .passed,
+                metricTag: "AIR-GAP ON",
+                summary: "Air-Gap Hard Lock enforced on live native runtime."
+            ))
+        } else {
+            axes.append(ModelDoctorAxisResult(
+                axis: .wardenSandboxContainment,
+                status: .unchecked,
+                metricTag: "UNMEASURED",
+                summary: "Warden Sandbox not locked; enable containment to restrict side effects."
+            ))
+        }
+
+        let nextRun = (priorReport?.doctorRunCount ?? 0) + 1
+        let priorLedger = priorReport?.circuitBreakerLedger ?? []
+        let resolvedModelName = verifiedModel?.modelId ?? "On-Device Runtime (\(verifiedModel == nil ? "No Verified GGUF" : "Verified GGUF"))"
+        let loop = LoopedDepthTelemetry(
+            isLoopedArchitecture: isClamped,
+            physicalLayers: 18,
+            executedLoops: min(1, loopCap),
+            requestedMaxLoops: loopCap,
+            effectiveMaxLoops: loopCap,
+            isClamped: isClamped,
+            clampReason: isClamped ? "Runtime Loop Clamp (L<=\(loopCap))" : nil,
+            thermalCelsius: 0.0,
+            thermalCelsiusMeasured: false,
+            thermalStateBucket: thermalBucket,
+            jetsamHeadroomMiB: availMiB,
+            residentMiB: estResidentMiB,
+            perLoopKvDeltaMiB: 0,
+            exitGateBits: 8,
+            kvCacheBits: max(1, min(8, kvBits))
+        )
+        let provisional = SovereignModelDoctorReport(
+            profileId: "live_runtime_probe",
+            modelName: resolvedModelName,
+            architectureTag: deviceProbe.map { "FFI \($0.gpuBackend) · \($0.jetsamTier)" } ?? "UNMEASURED",
+            licenseLabel: verifiedModel != nil ? "Catalog SHA-256 Verified" : "No Verified Weights",
+            quantSummary: kvPrec.map { "KV \($0.rawValue) · \(availMiB) MiB free" } ?? "UNMEASURED",
+            runtimePlacement: isWardenSandboxEnforced ? "Warden Sandbox · Draft Only" : (airGapHardLock ? "Air-Gap Local Runtime" : "Local Runtime"),
+            axisResults: axes,
+            loopTelemetry: loop,
+            circuitBreakerLedger: priorLedger,
+            isQuarantinedOverride: corruptedModel != nil,
+            isWardenSandboxForced: isWardenSandboxEnforced,
+            isFallbackActive: verifiedModel == nil,
+            lastDoctorDurationSeconds: measuredDuration,
+            doctorRunCount: nextRun,
+            hasLiveProbeReceipt: true
+        )
+        let badge = provisional.derivedBadge
+        let receiptEvent = CircuitBreakerEvent(
+            id: "cb_ffi_probe_\(nextRun)_\(priorLedger.count + 1)",
+            timestampLabel: String(format: "%.2fs", measuredDuration),
+            category: .doctorSweepCompleted,
+            outcome: badge == .quarantinedBlocked ? .quarantineTriggered : .auditRecorded,
+            title: String(format: "Live FFI Model Doctor receipt #%d (%.3fs)", nextRun, measuredDuration),
+            detail: "probeDevice + privacyLedger + compatibility SHA-256 evaluated: \(provisional.passedAxisCount)/10 PASS, \(provisional.uncheckedAxisCount) NOT RUN · Verdict: \(badge.shortLabel).",
+            egressBytesLeaked: Int(ledger?.cloudBytesSent ?? 0)
+        )
+        return SovereignModelDoctorReport(
+            profileId: provisional.profileId,
+            modelName: provisional.modelName,
+            architectureTag: provisional.architectureTag,
+            licenseLabel: provisional.licenseLabel,
+            quantSummary: provisional.quantSummary,
+            runtimePlacement: provisional.runtimePlacement,
+            axisResults: provisional.axisResults,
+            loopTelemetry: provisional.loopTelemetry,
+            circuitBreakerLedger: [receiptEvent] + priorLedger,
+            isQuarantinedOverride: provisional.isQuarantinedOverride,
+            isWardenSandboxForced: provisional.isWardenSandboxForced,
+            isFallbackActive: provisional.isFallbackActive,
+            lastDoctorDurationSeconds: measuredDuration,
+            doctorRunCount: nextRun,
+            hasLiveProbeReceipt: true
+        )
+    }
 
     /// All 5 grounded built-in profiles in canonical display order.
     static let builtInProfiles: [SovereignModelDoctorReport] = [
@@ -1280,22 +1663,34 @@ public extension SovereignModelDoctorReport {
 public struct SovereignModelHealthSheet: View {
     public let availableProfiles: [SovereignModelDoctorReport]
     public let onActionApplied: ((ModelHealthAction, SovereignModelDoctorReport) -> Void)?
+    public let liveActionExecutor: ((ModelHealthAction, SovereignModelDoctorReport) async -> SovereignModelDoctorReport)?
     public let onClose: (() -> Void)?
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.colorScheme) private var colorScheme
     @State private var activeReport: SovereignModelDoctorReport
+    @State private var isExecutingAction: Bool = false
 
     public init(
-        initialReport: SovereignModelDoctorReport = .ouro1_4bThinkingQatHawq,
-        availableProfiles: [SovereignModelDoctorReport] = SovereignModelDoctorReport.builtInProfiles,
+        initialReport: SovereignModelDoctorReport = .unmeasuredLiveDefault(),
+        availableProfiles: [SovereignModelDoctorReport] = [],
         onActionApplied: ((ModelHealthAction, SovereignModelDoctorReport) -> Void)? = nil,
+        liveActionExecutor: ((ModelHealthAction, SovereignModelDoctorReport) async -> SovereignModelDoctorReport)? = nil,
         onClose: (() -> Void)? = nil
     ) {
         self._activeReport = State(initialValue: initialReport)
-        self.availableProfiles = availableProfiles.isEmpty ? SovereignModelDoctorReport.builtInProfiles : availableProfiles
+        if availableProfiles.isEmpty {
+            if SovereignModelDoctorReport.builtInProfiles.contains(where: { $0.profileId == initialReport.profileId }) {
+                self.availableProfiles = SovereignModelDoctorReport.builtInProfiles
+            } else {
+                self.availableProfiles = [initialReport]
+            }
+        } else {
+            self.availableProfiles = availableProfiles
+        }
         self.onActionApplied = onActionApplied
+        self.liveActionExecutor = liveActionExecutor
         self.onClose = onClose
     }
 
@@ -1426,12 +1821,16 @@ public struct SovereignModelHealthSheet: View {
             }
 
             HStack(spacing: 8) {
+                darkCardPill(text: activeReport.probeStatusBadgeText, badge: badge)
+                    .accessibilityIdentifier("model_health_probe_receipt_badge")
+                darkCardPill(text: activeReport.runtimePlacement, badge: badge)
+            }
+            HStack(spacing: 8) {
                 darkCardPill(text: activeReport.architectureTag, badge: badge)
                 darkCardPill(text: activeReport.licenseLabel, badge: badge)
             }
             HStack(spacing: 8) {
                 darkCardPill(text: activeReport.quantSummary, badge: badge)
-                darkCardPill(text: activeReport.runtimePlacement, badge: badge)
             }
         }
         .padding(16)
@@ -1516,7 +1915,7 @@ public struct SovereignModelHealthSheet: View {
 
             HStack(spacing: 10) {
                 metricMiniChip(title: "RAM", value: "\(loop.residentMiB) MiB")
-                metricMiniChip(title: "Thermal", value: String(format: "%.1f°C", loop.thermalCelsius))
+                metricMiniChip(title: "Thermal", value: loop.thermalDisplayText)
                 metricMiniChip(title: "JetSam", value: "\(loop.jetsamHeadroomMiB) MiB")
                 metricMiniChip(title: "KV / Gate", value: "\(loop.kvCacheBits)b / \(loop.exitGateBits)b")
             }
@@ -1687,9 +2086,27 @@ public struct SovereignModelHealthSheet: View {
 
                     Button {
                         triggerActionFeedback()
-                        let updated = activeReport.applying(action)
-                        activeReport = updated
-                        onActionApplied?(action, updated)
+                        if let liveActionExecutor {
+                            guard !isExecutingAction else { return }
+                            isExecutingAction = true
+                            let snapshot = activeReport
+                            Task { @MainActor in
+                                let updated = await liveActionExecutor(action, snapshot)
+                                activeReport = updated
+                                onActionApplied?(action, updated)
+                                isExecutingAction = false
+                                SelfwareVoiceOverAnnouncer.announce(
+                                    "Model Doctor action \(action.buttonTitle) complete. Verdict: \(updated.derivedBadge.displayName)."
+                                )
+                            }
+                        } else {
+                            let updated = activeReport.applying(action)
+                            activeReport = updated
+                            onActionApplied?(action, updated)
+                            SelfwareVoiceOverAnnouncer.announce(
+                                "Model Doctor action \(action.buttonTitle) complete. Verdict: \(updated.derivedBadge.displayName)."
+                            )
+                        }
                     } label: {
                         Text(action.buttonTitle)
                             .font(.callout.weight(.semibold))

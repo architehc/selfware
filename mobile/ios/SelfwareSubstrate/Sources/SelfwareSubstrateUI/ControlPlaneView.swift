@@ -1820,6 +1820,9 @@ public final class ControlPlaneStore: ObservableObject {
                 try verifiedAck.verifyForCommit(
                     expectedApproval: approval,
                     requestedDecision: canonicalDecision,
+                    expectedDesktopPublicKeyHex: pinnedSession.desktopPubkeyHex,
+                    expectedDeviceId: pairedDeviceId,
+                    expectedHubId: pinnedSession.hubId ?? approval.hubId,
                     nowUnixMs: commitNowMs
                 )
             } catch {
@@ -1827,6 +1830,7 @@ public final class ControlPlaneStore: ObservableObject {
                 lastApprovalErrorBanner = "SERVER REJECTED · \(error.localizedDescription)"
                 lastDecisionError = lastApprovalErrorBanner
                 SelfwareHaptics.milestoneGuardrail()
+                SelfwareVoiceOverAnnouncer.announce("Desktop approval rejected: \(error.localizedDescription)")
                 return .rejectedByServer(reason: error.localizedDescription)
             }
 
@@ -1843,9 +1847,11 @@ public final class ControlPlaneStore: ObservableObject {
             if canonicalDecision == "once" {
                 SelfwareHaptics.milestoneVerified()
                 receipt = "Approved once (HW-signed, TOCTOU & server MAC verified): \(approval.toolName) (\(approval.approvalId.prefix(8)))"
+                SelfwareVoiceOverAnnouncer.announce("Approval committed once for \(approval.toolName).")
             } else {
                 SelfwareHaptics.milestoneGuardrail()
                 receipt = "Rejected (TOCTOU & server MAC verified): \(approval.toolName) (\(approval.approvalId.prefix(8)))"
+                SelfwareVoiceOverAnnouncer.announce("Rejected approval for \(approval.toolName).")
             }
             lastDecisionReceipt = receipt
             return .verifiedAccepted(receipt: receipt)
@@ -2013,18 +2019,20 @@ public final class ControlPlaneStore: ObservableObject {
             return .failure(err)
 
         case .success((let data, _, let plan)):
-            struct RemoteApprovalsEnvelope: Decodable {
-                let approvals: [MobilePendingApproval]
-            }
             let decoded: [MobilePendingApproval]
-            if let envelope = try? JSONDecoder().decode(RemoteApprovalsEnvelope.self, from: data) {
-                decoded = envelope.approvals
-            } else if let directArray = try? JSONDecoder().decode([MobilePendingApproval].self, from: data) {
-                decoded = directArray
-            } else {
+            let envelopeHubId: String?
+            do {
+                if let envelope = try? JSONDecoder().decode(MeshApprovalsPollEnvelope.self, from: data) {
+                    decoded = envelope.approvals
+                    envelopeHubId = envelope.hubId
+                } else {
+                    decoded = try JSONDecoder().decode([MobilePendingApproval].self, from: data)
+                    envelopeHubId = nil
+                }
+            } catch {
                 SelfwareHaptics.milestoneGuardrail()
-                meshStatusNote = "Desktop mesh returned malformed approvals JSON."
-                return .failure(.networkFailure("Malformed approvals JSON"))
+                meshStatusNote = "Blocked unauthenticated or malformed desktop approvals: \(error.localizedDescription)"
+                return .failure(.networkFailure(error.localizedDescription))
             }
 
             for item in decoded {
@@ -2037,6 +2045,16 @@ public final class ControlPlaneStore: ObservableObject {
                     meshStatusNote = "Blocked tampered approval '\(item.approvalId)' (invalid nonce or payload_sha256)."
                     return .failure(.tamperedApprovalPayload(item.approvalId))
                 }
+                do {
+                    _ = try item.verifyDesktopSignature(
+                        expectedDesktopPublicKeyHex: pinnedSession.desktopPubkeyHex,
+                        expectedHubId: pinnedSession.hubId ?? envelopeHubId
+                    )
+                } catch {
+                    SelfwareHaptics.milestoneGuardrail()
+                    meshStatusNote = "Blocked unauthenticated desktop approval '\(item.approvalId)': \(error.localizedDescription)"
+                    return .failure(.tamperedApprovalPayload(item.approvalId))
+                }
             }
 
             self.pendingApprovals = decoded
@@ -2046,6 +2064,7 @@ public final class ControlPlaneStore: ObservableObject {
             self.meshStatusNote = "Synced \(decoded.count) verified approval(s) from \(plan.verifiedPrimaryIp)."
             if !decoded.isEmpty {
                 SelfwareHaptics.milestoneApproval()
+                SelfwareVoiceOverAnnouncer.announce("\(decoded.count) verified desktop approval request\(decoded.count == 1 ? "" : "s") pending.")
             }
             return .success(decoded)
         }
@@ -2266,6 +2285,7 @@ public final class ControlPlaneStore: ObservableObject {
 
             var activeSession = pendingSession
             activeSession.desktopAckVerified = true
+            activeSession.hubId = ack.hubId
             self.qrPinnedMeshSession = activeSession
             self.pairedEndpoint = trimmedEndpoint
             self.pairedDesktopPublicKeyHex = ack.desktopPublicKeyHex.lowercased()
@@ -2383,6 +2403,12 @@ public final class ControlPlaneStore: ObservableObject {
             }
 
             let envelope = try JSONDecoder().decode(MeshApprovalsPollEnvelope.self, from: response.body)
+            try envelope.verifyDesktopSignatures(
+                expectedDesktopPublicKeyHex: pinnedSession.desktopPubkeyHex,
+                expectedDeviceId: signedHeaders.deviceId,
+                requestTimestampMs: signedHeaders.timestampMs,
+                expectedHubId: pinnedSession.hubId
+            )
             let decodedApprovals = envelope.approvals
             let decodedCount = envelope.count
             self.pendingApprovals = decodedApprovals
@@ -2396,6 +2422,7 @@ public final class ControlPlaneStore: ObservableObject {
             }
             if !decodedApprovals.isEmpty {
                 SelfwareHaptics.milestoneApproval()
+                SelfwareVoiceOverAnnouncer.announce("\(decodedCount) verified desktop approval request\(decodedCount == 1 ? "" : "s") pending.")
             }
             return .success(decodedApprovals)
         } catch {
@@ -2580,6 +2607,9 @@ public final class ControlPlaneStore: ObservableObject {
             try ack.verifyForCommit(
                 expectedApproval: approval,
                 requestedDecision: canonicalDecision,
+                expectedDesktopPublicKeyHex: pinnedSession.desktopPubkeyHex,
+                expectedDeviceId: deviceId,
+                expectedHubId: pinnedSession.hubId ?? approval.hubId,
                 nowUnixMs: commitNowMs
             )
 
@@ -2595,10 +2625,12 @@ public final class ControlPlaneStore: ObservableObject {
                 SelfwareHaptics.milestoneVerified()
                 lastDecisionReceipt =
                     "Hardware-attested ONCE committed: \(approval.toolName) (\(approval.approvalId.prefix(8)))"
+                SelfwareVoiceOverAnnouncer.announce("Hardware-attested approval committed for \(approval.toolName).")
             } else {
                 SelfwareHaptics.milestoneGuardrail()
                 lastDecisionReceipt =
                     "Rejected on desktop hub: \(approval.toolName) (\(approval.approvalId.prefix(8)))"
+                SelfwareVoiceOverAnnouncer.announce("Rejected approval for \(approval.toolName) on desktop hub.")
             }
 
             if let refreshedLedger = try? await exec.run({ try client.privacyLedger() }) {
@@ -3525,6 +3557,9 @@ public struct ApprovalDiffBottomSheet: View {
                     Text(approval.summary)
                         .font(SelfwareTypography.cardTitle)
                         .foregroundStyle(SelfwarePalette.textPrimary)
+                        .accessibilityAddTraits(.isHeader)
+                        .accessibilityLabel("Approval summary: \(approval.summary)")
+                        .accessibilityValue("Tool \(approval.toolName), risk \(approval.riskLabel), status \(submissionState.rawValue)")
 
                     Text("sha256: \(approval.payloadSha256.prefix(24))…")
                         .font(SelfwareTypography.monoCode)
@@ -3604,6 +3639,8 @@ public struct ApprovalDiffBottomSheet: View {
                 .buttonStyle(.bordered)
                 .tint(SelfwarePalette.stateGuardrail)
                 .disabled(isSubmitting)
+                .accessibilityLabel("Reject \(approval.toolName) approval")
+                .accessibilityValue(submissionState.rawValue)
                 .accessibilityIdentifier("sw.approvalSheet.reject")
 
                 Button {
@@ -3621,6 +3658,7 @@ public struct ApprovalDiffBottomSheet: View {
                 .buttonStyle(.bordered)
                 .tint(SelfwarePalette.stateApproval)
                 .disabled(isSubmitting)
+                .accessibilityLabel(showModifyField ? "Send constraint note for \(approval.toolName)" : "Add constraint note for \(approval.toolName)")
                 .accessibilityIdentifier("sw.approvalSheet.modify")
 
                 Button {
@@ -3638,6 +3676,8 @@ public struct ApprovalDiffBottomSheet: View {
                 .buttonStyle(.borderedProminent)
                 .tint(SelfwarePalette.stateVerified)
                 .disabled(isSubmitting)
+                .accessibilityLabel("Approve \(approval.toolName) once with Secure Enclave biometric verification")
+                .accessibilityValue(isSubmitting ? "Submitting biometric approval" : submissionState.rawValue)
                 .accessibilityIdentifier("sw.approvalSheet.approve")
             }
             .padding(SelfwareMetrics.screenPadding)

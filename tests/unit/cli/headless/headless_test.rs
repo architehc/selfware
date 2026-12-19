@@ -50,6 +50,7 @@ fn test_session_result_round_trip() {
         outcome: String::new(),
         files_changed: 0,
         patch_baseline: String::new(),
+        token_accounting_complete: true,
         answer: None,
         requirements_audit: None,
         partial: None,
@@ -57,6 +58,9 @@ fn test_session_result_round_trip() {
         task_edited: None,
         review_coverage: None,
         done_check: None,
+        backend_changes: Vec::new(),
+        queued_work_pending: Vec::new(),
+        queued_work_restored: Vec::new(),
     };
     let json = serde_json::to_string(&result).unwrap();
     let de: SessionResult = serde_json::from_str(&json).unwrap();
@@ -92,6 +96,7 @@ fn test_session_result_with_failure_mode() {
         outcome: String::new(),
         files_changed: 0,
         patch_baseline: String::new(),
+        token_accounting_complete: true,
         answer: None,
         requirements_audit: None,
         partial: None,
@@ -99,6 +104,9 @@ fn test_session_result_with_failure_mode() {
         task_edited: None,
         review_coverage: None,
         done_check: None,
+        backend_changes: Vec::new(),
+        queued_work_pending: Vec::new(),
+        queued_work_restored: Vec::new(),
     };
     let json = serde_json::to_string(&result).unwrap();
     let de: SessionResult = serde_json::from_str(&json).unwrap();
@@ -125,6 +133,7 @@ fn test_session_result_json_fields() {
         outcome: String::new(),
         files_changed: 0,
         patch_baseline: String::new(),
+        token_accounting_complete: true,
         answer: None,
         requirements_audit: None,
         partial: None,
@@ -132,6 +141,9 @@ fn test_session_result_json_fields() {
         task_edited: None,
         review_coverage: None,
         done_check: None,
+        backend_changes: Vec::new(),
+        queued_work_pending: Vec::new(),
+        queued_work_restored: Vec::new(),
     };
     let json = serde_json::to_string(&result).unwrap();
     let v: Value = serde_json::from_str(&json).unwrap();
@@ -383,6 +395,7 @@ fn test_emit_result_does_not_panic() {
         outcome: String::new(),
         files_changed: 0,
         patch_baseline: String::new(),
+        token_accounting_complete: true,
         answer: None,
         requirements_audit: None,
         partial: None,
@@ -390,6 +403,9 @@ fn test_emit_result_does_not_panic() {
         task_edited: None,
         review_coverage: None,
         done_check: None,
+        backend_changes: Vec::new(),
+        queued_work_pending: Vec::new(),
+        queued_work_restored: Vec::new(),
     };
     emit_result(&result, None);
 }
@@ -415,6 +431,7 @@ fn test_session_result_serializes_final_answer() {
         outcome: String::new(),
         files_changed: 0,
         patch_baseline: String::new(),
+        token_accounting_complete: true,
         answer: Some("Fixed the lint and verified with cargo test.".to_string()),
         requirements_audit: None,
         partial: None,
@@ -422,6 +439,9 @@ fn test_session_result_serializes_final_answer() {
         task_edited: None,
         review_coverage: None,
         done_check: None,
+        backend_changes: Vec::new(),
+        queued_work_pending: Vec::new(),
+        queued_work_restored: Vec::new(),
     };
     let json = serde_json::to_string(&result).unwrap();
     let v: Value = serde_json::from_str(&json).unwrap();
@@ -455,6 +475,7 @@ fn test_session_result_omits_answer_when_none() {
         outcome: String::new(),
         files_changed: 0,
         patch_baseline: String::new(),
+        token_accounting_complete: true,
         answer: None,
         requirements_audit: None,
         partial: None,
@@ -462,6 +483,9 @@ fn test_session_result_omits_answer_when_none() {
         task_edited: None,
         review_coverage: None,
         done_check: None,
+        backend_changes: Vec::new(),
+        queued_work_pending: Vec::new(),
+        queued_work_restored: Vec::new(),
     };
     let json = serde_json::to_string(&result).unwrap();
     assert!(
@@ -1078,6 +1102,7 @@ fn cost_field_is_omitted_when_provider_reported_no_pricing() {
         outcome: String::new(),
         files_changed: 0,
         patch_baseline: String::new(),
+        token_accounting_complete: true,
         answer: None,
         requirements_audit: None,
         partial: None,
@@ -1085,6 +1110,9 @@ fn cost_field_is_omitted_when_provider_reported_no_pricing() {
         task_edited: None,
         review_coverage: None,
         done_check: None,
+        backend_changes: Vec::new(),
+        queued_work_pending: Vec::new(),
+        queued_work_restored: Vec::new(),
     };
     let json = serde_json::to_string(&result).unwrap();
     assert!(
@@ -1115,6 +1143,7 @@ fn cost_field_is_present_when_provider_priced_usage() {
         outcome: String::new(),
         files_changed: 0,
         patch_baseline: String::new(),
+        token_accounting_complete: true,
         answer: None,
         requirements_audit: None,
         partial: None,
@@ -1122,6 +1151,9 @@ fn cost_field_is_present_when_provider_priced_usage() {
         task_edited: None,
         review_coverage: None,
         done_check: None,
+        backend_changes: Vec::new(),
+        queued_work_pending: Vec::new(),
+        queued_work_restored: Vec::new(),
     };
     let json = serde_json::to_string(&result).unwrap();
     let v: Value = serde_json::from_str(&json).unwrap();
@@ -1439,6 +1471,7 @@ fn grounding_result() -> SessionResult {
         outcome: String::new(),
         files_changed: 0,
         patch_baseline: String::new(),
+        token_accounting_complete: true,
         answer: Some("review".to_string()),
         requirements_audit: None,
         partial: None,
@@ -1446,6 +1479,9 @@ fn grounding_result() -> SessionResult {
         task_edited: None,
         review_coverage: None,
         done_check: None,
+        backend_changes: Vec::new(),
+        queued_work_pending: Vec::new(),
+        queued_work_restored: Vec::new(),
     }
 }
 
@@ -1682,4 +1718,106 @@ fn edited_task_rides_along_in_the_result_and_is_absent_otherwise() {
     let v: Value = serde_json::from_str(&json).unwrap();
     assert_eq!(v["task_edited"]["description"], "add max_words and max_len");
     assert_eq!(v["task_edited"]["original"], "add max_words");
+}
+
+#[test]
+fn session_result_carries_token_accounting_complete_and_broken_pipe_exits_141() {
+    struct BrokenPipeWriter;
+    impl std::io::Write for BrokenPipeWriter {
+        fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "downstream closed stdout",
+            ))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut incomplete = grounding_result();
+    incomplete.token_accounting_complete = false;
+    let json = session_result_json(&incomplete, None).expect("serializes");
+    let v: Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(v["token_accounting_complete"], false);
+    let de: SessionResult = serde_json::from_str(&json).unwrap();
+    assert!(!de.token_accounting_complete);
+
+    let emit_err = try_emit_result_to(BrokenPipeWriter, &incomplete, None)
+        .expect_err("broken pipe must return Err");
+    assert!(crate::errors::is_broken_output_pipe_error(&emit_err));
+    assert_eq!(crate::errors::get_exit_code(&emit_err), 141);
+    assert_eq!(crate::cli::process_exit_message(&emit_err, false), None);
+
+    let emitter = JsonlProgressEmitter::new();
+    emitter.write_line_to_for_test(BrokenPipeWriter, r#"{"event":"step_started"}"#);
+    let stream_err = emitter
+        .take_io_error()
+        .expect_err("stream-json broken pipe must surface");
+    assert!(crate::errors::is_broken_output_pipe_error(&stream_err));
+    assert_eq!(crate::errors::get_exit_code(&stream_err), 141);
+    assert_eq!(crate::cli::process_exit_message(&stream_err, false), None);
+}
+
+#[test]
+fn p1_1_session_result_and_stream_json_surface_backend_changes_and_queued_work() {
+    use crate::boot::endpoint_scout::RecoveryLocalityTier;
+    use crate::boot::offline_fallback::BackendChangeEvent;
+
+    // 1. Omitted when empty so unchanged runs preserve byte-identical JSON shape.
+    let baseline = grounding_result();
+    let baseline_json = session_result_json(&baseline, None).unwrap();
+    assert!(!baseline_json.contains("backend_changes"));
+    assert!(!baseline_json.contains("queued_work_pending"));
+    assert!(!baseline_json.contains("queued_work_restored"));
+
+    // 2. Populated explicitly when backend transitions or queued-work restoration occurred.
+    let change = BackendChangeEvent::new(
+        "https://user:secret@llm.selfware.design/v1",
+        "deepseek-v4.1-flash",
+        "http://127.0.0.1:41234/v1",
+        "functiongemma-270m-it",
+        "mid_run_execution_connectivity_loss",
+        RecoveryLocalityTier::LocalLoopback,
+        true,
+        Some("cp-step2".to_string()),
+        1,
+    );
+    assert!(
+        !change.previous_endpoint.contains("secret"),
+        "BackendChangeEvent must redact URL userinfo credentials"
+    );
+
+    let mut populated = grounding_result();
+    populated.backend_changes = vec![change.clone()];
+    populated.queued_work_pending = vec!["Pending synthesis A".to_string()];
+    populated.queued_work_restored = vec!["Restored synthesis B".to_string()];
+
+    let json = session_result_json(&populated, None).unwrap();
+    let v: Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(
+        v["backend_changes"][0]["new_model"],
+        "functiongemma-270m-it"
+    );
+    assert_eq!(v["backend_changes"][0]["locality_tier"], "local_loopback");
+    assert_eq!(v["backend_changes"][0]["tool_capability_verified"], true);
+    assert_eq!(v["backend_changes"][0]["resumed_checkpoint_id"], "cp-step2");
+    assert_eq!(v["backend_changes"][0]["queued_deep_synthesis_count"], 1);
+    assert_eq!(v["queued_work_pending"][0], "Pending synthesis A");
+    assert_eq!(v["queued_work_restored"][0], "Restored synthesis B");
+
+    // 3. Stream-JSON NDJSON emits a structured `backend_change` event line.
+    let detail = serde_json::to_string(&change).unwrap();
+    let ndjson_line = JsonlProgressEmitter::event_json_line(ProgressEvent::TurnDecision {
+        decision: "backend_change".to_string(),
+        detail,
+    })
+    .expect("backend_change TurnDecision must emit NDJSON line");
+    let nv: Value = serde_json::from_str(&ndjson_line).unwrap();
+    assert_eq!(nv["event"], "backend_change");
+    assert_eq!(nv["type"], "backend_change");
+    assert_eq!(nv["new_model"], "functiongemma-270m-it");
+    assert_eq!(nv["locality_tier"], "local_loopback");
+    assert_eq!(nv["tool_capability_verified"], true);
+    assert_eq!(nv["resumed_checkpoint_id"], "cp-step2");
 }

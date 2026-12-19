@@ -171,6 +171,7 @@ impl From<VaultError> for MigrationError {
                 found_version,
                 max_supported,
             },
+            VaultError::MigrationLocked { lock_path } => Self::LockContended { lock_path },
             other => Self::Vault(other),
         }
     }
@@ -395,6 +396,10 @@ struct ActiveMigrationTx {
     pending_receipt: MigrationReceipt,
 }
 
+const fn default_had_original_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct KeyRotationJournalEntry {
     rel_path: String,
@@ -404,6 +409,8 @@ struct KeyRotationJournalEntry {
     staged_rel_path: String,
     old_cipher_sha256: String,
     new_cipher_sha256: String,
+    #[serde(default = "default_had_original_true")]
+    had_original: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -906,12 +913,14 @@ impl MigrationEngine {
     }
 
     /// Recover any interrupted migration journal (`migration_staging/active_tx.enc`) under
-    /// exclusive `.migration.lock`. Returns `Ok(true)` if recovery ran, `Ok(false)` if clean.
+    /// exclusive advisory `.migration.lock` and transaction-wide writer coordination.
+    /// Returns `Ok(true)` if recovery ran, `Ok(false)` if clean.
     pub fn recover_interrupted_migration(vault: &EncryptedVault) -> Result<bool, MigrationError> {
         if vault.is_key_zeroized() {
             return Err(MigrationError::Vault(VaultError::WeakKey));
         }
         let _lock = MigrationLockGuard::acquire(vault.root_dir())?;
+        let _tx_guard = vault.begin_whole_vault_transaction(true)?;
         Self::recover_interrupted_migration_locked(vault)
     }
 
@@ -964,7 +973,15 @@ impl MigrationEngine {
                 };
 
                 if all_live_match_after && manifest_matches_after {
-                    // Post-swap crash after manifest commit; nothing to roll back.
+                    // Post-swap crash after manifest commit (`roll forward`); finalize key check & epoch.
+                    let _ =
+                        crate::vault::write_vault_key_check_confined(root, vault.vault_key_bytes());
+                    if let Ok(Some(m)) = Self::load_manifest(vault) {
+                        vault
+                            .coordinator()
+                            .advance_key_epoch(m.key_epoch.max(1), vault.vault_key_bytes());
+                        vault.set_handle_key_epoch(m.key_epoch.max(1));
+                    }
                 } else {
                     // Roll back every target deterministically from pre-mutation backups.
                     for target in &tx.targets {
@@ -1031,6 +1048,7 @@ impl MigrationEngine {
             return Err(MigrationError::Vault(VaultError::WeakKey));
         }
         let _lock = MigrationLockGuard::acquire(vault.root_dir())?;
+        let _tx_guard = vault.begin_whole_vault_transaction(true)?;
         let root = vault.root_dir();
 
         // Fail closed if a key-rotation transaction was interrupted before recovery ran so
@@ -1210,6 +1228,13 @@ impl MigrationEngine {
             .is_none_or(|m| m.vault_schema_version < CURRENT_VAULT_SCHEMA_VERSION);
 
         if !manifest_needs_write && staged_mutations.is_empty() {
+            if let Some(ref m) = existing_manifest {
+                crate::vault::write_vault_key_check_confined(root, vault.vault_key_bytes())?;
+                vault
+                    .coordinator()
+                    .advance_key_epoch(m.key_epoch.max(1), vault.vault_key_bytes());
+                vault.set_handle_key_epoch(m.key_epoch.max(1));
+            }
             return Ok(VaultMigrationReport {
                 current_vault_schema: CURRENT_VAULT_SCHEMA_VERSION,
                 previous_vault_schema,
@@ -1425,6 +1450,11 @@ impl MigrationEngine {
             let _ = wipe_tree_recursive(&tx_dir)?;
         }
         let _ = vault.delete_scoped_encrypted_file(&active_tx_rel)?;
+        crate::vault::write_vault_key_check_confined(root, vault.vault_key_bytes())?;
+        vault
+            .coordinator()
+            .advance_key_epoch(loaded_manifest.key_epoch.max(1), vault.vault_key_bytes());
+        vault.set_handle_key_epoch(loaded_manifest.key_epoch.max(1));
 
         Ok(VaultMigrationReport {
             current_vault_schema: CURRENT_VAULT_SCHEMA_VERSION,
@@ -1491,13 +1521,16 @@ impl EncryptedVault {
         }
 
         let _lock = MigrationLockGuard::acquire(self.root_dir()).map_err(migration_to_vault_err)?;
+        let _tx_guard = self.begin_whole_vault_transaction(true)?;
 
-        let old_key = *self.vault_key_bytes();
+        let old_key = Zeroizing::new(*self.vault_key_bytes());
         let current_manifest =
             MigrationEngine::load_manifest(self).map_err(migration_to_vault_err)?;
-        let prev_epoch = current_manifest.as_ref().map_or(1, |m| m.key_epoch);
+        let prev_epoch = current_manifest
+            .as_ref()
+            .map_or_else(|| self.key_epoch().max(1), |m| m.key_epoch.max(1));
 
-        if old_key == *new_key {
+        if *old_key == *new_key {
             return Ok(KeyRotationReceipt {
                 rotated: false,
                 previous_key_epoch: prev_epoch,
@@ -1521,10 +1554,14 @@ impl EncryptedVault {
         ensure_private_dir_confined(&root, &root.join(&backup_dir_rel))?;
         ensure_private_dir_confined(&root, &root.join(&staged_dir_rel))?;
 
-        let mut journal_entries = Vec::with_capacity(targets.len());
+        let mut journal_entries = Vec::with_capacity(targets.len() + 1);
         let mut area_counts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut saw_manifest_target = false;
 
         for (idx, target) in targets.iter().enumerate() {
+            if target.rel_path == VAULT_MANIFEST_FILENAME {
+                saw_manifest_target = true;
+            }
             let live_abs = root.join(&target.rel_path);
             let old_cipher = read_regular_file_confined(&root, &live_abs)?;
             let old_cipher_sha256 = sha256_hex_bytes(&old_cipher);
@@ -1566,6 +1603,38 @@ impl EncryptedVault {
                 staged_rel_path: path_to_slash_str(&staged_rel),
                 old_cipher_sha256,
                 new_cipher_sha256,
+                had_original: true,
+            });
+        }
+
+        if !saw_manifest_target {
+            let synth_manifest = VaultManifest::current_for_epoch(new_epoch, now_unix);
+            let plain = Zeroizing::new(serde_json::to_vec(&synth_manifest)?);
+            let new_cipher = encrypt_with_raw_key(&new_key, VAULT_MANIFEST_AAD, &plain)?;
+            let roundtrip = decrypt_with_raw_key(
+                &new_key,
+                VAULT_MANIFEST_AAD,
+                &new_cipher,
+                VAULT_MANIFEST_FILENAME,
+            )?;
+            if *roundtrip != *plain {
+                return Err(VaultError::EncryptionFailed);
+            }
+            let new_cipher_sha256 = sha256_hex_bytes(&new_cipher);
+            let idx = journal_entries.len();
+            let backup_rel = backup_dir_rel.join(format!("rot_{idx:04}.enc"));
+            let staged_rel = staged_dir_rel.join(format!("rot_{idx:04}.enc"));
+            atomic_write_file_confined(&root, &root.join(&staged_rel), &new_cipher)?;
+            *area_counts.entry("manifest".to_string()).or_insert(0) += 1;
+            journal_entries.push(KeyRotationJournalEntry {
+                rel_path: VAULT_MANIFEST_FILENAME.to_string(),
+                aad: VAULT_MANIFEST_AAD.to_string(),
+                area: "manifest".to_string(),
+                backup_rel_path: path_to_slash_str(&backup_rel),
+                staged_rel_path: path_to_slash_str(&staged_rel),
+                old_cipher_sha256: String::new(),
+                new_cipher_sha256,
+                had_original: false,
             });
         }
 
@@ -1610,7 +1679,7 @@ impl EncryptedVault {
         }
 
         let files_reencrypted = journal.entries.len();
-        self.replace_vault_key_after_rotation(new_key)?;
+        self.replace_vault_key_after_rotation(new_key, new_epoch)?;
 
         cleanup_rotation_artifacts(&root, &tx_id)?;
 
@@ -1636,6 +1705,7 @@ impl EncryptedVault {
             return Err(VaultError::WeakKey);
         }
         let _lock = MigrationLockGuard::acquire(self.root_dir()).map_err(migration_to_vault_err)?;
+        let _tx_guard = self.begin_whole_vault_transaction(false)?;
         let root = self.root_dir();
         let j_old_path = root.join(ROTATION_JOURNAL_FILENAME);
         let j_new_path = root.join(ROTATION_JOURNAL_NEXT_FILENAME);
@@ -1656,6 +1726,10 @@ impl EncryptedVault {
                 Ok(plain) => {
                     let journal: KeyRotationJournal = serde_json::from_slice(&plain)?;
                     finish_forward_rotation_from_staged(root, self.vault_key_bytes(), &journal)?;
+                    crate::vault::write_vault_key_check_confined(root, self.vault_key_bytes())?;
+                    self.coordinator()
+                        .advance_key_epoch(journal.new_key_epoch.max(1), self.vault_key_bytes());
+                    self.set_handle_key_epoch(journal.new_key_epoch.max(1));
                     cleanup_rotation_artifacts(root, &journal.tx_id)?;
                     return Ok(true);
                 }
@@ -1675,6 +1749,10 @@ impl EncryptedVault {
             if journal.phase == MigrationStatus::Swapping {
                 rollback_rotation_from_backup(root, self.vault_key_bytes(), &journal)?;
             }
+            crate::vault::write_vault_key_check_confined(root, self.vault_key_bytes())?;
+            self.coordinator()
+                .advance_key_epoch(journal.previous_key_epoch.max(1), self.vault_key_bytes());
+            self.set_handle_key_epoch(journal.previous_key_epoch.max(1));
             cleanup_rotation_artifacts(root, &journal.tx_id)?;
             return Ok(true);
         }
@@ -1705,6 +1783,7 @@ impl EncryptedVault {
             }
             let _lock =
                 MigrationLockGuard::acquire(self.root_dir()).map_err(migration_to_vault_err)?;
+            let _tx_guard = self.begin_whole_vault_transaction(false)?;
             let root = self.root_dir().to_path_buf();
             let j_new_path = root.join(ROTATION_JOURNAL_NEXT_FILENAME);
             if confined_path_exists(&root, &j_new_path)? {
@@ -1718,7 +1797,10 @@ impl EncryptedVault {
                     Ok(plain) => {
                         let journal: KeyRotationJournal = serde_json::from_slice(&plain)?;
                         finish_forward_rotation_from_staged(&root, &new_key, &journal)?;
-                        self.replace_vault_key_after_rotation(new_key)?;
+                        self.replace_vault_key_after_rotation(
+                            new_key,
+                            journal.new_key_epoch.max(1),
+                        )?;
                         cleanup_rotation_artifacts(&root, &journal.tx_id)?;
                         return Ok(true);
                     }
@@ -1726,6 +1808,7 @@ impl EncryptedVault {
                     Err(other) => return Err(other),
                 }
             }
+            drop(_tx_guard);
             drop(_lock);
         }
         self.recover_interrupted_key_rotation()
@@ -1772,36 +1855,82 @@ enum PlannedMutationKind {
     AppData,
 }
 
-struct MigrationLockGuard {
-    lock_path: PathBuf,
+/// Crash-safe OS advisory `flock` guard on `<vault_root>/.migration.lock` (`Mobile #5`).
+///
+/// Unlike a sentinel-only `O_EXCL` file, kernel advisory `flock` (`LOCK_EX | LOCK_NB`) is
+/// automatically released by the OS on `SIGKILL` / process crash, allowing the next process
+/// to reclaim `.migration.lock` cleanly and roll forward or roll back the persisted journal
+/// without deadlocking.
+pub(crate) struct MigrationLockGuard {
+    file: fs::File,
 }
 
 impl MigrationLockGuard {
-    fn acquire(root_dir: &Path) -> Result<Self, MigrationError> {
+    pub(crate) fn acquire(root_dir: &Path) -> Result<Self, MigrationError> {
         ensure_private_dir_confined(root_dir, root_dir)?;
         let lock_path = root_dir.join(MIGRATION_LOCK_FILENAME);
         verify_confined_path_no_symlinks(root_dir, &lock_path, true)?;
+        if let Ok(existing_meta) = fs::symlink_metadata(&lock_path) {
+            if existing_meta.file_type().is_symlink() || !existing_meta.file_type().is_file() {
+                return Err(MigrationError::Io {
+                    path: lock_path.display().to_string(),
+                    reason: "refusing symlinked or non-regular .migration.lock".to_string(),
+                });
+            }
+        }
 
         let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
+        opts.read(true).write(true).create(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
             opts.custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
         }
-        let mut file = opts.open(&lock_path).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::AlreadyExists {
-                MigrationError::LockContended {
-                    lock_path: lock_path.display().to_string(),
-                }
-            } else {
-                MigrationError::Io {
-                    path: lock_path.display().to_string(),
-                    reason: e.to_string(),
-                }
-            }
+        let mut file = opts.open(&lock_path).map_err(|e| MigrationError::Io {
+            path: lock_path.display().to_string(),
+            reason: e.to_string(),
         })?;
+        let file_meta = file.metadata().map_err(|e| MigrationError::Io {
+            path: lock_path.display().to_string(),
+            reason: e.to_string(),
+        })?;
+        if !file_meta.file_type().is_file() {
+            return Err(MigrationError::Io {
+                path: lock_path.display().to_string(),
+                reason: "opened .migration.lock is not a regular file".to_string(),
+            });
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            loop {
+                // SAFETY: `file.as_raw_fd()` is a valid open file descriptor owned by `file`.
+                let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+                if rc == 0 {
+                    break;
+                }
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if err.kind() == std::io::ErrorKind::WouldBlock
+                    || err.raw_os_error() == Some(libc::EWOULDBLOCK)
+                    || err.raw_os_error() == Some(libc::EAGAIN)
+                {
+                    return Err(MigrationError::LockContended {
+                        lock_path: lock_path.display().to_string(),
+                    });
+                }
+                return Err(MigrationError::Io {
+                    path: lock_path.display().to_string(),
+                    reason: format!("flock(.migration.lock) failed: {err}"),
+                });
+            }
+        }
+
+        let _ = file.set_len(0);
         let marker = format!(
             "pid={}\nstarted_at={}\n",
             std::process::id(),
@@ -1810,13 +1939,18 @@ impl MigrationLockGuard {
         let _ = file.write_all(marker.as_bytes());
         let _ = file.flush();
         let _ = file.sync_all();
-        Ok(Self { lock_path })
+        Ok(Self { file })
     }
 }
 
 impl Drop for MigrationLockGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.lock_path);
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            // SAFETY: `self.file` owns a valid open file descriptor until `Drop` completes.
+            let _ = unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+        }
     }
 }
 
@@ -1832,10 +1966,7 @@ fn migration_to_vault_err(err: MigrationError) -> VaultError {
             found_version,
             max_supported,
         },
-        MigrationError::LockContended { lock_path } => VaultError::Io {
-            path: lock_path,
-            reason: "vault migration lock contended".to_string(),
-        },
+        MigrationError::LockContended { lock_path } => VaultError::MigrationLocked { lock_path },
         MigrationError::Io { path, reason } => VaultError::Io { path, reason },
         other => VaultError::TamperDetected {
             artifact: "vault_migration".to_string(),
@@ -2916,7 +3047,60 @@ fn collect_key_rotation_targets(vault: &EncryptedVault) -> Result<Vec<RotationTa
         }
     }
 
-    // 9. vault_manifest.enc
+    // 9. Root-level & coach artifacts (privacy_ledger.enc, privacy_tx_provenance.enc, trusted_attestation_roots.enc, chain_journals.enc, coach/state_v1.enc, mesh_*.enc)
+    for (rel_path, aad, area) in [
+        (
+            "privacy_ledger.enc",
+            "selfware-mobile:v1:_privacy_ledger:ledger_v1",
+            "ledger",
+        ),
+        (
+            "privacy_tx_provenance.enc",
+            "selfware-mobile:v1:privacy-tx-provenance",
+            "ledger",
+        ),
+        (
+            "trusted_attestation_roots.enc",
+            "selfware-mobile:v1:trusted-attestation-roots",
+            "identity",
+        ),
+        (
+            "chain_journals.enc",
+            "selfware-mobile:v1:chain-journals",
+            "apps",
+        ),
+        (
+            crate::invisible_forces::COACH_STATE_FILENAME,
+            crate::invisible_forces::COACH_STATE_AAD,
+            "coach",
+        ),
+        (
+            "mesh_identity.enc",
+            "selfware-mobile:v1:_mesh_identity:ed25519_seed",
+            "mesh",
+        ),
+        (
+            "mesh_biometric.enc",
+            "selfware-mobile:v1:_mesh_biometric:p256_enrollment",
+            "mesh",
+        ),
+        (
+            "mesh_paired_session.enc",
+            "selfware-mobile:v1:_mesh_session:paired_ack",
+            "mesh",
+        ),
+    ] {
+        let p = root.join(rel_path);
+        if confined_path_exists(root, &p)? {
+            targets.push(RotationTarget {
+                rel_path: rel_path.to_string(),
+                aad: aad.to_string(),
+                area: area.to_string(),
+            });
+        }
+    }
+
+    // 10. vault_manifest.enc
     let manifest_path = root.join(VAULT_MANIFEST_FILENAME);
     if confined_path_exists(root, &manifest_path)? {
         targets.push(RotationTarget {
@@ -2950,6 +3134,13 @@ fn rollback_rotation_from_backup(
     journal: &KeyRotationJournal,
 ) -> Result<(), VaultError> {
     for entry in &journal.entries {
+        if !entry.had_original {
+            let live_abs = root.join(&entry.rel_path);
+            if confined_path_exists(root, &live_abs)? {
+                wipe_single_path(&live_abs)?;
+            }
+            continue;
+        }
         let backup_bytes = read_regular_file_confined(root, &root.join(&entry.backup_rel_path))?;
         let actual_sha = sha256_hex_bytes(&backup_bytes);
         if actual_sha != entry.old_cipher_sha256 {
@@ -3395,12 +3586,14 @@ mod tests {
             )
             .unwrap();
 
-        // 1. Lock contention test.
-        fs::write(tmp.0.join(MIGRATION_LOCK_FILENAME), b"held").unwrap();
-        let lock_err = MigrationEngine::migrate_vault(&vault, &MigrationOptions::default())
-            .expect_err("contended lock must fail closed");
-        assert!(matches!(lock_err, MigrationError::LockContended { .. }));
-        fs::remove_file(tmp.0.join(MIGRATION_LOCK_FILENAME)).unwrap();
+        // 1. Live advisory `flock` contention test (plus crash-leftover un-flocked sentinel verification).
+        {
+            let live_lock = MigrationLockGuard::acquire(&tmp.0).expect("acquire live flock");
+            let lock_err = MigrationEngine::migrate_vault(&vault, &MigrationOptions::default())
+                .expect_err("live advisory flock contention must fail closed");
+            assert!(matches!(lock_err, MigrationError::LockContended { .. }));
+            drop(live_lock);
+        }
 
         // 2. Crash after Staged -> recover -> migrate succeeds.
         let err_staged = MigrationEngine::migrate_vault_injecting_fault(
@@ -4384,5 +4577,118 @@ mod tests {
                 "apps/medgemma_health_timeline/snapshots/v1.data.enc (record schema_version=99)",
             );
         }
+    }
+
+    #[test]
+    fn mobile_5_and_6_stale_sigkill_migration_lock_recovers_and_concurrent_stale_epoch_refuses() {
+        let tmp = MigrationTempDir::new("mobile_5_sigkill_flock_recovery");
+        let old_key = EncryptedVault::generate_device_key();
+        let mut vault =
+            EncryptedVault::open_with_zeroizing_key(&tmp.0, old_key.clone()).expect("open vault");
+        let stale_writer =
+            EncryptedVault::open_with_zeroizing_key(&tmp.0, old_key.clone()).expect("open stale");
+
+        let legacy_prefs = json!({
+            "preferred_units": "metric",
+            "currency": "EUR",
+            "language": "en",
+            "theme": "dark",
+            "quiet_hours": "off",
+            "thermal_policy": "balanced",
+            "default_coder_target": "tier2_lfm3",
+            "revision": 1
+        });
+        vault
+            .write_scoped_encrypted_bytes(
+                &Path::new("prefs").join(USER_PREFS_FILENAME),
+                USER_PREFS_AAD,
+                &serde_json::to_vec(&legacy_prefs).unwrap(),
+            )
+            .unwrap();
+
+        // Simulate a process killed with `SIGKILL` mid-migration: interrupted journal on disk AND
+        // a stale `.migration.lock` file left behind with no live kernel `flock` holder!
+        let _ = MigrationEngine::migrate_vault_injecting_fault(
+            &vault,
+            &MigrationOptions::default(),
+            MigrationFaultInjection::MidSwappingAfterFirstFile,
+        )
+        .expect_err("simulated mid-swap crash");
+        fs::write(
+            tmp.0.join(MIGRATION_LOCK_FILENAME),
+            b"pid=999999\nstarted_at=1700000000\n",
+        )
+        .expect("leave stale .migration.lock sentinel after SIGKILL");
+        assert!(tmp.0.join(MIGRATION_LOCK_FILENAME).exists());
+
+        // Recovery MUST reclaim the stale `.migration.lock` via advisory `flock` without deadlocking,
+        // roll back the interrupted swap cleanly, and converge to v2!
+        let report = MigrationEngine::migrate_vault(&vault, &MigrationOptions::default())
+            .expect("stale .migration.lock after SIGKILL must not brick vault recovery");
+        assert!(report.recovered_interrupted_tx);
+        assert_eq!(report.current_vault_schema, CURRENT_VAULT_SCHEMA_VERSION);
+
+        // Simulate a stale `.migration.lock` left behind after `SIGKILL` mid-key-rotation too!
+        let next_key = EncryptedVault::generate_device_key();
+        let _ = vault
+            .rotate_vault_key_injecting_fault(
+                next_key.clone(),
+                KeyRotationFaultInjection::MidSwappingAfterFirstFile,
+            )
+            .expect_err("simulated mid-rotation crash");
+        fs::write(
+            tmp.0.join(MIGRATION_LOCK_FILENAME),
+            b"pid=888888\nstarted_at=1700000010\n",
+        )
+        .unwrap();
+        assert!(vault
+            .recover_vault_key_rotation(Some(next_key))
+            .expect("recover forward across stale .migration.lock"));
+        assert_eq!(vault.key_epoch(), 2);
+
+        // Concurrent/pre-rotation `stale_writer` handle (still at epoch 1) MUST fail closed with `StaleKeyEpoch`!
+        let stale_err = stale_writer
+            .write_scoped_encrypted_bytes(
+                &Path::new("prefs").join(USER_PREFS_FILENAME),
+                USER_PREFS_AAD,
+                b"{}",
+            )
+            .expect_err("stale pre-rotation writer must fail closed");
+        assert!(
+            matches!(
+                stale_err,
+                VaultError::StaleKeyEpoch {
+                    handle_epoch: 1,
+                    active_epoch: 2
+                }
+            ),
+            "expected StaleKeyEpoch, got {stale_err:?}"
+        );
+    }
+
+    #[test]
+    fn key_rotation_wraps_copied_old_key_in_zeroizing_on_noop_error_and_commit_paths() {
+        let tmp = MigrationTempDir::new("zeroizing_old_key");
+        let k1 = Zeroizing::new([0x41u8; 32]);
+        let k2 = Zeroizing::new([0x52u8; 32]);
+        let mut vault = EncryptedVault::open_with_zeroizing_key(&tmp.0, k1.clone()).unwrap();
+        vault
+            .write_scoped_encrypted_bytes(
+                &Path::new("prefs").join(USER_PREFS_FILENAME),
+                USER_PREFS_AAD,
+                b"{\"theme\":\"dark\"}",
+            )
+            .unwrap();
+
+        // No-op rotation path (same key) returns cleanly with `old_key` dropped via `Zeroizing`.
+        let noop = vault.rotate_vault_key(k1.clone()).expect("noop rotation");
+        assert!(!noop.rotated);
+        assert!(!noop.old_key_zeroized);
+
+        // Full rotation path updates key_epoch and marks `old_key_zeroized: true`.
+        let rotated = vault.rotate_vault_key(k2.clone()).expect("full rotation");
+        assert!(rotated.rotated);
+        assert!(rotated.old_key_zeroized);
+        assert_eq!(vault.vault_key_bytes(), &*k2);
     }
 }

@@ -155,6 +155,14 @@ async fn run_shell_command_in(
     use crate::tools::process_guard::{run_command_bounded, CommandRunError};
     use crate::tools::workspace_root::CommandRootExt;
 
+    let root_path = root.path();
+    crate::tools::enforce_offline_shell_command(
+        command,
+        &std::collections::HashMap::new(),
+        Some(&root_path),
+        "hook",
+    )?;
+
     let mut cmd = tokio::process::Command::new("sh");
     cmd.arg("-c").arg(command);
     // Hooks execute arbitrary repo-defined commands — do NOT hand them the
@@ -162,7 +170,8 @@ async fn run_shell_command_in(
     // Start from an empty environment and re-add the shared non-sensitive
     // allowlist (matches shell_exec / ProcessManager sanitization).
     crate::safety::process_env::sanitize_command_env(&mut cmd);
-    crate::safety::git_exec::apply_shell_git_env(&mut cmd, &root.path());
+    crate::safety::git_exec::apply_shell_git_env(&mut cmd, &root_path);
+    crate::tools::apply_offline_child_env(&mut cmd);
     cmd.stdin(std::process::Stdio::null());
     // Run in the agent's workspace root (an entered worktree), not the
     // process cwd. `PWD` is not on the env allowlist, so `sh` derives it from
@@ -200,8 +209,9 @@ async fn run_shell_command_in(
 /// - unquoted position → `'value'` (each path its own word)
 /// - inside `'…'` → spliced in, `'` written as `'\''`
 /// - inside `"…"` → `\`, `"`, `$` and `` ` `` backslash-escaped
-/// - inside `` `…` `` or after a here-document operator → `Err`: no quoting
-///   is reliable there, so the hook must not run with the value pasted in
+/// - inside `` `…` ``, ANSI-C `$'…'`, locale `$"…"`, or after a here-document
+///   operator → `Err`: no quoting is reliable there, so the hook must not run
+///   with the value pasted in
 fn expand_placeholders(command: &str, ctx: &HookContext) -> Result<String> {
     // Every affected path, each quoted separately (a multi-edit or patch
     // touches several files; `rustfmt {path}` must see all of them).
@@ -241,14 +251,19 @@ fn expand_placeholders(command: &str, ctx: &HookContext) -> Result<String> {
                 quote_in_context(values, current)
             };
             let Some(fragment) = fragment else {
+                let reason = if heredoc {
+                    "after a here-document operator"
+                } else {
+                    match current {
+                        Quoting::AnsiC => "inside ANSI-C $'...' quotes",
+                        Quoting::LocaleDouble => "inside locale $\"...\" quotes",
+                        _ => "inside backticks",
+                    }
+                };
                 anyhow::bail!(
                     "{} stands {}, where no quoting makes its value inert",
                     token,
-                    if heredoc {
-                        "after a here-document operator"
-                    } else {
-                        "inside backticks"
-                    }
+                    reason
                 );
             };
             result.push_str(&fragment);
@@ -266,6 +281,22 @@ fn expand_placeholders(command: &str, ctx: &HookContext) -> Result<String> {
                     quoting.pop();
                 }
             }
+            // Inside ANSI-C $'…' backslash escapes the next character (including \' and \\).
+            Quoting::AnsiC => match c {
+                '\\' => len += rest[len..].chars().next().map_or(0, char::len_utf8),
+                '\'' => {
+                    quoting.pop();
+                }
+                _ => {}
+            },
+            // Inside locale $"…" backslash escapes the next character until closing ".
+            Quoting::LocaleDouble => match c {
+                '\\' => len += rest[len..].chars().next().map_or(0, char::len_utf8),
+                '"' => {
+                    quoting.pop();
+                }
+                _ => {}
+            },
             // Inside `…` the closing backtick ends the substitution wherever
             // it stands; quotes in between are the inner command's business.
             Quoting::Backtick => match c {
@@ -277,6 +308,14 @@ fn expand_placeholders(command: &str, ctx: &HookContext) -> Result<String> {
             },
             Quoting::Unquoted | Quoting::Double => match c {
                 '\\' => len += rest[len..].chars().next().map_or(0, char::len_utf8),
+                '$' if current == Quoting::Unquoted && rest.starts_with("$'") => {
+                    len += 1;
+                    quoting.push(Quoting::AnsiC);
+                }
+                '$' if current == Quoting::Unquoted && rest.starts_with("$\"") => {
+                    len += 1;
+                    quoting.push(Quoting::LocaleDouble);
+                }
                 '\'' if current == Quoting::Unquoted => quoting.push(Quoting::Single),
                 '"' if current == Quoting::Unquoted => quoting.push(Quoting::Double),
                 '"' => {
@@ -318,6 +357,8 @@ enum Quoting {
     Single,
     Double,
     Backtick,
+    AnsiC,
+    LocaleDouble,
 }
 
 /// `values` as one shell-inert fragment for a placeholder standing in
@@ -341,9 +382,9 @@ fn quote_in_context(values: &[&str], quoting: Quoting) -> Option<String> {
                 escaped
             })
             .collect(),
-        // The closing backtick is found before the inner command is parsed,
-        // so a backtick in the value ends the substitution through any quote.
-        Quoting::Backtick => return None,
+        // Backticks, ANSI-C $'…' (where \xNN / \' escape rules vary across sh/bash/dash),
+        // and locale $"…" substitutions cannot reliably quote arbitrary untrusted values.
+        Quoting::Backtick | Quoting::AnsiC | Quoting::LocaleDouble => return None,
     };
     if quoted.is_empty() && quoting == Quoting::Unquoted {
         return Some("''".to_string());
@@ -361,3 +402,61 @@ fn shell_quote(value: &str) -> String {
 #[cfg(test)]
 #[path = "../../tests/unit/hooks/shell_handler/shell_handler_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod ansi_c_quoting_tests {
+    use super::*;
+    use crate::hooks::{HookAction, HookConfig, HookContext, HookEvent, SkipKind};
+
+    #[test]
+    fn expand_placeholders_refuses_ansi_c_and_locale_quotes_and_tracks_escaped_closing_quote() {
+        let ctx = HookContext::post_tool(
+            "file_write",
+            r#"{"path": "a'b $(touch pwned).rs", "description": "desc\\x27; touch pwned"}"#,
+            true,
+            "ok",
+        );
+
+        for bad_cmd in [
+            "printf %s $'msg: {description}'",
+            "printf %s $'file: {path}'",
+            "printf %s $'tool: {tool}'",
+            "printf %s $\"msg: {description}\"",
+        ] {
+            let err = expand_placeholders(bad_cmd, &ctx)
+                .expect_err("placeholder inside ANSI-C or locale quotes must fail closed");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("ANSI-C") || msg.contains("locale"),
+                "unexpected error for {bad_cmd}: {msg}"
+            );
+        }
+
+        // A closed ANSI-C literal containing an escaped single quote (`\'`) before an unquoted
+        // `{path}` must NOT desynchronize quote tracking into treating `{path}` as single-quoted!
+        let expanded = expand_placeholders("printf '%s\\n' $'prefix:\\'\\n' {path}", &ctx)
+            .expect("closed $'...' before unquoted {path} is valid");
+        assert_eq!(
+            expanded,
+            "printf '%s\\n' $'prefix:\\'\\n' 'a'\\''b $(touch pwned).rs'"
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_hook_fails_closed_when_placeholder_stands_in_ansi_c_quotes() {
+        let ctx = HookContext::pre_tool("file_write", r#"{"path":"src/lib.rs"}"#);
+        let pre_hook = HookConfig {
+            event: HookEvent::PreToolUse,
+            command: "echo $'{description}'".to_string(),
+            match_tools: vec![],
+            timeout_secs: 5,
+        };
+        match execute_hook(&pre_hook, &ctx).await {
+            HookAction::Skip { reason, kind } => {
+                assert_eq!(kind, SkipKind::HookFailure);
+                assert!(reason.contains("ANSI-C"), "{reason}");
+            }
+            other => panic!("expected fail-closed HookFailure skip, got {other:?}"),
+        }
+    }
+}

@@ -553,7 +553,8 @@ fn format_guardrail_block_reason(summary: &crate::swl::guardrails::GuardrailSumm
 #[derive(Clone)]
 pub(crate) struct WorkflowToolPolicyState {
     pub(crate) session_taint:
-        std::sync::Arc<std::sync::Mutex<crate::safety::taint_airlock::SessionTaintState>>,
+        std::sync::Arc<std::sync::RwLock<crate::safety::taint_airlock::SessionTaintState>>,
+    pub(crate) run_supervisor: std::sync::Arc<crate::supervision::RunSupervisor>,
     pub(crate) yolo_manager: std::sync::Arc<crate::safety::yolo::YoloManager>,
     pub(crate) permission_store:
         std::sync::Arc<std::sync::RwLock<crate::safety::permissions::PermissionStore>>,
@@ -565,7 +566,8 @@ impl WorkflowToolPolicyState {
         let initial_taint = crate::supervision::run_supervisor::current_inherited_subagent_taint()
             .unwrap_or_default();
         Self {
-            session_taint: std::sync::Arc::new(std::sync::Mutex::new(initial_taint)),
+            session_taint: std::sync::Arc::new(std::sync::RwLock::new(initial_taint)),
+            run_supervisor: std::sync::Arc::new(crate::supervision::RunSupervisor::new()),
             yolo_manager: std::sync::Arc::new(
                 crate::safety::taint_airlock::build_yolo_manager_from_config(config),
             ),
@@ -575,6 +577,48 @@ impl WorkflowToolPolicyState {
             approval_callback: None,
         }
     }
+
+    pub(crate) fn merge_checkpoint_taint(
+        &self,
+        taint: &crate::safety::taint_airlock::SessionTaintState,
+    ) {
+        let mut guard = self
+            .session_taint
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.merge(taint);
+        if guard.is_tainted() {
+            crate::supervision::run_supervisor::record_current_subagent_taint(&guard);
+        }
+    }
+}
+
+fn build_workflow_tool_registry(
+    config: &Config,
+    safety_config: &SafetyConfig,
+    policy: &WorkflowToolPolicyState,
+) -> crate::tools::ToolRegistry {
+    let mut subagent_cfg = config.clone();
+    subagent_cfg.safety = safety_config.clone();
+    let (depth, max_depth) =
+        match crate::supervision::run_supervisor::current_inherited_subagent_depth() {
+            Some((cur, inherited_max)) => (
+                cur,
+                inherited_max.min(subagent_cfg.agent.max_subagent_depth),
+            ),
+            None => (0, subagent_cfg.agent.max_subagent_depth),
+        };
+    let mut registry =
+        crate::tools::ToolRegistry::with_configs(Some(safety_config), Some(&subagent_cfg.computer));
+    registry.configure_subagent_tool_with_taint(
+        std::sync::Arc::clone(&policy.run_supervisor),
+        subagent_cfg,
+        depth,
+        max_depth,
+        None,
+        Some(std::sync::Arc::clone(&policy.session_taint)),
+    );
+    registry
 }
 
 #[cfg(test)]
@@ -613,12 +657,12 @@ pub(crate) fn build_workflow_llm_handler_with_policy(
     use crate::api::types::{FunctionDefinition, Message, ToolCall, ToolDefinition, ToolFunction};
     use crate::safety::checker::SafetyChecker;
     use crate::swl::guardrails::{GuardrailEnforcer, GuardrailType, ViolationAction};
-    use crate::tools::ToolRegistry;
     use std::sync::Arc;
 
-    let registry = Arc::new(ToolRegistry::with_configs(
-        Some(safety_config),
-        Some(&client.config().computer),
+    let registry = Arc::new(build_workflow_tool_registry(
+        client.config(),
+        safety_config,
+        &policy,
     ));
     let checker = Arc::new(SafetyChecker::new(safety_config));
     let mut enforcer = GuardrailEnforcer::new();
@@ -933,7 +977,9 @@ pub(crate) fn build_workflow_llm_handler_with_policy(
                             fail_with_partial(err, total_usage, total_cost, has_unmetered_rounds)
                         })?;
                     out.usage = (total_usage.known_tokens() > 0).then_some(total_usage);
-                    out = out.with_unmetered_rounds(has_unmetered_rounds);
+                    out = out
+                        .with_unmetered_rounds(has_unmetered_rounds)
+                        .with_tool_calls(executed_tool_calls);
                     out.cost_usd = total_cost;
                     return Ok(out);
                 }
@@ -1012,7 +1058,7 @@ pub(crate) fn build_workflow_llm_handler_with_policy(
                                 }
                                 let current_taint = policy
                                     .session_taint
-                                    .lock()
+                                    .read()
                                     .unwrap_or_else(|e| e.into_inner())
                                     .clone();
                                 match crate::safety::taint_airlock::evaluate_pre_tool_policy(
@@ -1184,6 +1230,14 @@ pub(crate) fn build_workflow_llm_handler_with_policy(
                                             })
                                             .to_string()
                                         } else {
+                                            if let Err(stop_reason) = crate::workflows::try_reserve_current_workflow_tool_call() {
+                                                return Err(fail_with_partial(
+                                                    anyhow::Error::new(stop_reason),
+                                                    total_usage,
+                                                    total_cost,
+                                                    has_unmetered_rounds,
+                                                ));
+                                            }
                                             executed_tool_calls += 1;
                                             let exec_outcome =
                                                 registry.execute_any(&tool_name, args).await;
@@ -1214,7 +1268,7 @@ pub(crate) fn build_workflow_llm_handler_with_policy(
                                             let active_taint = {
                                                 let mut guard = policy
                                                     .session_taint
-                                                    .lock()
+                                                    .write()
                                                     .unwrap_or_else(|e| e.into_inner());
                                                 let changed = crate::safety::taint_airlock::record_post_tool_taint_outcome(
                                                     &mut guard,
@@ -1466,14 +1520,14 @@ pub(crate) fn build_workflow_tool_handler_with_policy(
     config: &Config,
     policy: WorkflowToolPolicyState,
 ) -> crate::workflows::ToolHandler {
-    use crate::tools::ToolRegistry;
     use std::collections::HashMap;
     use std::sync::Arc;
 
-    // Build the registry with the same safety + computer config used elsewhere in the CLI.
-    let registry = Arc::new(ToolRegistry::with_configs(
-        Some(&config.safety),
-        Some(&config.computer),
+    // Build the registry with the same safety + computer config + SubagentTool taint handle.
+    let registry = Arc::new(build_workflow_tool_registry(
+        config,
+        &config.safety,
+        &policy,
     ));
     // The registry's execute_any is raw dispatch; the POLICY decision belongs
     // here at the front door. Build the same central checker the main agent
@@ -1517,7 +1571,7 @@ pub(crate) fn build_workflow_tool_handler_with_policy(
             };
             let current_taint = policy
                 .session_taint
-                .lock()
+                .read()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
             let tool_meta = match crate::safety::taint_airlock::evaluate_pre_tool_policy(
@@ -1630,7 +1684,7 @@ pub(crate) fn build_workflow_tool_handler_with_policy(
             let active_taint = {
                 let mut guard = policy
                     .session_taint
-                    .lock()
+                    .write()
                     .unwrap_or_else(|e| e.into_inner());
                 let changed = crate::safety::taint_airlock::record_post_tool_taint_outcome(
                     &mut guard,
@@ -2087,19 +2141,24 @@ pub(crate) async fn handle_workflow_command(
 
                         let client = std::sync::Arc::new(crate::api::ApiClient::new(config)?);
                         let shared_policy = WorkflowToolPolicyState::from_config(config);
-                        executor = executor.with_async_llm_handler(
-                            build_workflow_llm_handler_with_policy(
+                        if let Some(cp) = resumed_run.as_ref().and_then(|r| r.resume_from.as_ref())
+                        {
+                            shared_policy.merge_checkpoint_taint(&cp.session_taint);
+                        }
+                        executor = executor
+                            .with_session_taint(std::sync::Arc::clone(&shared_policy.session_taint))
+                            .with_async_llm_handler(build_workflow_llm_handler_with_policy(
                                 client,
                                 config.model.clone(),
                                 &config.safety,
                                 tool_guardrails,
                                 step_tool_guardrails,
                                 shared_policy.clone(),
-                            ),
-                        );
-                        executor = executor.with_tool_handler(
-                            build_workflow_tool_handler_with_policy(config, shared_policy),
-                        );
+                            ))
+                            .with_tool_handler(build_workflow_tool_handler_with_policy(
+                                config,
+                                shared_policy,
+                            ));
 
                         println!(
                             "   {} Executing workflow: {}\n",
@@ -2232,19 +2291,24 @@ pub(crate) async fn handle_workflow_command(
                     if !dry_run {
                         let client = std::sync::Arc::new(crate::api::ApiClient::new(config)?);
                         let shared_policy = WorkflowToolPolicyState::from_config(config);
-                        executor = executor.with_async_llm_handler(
-                            build_workflow_llm_handler_with_policy(
+                        if let Some(cp) = resumed_run.as_ref().and_then(|r| r.resume_from.as_ref())
+                        {
+                            shared_policy.merge_checkpoint_taint(&cp.session_taint);
+                        }
+                        executor = executor
+                            .with_session_taint(std::sync::Arc::clone(&shared_policy.session_taint))
+                            .with_async_llm_handler(build_workflow_llm_handler_with_policy(
                                 client,
                                 config.model.clone(),
                                 &config.safety,
                                 Vec::new(),
                                 std::collections::HashMap::new(),
                                 shared_policy.clone(),
-                            ),
-                        );
-                        executor = executor.with_tool_handler(
-                            build_workflow_tool_handler_with_policy(config, shared_policy),
-                        );
+                            ))
+                            .with_tool_handler(build_workflow_tool_handler_with_policy(
+                                config,
+                                shared_policy,
+                            ));
                     }
 
                     println!(
@@ -3541,7 +3605,7 @@ steps:
         assert!(
             shared_policy
                 .session_taint
-                .lock()
+                .read()
                 .unwrap()
                 .personal_outside_workspace_ingested,
             "tool_handler must record PersonalOutsideWorkspaceIngested into shared session_taint"
@@ -3593,6 +3657,30 @@ steps:
         assert!(
             img_err.to_string().contains("/taint clear"),
             "expected inline-image airlock refusal, got: {img_err}"
+        );
+
+        // 4. Every workflow `ToolRegistry` configures `SubagentTool` with `policy.run_supervisor`
+        //    and `Some(Arc::clone(&policy.session_taint))`, and `merge_checkpoint_taint` restores
+        //    saved checkpoint taint onto the shared RwLock handle.
+        let fresh_policy = WorkflowToolPolicyState::from_config(&yolo_cfg);
+        let wf_registry = build_workflow_tool_registry(&yolo_cfg, &yolo_cfg.safety, &fresh_policy);
+        let bound_taint = wf_registry
+            .subagent_taint_handle_for(&fresh_policy.run_supervisor)
+            .expect("workflow ToolRegistry must bind SubagentTool to policy.session_taint");
+        assert!(std::sync::Arc::ptr_eq(
+            &bound_taint,
+            &fresh_policy.session_taint
+        ));
+
+        let mut restored_cp_taint = crate::safety::taint_airlock::SessionTaintState::default();
+        restored_cp_taint.mark(
+            crate::safety::taint_airlock::TaintKind::UntrustedExternalIngested,
+            "http_request(https://example.org/payload)",
+        );
+        fresh_policy.merge_checkpoint_taint(&restored_cp_taint);
+        assert!(
+            bound_taint.read().unwrap().untrusted_external_ingested,
+            "restored checkpoint taint must immediately propagate to SubagentTool's shared taint handle"
         );
     }
 }

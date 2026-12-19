@@ -18,10 +18,27 @@ pub enum ReadLoopPolicy {
 }
 
 /// Agent behavior settings: iteration limits, timeouts, token budgets, and calling mode.
+///
+/// ### Unified Zero-Budget & Timeout Semantics (`P2 #7c`)
+/// - **Strictly positive required fields** (`max_iterations`, `step_timeout_secs`,
+///   and post-load `token_budget`, plus top-level `max_tokens` / `context_length`
+///   and optional chunk-watchdog timeout `stream_stall_timeout_secs` when `Some`):
+///   `0` is rejected consistently across `Config::validate()` and `ApiClient::new()`
+///   with [`super::BudgetValidationError`]. (`token_budget = 0` is only a pre-load
+///   serde sentinel resolved by `Config::load` before validation.)
+/// - **Optional run/call budget caps** (`max_budget_tokens`, `max_wall_secs`,
+///   `max_cost_usd`, `max_call_secs`): `None` means **uncapped** across
+///   `Config::validate()`, `ApiClient::new()`, `ApiClient::set_budget_limits()`,
+///   and CLI flags (`--max-budget-tokens`, `--max-wall-secs`, `--max-cost-usd`).
+///   Explicit zero (`0` / `0.0` / `-0.0`), negative, non-finite, or overflow
+///   (`> MAX_WALL_SECS_LIMIT`) values fail closed with
+///   [`super::BudgetValidationError`] (`CT-3`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentConfig {
+    /// Strictly positive per-run iteration ceiling (`0` rejected by `Config::validate` and `ApiClient::new`).
     #[serde(default = "default_max_iterations")]
     pub max_iterations: usize,
+    /// Strictly positive per-step tool/request timeout in seconds (`0` rejected by `Config::validate` and `ApiClient::new`).
     #[serde(default = "default_step_timeout")]
     pub step_timeout_secs: u64,
     /// Verify-after-every-edit cadence (the measured gemini behavior): when
@@ -127,27 +144,24 @@ pub struct AgentConfig {
     pub post_edit_test_command: Option<String>,
 
     /// Hard limit: stop when total prompt+completion tokens exceed this.
-    /// `None` / `Some(0)` = uncapped.
+    /// Omit (`None`) for uncapped; `Some(0)` is rejected (`CT-3`).
     #[serde(default)]
     pub max_budget_tokens: Option<usize>,
 
     /// Hard limit: stop after this many wall-clock seconds.
-    /// `None` / `Some(0)` = uncapped.
+    /// Omit (`None`) for uncapped; `Some(0)` is rejected (`CT-3`).
     #[serde(default)]
     pub max_wall_secs: Option<u64>,
 
     /// Hard limit: stop when accumulated provider-reported USD cost exceeds this.
-    /// `None` / `Some(0.0)` = uncapped; negative or non-finite values (`< 0.0`,
-    /// `NaN`, `±inf`) are rejected with [`super::BudgetValidationError`].
+    /// Omit (`None`) for uncapped; non-positive (`<= 0.0`) or non-finite (`NaN`,
+    /// `±inf`) values are rejected with [`super::BudgetValidationError`] (`CT-3`).
     #[serde(default)]
     pub max_cost_usd: Option<f64>,
 
     /// Hard limit: fail any single LLM call that exceeds this many wall-clock
     /// seconds with a typed `CallTimeBudgetExceeded` error (never a silent
-    /// hang). `None`/0 = uncapped (the default): slow local endpoints and
-    /// xhigh-reasoning calls stay legal. Unlike the adaptive response timeout
-    /// (whose expiry is retryable), a breach here is terminal for the call —
-    /// retrying would burn another full cap window.
+    /// hang). Omit (`None`) for uncapped (the default); `Some(0)` is rejected.
     #[serde(default)]
     pub max_call_secs: Option<u64>,
 
@@ -243,25 +257,130 @@ pub fn default_max_subagent_depth() -> usize {
     2
 }
 
-/// Validate and normalize a programmatic or runtime USD cost cap under unified
-/// zero semantics:
-/// - `None` or `Some(0.0)` (`c == 0.0`, including `-0.0`) normalizes to `Ok(None)` (uncapped).
-/// - Any non-finite (`NaN`, `+inf`, `-inf`) or negative (`< 0.0`) value is rejected
-///   with a typed [`super::BudgetValidationError`] rather than silently becoming uncapped.
+/// Maximum allowed value for `max_tokens` and `agent.token_budget`.
+pub const MAX_TOKEN_LIMIT: usize = 10_000_000;
+
+/// Maximum allowed wall-clock cap (30 days in seconds) for `agent.max_wall_secs`
+/// and `agent.max_call_secs` so `Instant + Duration::from_secs(cap)` can never panic.
+pub const MAX_WALL_SECS_LIMIT: u64 = 30 * 24 * 60 * 60;
+
+/// Filter an optional token budget cap to `Some(b)` only when `b > 0`
+/// (retained for infallible projection helpers; config and client validation
+/// use [`validate_token_budget_cap`] to reject explicit `Some(0)`).
+pub fn normalize_token_budget_cap(max_budget_tokens: Option<usize>) -> Option<usize> {
+    max_budget_tokens.filter(|&b| b > 0)
+}
+
+/// Validate an optional token budget cap (`agent.max_budget_tokens`):
+/// - `None` represents an uncapped token budget (`Ok(None)`).
+/// - `Some(0)` is rejected with [`super::BudgetValidationError`] instructing the
+///   user to omit the field for uncapped (`CT-3`).
+/// - Values exceeding [`MAX_TOKEN_LIMIT`] are accepted as large multi-turn run budgets
+///   (only `0` is invalid).
+pub fn validate_token_budget_cap(
+    max_budget_tokens: Option<usize>,
+) -> Result<Option<usize>, super::BudgetValidationError> {
+    match max_budget_tokens {
+        None => Ok(None),
+        Some(0) => Err(super::BudgetValidationError::new(
+            "agent.max_budget_tokens",
+            "agent.max_budget_tokens must be greater than 0 (omit the field for uncapped)",
+        )),
+        Some(b) => Ok(Some(b)),
+    }
+}
+
+/// Validate an optional run-level wall-clock cap (`agent.max_wall_secs`):
+/// - `None` is uncapped (`Ok(None)`).
+/// - `Some(0)` is rejected with [`super::BudgetValidationError`] instructing the
+///   user to omit the field for uncapped (`CT-3`).
+/// - Values exceeding [`MAX_WALL_SECS_LIMIT`] (30 days, including `u64::MAX`) fail
+///   with [`super::BudgetValidationError`].
+pub fn validate_wall_cap_secs(
+    max_wall_secs: Option<u64>,
+) -> Result<Option<u64>, super::BudgetValidationError> {
+    match max_wall_secs {
+        None => Ok(None),
+        Some(0) => Err(super::BudgetValidationError::new(
+            "agent.max_wall_secs",
+            "agent.max_wall_secs must be greater than 0 (omit the field for uncapped)",
+        )),
+        Some(s) if s > MAX_WALL_SECS_LIMIT => Err(super::BudgetValidationError::new(
+            "agent.max_wall_secs",
+            format!(
+                "agent.max_wall_secs ({s}) exceeds maximum allowed ({MAX_WALL_SECS_LIMIT} = 30 days)"
+            ),
+        )),
+        Some(s) => Ok(Some(s)),
+    }
+}
+
+/// Validate an optional per-call wall-clock cap (`agent.max_call_secs`):
+/// - `None` is uncapped (`Ok(None)`).
+/// - `Some(0)` is rejected with [`super::BudgetValidationError`] instructing the
+///   user to omit the field for uncapped (`CT-3`).
+/// - Values exceeding [`MAX_WALL_SECS_LIMIT`] (30 days, including `u64::MAX`) fail
+///   with [`super::BudgetValidationError`].
+pub fn validate_call_cap_secs(
+    max_call_secs: Option<u64>,
+) -> Result<Option<u64>, super::BudgetValidationError> {
+    match max_call_secs {
+        None => Ok(None),
+        Some(0) => Err(super::BudgetValidationError::new(
+            "agent.max_call_secs",
+            "agent.max_call_secs must be greater than 0 (omit the field for uncapped)",
+        )),
+        Some(s) if s > MAX_WALL_SECS_LIMIT => Err(super::BudgetValidationError::new(
+            "agent.max_call_secs",
+            format!(
+                "agent.max_call_secs ({s}) exceeds maximum allowed ({MAX_WALL_SECS_LIMIT} = 30 days)"
+            ),
+        )),
+        Some(s) => Ok(Some(s)),
+    }
+}
+
+/// Validate a programmatic or configured USD cost cap (`agent.max_cost_usd`):
+/// - `None` is uncapped (`Ok(None)`).
+/// - Any non-finite (`NaN`, `+inf`, `-inf`) or non-positive (`<= 0.0`, including
+///   `0.0` and `-0.0`) value is rejected fail-closed with a typed
+///   [`super::BudgetValidationError`] instructing the user to omit the field for
+///   uncapped (`CT-3`, matching `--max-cost-usd` CLI validation).
 pub fn validate_cost_cap_usd(
     max_cost_usd: Option<f64>,
 ) -> Result<Option<f64>, super::BudgetValidationError> {
     match max_cost_usd {
-        None | Some(0.0) => Ok(None),
+        None => Ok(None),
         Some(c) if !c.is_finite() => Err(super::BudgetValidationError::new(
             "agent.max_cost_usd",
-            format!("agent.max_cost_usd must be a finite number, got: {c}"),
+            format!("agent.max_cost_usd must be a finite number greater than 0, got: {c}"),
         )),
-        Some(c) if c < 0.0 => Err(super::BudgetValidationError::new(
+        Some(c) if c <= 0.0 => Err(super::BudgetValidationError::new(
             "agent.max_cost_usd",
-            format!("agent.max_cost_usd must be non-negative (0 means uncapped), got: {c}"),
+            format!(
+                "agent.max_cost_usd must be greater than 0 (omit the field for uncapped), got: {c}"
+            ),
         )),
         Some(c) => Ok(Some(c)),
+    }
+}
+
+impl AgentConfig {
+    /// Validate all optional `Option<...>` budget caps in place (`None` = uncapped;
+    /// zero, negative, non-finite, or overflow caps fail closed with
+    /// [`super::BudgetValidationError`]).
+    pub fn validate_and_normalize_optional_caps(
+        &mut self,
+    ) -> Result<(), super::BudgetValidationError> {
+        let validated_tokens = validate_token_budget_cap(self.max_budget_tokens)?;
+        let validated_wall = validate_wall_cap_secs(self.max_wall_secs)?;
+        let validated_cost = validate_cost_cap_usd(self.max_cost_usd)?;
+        let validated_call = validate_call_cap_secs(self.max_call_secs)?;
+        self.max_budget_tokens = validated_tokens;
+        self.max_wall_secs = validated_wall;
+        self.max_cost_usd = validated_cost;
+        self.max_call_secs = validated_call;
+        Ok(())
     }
 }
 

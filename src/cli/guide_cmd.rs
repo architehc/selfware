@@ -232,6 +232,11 @@ pub fn find_guide_model(query: &str) -> Option<&'static SmallModelGuideEntry> {
     if norm.is_empty() {
         return None;
     }
+    if let Ok(idx) = norm.parse::<usize>() {
+        return idx
+            .checked_sub(1)
+            .and_then(|zero_based| SMALL_MODEL_GUIDE_CATALOG.get(zero_based));
+    }
     SMALL_MODEL_GUIDE_CATALOG.iter().find(|entry| {
         entry.slug.eq_ignore_ascii_case(&norm)
             || entry.model_id.eq_ignore_ascii_case(&norm)
@@ -294,7 +299,7 @@ pub struct GuideCatalogReport {
     pub models: Vec<GuideModelAssessment>,
 }
 
-/// Evaluate all 5 curated small models against a probed [`BootChatEnvironment`],
+/// Evaluate all 6 curated small models against a probed [`BootChatEnvironment`],
 /// enforcing both measured RAM/VRAM fit and the 4 GiB post-download free-disk reserve.
 pub fn assess_guide_catalog(env: &BootChatEnvironment) -> GuideCatalogReport {
     let usable_memory_mb = env
@@ -388,7 +393,7 @@ pub fn assess_guide_catalog(env: &BootChatEnvironment) -> GuideCatalogReport {
         .iter()
         .enumerate()
         .filter(|(_, r)| r.eligible && r.raw_behavior_gate_passed)
-        .max_by_key(|(_, r)| r.quality_rank)
+        .max_by_key(|(_, r)| (r.quality_rank, r.model_id != model::LFM3_LOOPED_MODEL_ID))
         .map(|(i, _)| i)
         .or_else(|| {
             rows.iter()
@@ -678,6 +683,138 @@ pub struct GuideDiskCleanOutcome {
     pub skipped_active: Vec<String>,
 }
 
+/// Non-destructive preview of files and bytes that [`clean_guide_models`] would remove.
+#[derive(Debug, Clone, Serialize)]
+pub struct GuideDiskCleanPlan {
+    pub target: String,
+    pub candidate_files: Vec<String>,
+    pub reclaimable_bytes: u64,
+    pub reclaimable_mb: u64,
+    pub skipped_active: Vec<String>,
+}
+
+/// Validate `target` and compute the exact files and MiB that [`clean_guide_models`] would delete,
+/// without removing anything on disk.
+pub fn plan_clean_guide_models(
+    cache_dir: &Path,
+    target: &str,
+    active_model: Option<&str>,
+) -> Result<GuideDiskCleanPlan> {
+    let selector = target.trim().to_ascii_lowercase();
+    if selector.is_empty() {
+        bail!(
+            "Specify which cached target to clean: `unused` (keeps active model), `logs` (prunes old session/audit JSONL logs), or a model slug (`gemma`, `lfm3`, `lfm3-looped`, `slq`, `bonsai`, `inkling`)."
+        );
+    }
+
+    if selector == "logs" {
+        let usage = inspect_guide_disk_usage(cache_dir, active_model);
+        let total_log_bytes = usage
+            .session_logs_bytes
+            .saturating_add(usage.audit_logs_bytes);
+        let mut candidate_files = Vec::new();
+        if usage.session_logs_bytes > 0 {
+            candidate_files.push("rotated session_logs/*.jsonl".to_string());
+        }
+        if usage.audit_logs_bytes > 0 {
+            candidate_files.push("rotated audit/*.jsonl".to_string());
+        }
+        let today_audit = format!("{}.jsonl", chrono::Utc::now().format("%Y-%m-%d"));
+        return Ok(GuideDiskCleanPlan {
+            target: selector,
+            candidate_files,
+            reclaimable_bytes: total_log_bytes,
+            reclaimable_mb: total_log_bytes.div_ceil(1024 * 1024),
+            skipped_active: vec![today_audit],
+        });
+    }
+
+    let specific_entry = if selector == "unused" || selector == "all" {
+        None
+    } else {
+        Some(find_guide_model(&selector).ok_or_else(|| {
+            anyhow::anyhow!(
+                "Unknown clean target `{target}`. Expected `unused`, `logs`, `all`, or one of: gemma, lfm3, lfm3-looped, slq, bonsai, inkling."
+            )
+        })?)
+    };
+
+    let specific_spec = specific_entry.and_then(|e| find_boot_model_spec(e.model_id));
+    if selector != "all" {
+        if let Some(spec) = specific_spec {
+            if model_matches_active(active_model, spec.file_name, Some(spec), specific_entry) {
+                bail!(
+                    "Refusing to delete `{}` while it is the active session model (`{}`). Switch models first with `/guide use <other>` or pass `all` offline.",
+                    spec.file_name,
+                    active_model.unwrap_or_default()
+                );
+            }
+        }
+    }
+
+    let mut candidate_files = Vec::new();
+    let mut skipped_active = Vec::new();
+    let mut reclaimable_bytes: u64 = 0;
+
+    if cache_dir.is_dir() {
+        let mut entries: Vec<_> = std::fs::read_dir(cache_dir)?.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !meta.file_type().is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !name.to_ascii_lowercase().ends_with(".gguf") {
+                continue;
+            }
+
+            let spec_opt = model::BOOT_MODELS
+                .iter()
+                .find(|s| s.file_name.eq_ignore_ascii_case(name));
+            let guide_opt = spec_opt.and_then(|s| find_guide_model(s.id));
+            let is_active = model_matches_active(active_model, name, spec_opt, guide_opt);
+
+            let matches_target = match specific_spec {
+                Some(spec) => name.eq_ignore_ascii_case(spec.file_name),
+                None if selector == "all" => true,
+                None => {
+                    if is_active {
+                        skipped_active.push(name.to_string());
+                        false
+                    } else {
+                        true
+                    }
+                }
+            };
+            if !matches_target {
+                continue;
+            }
+            if selector != "all" && specific_spec.is_some() && is_active {
+                bail!(
+                    "Refusing to delete `{name}` while it is the active session model (`{}`). Switch models first with `/guide use <other>` or pass `all` offline.",
+                    active_model.unwrap_or_default()
+                );
+            }
+            candidate_files.push(name.to_string());
+            reclaimable_bytes = reclaimable_bytes.saturating_add(meta.len());
+        }
+    }
+
+    Ok(GuideDiskCleanPlan {
+        target: selector,
+        candidate_files,
+        reclaimable_bytes,
+        reclaimable_mb: reclaimable_bytes.div_ceil(1024 * 1024),
+        skipped_active,
+    })
+}
+
 /// Return `true` if `target` (e.g. `"gemma"`, `"boot-assistant"`, or `"all"`)
 /// would delete the currently `active_model`.
 pub(crate) fn clean_target_matches_active(target: &str, active_model: Option<&str>) -> bool {
@@ -848,14 +985,185 @@ pub fn clean_guide_models(
 // Formatting Helpers (CLI & Inline `/guide` Slash Output)
 // ---------------------------------------------------------------------------
 
+/// Replace ONLY UI chrome decoration glyphs when `ascii_only` mode is active,
+/// never running over user file paths, model IDs, or workspace content (`§3.5`).
+pub(crate) fn guide_ui_chrome(chrome_text: &str) -> std::borrow::Cow<'_, str> {
+    if !crate::ui::is_ascii_only_enabled() || chrome_text.is_ascii() {
+        return std::borrow::Cow::Borrowed(chrome_text);
+    }
+    let mut out = String::with_capacity(chrome_text.len());
+    let mut chars = chrome_text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\u{fe0f}' => {}
+            '✅' | '✓' | '✔' => out.push_str("[OK]"),
+            '⚠' => {
+                if chars.peek() == Some(&'\u{fe0f}') {
+                    let _ = chars.next();
+                }
+                out.push_str("[!]");
+            }
+            '🦊' => out.push_str("[*]"),
+            '💾' => out.push_str("[DISK]"),
+            '🎓' => out.push_str("[TOUR]"),
+            '📝' => out.push_str("[CFG]"),
+            '↩' => {
+                if chars.peek() == Some(&'\u{fe0f}') {
+                    let _ = chars.next();
+                }
+                out.push_str("[<-]");
+            }
+            '🔎' => out.push_str("[?]"),
+            '🚀' => out.push_str("[>>]"),
+            '★' | '☆' => out.push('*'),
+            '•' => out.push('-'),
+            '·' => out.push('|'),
+            '─' | '━' => out.push('-'),
+            '—' | '–' => out.push_str("--"),
+            '…' => out.push_str("..."),
+            '→' => out.push_str("->"),
+            '←' => out.push_str("<-"),
+            other => out.push(other),
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+#[inline]
+fn g_sep() -> &'static str {
+    if crate::ui::is_ascii_only_enabled() {
+        "|"
+    } else {
+        "·"
+    }
+}
+
+#[inline]
+fn g_dash() -> &'static str {
+    if crate::ui::is_ascii_only_enabled() {
+        "--"
+    } else {
+        "—"
+    }
+}
+
+#[inline]
+fn g_ellipsis() -> &'static str {
+    if crate::ui::is_ascii_only_enabled() {
+        "..."
+    } else {
+        "…"
+    }
+}
+
+#[inline]
+fn g_rule() -> &'static str {
+    if crate::ui::is_ascii_only_enabled() {
+        "----------------------------------------------------------------------"
+    } else {
+        "──────────────────────────────────────────────────────────────────────"
+    }
+}
+
+#[inline]
+fn g_check() -> &'static str {
+    if crate::ui::is_ascii_only_enabled() {
+        "[OK]"
+    } else {
+        "✅"
+    }
+}
+
+#[inline]
+fn g_warn() -> &'static str {
+    if crate::ui::is_ascii_only_enabled() {
+        "[!]"
+    } else {
+        "⚠️"
+    }
+}
+
+#[inline]
+fn g_fox() -> &'static str {
+    if crate::ui::is_ascii_only_enabled() {
+        "[*]"
+    } else {
+        "🦊"
+    }
+}
+
+#[inline]
+fn g_disk() -> &'static str {
+    if crate::ui::is_ascii_only_enabled() {
+        "[DISK]"
+    } else {
+        "💾"
+    }
+}
+
+#[inline]
+fn g_grad() -> &'static str {
+    if crate::ui::is_ascii_only_enabled() {
+        "[TOUR]"
+    } else {
+        "🎓"
+    }
+}
+
+#[inline]
+fn g_note() -> &'static str {
+    if crate::ui::is_ascii_only_enabled() {
+        "[CFG]"
+    } else {
+        "📝"
+    }
+}
+
+#[inline]
+fn g_undo() -> &'static str {
+    if crate::ui::is_ascii_only_enabled() {
+        "[<-]"
+    } else {
+        "↩️"
+    }
+}
+
+#[inline]
+fn g_search() -> &'static str {
+    if crate::ui::is_ascii_only_enabled() {
+        "[?]"
+    } else {
+        "🔎"
+    }
+}
+
+#[inline]
+fn g_rocket() -> &'static str {
+    if crate::ui::is_ascii_only_enabled() {
+        "[>>]"
+    } else {
+        "🚀"
+    }
+}
+
+fn format_guide_json<T: Serialize>(value: &T, stream_json: bool) -> Result<String> {
+    if stream_json {
+        Ok(serde_json::to_string(value)?)
+    } else {
+        Ok(serde_json::to_string_pretty(value)?)
+    }
+}
+
 pub fn format_guide_catalog_text(
     report: &GuideCatalogReport,
     active_model: Option<&str>,
 ) -> String {
     let mut out = String::new();
+    let sep = g_sep();
+    let dash = g_dash();
     let disk_str = if report.disk_measured {
         format!(
-            "{:.1} GiB free ({} MiB · keeps >= {:.1} GiB reserve)",
+            "{:.1} GiB free ({} MiB {sep} keeps >= {:.1} GiB reserve)",
             report.disk_available_mb as f64 / 1024.0,
             report.disk_available_mb,
             report.min_free_disk_reserve_mb as f64 / 1024.0
@@ -876,19 +1184,23 @@ pub fn format_guide_catalog_text(
         )
     };
 
-    out.push_str("🦊 Selfware Quality Small-Model & Enablement Guide\n");
-    out.push_str("──────────────────────────────────────────────────────────────────────\n");
     out.push_str(&format!(
-        "  Host:    {} ({}/{}, {} cores) · Backend: {}\n",
+        "{} Selfware Quality Small-Model & Enablement Guide\n",
+        g_fox()
+    ));
+    out.push_str(g_rule());
+    out.push('\n');
+    out.push_str(&format!(
+        "  Host:    {} ({}/{}, {} cores) {sep} Backend: {}\n",
         report.cpu_brand, report.os, report.arch, report.cpu_cores, report.backend_label
     ));
     out.push_str(&format!(
         "  Kernels: {}\n",
-        report.device_kernels.summary_badge()
+        guide_ui_chrome(&report.device_kernels.summary_badge())
     ));
     out.push_str(&format!("  Memory:  {ram_str}\n"));
     out.push_str(&format!(
-        "  Storage: {disk_str} · Cached GGUFs: {} MiB\n",
+        "  Storage: {disk_str} {sep} Cached GGUFs: {} MiB\n",
         report.cached_models_total_mb
     ));
     if let Some(active) = active_model.filter(|s| !s.trim().is_empty()) {
@@ -920,19 +1232,19 @@ pub fn format_guide_catalog_text(
             format!("ctx {}", m.context_length)
         };
         out.push_str(&format!(
-            "\n  [{}] {:<8} {}  [{}]\n      {} · {} · KV {} ({:.2}x vs F16) · RAM req {} MiB · {}\n      Speed: {} · Best for: {}\n",
+            "\n  [{}] {:<8} {}  [{}]\n      {} {sep} {} {sep} KV {} ({:.2}x vs F16) {sep} RAM req {} MiB {sep} {}\n      Speed: {} {sep} Best for: {}\n",
             m.index,
             m.slug,
-            m.title,
-            m.fit_badge,
-            m.arch_summary,
+            guide_ui_chrome(m.title),
+            guide_ui_chrome(&m.fit_badge),
+            guide_ui_chrome(m.arch_summary),
             ctx_note,
-            m.kv_badge,
+            guide_ui_chrome(m.kv_badge),
             m.kv_compression_vs_f16,
             m.required_ram_mb,
             dl_note,
-            m.speed_tier,
-            m.best_for,
+            guide_ui_chrome(m.speed_tier),
+            guide_ui_chrome(m.best_for),
         ));
     }
 
@@ -943,7 +1255,7 @@ pub fn format_guide_catalog_text(
         ));
     } else {
         out.push_str(&format!(
-            "  Local RAM/disk is constrained — zero-disk fallback recommended: `{}` (`selfware boot`)\n",
+            "  Local RAM/disk is constrained {dash} zero-disk fallback recommended: `{}` (`selfware boot`)\n",
             report.fallback_card
         ));
     }
@@ -955,12 +1267,14 @@ pub fn format_guide_catalog_text(
 
 pub fn format_guide_disk_text(report: &GuideDiskUsageReport) -> String {
     let mut out = String::new();
-    out.push_str("💾 Selfware Model Cache & Disk Guard\n");
-    out.push_str("──────────────────────────────────────────────────────────────────────\n");
+    let sep = g_sep();
+    out.push_str(&format!("{} Selfware Model Cache & Disk Guard\n", g_disk()));
+    out.push_str(g_rule());
+    out.push('\n');
     out.push_str(&format!("  Cache dir:   {}\n", report.boot_cache_dir));
     if report.disk_measured {
         out.push_str(&format!(
-            "  Free space:  {:.1} GiB ({} MiB · protected reserve: {:.1} GiB)\n",
+            "  Free space:  {:.1} GiB ({} MiB {sep} protected reserve: {:.1} GiB)\n",
             report.disk_available_mb as f64 / 1024.0,
             report.disk_available_mb,
             report.min_free_disk_reserve_mb as f64 / 1024.0
@@ -1054,8 +1368,12 @@ pub const GUIDE_TOUR_LESSONS: &[GuideTourLesson] = &[
 /// Format all tour lessons (or a single `1..=4` lesson) for `/guide tour [n]`.
 pub fn format_guide_tour_text(lesson_filter: Option<usize>, workspace_dir: &Path) -> String {
     let mut out = String::new();
-    out.push_str("🎓 Selfware Interactive Enablement Tour\n");
-    out.push_str("──────────────────────────────────────────────────────────────────────\n");
+    out.push_str(&format!(
+        "{} Selfware Interactive Enablement Tour\n",
+        g_grad()
+    ));
+    out.push_str(g_rule());
+    out.push('\n');
 
     let lessons: Vec<&GuideTourLesson> = match lesson_filter {
         Some(n) => GUIDE_TOUR_LESSONS
@@ -1066,8 +1384,10 @@ pub fn format_guide_tour_text(lesson_filter: Option<usize>, workspace_dir: &Path
     };
 
     if lessons.is_empty() {
-        return "Unknown tour lesson number (expected 1, 2, 3, or 4 — e.g. `/guide tour 1`)."
-            .to_string();
+        return format!(
+            "Unknown tour lesson number (expected 1, 2, 3, or 4 {} e.g. `/guide tour 1`).",
+            g_dash()
+        );
     }
 
     for (idx, lesson) in lessons.iter().enumerate() {
@@ -1078,19 +1398,22 @@ pub fn format_guide_tour_text(lesson_filter: Option<usize>, workspace_dir: &Path
             "  Lesson {}/{}: {}\n",
             lesson.number,
             GUIDE_TOUR_LESSONS.len(),
-            lesson.title
+            guide_ui_chrome(lesson.title)
         ));
         for line in lesson.body.lines() {
-            out.push_str(&format!("    {line}\n"));
+            out.push_str(&format!("    {}\n", guide_ui_chrome(line)));
         }
-        out.push_str(&format!("    Try it -> {}\n", lesson.try_it));
+        out.push_str(&format!(
+            "    Try it -> {}\n",
+            guide_ui_chrome(lesson.try_it)
+        ));
     }
 
     if lesson_filter.is_none() || lesson_filter == Some(4) {
         out.push('\n');
         out.push_str("  Tailored Starter Prompts for This Directory:\n");
         for (i, prompt) in workspace_starter_prompts(workspace_dir).iter().enumerate() {
-            out.push_str(&format!("    {}. {}\n", i + 1, prompt));
+            out.push_str(&format!("    {}. {}\n", i + 1, guide_ui_chrome(prompt)));
         }
     }
     out.trim_end().to_string()
@@ -1138,7 +1461,10 @@ pub fn workspace_starter_prompts(workspace_dir: &Path) -> Vec<String> {
 pub fn run_interactive_tour_io(io: &mut dyn BootIo, workspace_dir: &Path) -> Result<()> {
     io.say("");
     io.say("======================================================================");
-    io.say("  Step 4: Quick Interactive Tour (4 short cards · Enter=next, q=done)");
+    io.say(&format!(
+        "  Step 4: Quick Interactive Tour (4 short cards {} Enter=next, q=done)",
+        g_sep()
+    ));
     io.say("======================================================================");
 
     for lesson in GUIDE_TOUR_LESSONS {
@@ -1147,13 +1473,13 @@ pub fn run_interactive_tour_io(io: &mut dyn BootIo, workspace_dir: &Path) -> Res
             "  [{}/{}] {}",
             lesson.number,
             GUIDE_TOUR_LESSONS.len(),
-            lesson.title
+            guide_ui_chrome(lesson.title)
         ));
         io.say("  --------------------------------------------------------------------");
         for line in lesson.body.lines() {
-            io.say(&format!("  {line}"));
+            io.say(&format!("  {}", guide_ui_chrome(line)));
         }
-        io.say(&format!("  Try it -> {}", lesson.try_it));
+        io.say(&format!("  Try it -> {}", guide_ui_chrome(lesson.try_it)));
 
         if lesson.number < GUIDE_TOUR_LESSONS.len() {
             let ans = io.ask("  Press [Enter] for next card (or `q` to finish tour): ")?;
@@ -1166,7 +1492,7 @@ pub fn run_interactive_tour_io(io: &mut dyn BootIo, workspace_dir: &Path) -> Res
     io.say("");
     io.say("  Starter prompts tailored to your current directory:");
     for (i, prompt) in workspace_starter_prompts(workspace_dir).iter().enumerate() {
-        io.say(&format!("    {}. {}", i + 1, prompt));
+        io.say(&format!("    {}. {}", i + 1, guide_ui_chrome(prompt)));
     }
     io.say("");
     io.say("  Ready! Run `selfware chat` anytime, or type `/guide` inside chat.");
@@ -1184,9 +1510,13 @@ pub struct GuideEnableOutcome {
     pub endpoint_url: String,
     pub scouted: ScoutedEndpoint,
     pub completion_verified: bool,
+    pub tool_use_verified: bool,
+    pub first_task_verified: bool,
+    pub readiness_level: crate::boot::ReadinessEvidenceLevel,
     pub completion_detail: String,
     pub latency_ms: u64,
     pub config_saved_to: Option<PathBuf>,
+    pub backup_path: Option<PathBuf>,
 }
 
 /// Perform a real `/v1/chat/completions` round-trip probe (`max_tokens: 8`) so
@@ -1196,8 +1526,10 @@ pub async fn verify_live_completion_roundtrip(
     model_id: &str,
     timeout: Duration,
 ) -> Result<(u64, String)> {
+    crate::boot::offline_fallback::ensure_endpoint_allowed_in_offline_mode(endpoint_v1)?;
     let client = reqwest::Client::builder()
         .no_proxy()
+        .pool_max_idle_per_host(0)
         .redirect(reqwest::redirect::Policy::none())
         .timeout(timeout)
         .build()
@@ -1285,14 +1617,22 @@ pub async fn verify_live_completion_roundtrip(
 }
 
 /// Preflight RAM + 4 GiB disk-reserve check, SHA256-verified GGUF download,
-/// in-process pure-Rust server startup, live completion verification, and
-/// optional config persistence.
+/// in-process pure-Rust server startup, live completion + tool/task verification,
+/// and optional config persistence (preserving existing trust without auto-trusting).
 pub async fn enable_guide_small_model(
     entry: &'static SmallModelGuideEntry,
     cache_dir: &Path,
     persist_config_path: Option<&Path>,
 ) -> Result<GuideEnableOutcome> {
-    enable_guide_small_model_with_trust(entry, cache_dir, persist_config_path, true).await
+    let preserve_existing_trust =
+        persist_config_path.is_some_and(crate::config::trust::is_config_trusted);
+    enable_guide_small_model_with_trust(
+        entry,
+        cache_dir,
+        persist_config_path,
+        preserve_existing_trust,
+    )
+    .await
 }
 
 /// Variant of [`enable_guide_small_model`] allowing callers to control whether
@@ -1507,8 +1847,54 @@ pub(crate) async fn verify_and_persist_guide_endpoint(
     )
     .await?;
 
+    let stage_client = reqwest::Client::builder()
+        .no_proxy()
+        .pool_max_idle_per_host(0)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(30))
+        .build()
+        .context("failed to build HTTP client for tool/task readiness verification")?;
+    let mut stage_notes = Vec::new();
+    let workspace_dir = std::env::current_dir().ok();
+    let (tool_use_verified, first_task_verified, readiness_level) =
+        match crate::boot::wizard::verify_tool_and_first_task_stages_in_workspace_with_client(
+            &stage_client,
+            &server_url,
+            &verified_served_model,
+            None,
+            workspace_dir.as_deref(),
+            &mut stage_notes,
+        )
+        .await
+        {
+            Err(true) => {
+                bail!(
+                    "endpoint returned non-neural stub response during tool/task readiness verification"
+                );
+            }
+            Err(false) | Ok((false, _)) => (
+                false,
+                false,
+                crate::boot::ReadinessEvidenceLevel::EndpointVerified,
+            ),
+            Ok((true, false)) => (
+                true,
+                false,
+                crate::boot::ReadinessEvidenceLevel::ToolUseVerified,
+            ),
+            Ok((true, true)) => (
+                true,
+                true,
+                crate::boot::ReadinessEvidenceLevel::FirstTaskVerified,
+            ),
+        };
+
     let mut saved_path = None;
+    let mut backup_path = None;
     if let Some(cfg_target) = persist_config_path {
+        let existed_before = std::fs::symlink_metadata(cfg_target)
+            .map(|m| m.file_type().is_file())
+            .unwrap_or(false);
         let card = find_card(entry.card_name)
             .ok_or_else(|| anyhow::anyhow!("missing recipe card {}", entry.card_name))?;
         let rendered = render_guide_config_for_verified_endpoint(
@@ -1524,6 +1910,9 @@ pub(crate) async fn verify_and_persist_guide_endpoint(
             trust_confirmed,
         )
         .with_context(|| format!("failed to write config to {}", cfg_target.display()))?;
+        if existed_before {
+            backup_path = Some(crate::boot::wizard::previous_config_backup_path(cfg_target));
+        }
         saved_path = Some(cfg_target.to_path_buf());
     }
 
@@ -1533,6 +1922,9 @@ pub(crate) async fn verify_and_persist_guide_endpoint(
         endpoint_url: server_url,
         scouted,
         completion_verified: true,
+        tool_use_verified,
+        first_task_verified,
+        readiness_level,
         completion_detail: if preview.is_empty() {
             "completion round-trip OK".to_string()
         } else {
@@ -1540,15 +1932,24 @@ pub(crate) async fn verify_and_persist_guide_endpoint(
         },
         latency_ms: rt_ms,
         config_saved_to: saved_path,
+        backup_path,
     })
+}
+
+/// Restore `<config_path>.prev.bak` (defaulting to [`default_config_path`]) in one step (`P0.2`).
+pub fn restore_guide_config(config_path: Option<&Path>) -> Result<PathBuf> {
+    let target = config_path
+        .map(Path::to_path_buf)
+        .unwrap_or_else(default_config_path);
+    crate::boot::wizard::restore_previous_config_bytes(&target)
 }
 
 // ---------------------------------------------------------------------------
 // Inline `/guide` Slash Handlers for `selfware chat` & `--tui`
 // ---------------------------------------------------------------------------
 
-/// Render read-only or disk-cleanup `/guide` subcommands (`""`, `"models"`,
-/// `"tour [1-4]"`, `"disk"`, `"clean <slug|unused>"`).
+/// Render read-only, rollback, or disk-cleanup `/guide` subcommands (`""`, `"models"`,
+/// `"tour [1-4]"`, `"disk"`, `"clean <slug|unused>"`, `"restore [path]"`).
 /// Note: `/guide use <slug>` is handled by [`guide_use_model_for_agent`] so it
 /// can also hot-swap the active `Agent` session!
 pub async fn guide_slash_text(subcommand: &str, active_model: Option<&str>) -> String {
@@ -1559,17 +1960,21 @@ pub async fn guide_slash_text(subcommand: &str, active_model: Option<&str>) -> S
 
     let cache_dir = boot_dir();
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let resolved_active = active_model
+        .map(str::to_string)
+        .or_else(|| peek_configured_model_id_in_dir(None, &cwd));
+    let effective_active = resolved_active.as_deref();
 
     match head.as_str() {
         "" | "overview" | "help" => {
             let env = probe_boot_chat_environment(&cache_dir);
             let report = assess_guide_catalog(&env);
-            format_guide_catalog_text(&report, active_model)
+            format_guide_catalog_text(&report, effective_active)
         }
         "models" | "catalog" | "fit" | "list" => {
             let env = probe_boot_chat_environment(&cache_dir);
             let report = assess_guide_catalog(&env);
-            format_guide_catalog_text(&report, active_model)
+            format_guide_catalog_text(&report, effective_active)
         }
         "tour" | "lessons" | "learn" => {
             let filter = if rest.trim().is_empty() {
@@ -1586,7 +1991,7 @@ pub async fn guide_slash_text(subcommand: &str, active_model: Option<&str>) -> S
             format_guide_tour_text(filter, &cwd)
         }
         "disk" | "storage" | "cache" => {
-            let usage = inspect_guide_disk_usage(&cache_dir, active_model);
+            let usage = inspect_guide_disk_usage(&cache_dir, effective_active);
             format_guide_disk_text(&usage)
         }
         "clean" | "prune" => {
@@ -1595,30 +2000,48 @@ pub async fn guide_slash_text(subcommand: &str, active_model: Option<&str>) -> S
             } else {
                 rest.trim()
             };
-            match clean_guide_models(&cache_dir, target, active_model) {
+            match clean_guide_models(&cache_dir, target, effective_active) {
                 Ok(outcome) => {
                     if outcome.removed_files.is_empty() {
                         if !outcome.skipped_active.is_empty() {
                             format!(
-                                "💾 Nothing to remove (kept active model: {}).",
+                                "{} Nothing to remove (kept active model: {}).",
+                                g_disk(),
                                 outcome.skipped_active.join(", ")
                             )
                         } else {
-                            "💾 No matching cached `.gguf` files found to remove.".to_string()
+                            format!(
+                                "{} No matching cached `.gguf` files found to remove.",
+                                g_disk()
+                            )
                         }
                     } else {
                         format!(
-                            "💾 Reclaimed {} MiB — removed: {}",
+                            "{} Reclaimed {} MiB {} removed: {}",
+                            g_disk(),
                             outcome.reclaimed_mb,
+                            g_dash(),
                             outcome.removed_files.join(", ")
                         )
                     }
                 }
-                Err(e) => format!("⚠️ Disk clean refused: {e}"),
+                Err(e) => format!("{} Disk clean refused: {e}", g_warn()),
+            }
+        }
+        "restore" | "rollback" => {
+            let explicit_path = (!rest.trim().is_empty()).then(|| PathBuf::from(rest.trim()));
+            match restore_guide_config(explicit_path.as_deref()) {
+                Ok(restored) => format!(
+                    "{} Restored previous config bytes at `{}` from `{}`.",
+                    g_undo(),
+                    restored.display(),
+                    crate::boot::wizard::previous_config_backup_path(&restored).display()
+                ),
+                Err(e) => format!("{} Config restore failed: {e}", g_warn()),
             }
         }
         _ => {
-            "Usage: `/guide` | `/guide models` | `/guide use <gemma|lfm3|lfm3-looped|slq|bonsai|inkling>` | `/guide tour [1-4]` | `/guide disk` | `/guide clean [unused|<slug>]`".to_string()
+            "Usage: `/guide` | `/guide models` | `/guide use <gemma|lfm3|lfm3-looped|slq|bonsai|inkling>` | `/guide tour [1-4]` | `/guide disk` | `/guide clean [unused|<slug>]` | `/guide restore [path]`".to_string()
         }
     }
 }
@@ -1633,6 +2056,47 @@ pub fn parse_guide_use_subcommand(subcommand: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+/// Gate `/guide use` hot-swap on full `FirstTaskVerified` readiness (`§3.1`),
+/// never mutating `agent` or printing `"Activated"` when verification stops below
+/// `FirstTaskVerified`.
+pub(crate) fn apply_verified_guide_outcome_to_agent(
+    agent: &mut crate::agent::Agent,
+    outcome: &GuideEnableOutcome,
+) -> Result<String> {
+    if !outcome.first_task_verified
+        || outcome.readiness_level != crate::boot::ReadinessEvidenceLevel::FirstTaskVerified
+    {
+        return Err(anyhow::Error::new(crate::errors::SetupReadinessError {
+            readiness_level: outcome.readiness_level.as_str().to_string(),
+            shadowed: false,
+            live_endpoint_failure: true,
+            detail: format!(
+                "Refusing to hot-swap `{}` ({}) on `{}`: readiness stopped at `{}` (coding_ready=false; active session left unchanged).",
+                outcome.entry.slug,
+                outcome.scouted.model,
+                outcome.endpoint_url,
+                outcome.readiness_level.as_str()
+            ),
+        }));
+    }
+    agent.apply_scouted_endpoint(&outcome.scouted)?;
+    let ctx_note = match outcome.scouted.context_length.filter(|&ctx| ctx > 0) {
+        Some(ctx_len) => format!("ctx {ctx_len}"),
+        None => "ctx unverified".to_string(),
+    };
+    Ok(format!(
+        "{} Activated `{}` ({}) on `{}` ({} {} live inference verified in {}ms, {})",
+        g_check(),
+        outcome.entry.slug,
+        outcome.scouted.model,
+        outcome.endpoint_url,
+        ctx_note,
+        g_sep(),
+        outcome.latency_ms,
+        outcome.completion_detail
+    ))
 }
 
 /// Enable a curated small model and hot-swap it into the active [`crate::agent::Agent`] session.
@@ -1653,22 +2117,19 @@ pub async fn guide_use_model_for_agent(
     })?;
 
     let cache_dir = boot_dir();
+    let prev_server_snapshot = model::snapshot_active_boot_server();
     let outcome = enable_guide_small_model(entry, &cache_dir, None).await?;
-    agent.apply_scouted_endpoint(&outcome.scouted)?;
-    let ctx_note = match outcome.scouted.context_length.filter(|&ctx| ctx > 0) {
-        Some(ctx_len) => format!("ctx {ctx_len}"),
-        None => "ctx unverified".to_string(),
-    };
-    let summary = format!(
-        "✅ Activated `{}` ({}) on `{}` ({} · live inference verified in {}ms, {})",
-        entry.slug,
-        outcome.scouted.model,
-        outcome.endpoint_url,
-        ctx_note,
-        outcome.latency_ms,
-        outcome.completion_detail
-    );
-    Ok((outcome, summary))
+    match apply_verified_guide_outcome_to_agent(agent, &outcome) {
+        Ok(summary) => Ok((outcome, summary)),
+        Err(err) => {
+            if let Err(rb_err) = model::restore_boot_server_snapshot(&prev_server_snapshot).await {
+                return Err(err.context(format!(
+                    "previous boot server rollback also failed ({rb_err})"
+                )));
+            }
+            Err(err)
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1685,14 +2146,25 @@ pub struct GuideCliOptions {
     pub yes: bool,
     pub launch_chat: bool,
     pub json: bool,
+    pub stream_json: bool,
     pub config_path: Option<PathBuf>,
 }
 
 /// Structured outcome of `selfware guide` used by `--launch-chat` to keep
 /// `GLOBAL_BOOT_SERVER` warm in RAM and hand off straight into interactive chat.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct GuideCliRunReport {
+    #[serde(default)]
+    pub attempted_setup: bool,
     pub setup_ready: bool,
+    #[serde(default)]
+    pub readiness_level: crate::boot::ReadinessEvidenceLevel,
+    #[serde(default)]
+    pub shadowed: bool,
+    #[serde(default)]
+    pub shadowed_by: Vec<String>,
+    #[serde(default)]
+    pub backup_path: Option<PathBuf>,
     pub warm_endpoint: Option<String>,
     pub verified_model: Option<String>,
     pub verified_context_length: Option<usize>,
@@ -1732,6 +2204,21 @@ pub enum GuidePickerDecision {
     Quit,
 }
 
+pub(crate) fn format_guide_picker_prompt(default_label: &str) -> String {
+    let max_idx = SMALL_MODEL_GUIDE_CATALOG.len();
+    format!(
+        "  Choose [1-{max_idx}] model, [C] zero-disk cloud, [D] disk cleanup, [T] tour only, [Q] quit (Enter={default_label}): "
+    )
+}
+
+pub(crate) fn format_guide_picker_invalid_choice_hint() -> String {
+    let max_idx = SMALL_MODEL_GUIDE_CATALOG.len();
+    format!(
+        "  Unrecognized choice {} enter 1-{max_idx} (or slug like `lfm3`), `c`, `d`, `t`, or `q`.",
+        g_dash()
+    )
+}
+
 pub fn parse_picker_choice(
     answer: &str,
     recommended_slug: Option<&str>,
@@ -1745,6 +2232,12 @@ pub fn parse_picker_choice(
             None => GuidePickerDecision::ConfigureCloudFallback("openrouter-free"),
         });
     }
+    if let Ok(idx) = trimmed.parse::<usize>() {
+        return idx
+            .checked_sub(1)
+            .and_then(|zero_based| SMALL_MODEL_GUIDE_CATALOG.get(zero_based))
+            .map(|e| GuidePickerDecision::EnableLocal(e.slug));
+    }
     let lower = trimmed.to_ascii_lowercase();
     match lower.as_str() {
         "q" | "quit" | "exit" => Some(GuidePickerDecision::Quit),
@@ -1757,38 +2250,242 @@ pub fn parse_picker_choice(
     }
 }
 
-/// Quietly inspect the user's configured `model` key from `--config` or
-/// `~/.config/selfware/config.toml` without emitting `Config::load` warnings.
+/// Quietly inspect the user's configured `model` key using [`crate::config::Config::load`]'s
+/// exact precedence (`SELFWARE_MODEL` > `--config` > `SELFWARE_CONFIG` > `<cwd>/selfware.toml` > `~/.config/selfware/config.toml`).
 pub fn peek_configured_model_id(explicit_config: Option<&str>) -> Option<String> {
-    if let Ok(env_model) = std::env::var("SELFWARE_MODEL") {
-        if !env_model.trim().is_empty() {
-            return Some(env_model.trim().to_string());
-        }
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    peek_configured_model_id_in_dir(explicit_config.map(Path::new), &cwd)
+}
+
+/// Directory-scoped variant of [`peek_configured_model_id`] matching [`crate::config::Config::load`].
+pub fn peek_configured_model_id_in_dir(
+    explicit_config: Option<&Path>,
+    cwd: &Path,
+) -> Option<String> {
+    crate::config::Config::peek_configured_model_id_in_dir(explicit_config, cwd)
+}
+
+pub(crate) fn confirm_clean_guide_models_io(
+    plan: &GuideDiskCleanPlan,
+    cache_dir: &Path,
+    target: &str,
+    yes: bool,
+    is_tty: bool,
+    io: &mut dyn BootIo,
+) -> Result<bool> {
+    if yes {
+        return Ok(true);
     }
-    let candidates: Vec<PathBuf> = match explicit_config {
-        Some(p) => vec![PathBuf::from(p)],
-        None => vec![default_config_path(), PathBuf::from("selfware.toml")],
+    let files_summary = if plan.candidate_files.is_empty() {
+        "0 cached files".to_string()
+    } else {
+        plan.candidate_files.join(", ")
     };
-    for path in candidates {
-        let Ok(raw) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        let Ok(val) = toml::from_str::<toml::Value>(&raw) else {
-            continue;
-        };
-        if let Some(m) = val.get("model").and_then(|v| v.as_str()) {
-            if !m.trim().is_empty() {
-                return Some(m.trim().to_string());
+    if !is_tty {
+        return Err(crate::errors::confirmation_required_with_context(
+            "guide_clean",
+            format!(
+                "Refusing non-interactive destructive cleanup (`--clean {target}`) without `--yes`.\nWould remove: {files_summary} ({} MiB) from `{}`. Re-run with `selfware guide --clean {target} --yes` to confirm.",
+                plan.reclaimable_mb,
+                cache_dir.display()
+            ),
+        ));
+    }
+    if plan.candidate_files.is_empty() {
+        return Ok(true);
+    }
+    let ans = io.ask(&format!(
+        "Delete {} ({} MiB) from {}? [y/N]: ",
+        files_summary,
+        plan.reclaimable_mb,
+        cache_dir.display()
+    ))?;
+    Ok(matches!(
+        ans.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
+}
+
+pub(crate) fn confirm_config_overwrite_io(
+    target_cfg: &Path,
+    yes: bool,
+    is_tty: bool,
+    io: &mut dyn BootIo,
+) -> Result<bool> {
+    if std::fs::symlink_metadata(target_cfg).is_err() || yes {
+        return Ok(true);
+    }
+    let backup_path = crate::boot::wizard::previous_config_backup_path(target_cfg);
+    if !is_tty {
+        return Err(crate::errors::confirmation_required_with_context(
+            "guide_config_overwrite",
+            format!(
+                "Existing config found at `{}`. Refusing non-interactive replacement without `--yes`.\nPass `--yes` to update `{}` (prior bytes are backed up automatically to `{}`), or pass `--config <new-path>` to write a separate file.",
+                target_cfg.display(),
+                target_cfg.display(),
+                backup_path.display()
+            ),
+        ));
+    }
+    let ans = io.ask(&format!(
+        "Overwrite existing config at {} (prior bytes backed up to {})? [Y/n]: ",
+        target_cfg.display(),
+        backup_path.display()
+    ))?;
+    Ok(!matches!(
+        ans.trim().to_ascii_lowercase().as_str(),
+        "n" | "no"
+    ))
+}
+
+pub(crate) fn configure_cloud_fallback_io(
+    card_name: &str,
+    target_cfg: &Path,
+    explicit_config: Option<&Path>,
+    cwd: &Path,
+    yes: bool,
+    launch_chat: bool,
+    io: &mut dyn BootIo,
+) -> Result<GuideCliRunReport> {
+    let card = find_card(card_name).ok_or_else(|| anyhow::anyhow!("missing card {card_name}"))?;
+    crate::boot::offline_fallback::ensure_endpoint_allowed_in_offline_mode(card.endpoint)?;
+    let existed_before = std::fs::symlink_metadata(target_cfg)
+        .map(|m| m.file_type().is_file())
+        .unwrap_or(false);
+    if std::fs::symlink_metadata(target_cfg).is_ok() && !yes {
+        let ow = io.ask(&format!(
+            "  Overwrite existing config at {} (prior bytes backed up to {})? [Y/n]: ",
+            target_cfg.display(),
+            crate::boot::wizard::previous_config_backup_path(target_cfg).display()
+        ))?;
+        if matches!(ow.trim().to_ascii_lowercase().as_str(), "n" | "no") {
+            io.say("  Config write skipped.");
+            if !launch_chat {
+                run_interactive_tour_io(io, cwd)?;
             }
+            return Ok(GuideCliRunReport::default());
         }
     }
-    None
+
+    let rendered = card.render_config(None, None)?;
+    let preserve_existing_trust = crate::config::trust::is_config_trusted(target_cfg);
+    crate::boot::wizard::write_validated_config_atomically_with_trust(
+        target_cfg,
+        &rendered,
+        true,
+        preserve_existing_trust,
+    )?;
+
+    let backup_path =
+        existed_before.then(|| crate::boot::wizard::previous_config_backup_path(target_cfg));
+    let shadow = crate::config::Config::inspect_config_shadowing(target_cfg, explicit_config, cwd);
+
+    io.say(&format!(
+        "  {} Wrote `{card_name}` config to {} (readiness: {} {} NOT yet verified)",
+        g_note(),
+        target_cfg.display(),
+        crate::boot::ReadinessEvidenceLevel::ConfigWrittenUnverified.as_str(),
+        g_dash()
+    ));
+    if let Some(ref bak) = backup_path {
+        io.say(&format!(
+            "  {} Prior config bytes backed up to {} (`/guide restore` to roll back).",
+            g_undo(),
+            bak.display()
+        ));
+    }
+    if shadow.shadowed {
+        io.say(&format!(
+            "  {} Shadowed config warning: `{}` is shadowed by [{}].",
+            g_warn(),
+            target_cfg.display(),
+            shadow.shadowed_by.join(", ")
+        ));
+        for cmd in &shadow.remediation_commands {
+            io.say(&format!("     Apply fix: {cmd}"));
+        }
+    }
+    io.say(
+        "  Next step: export `SELFWARE_API_KEY=<openrouter-key>` (or store it via `selfware config set-key`) and run `selfware llm-doctor` to verify live endpoint, tool use, and coding readiness.",
+    );
+    if !launch_chat {
+        run_interactive_tour_io(io, cwd)?;
+    }
+    Ok(GuideCliRunReport {
+        attempted_setup: true,
+        setup_ready: false,
+        readiness_level: crate::boot::ReadinessEvidenceLevel::ConfigWrittenUnverified,
+        shadowed: shadow.shadowed,
+        shadowed_by: shadow.shadowed_by,
+        backup_path,
+        warm_endpoint: None,
+        verified_model: None,
+        verified_context_length: None,
+        config_saved_to: Some(target_cfg.to_path_buf()),
+    })
+}
+
+/// Fail closed with [`crate::errors::SetupReadinessError`] when a guide setup
+/// flow finished without reaching unshadowed `first_task_verified` readiness (`P0.1`).
+pub fn ensure_guide_report_ready(report: &GuideCliRunReport) -> Result<()> {
+    if report.attempted_setup && !report.setup_ready {
+        return Err(anyhow::Error::new(crate::errors::SetupReadinessError {
+            readiness_level: report.readiness_level.as_str().to_string(),
+            shadowed: report.shadowed,
+            live_endpoint_failure: !report.shadowed
+                && matches!(
+                    report.readiness_level,
+                    crate::boot::ReadinessEvidenceLevel::EndpointVerified
+                        | crate::boot::ReadinessEvidenceLevel::ToolUseVerified
+                ),
+            detail: format!(
+                "Guide setup finished at `{}` (coding_ready=false, shadowed={}); verify credentials/shadowing and run `selfware llm-doctor` to reach `first_task_verified`.",
+                report.readiness_level.as_str(),
+                report.shadowed
+            ),
+        }));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static SCOPED_FORCE_NON_TTY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+struct ScopedForceNonTtyGuard {
+    prev: bool,
+}
+
+#[cfg(test)]
+impl ScopedForceNonTtyGuard {
+    fn enter() -> Self {
+        let prev = SCOPED_FORCE_NON_TTY.with(|flag| flag.replace(true));
+        Self { prev }
+    }
+}
+
+#[cfg(test)]
+impl Drop for ScopedForceNonTtyGuard {
+    fn drop(&mut self) {
+        let prev = self.prev;
+        SCOPED_FORCE_NON_TTY.with(|flag| flag.set(prev));
+    }
+}
+
+fn guide_stdin_is_tty() -> bool {
+    #[cfg(test)]
+    if SCOPED_FORCE_NON_TTY.with(|flag| flag.get()) {
+        return false;
+    }
+    std::io::IsTerminal::is_terminal(&std::io::stdin())
 }
 
 /// Execute `selfware guide` from the CLI.
 pub async fn run_guide_cli(opts: GuideCliOptions, active_model: Option<&str>) -> Result<()> {
-    let _ = run_guide_cli_with_report(opts, active_model).await?;
-    Ok(())
+    let report = run_guide_cli_with_report(opts, active_model).await?;
+    ensure_guide_report_ready(&report)
 }
 
 /// Execute `selfware guide` and return warm handoff metadata for `--launch-chat`.
@@ -1798,17 +2495,50 @@ pub async fn run_guide_cli_with_report(
 ) -> Result<GuideCliRunReport> {
     let cache_dir = boot_dir();
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let explicit_config_opt = opts.config_path.clone();
+    let resolved_active_model = active_model
+        .map(str::to_string)
+        .or_else(|| peek_configured_model_id_in_dir(explicit_config_opt.as_deref(), &cwd));
+    let effective_active = resolved_active_model.as_deref();
+    let is_tty = guide_stdin_is_tty();
 
     if let Some(ref target) = opts.clean_target {
-        let outcome = clean_guide_models(&cache_dir, target, active_model)?;
+        let plan = plan_clean_guide_models(&cache_dir, target, effective_active)?;
+        let mut io = StdinIo;
+        if !confirm_clean_guide_models_io(&plan, &cache_dir, target, opts.yes, is_tty, &mut io)? {
+            if opts.json {
+                println!(
+                    "{}",
+                    format_guide_json(
+                        &serde_json::json!({
+                            "cancelled": true,
+                            "removed_files": Vec::<String>::new(),
+                            "reclaimed_bytes": 0,
+                            "reclaimed_mb": 0,
+                            "skipped_active": plan.skipped_active,
+                        }),
+                        opts.stream_json,
+                    )?
+                );
+            } else {
+                println!("Cancelled {} cached model files preserved.", g_dash());
+            }
+            return Ok(GuideCliRunReport::default());
+        }
+        let outcome = clean_guide_models(&cache_dir, target, effective_active)?;
         if opts.json {
-            println!("{}", serde_json::to_string_pretty(&outcome)?);
+            println!("{}", format_guide_json(&outcome, opts.stream_json)?);
         } else if outcome.removed_files.is_empty() {
-            println!("💾 No matching cached `.gguf` files needed removal.");
+            println!(
+                "{} No matching cached `.gguf` files needed removal.",
+                g_disk()
+            );
         } else {
             println!(
-                "💾 Reclaimed {} MiB — removed: {}",
+                "{} Reclaimed {} MiB {} removed: {}",
+                g_disk(),
                 outcome.reclaimed_mb,
+                g_dash(),
                 outcome.removed_files.join(", ")
             );
         }
@@ -1816,9 +2546,9 @@ pub async fn run_guide_cli_with_report(
     }
 
     if opts.disk_only {
-        let usage = inspect_guide_disk_usage(&cache_dir, active_model);
+        let usage = inspect_guide_disk_usage(&cache_dir, effective_active);
         if opts.json {
-            println!("{}", serde_json::to_string_pretty(&usage)?);
+            println!("{}", format_guide_json(&usage, opts.stream_json)?);
         } else {
             println!("{}", format_guide_disk_text(&usage));
         }
@@ -1829,9 +2559,9 @@ pub async fn run_guide_cli_with_report(
         let env = probe_boot_chat_environment(&cache_dir);
         let report = assess_guide_catalog(&env);
         if opts.json {
-            println!("{}", serde_json::to_string_pretty(&report)?);
+            println!("{}", format_guide_json(&report, opts.stream_json)?);
         } else {
-            println!("{}", format_guide_catalog_text(&report, active_model));
+            println!("{}", format_guide_catalog_text(&report, effective_active));
         }
         return Ok(GuideCliRunReport::default());
     }
@@ -1840,11 +2570,12 @@ pub async fn run_guide_cli_with_report(
         if opts.json {
             println!(
                 "{}",
-                serde_json::to_string_pretty(&crate::cli::tour_cmd::format_walkthrough_json(
-                    None, &cwd
-                ))?
+                format_guide_json(
+                    &crate::cli::tour_cmd::format_walkthrough_json(None, &cwd),
+                    opts.stream_json,
+                )?
             );
-        } else if std::io::IsTerminal::is_terminal(&std::io::stdin()) && !opts.yes {
+        } else if is_tty && !opts.yes {
             let mut io = StdinIo;
             crate::cli::tour_cmd::run_interactive_walkthrough_io(&mut io, &cwd)?;
         } else {
@@ -1864,54 +2595,119 @@ pub async fn run_guide_cli_with_report(
                 "Unknown small model `{slug_q}`. Expected one of: gemma, lfm3, lfm3-looped, slq, bonsai, inkling."
             )
         })?;
-        if target_cfg.exists() && !opts.yes && std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-            let mut io = StdinIo;
-            let ans = io.ask(&format!(
-                "Overwrite existing config at {}? [Y/n]: ",
-                target_cfg.display()
-            ))?;
-            if matches!(ans.to_ascii_lowercase().as_str(), "n" | "no") {
-                if !opts.json {
-                    println!("Cancelled — existing config left untouched.");
-                }
-                return Ok(GuideCliRunReport::default());
+        let mut io = StdinIo;
+        if !confirm_config_overwrite_io(&target_cfg, opts.yes, is_tty, &mut io)? {
+            if !opts.json {
+                println!("Cancelled {} existing config left untouched.", g_dash());
             }
+            return Ok(GuideCliRunReport::default());
         }
         if !opts.json {
             println!(
-                "🦊 Enabling `{}` ({}) via pure-Rust engine…",
-                entry.slug, entry.title
+                "{} Enabling `{}` ({}) via pure-Rust engine{}",
+                g_fox(),
+                entry.slug,
+                guide_ui_chrome(entry.title),
+                g_ellipsis()
             );
         }
         let outcome = enable_guide_small_model(entry, &cache_dir, Some(&target_cfg)).await?;
+        let shadow = crate::config::Config::inspect_config_shadowing(
+            &target_cfg,
+            explicit_config_opt.as_deref(),
+            &cwd,
+        );
+        let effective_readiness = if shadow.shadowed {
+            crate::boot::ReadinessEvidenceLevel::ConfigWrittenUnverified
+        } else {
+            outcome.readiness_level
+        };
+        let setup_ready = effective_readiness.is_coding_ready() && !shadow.shadowed;
+
         if opts.json {
             println!(
                 "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "ok": true,
-                    "slug": outcome.entry.slug,
-                    "model_id": outcome.entry.model_id,
-                    "endpoint": outcome.endpoint_url,
-                    "model_path": outcome.model_path,
-                    "completion_verified": outcome.completion_verified,
-                    "latency_ms": outcome.latency_ms,
-                    "config_saved_to": outcome.config_saved_to,
-                }))?
+                format_guide_json(
+                    &serde_json::json!({
+                        "ok": setup_ready,
+                        "setup_ready": setup_ready,
+                        "readiness_level": effective_readiness.as_str(),
+                        "shadowed": shadow.shadowed,
+                        "shadowed_by": shadow.shadowed_by,
+                        "remediation_commands": shadow.remediation_commands,
+                        "slug": outcome.entry.slug,
+                        "model_id": outcome.entry.model_id,
+                        "endpoint": outcome.endpoint_url,
+                        "model_path": outcome.model_path,
+                        "completion_verified": outcome.completion_verified,
+                        "tool_use_verified": outcome.tool_use_verified,
+                        "first_task_verified": outcome.first_task_verified,
+                        "latency_ms": outcome.latency_ms,
+                        "config_saved_to": outcome.config_saved_to,
+                        "backup_path": outcome.backup_path,
+                    }),
+                    opts.stream_json,
+                )?
             );
+            if !setup_ready {
+                crate::mark_failure_reported();
+            }
         } else {
-            println!(
-                "✅ Verified `{}` on `{}` in {}ms ({})",
-                outcome.entry.model_id,
-                outcome.endpoint_url,
-                outcome.latency_ms,
-                outcome.completion_detail
-            );
+            if setup_ready {
+                println!(
+                    "{} Coding-ready (`{}`): verified `{}` on `{}` in {}ms ({})",
+                    g_check(),
+                    effective_readiness.as_str(),
+                    outcome.entry.model_id,
+                    outcome.endpoint_url,
+                    outcome.latency_ms,
+                    outcome.completion_detail
+                );
+            } else {
+                println!(
+                    "{} Stage `{}`: probed `{}` on `{}` in {}ms ({})",
+                    g_search(),
+                    effective_readiness.as_str(),
+                    outcome.entry.model_id,
+                    outcome.endpoint_url,
+                    outcome.latency_ms,
+                    outcome.completion_detail
+                );
+            }
             if let Some(ref saved) = outcome.config_saved_to {
-                println!("   Saved verified config -> {}", saved.display());
+                println!("   Saved config -> {}", saved.display());
+            }
+            if let Some(ref bak) = outcome.backup_path {
+                println!(
+                    "   Prior config bytes backed up -> {} (`/guide restore` to roll back)",
+                    bak.display()
+                );
+            }
+            if shadow.shadowed {
+                println!(
+                    "   {} Shadowed config warning: `{}` is shadowed by [{}] {} NOT coding-ready until resolved:",
+                    g_warn(),
+                    target_cfg.display(),
+                    shadow.shadowed_by.join(", "),
+                    g_dash()
+                );
+                for cmd in &shadow.remediation_commands {
+                    println!("      {cmd}");
+                }
+            } else if !setup_ready {
+                println!(
+                    "   Note: reached `{}` (full coding readiness requires `first_task_verified`; run `selfware llm-doctor` to inspect).",
+                    effective_readiness.as_str()
+                );
             }
         }
         return Ok(GuideCliRunReport {
-            setup_ready: outcome.completion_verified,
+            attempted_setup: true,
+            setup_ready,
+            readiness_level: effective_readiness,
+            shadowed: shadow.shadowed,
+            shadowed_by: shadow.shadowed_by,
+            backup_path: outcome.backup_path,
             warm_endpoint: Some(outcome.endpoint_url),
             verified_model: Some(outcome.scouted.model),
             verified_context_length: outcome.scouted.context_length,
@@ -1919,10 +2715,11 @@ pub async fn run_guide_cli_with_report(
         });
     }
 
-    if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-        bail!(
-            "`selfware guide` interactive wizard requires a TTY on stdin. For non-interactive usage, pass `--models [--json]`, `--disk [--json]`, `--tour`, `--clean unused`, or `--use <slug> --yes`."
-        );
+    if !is_tty {
+        return Err(crate::errors::confirmation_required_with_context(
+            "guide_interactive_wizard",
+            "`selfware guide` interactive wizard requires a TTY on stdin. For non-interactive usage, pass `--models [--json]`, `--disk [--json]`, `--tour`, `--clean unused --yes`, or `--use <slug> --yes`.",
+        ));
     }
 
     let mut io = StdinIo;
@@ -1930,30 +2727,29 @@ pub async fn run_guide_cli_with_report(
         let env = probe_boot_chat_environment(&cache_dir);
         let report = assess_guide_catalog(&env);
         io.say("");
-        io.say(&format_guide_catalog_text(&report, active_model));
+        io.say(&format_guide_catalog_text(&report, effective_active));
         io.say("");
         let default_label = report
             .recommended_slug
             .as_deref()
             .unwrap_or(report.fallback_card);
-        let prompt = format!(
-            "  Choose [1-5] model, [C] zero-disk cloud, [D] disk cleanup, [T] tour only, [Q] quit (Enter={default_label}): "
-        );
+        let prompt = format_guide_picker_prompt(default_label);
         let ans = io.ask(&prompt)?;
         let Some(decision) = parse_picker_choice(&ans, report.recommended_slug.as_deref()) else {
-            io.say(
-                "  Unrecognized choice — enter 1-5 (or slug like `lfm3`), `c`, `d`, `t`, or `q`.",
-            );
+            io.say(&format_guide_picker_invalid_choice_hint());
             continue;
         };
 
         match decision {
             GuidePickerDecision::Quit => {
-                io.say("  Exiting guide — no configuration changes made.");
+                io.say(&format!(
+                    "  Exiting guide {} no configuration changes made.",
+                    g_dash()
+                ));
                 return Ok(GuideCliRunReport::default());
             }
             GuidePickerDecision::ManageDisk => {
-                let usage = inspect_guide_disk_usage(&cache_dir, active_model);
+                let usage = inspect_guide_disk_usage(&cache_dir, effective_active);
                 io.say("");
                 io.say(&format_guide_disk_text(&usage));
                 if usage.reclaimable_unused_mb > 0 {
@@ -1962,9 +2758,10 @@ pub async fn run_guide_cli_with_report(
                         usage.reclaimable_unused_mb
                     ))?;
                     if matches!(clean_ans.to_ascii_lowercase().as_str(), "y" | "yes") {
-                        let cleaned = clean_guide_models(&cache_dir, "unused", active_model)?;
+                        let cleaned = clean_guide_models(&cache_dir, "unused", effective_active)?;
                         io.say(&format!(
-                            "  💾 Reclaimed {} MiB ({}).",
+                            "  {} Reclaimed {} MiB ({}).",
+                            g_disk(),
                             cleaned.reclaimed_mb,
                             cleaned.removed_files.join(", ")
                         ));
@@ -1977,51 +2774,24 @@ pub async fn run_guide_cli_with_report(
                 return Ok(GuideCliRunReport::default());
             }
             GuidePickerDecision::ConfigureCloudFallback(card_name) => {
-                let card = find_card(card_name)
-                    .ok_or_else(|| anyhow::anyhow!("missing card {card_name}"))?;
-                if target_cfg.exists() && !opts.yes {
-                    let ow = io.ask(&format!(
-                        "  Overwrite existing config at {}? [Y/n]: ",
-                        target_cfg.display()
-                    ))?;
-                    if matches!(ow.to_ascii_lowercase().as_str(), "n" | "no") {
-                        io.say("  Config write skipped.");
-                        if !opts.launch_chat {
-                            run_interactive_tour_io(&mut io, &cwd)?;
-                        }
-                        return Ok(GuideCliRunReport::default());
-                    }
-                }
-                let rendered = card.render_config(None, None)?;
-                crate::boot::wizard::write_validated_config_atomically_with_trust(
+                return configure_cloud_fallback_io(
+                    card_name,
                     &target_cfg,
-                    &rendered,
-                    true,
-                    true,
-                )?;
-                io.say(&format!(
-                    "  ✅ Wrote zero-disk `{card_name}` config to {}",
-                    target_cfg.display()
-                ));
-                io.say("  Tip: export `SELFWARE_API_KEY=<openrouter-key>` or run `selfware boot` to store it in your OS keyring.");
-                if !opts.launch_chat {
-                    run_interactive_tour_io(&mut io, &cwd)?;
-                }
-                return Ok(GuideCliRunReport {
-                    setup_ready: true,
-                    warm_endpoint: None,
-                    verified_model: None,
-                    verified_context_length: None,
-                    config_saved_to: Some(target_cfg),
-                });
+                    explicit_config_opt.as_deref(),
+                    &cwd,
+                    opts.yes,
+                    opts.launch_chat,
+                    &mut io,
+                );
             }
             GuidePickerDecision::EnableLocal(slug) => {
                 let entry = find_guide_model(slug).expect("decision slug exists");
-                let persist_opt = if target_cfg.exists() && !opts.yes {
+                let persist_opt = if std::fs::symlink_metadata(&target_cfg).is_ok() && !opts.yes {
                     let ow = io.ask(&format!(
-                        "  Save verified `{}` config to {}? [Y/n]: ",
+                        "  Save `{}` config to {} (prior bytes backed up to {})? [Y/n]: ",
                         entry.slug,
-                        target_cfg.display()
+                        target_cfg.display(),
+                        crate::boot::wizard::previous_config_backup_path(&target_cfg).display()
                     ))?;
                     if matches!(ow.to_ascii_lowercase().as_str(), "n" | "no") {
                         None
@@ -2032,27 +2802,91 @@ pub async fn run_guide_cli_with_report(
                     Some(target_cfg.as_path())
                 };
                 io.say(&format!(
-                    "  🦊 Preparing `{}` ({}) — verifying SHA256 & starting pure-Rust engine…",
-                    entry.slug, entry.title
+                    "  {} Preparing `{}` ({}) {} verifying SHA256 & starting pure-Rust engine{}",
+                    g_fox(),
+                    entry.slug,
+                    guide_ui_chrome(entry.title),
+                    g_dash(),
+                    g_ellipsis()
                 ));
                 match enable_guide_small_model(entry, &cache_dir, persist_opt).await {
                     Ok(outcome) => {
-                        io.say(&format!(
-                            "  ✅ Live round-trip verified on `{}` in {}ms ({})",
-                            outcome.endpoint_url, outcome.latency_ms, outcome.completion_detail
-                        ));
-                        if let Some(ref saved) = outcome.config_saved_to {
-                            io.say(&format!("  ✅ Config written to {}", saved.display()));
-                        }
-                        if opts.launch_chat {
-                            io.say(
-                                "  🚀 Keeping verified local engine warm in RAM and launching interactive chat…",
-                            );
+                        let shadow = if let Some(ref saved) = outcome.config_saved_to {
+                            crate::config::Config::inspect_config_shadowing(
+                                saved,
+                                explicit_config_opt.as_deref(),
+                                &cwd,
+                            )
                         } else {
+                            crate::boot::ConfigShadowReport::default()
+                        };
+                        let effective_readiness = if shadow.shadowed {
+                            crate::boot::ReadinessEvidenceLevel::ConfigWrittenUnverified
+                        } else {
+                            outcome.readiness_level
+                        };
+                        let setup_ready = effective_readiness.is_coding_ready() && !shadow.shadowed;
+
+                        if setup_ready {
+                            io.say(&format!(
+                                "  {} Coding-ready (`{}`): verified on `{}` in {}ms ({})",
+                                g_check(),
+                                effective_readiness.as_str(),
+                                outcome.endpoint_url,
+                                outcome.latency_ms,
+                                outcome.completion_detail
+                            ));
+                        } else {
+                            io.say(&format!(
+                                "  {} Stage `{}`: probed on `{}` in {}ms ({})",
+                                g_search(),
+                                effective_readiness.as_str(),
+                                outcome.endpoint_url,
+                                outcome.latency_ms,
+                                outcome.completion_detail
+                            ));
+                        }
+                        if let Some(ref saved) = outcome.config_saved_to {
+                            io.say(&format!(
+                                "  {} Config written to {}",
+                                g_note(),
+                                saved.display()
+                            ));
+                        }
+                        if let Some(ref bak) = outcome.backup_path {
+                            io.say(&format!(
+                                "  {} Prior config bytes backed up to {} (`/guide restore` to roll back).",
+                                g_undo(),
+                                bak.display()
+                            ));
+                        }
+                        if shadow.shadowed {
+                            io.say(&format!(
+                                "  {} Shadowed config warning: `{}` is shadowed by [{}].",
+                                g_warn(),
+                                target_cfg.display(),
+                                shadow.shadowed_by.join(", ")
+                            ));
+                            for cmd in &shadow.remediation_commands {
+                                io.say(&format!("     Apply fix: {cmd}"));
+                            }
+                        }
+                        if opts.launch_chat && setup_ready {
+                            io.say(&format!(
+                                "  {} Keeping verified local engine warm in RAM and launching interactive chat{}",
+                                g_rocket(),
+                                g_ellipsis()
+                            ));
+                        } else if !opts.launch_chat {
                             run_interactive_tour_io(&mut io, &cwd)?;
                         }
                         return Ok(GuideCliRunReport {
-                            setup_ready: outcome.completion_verified,
+                            attempted_setup: true,
+                            setup_ready,
+                            readiness_level: effective_readiness,
+                            shadowed: shadow.shadowed,
+                            shadowed_by: shadow.shadowed_by,
+                            backup_path: outcome.backup_path,
                             warm_endpoint: Some(outcome.endpoint_url),
                             verified_model: Some(outcome.scouted.model),
                             verified_context_length: outcome.scouted.context_length,
@@ -2060,7 +2894,7 @@ pub async fn run_guide_cli_with_report(
                         });
                     }
                     Err(e) => {
-                        io.say(&format!("  ⚠️ Enablement failed: {e}"));
+                        io.say(&format!("  {} Enablement failed: {e}", g_warn()));
                         let retry = io.ask("  Pick another model tier? [Y/n]: ")?;
                         if matches!(retry.to_ascii_lowercase().as_str(), "n" | "no") {
                             return Err(e);
@@ -3051,10 +3885,12 @@ strict_permissions = true
 
         let report = GuideCliRunReport {
             setup_ready: true,
+            readiness_level: crate::boot::ReadinessEvidenceLevel::FirstTaskVerified,
             warm_endpoint: Some("http://127.0.0.1:49887/v1".to_string()),
             verified_model: Some("lfm3-1.7b-gsq-64k".to_string()),
             verified_context_length: Some(65_536),
             config_saved_to: None,
+            ..Default::default()
         };
         let mut cfg = crate::config::Config::default();
         report.apply_keep_warm_to_config(&mut cfg);
@@ -3064,6 +3900,389 @@ strict_permissions = true
         assert_eq!(
             cfg.resolve_model(None).map(|p| p.endpoint.as_str()),
             Some("http://127.0.0.1:49887/v1")
+        );
+    }
+
+    #[test]
+    fn non_tty_guide_use_overwrite_and_clean_require_yes_flag() {
+        let tmp = tempfile::tempdir().unwrap();
+        let existing_cfg = tmp.path().join("config.toml");
+        std::fs::write(&existing_cfg, "model = \"boot-assistant\"\n").unwrap();
+
+        // 1. Non-TTY overwrite without `--yes` MUST fail closed!
+        let mut io = ScriptedIo::new(Vec::<&str>::new());
+        let ow_err = confirm_config_overwrite_io(&existing_cfg, false, false, &mut io)
+            .expect_err("non-TTY config overwrite without --yes must fail");
+        assert!(ow_err.to_string().contains("--yes"), "{ow_err}");
+        assert!(crate::errors::is_confirmation_error(&ow_err));
+        assert_eq!(
+            crate::errors::get_exit_code(&ow_err),
+            crate::errors::EXIT_CONFIRMATION_REQUIRED
+        );
+        assert!(
+            confirm_config_overwrite_io(&existing_cfg, true, false, &mut io).unwrap(),
+            "--yes must permit non-TTY config overwrite"
+        );
+
+        // 2. Non-TTY destructive `--clean` without `--yes` MUST fail closed and preserve files!
+        let cache_dir = tmp.path().join("boot_cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let bonsai_file = cache_dir.join(model::BONSAI_27B_MODEL_FILE_NAME);
+        std::fs::write(&bonsai_file, vec![0u8; 4096]).unwrap();
+
+        let plan =
+            plan_clean_guide_models(&cache_dir, "unused", Some("boot-assistant")).expect("plan");
+        assert_eq!(
+            plan.candidate_files,
+            vec![model::BONSAI_27B_MODEL_FILE_NAME]
+        );
+
+        let clean_err =
+            confirm_clean_guide_models_io(&plan, &cache_dir, "unused", false, false, &mut io)
+                .expect_err("non-TTY --clean without --yes must fail closed");
+        assert!(clean_err.to_string().contains("--yes"), "{clean_err}");
+        assert!(crate::errors::is_confirmation_error(&clean_err));
+        assert_eq!(
+            crate::errors::get_exit_code(&clean_err),
+            crate::errors::EXIT_CONFIRMATION_REQUIRED
+        );
+        assert!(bonsai_file.exists(), "refused clean must not delete files");
+
+        // TTY prompt answering `n` cancels cleanly; answering `y` approves
+        let mut tty_decline = ScriptedIo::new(["n"]);
+        assert!(!confirm_clean_guide_models_io(
+            &plan,
+            &cache_dir,
+            "unused",
+            false,
+            true,
+            &mut tty_decline
+        )
+        .unwrap());
+        let mut tty_accept = ScriptedIo::new(["y"]);
+        assert!(confirm_clean_guide_models_io(
+            &plan,
+            &cache_dir,
+            "unused",
+            false,
+            true,
+            &mut tty_accept
+        )
+        .unwrap());
+    }
+
+    #[test]
+    fn cloud_fallback_and_shadowed_writes_report_config_written_unverified_not_ready() {
+        let env_guard = crate::test_support::EnvGuard::capture(&[
+            "SELFWARE_CONFIG",
+            "SELFWARE_ENDPOINT",
+            "SELFWARE_MODEL",
+        ]);
+        env_guard.remove("SELFWARE_CONFIG");
+        env_guard.remove("SELFWARE_ENDPOINT");
+        env_guard.remove("SELFWARE_MODEL");
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().join("project");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let global_cfg = tmp.path().join("global_config.toml");
+
+        // Write a project `./selfware.toml` that shadows `global_cfg`, and exercise
+        // `ConfigureCloudFallback` writing `global_cfg`.
+        std::fs::write(
+            cwd.join("selfware.toml"),
+            "endpoint = \"http://127.0.0.1:8787/v1\"\nmodel = \"lfm3-1.7b-gsq-64k\"\n",
+        )
+        .unwrap();
+
+        // Precedence check: `./selfware.toml` wins over `global_cfg`!
+        let active_in_cwd = peek_configured_model_id_in_dir(None, &cwd);
+        assert_eq!(active_in_cwd.as_deref(), Some("lfm3-1.7b-gsq-64k"));
+
+        let mut io = ScriptedIo::new(["", "", ""]);
+        let report = configure_cloud_fallback_io(
+            "openrouter-free",
+            &global_cfg,
+            None,
+            &cwd,
+            true,
+            true, // skip tour prompts
+            &mut io,
+        )
+        .expect("configure cloud fallback");
+
+        assert!(
+            !report.setup_ready,
+            "unverified/shadowed cloud config must NEVER set setup_ready = true"
+        );
+        assert_eq!(
+            report.readiness_level,
+            crate::boot::ReadinessEvidenceLevel::ConfigWrittenUnverified
+        );
+        assert!(report.shadowed);
+        assert!(report
+            .shadowed_by
+            .iter()
+            .any(|s| s.ends_with("selfware.toml")));
+        let output = io.said.join("\n");
+        assert!(
+            output.contains("config_written_unverified"),
+            "must state config_written_unverified: {output}"
+        );
+        assert!(
+            output.contains("Shadowed config warning"),
+            "must report shadowing file: {output}"
+        );
+        assert!(
+            output.contains("selfware llm-doctor"),
+            "must print exact verification command: {output}"
+        );
+        assert!(
+            !crate::config::trust::is_config_trusted(&global_cfg),
+            "unconfirmed cloud fallback write must not register new trust silently"
+        );
+        assert!(
+            report.attempted_setup,
+            "completed cloud fallback write must set attempted_setup = true"
+        );
+        let readiness_err = ensure_guide_report_ready(&report)
+            .expect_err("unverified/shadowed cloud fallback report must fail readiness check");
+        assert_eq!(
+            crate::errors::get_exit_code(&readiness_err),
+            crate::errors::EXIT_CONFIG_ERROR
+        );
+    }
+
+    #[test]
+    fn picker_prompt_displays_1_to_6_and_preserves_slots_1_to_5_with_lfm3_looped_at_6() {
+        assert_eq!(SMALL_MODEL_GUIDE_CATALOG.len(), 6);
+        let prompt = format_guide_picker_prompt("lfm3");
+        assert!(
+            prompt.contains("Choose [1-6] model"),
+            "expected [1-6] picker prompt, got: {prompt}"
+        );
+        assert!(!prompt.contains("[1-5]"));
+
+        let invalid_hint = format_guide_picker_invalid_choice_hint();
+        assert!(
+            invalid_hint.contains("enter 1-6"),
+            "expected 1-6 invalid choice hint, got: {invalid_hint}"
+        );
+        assert!(!invalid_hint.contains("1-5"));
+
+        let expected = [
+            ("1", "gemma"),
+            ("2", "lfm3"),
+            ("3", "slq"),
+            ("4", "bonsai"),
+            ("5", "inkling"),
+            ("6", "lfm3-looped"),
+        ];
+        for (choice, slug) in expected {
+            assert_eq!(
+                parse_picker_choice(choice, None),
+                Some(GuidePickerDecision::EnableLocal(slug)),
+                "choice `{choice}` must select `{slug}`"
+            );
+            assert_eq!(
+                find_guide_model(choice).map(|e| e.slug),
+                Some(slug),
+                "find_guide_model({choice:?}) must resolve `{slug}`"
+            );
+        }
+        assert_eq!(parse_picker_choice("0", None), None);
+        assert_eq!(parse_picker_choice("7", None), None);
+    }
+
+    #[test]
+    fn ensure_guide_report_ready_maps_setup_failures_to_exit_2_or_4() {
+        // Read-only / quit / declined overwrite (`attempted_setup: false`) succeeds cleanly.
+        ensure_guide_report_ready(&GuideCliRunReport::default())
+            .expect("read-only or cancelled guide run must return Ok");
+
+        // Full coding readiness (`attempted_setup: true, setup_ready: true`) succeeds cleanly.
+        ensure_guide_report_ready(&GuideCliRunReport {
+            attempted_setup: true,
+            setup_ready: true,
+            readiness_level: crate::boot::ReadinessEvidenceLevel::FirstTaskVerified,
+            shadowed: false,
+            ..Default::default()
+        })
+        .expect("verified unshadowed setup must return Ok");
+
+        // Unverified config (`ConfigWrittenUnverified`) -> exit 2 (`EXIT_CONFIG_ERROR`).
+        let unverified_err = ensure_guide_report_ready(&GuideCliRunReport {
+            attempted_setup: true,
+            setup_ready: false,
+            readiness_level: crate::boot::ReadinessEvidenceLevel::ConfigWrittenUnverified,
+            shadowed: false,
+            ..Default::default()
+        })
+        .expect_err("ConfigWrittenUnverified setup must fail");
+        assert_eq!(
+            crate::errors::get_exit_code(&unverified_err),
+            crate::errors::EXIT_CONFIG_ERROR
+        );
+
+        // Shadowed setup even after endpoint verification -> exit 2 (`EXIT_CONFIG_ERROR`).
+        let shadowed_err = ensure_guide_report_ready(&GuideCliRunReport {
+            attempted_setup: true,
+            setup_ready: false,
+            readiness_level: crate::boot::ReadinessEvidenceLevel::FirstTaskVerified,
+            shadowed: true,
+            shadowed_by: vec!["./selfware.toml".to_string()],
+            ..Default::default()
+        })
+        .expect_err("shadowed setup must fail");
+        assert_eq!(
+            crate::errors::get_exit_code(&shadowed_err),
+            crate::errors::EXIT_CONFIG_ERROR
+        );
+
+        // Unshadowed live endpoint / tool-use probe short of `first_task_verified` -> exit 4 (`EXIT_API_ERROR`).
+        for level in [
+            crate::boot::ReadinessEvidenceLevel::EndpointVerified,
+            crate::boot::ReadinessEvidenceLevel::ToolUseVerified,
+        ] {
+            let api_err = ensure_guide_report_ready(&GuideCliRunReport {
+                attempted_setup: true,
+                setup_ready: false,
+                readiness_level: level,
+                shadowed: false,
+                ..Default::default()
+            })
+            .expect_err("partial live verification must fail closed");
+            assert_eq!(
+                crate::errors::get_exit_code(&api_err),
+                crate::errors::EXIT_API_ERROR,
+                "expected EXIT_API_ERROR (4) for {level:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn non_tty_run_guide_cli_returns_exit_6_confirmation_required() {
+        let _force_non_tty = ScopedForceNonTtyGuard::enter();
+        let tmp = tempfile::tempdir().unwrap();
+        let err = run_guide_cli(
+            GuideCliOptions {
+                config_path: Some(tmp.path().join("config.toml")),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect_err("non-TTY interactive guide wizard must fail closed");
+        assert!(crate::errors::is_confirmation_error(&err));
+        assert_eq!(
+            crate::errors::get_exit_code(&err),
+            crate::errors::EXIT_CONFIRMATION_REQUIRED
+        );
+        assert!(format!("{err:#}").contains("requires a TTY"));
+    }
+
+    #[tokio::test]
+    async fn s3_1_s3_5_guide_use_requires_first_task_verified_emits_ndjson_and_preserves_unicode_text_in_ascii_mode(
+    ) {
+        let entry = find_guide_model("gemma").expect("gemma catalog entry");
+        let base_cfg = crate::test_support::mock_agent_config("http://127.0.0.1:9/v1");
+        let mut agent = crate::agent::Agent::new(base_cfg).await.unwrap();
+        let orig_ep = agent.config().endpoint.clone();
+        let orig_model = agent.config().model.clone();
+
+        let make_outcome =
+            |level: crate::boot::ReadinessEvidenceLevel, first_ok: bool| GuideEnableOutcome {
+                entry,
+                model_path: PathBuf::from("/tmp/fg.gguf"),
+                endpoint_url: "http://127.0.0.1:18888/v1".to_string(),
+                scouted: ScoutedEndpoint {
+                    provider: "Pure-Rust Local Guide Engine".to_string(),
+                    endpoint: "http://127.0.0.1:18888/v1".to_string(),
+                    model: entry.model_id.to_string(),
+                    context_length: Some(32_768),
+                    latency_ms: 4,
+                    profile_name: None,
+                    health_verified: true,
+                },
+                completion_verified: true,
+                tool_use_verified: level == crate::boot::ReadinessEvidenceLevel::ToolUseVerified
+                    || first_ok,
+                first_task_verified: first_ok,
+                readiness_level: level,
+                completion_detail: "OK".to_string(),
+                latency_ms: 7,
+                config_saved_to: None,
+                backup_path: None,
+            };
+
+        // 1. Below `FirstTaskVerified` (`EndpointVerified` / `ToolUseVerified`) MUST refuse
+        // hot-swapping `agent` and must NOT print `"Activated"`.
+        for partial_level in [
+            crate::boot::ReadinessEvidenceLevel::EndpointVerified,
+            crate::boot::ReadinessEvidenceLevel::ToolUseVerified,
+        ] {
+            let partial = make_outcome(partial_level, false);
+            let err = apply_verified_guide_outcome_to_agent(&mut agent, &partial)
+                .expect_err("partial readiness must NOT hot-swap active agent");
+            assert_eq!(
+                crate::errors::get_exit_code(&err),
+                crate::errors::EXIT_ENDPOINT_ERROR
+            );
+            assert_eq!(agent.config().endpoint, orig_ep);
+            assert_eq!(agent.config().model, orig_model);
+        }
+
+        // 2. Full `FirstTaskVerified` hot-swaps cleanly and reports `"Activated"`.
+        let verified = make_outcome(crate::boot::ReadinessEvidenceLevel::FirstTaskVerified, true);
+        let msg = apply_verified_guide_outcome_to_agent(&mut agent, &verified)
+            .expect("FirstTaskVerified should activate");
+        assert!(msg.contains("Activated"), "{msg}");
+        assert_eq!(agent.config().endpoint, "http://127.0.0.1:18888/v1");
+
+        // 3. `format_guide_json(..., true)` emits single-line NDJSON (`stream-json`).
+        let payload = serde_json::json!({"ok": true, "models": ["gemma", "lfm3"]});
+        let ndjson = format_guide_json(&payload, true).unwrap();
+        assert!(
+            !ndjson.contains('\n'),
+            "NDJSON must be single-line: {ndjson}"
+        );
+
+        // 4. `ascii_only` replaces ONLY UI decoration glyphs while preserving Unicode file paths,
+        // model IDs, GGUF filenames, and CPU brand text byte-for-byte.
+        let tmp = tempfile::tempdir().unwrap();
+        let unicode_dir = tmp.path().join("日本語_ワークスペース");
+        std::fs::create_dir_all(&unicode_dir).unwrap();
+        let unicode_gguf = unicode_dir.join("モデル_qwen_カフェ.gguf");
+        std::fs::write(&unicode_gguf, vec![0u8; 4096]).unwrap();
+
+        let mut env = synthetic_env(16_384, true, 20_480, true, &unicode_dir);
+        env.hw.cpu_brand = "Apple M3 カフェ Edition".to_string();
+        let report = assess_guide_catalog(&env);
+        let disk_usage = inspect_guide_disk_usage(&unicode_dir, Some("qwen-日本語-7b"));
+
+        let prev_ascii = crate::ui::is_ascii_only_enabled();
+        crate::ui::set_ascii_only_enabled(true);
+        crate::ui::style::set_ascii_mode(true);
+        let rendered_cat = format_guide_catalog_text(&report, Some("qwen-日本語-7b"));
+        let rendered_disk = format_guide_disk_text(&disk_usage);
+        crate::ui::set_ascii_only_enabled(prev_ascii);
+        crate::ui::style::set_ascii_mode(prev_ascii);
+
+        // UI decoration glyphs were replaced with ASCII chrome...
+        assert!(!rendered_cat.contains('🦊') && !rendered_cat.contains('─'));
+        assert!(!rendered_disk.contains('─') && !rendered_disk.contains('•'));
+        // ...while Unicode CPU brand, active model ID, directory path, and GGUF filename are preserved byte-for-byte!
+        assert!(
+            rendered_cat.contains("Apple M3 カフェ Edition"),
+            "{rendered_cat}"
+        );
+        assert!(rendered_cat.contains("qwen-日本語-7b"), "{rendered_cat}");
+        assert!(
+            rendered_disk.contains(&unicode_dir.display().to_string()),
+            "{rendered_disk}"
+        );
+        assert!(
+            rendered_disk.contains("モデル_qwen_カフェ.gguf"),
+            "{rendered_disk}"
         );
     }
 }

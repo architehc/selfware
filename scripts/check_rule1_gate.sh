@@ -1,13 +1,19 @@
 #!/usr/bin/env bash
 # Pinned Rule 1 stop-the-line check (AGENTS.md Rule 1)
-# Verifies cargo fmt, clippy, and cargo test --lib in an isolated worktree
-# at a specific commit SHA with a dedicated CARGO_TARGET_DIR.
-# Prevents dirty working-tree contamination and concurrent target/ lock contention.
+# Delegates directly to the single canonical Rule 1 gate in `scripts/install-hooks.sh --run`
+# inside an isolated worktree at a specific commit SHA with a dedicated CARGO_TARGET_DIR
+# (or in-place when `--in-place` is passed).
+# Prevents dirty working-tree contamination, stale gate drift, and target/ lock contention.
 
 set -euo pipefail
 
+if [[ "${1:-}" == "--in-place" ]]; then
+    exec "$(dirname "$0")/install-hooks.sh" --run
+fi
+
 THIS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${THIS_DIR}/.." && pwd)"
+CANONICAL_HOOKS="${THIS_DIR}/install-hooks.sh"
 
 REV="${1:-HEAD}"
 SHA="$(cd "${REPO_ROOT}" && git rev-parse --verify "${REV}")"
@@ -37,23 +43,14 @@ echo "Creating isolated worktree at ${WORKTREE_DIR}..."
 (cd "${REPO_ROOT}" && git worktree add --detach "${WORKTREE_DIR}" "${SHA}" -q)
 
 export CARGO_TARGET_DIR="${TARGET_DIR}"
-export RUSTFLAGS="-D warnings"
 
-echo "1. cargo fmt --check..."
-(cd "${WORKTREE_DIR}" && cargo fmt -- --check)
-echo "   cargo fmt OK"
+WORKTREE_HOOKS="${WORKTREE_DIR}/scripts/install-hooks.sh"
+if [[ ! -f "${WORKTREE_HOOKS}" ]] || ! grep -q -- '--run' "${WORKTREE_HOOKS}"; then
+    WORKTREE_HOOKS="${CANONICAL_HOOKS}"
+fi
 
-echo "2. cargo clippy --all-targets -- -D warnings..."
-(cd "${WORKTREE_DIR}" && cargo clippy --all-targets -- -D warnings)
-echo "   cargo clippy OK"
-
-echo "2b. cargo doc --no-deps --features extras (RUSTDOCFLAGS=-D warnings)..."
-(cd "${WORKTREE_DIR}" && RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --features extras)
-echo "   cargo doc OK"
-
-echo "3. cargo test --lib </dev/null..."
-(cd "${WORKTREE_DIR}" && cargo test --lib </dev/null)
-echo "   cargo test --lib OK"
+echo "Delegating to canonical Rule 1 gate (install-hooks.sh --run)..."
+(cd "${WORKTREE_DIR}" && sh "${WORKTREE_HOOKS}" --run </dev/null)
 
 echo ""
 echo "============================================================"

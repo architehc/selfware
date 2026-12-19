@@ -23,10 +23,30 @@ pub struct HarnessRunner {
 }
 
 impl HarnessRunner {
-    /// Create a new runner from config.
+    /// Create a new runner from config (enforcing `--offline` loopback-only policy).
     pub fn new(config: HarnessConfig) -> Result<Self> {
+        Self::new_with_offline(config, false)
+    }
+
+    /// Create a new runner honoring both process-wide `--offline` and `app_config.agent.offline_mode`.
+    pub fn new_for_config(
+        config: HarnessConfig,
+        app_config: &crate::config::Config,
+    ) -> Result<Self> {
+        Self::new_with_offline(
+            config,
+            crate::boot::offline_fallback::is_offline_forced(app_config),
+        )
+    }
+
+    /// Create a new runner with an explicit `config_offline` flag (`A-P2-21`).
+    pub fn new_with_offline(config: HarnessConfig, config_offline: bool) -> Result<Self> {
+        crate::boot::offline_fallback::ensure_endpoint_allowed_for_offline_state(
+            &config.endpoint,
+            config_offline,
+        )?;
         config
-            .validate()
+            .validate_with_offline(config_offline)
             .map_err(|e| anyhow::anyhow!("Invalid config: {e}"))?;
 
         let mut builder = Client::builder()
@@ -47,6 +67,9 @@ impl HarnessRunner {
 
     /// Run all tasks concurrently (bounded by max_concurrent) and return a report.
     pub async fn run(&self, tasks: Vec<BenchTask>) -> Result<HarnessReport> {
+        crate::boot::offline_fallback::ensure_endpoint_allowed_in_offline_mode(
+            &self.config.endpoint,
+        )?;
         let run_start = Instant::now();
         let total_tasks = tasks.len();
 
@@ -123,6 +146,22 @@ async fn execute_task(
 ) -> StreamResult {
     let start = Instant::now();
     let url = format!("{}/chat/completions", config.endpoint.trim_end_matches('/'));
+
+    if let Err(e) = crate::boot::offline_fallback::ensure_endpoint_allowed_in_offline_mode(&url) {
+        return StreamResult {
+            task_id: task.id.clone(),
+            stream_id,
+            success: false,
+            transport_succeeded: false,
+            response: String::new(),
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            latency_ms: start.elapsed().as_millis() as u64,
+            queue_wait_ms: 0,
+            eval: None,
+            error: Some(e.to_string()),
+        };
+    }
 
     // Credential-transport guard: refuse to send the API key over plaintext HTTP
     // to a remote host (or a userinfo URL) — e.g. via `bench --endpoint`. Checked
@@ -410,3 +449,51 @@ fn is_retryable_status(status: reqwest::StatusCode) -> bool {
 #[cfg(test)]
 #[path = "../../tests/unit/bench_harness/runner/runner_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod a_p2_21_offline_runner_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn harness_runner_refuses_remote_endpoints_under_process_and_config_offline() {
+        let remote_cfg = HarnessConfig::new("https://llm.selfware.design/v1", "test-model");
+        let loopback_cfg = HarnessConfig::new("http://127.0.0.1:8000/v1", "test-model");
+
+        {
+            let _offline = crate::boot::offline_fallback::ScopedProcessOfflineMode::enter(true);
+            let err = match HarnessRunner::new(remote_cfg.clone()) {
+                Ok(_) => panic!("HarnessRunner::new must fail closed in offline mode"),
+                Err(e) => e,
+            };
+            assert!(err.to_string().contains("offline_egress_blocked"), "{err}");
+            assert!(HarnessRunner::new(loopback_cfg.clone()).is_ok());
+        }
+
+        // Constructed online, then offline latched before `run(...)`: `run` also fails closed.
+        let runner_created_online = {
+            let _offline = crate::boot::offline_fallback::ScopedProcessOfflineMode::enter(false);
+            HarnessRunner::new(remote_cfg.clone()).expect("online construction ok")
+        };
+        {
+            let _offline = crate::boot::offline_fallback::ScopedProcessOfflineMode::enter(true);
+            let run_err = runner_created_online
+                .run(Vec::new())
+                .await
+                .expect_err("HarnessRunner::run must fail closed when offline latches");
+            assert!(run_err.to_string().contains("offline_egress_blocked"));
+        }
+
+        // Config `agent.offline_mode = true` via `new_for_config` fails closed with typed error.
+        {
+            let _offline = crate::boot::offline_fallback::ScopedProcessOfflineMode::enter(false);
+            let mut app_cfg = crate::config::Config::default();
+            app_cfg.agent.offline_mode = true;
+            let err = match HarnessRunner::new_for_config(remote_cfg, &app_cfg) {
+                Ok(_) => panic!("new_for_config must fail closed when agent.offline_mode=true"),
+                Err(e) => e,
+            };
+            assert!(err.to_string().contains("offline_egress_blocked"), "{err}");
+            assert!(HarnessRunner::new_for_config(loopback_cfg, &app_cfg).is_ok());
+        }
+    }
+}

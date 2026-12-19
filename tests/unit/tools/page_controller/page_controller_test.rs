@@ -449,6 +449,7 @@ fn bridge_installer_command_sanitizes_env() {
     let dir = std::env::temp_dir().join(format!("sw_bridge_env_{}", std::process::id()));
     let cmd = PlaywrightBridge::bridge_installer_command("npm", &dir);
     let envs: Vec<_> = cmd
+        .as_std()
         .get_envs()
         .map(|(k, _)| k.to_string_lossy().into_owned())
         .collect();

@@ -92,8 +92,13 @@ pub const MAX_ZIP_COMPRESSION_RATIO: f64 = 100.0;
 pub const MAX_ZIP_ENTRY_NAME_BYTES: usize = 512;
 
 /// Honest trust state when `SELFWARE_MANIFEST.sig.json` carries a verified `ML-DSA-65` signature
-/// and every archive entry matches its manifest SHA-256 and CRC-32.
+/// matching an explicitly pinned/enrolled `1,952 B` signer verifying key and every archive entry
+/// matches its manifest SHA-256 and CRC-32.
 pub const TRUST_STATE_PQ_VERIFIED_MANIFEST: &str = "pq_verified_manifest";
+
+/// Honest trust state when `SELFWARE_MANIFEST.sig.json` carries a self-consistent `ML-DSA-65`
+/// signature, but no pinned/enrolled signer public key was supplied to authenticate the signer.
+pub const TRUST_STATE_UNPINNED_SELF_ASSERTED_SIGNATURE: &str = "unpinned_self_asserted_signature";
 
 /// Honest trust state when `SELFWARE_MANIFEST.sig.json` hashes match all files, but no
 /// `ML-DSA-65` signature was attached.
@@ -1876,7 +1881,12 @@ pub fn inspect_workspace_zip(
     inspect_workspace_zip_with_limits(zip_bytes, &ZipInspectionLimits::default())
 }
 
-/// Safely inspect a ZIP archive using custom [`ZipInspectionLimits`].
+/// Safely inspect a ZIP archive using custom [`ZipInspectionLimits`] without a pinned signer root.
+///
+/// Any embedded `ML-DSA-65` manifest signature is still cryptographically checked against self-tampering,
+/// but because no pinned signer key was supplied, `signature_verified` remains `false` and
+/// `trust_state` is reported honestly as [`TRUST_STATE_UNPINNED_SELF_ASSERTED_SIGNATURE`] (never
+/// [`TRUST_STATE_PQ_VERIFIED_MANIFEST`]). Use [`inspect_workspace_zip_pinned`] for verified imports.
 pub fn inspect_workspace_zip_with_limits(
     zip_bytes: &[u8],
     limits: &ZipInspectionLimits,
@@ -1914,15 +1924,89 @@ pub fn inspect_workspace_zip_with_limits(
     })
 }
 
-/// Verify `SELFWARE_MANIFEST.sig.json` inside `zip_bytes`, checking every file's byte length,
-/// CRC-32, SHA-256, archive inventory completeness, and optional FIPS 204 `ML-DSA-65` signature.
+/// Safely inspect a ZIP archive and require a valid `SELFWARE_MANIFEST.sig.json` signed by the
+/// pinned `1,952 B` FIPS 204 `ML-DSA-65` `expected_verifying_key` (`§4.1` signer pinning).
 ///
-/// When `expected_verifying_key` is `Some(vk_bytes)`, verification fails closed unless the
-/// manifest carries a valid `ML-DSA-65` signature produced by that exact `1,952 B` verifying key.
+/// Fails closed if `SELFWARE_MANIFEST.sig.json` is absent, unsigned, tampered, or signed by any
+/// public key other than `expected_verifying_key`.
+pub fn inspect_workspace_zip_pinned(
+    zip_bytes: &[u8],
+    expected_verifying_key: &[u8],
+) -> Result<ZipInspectionReport, WorkspaceBundleError> {
+    inspect_workspace_zip_pinned_with_limits(
+        zip_bytes,
+        expected_verifying_key,
+        &ZipInspectionLimits::default(),
+    )
+}
+
+/// Safely inspect a ZIP archive with custom [`ZipInspectionLimits`] and require a valid
+/// `SELFWARE_MANIFEST.sig.json` signed by `expected_verifying_key`.
+pub fn inspect_workspace_zip_pinned_with_limits(
+    zip_bytes: &[u8],
+    expected_verifying_key: &[u8],
+    limits: &ZipInspectionLimits,
+) -> Result<ZipInspectionReport, WorkspaceBundleError> {
+    if expected_verifying_key.len() != ML_DSA_65_VK_BYTES {
+        return Err(WorkspaceBundleError::ManifestVerificationFailed {
+            reason: format!(
+                "pinned expected_verifying_key must be {ML_DSA_65_VK_BYTES} bytes (got {})",
+                expected_verifying_key.len()
+            ),
+        });
+    }
+    let (parsed, total_compressed, total_uncompressed, max_ratio) =
+        parse_central_directory(zip_bytes, limits)?;
+    let m_cd = parsed
+        .iter()
+        .find(|e| e.summary.path == MANIFEST_FILENAME)
+        .ok_or_else(|| WorkspaceBundleError::ManifestVerificationFailed {
+            reason: format!(
+                "verified import requires {MANIFEST_FILENAME}, but manifest is missing"
+            ),
+        })?;
+    let (m, report) =
+        verify_manifest_from_parsed(zip_bytes, &parsed, m_cd, Some(expected_verifying_key))?;
+    let trust_state = report.trust_state.clone();
+    Ok(ZipInspectionReport {
+        entry_count: parsed.len(),
+        total_compressed_bytes: total_compressed,
+        total_uncompressed_bytes: total_uncompressed,
+        max_entry_compression_ratio: max_ratio,
+        entries: parsed.into_iter().map(|e| e.summary).collect(),
+        manifest_present: true,
+        manifest: Some(m),
+        manifest_verification: Some(report),
+        trust_state,
+        safe_to_extract: true,
+        cloud_egress_bytes: 0,
+    })
+}
+
+/// Verify `SELFWARE_MANIFEST.sig.json` inside `zip_bytes` against a **required** pinned
+/// `1,952 B` FIPS 204 `ML-DSA-65` verifying key (`§4.1` signer pinning).
+///
+/// Fails closed when `expected_verifying_key` is `None` (refusing unpinned/self-asserted embedded
+/// public keys), when `SELFWARE_MANIFEST.sig.json` is absent or unsigned, or when the embedded
+/// signer key or signature does not match `expected_verifying_key`.
 pub fn verify_workspace_zip_manifest(
     zip_bytes: &[u8],
     expected_verifying_key: Option<&[u8]>,
 ) -> Result<ManifestVerificationReport, WorkspaceBundleError> {
+    let pinned_vk = expected_verifying_key.ok_or_else(|| {
+        WorkspaceBundleError::ManifestVerificationFailed {
+            reason: "pinned expected_verifying_key (1,952 B ML-DSA-65) is required; refusing unpinned self-asserted manifest key"
+                .to_string(),
+        }
+    })?;
+    if pinned_vk.len() != ML_DSA_65_VK_BYTES {
+        return Err(WorkspaceBundleError::ManifestVerificationFailed {
+            reason: format!(
+                "pinned expected_verifying_key must be {ML_DSA_65_VK_BYTES} bytes (got {})",
+                pinned_vk.len()
+            ),
+        });
+    }
     let (parsed, _, _, _) = parse_central_directory(zip_bytes, &ZipInspectionLimits::default())?;
     let m_cd = parsed
         .iter()
@@ -1930,8 +2014,7 @@ pub fn verify_workspace_zip_manifest(
         .ok_or_else(|| WorkspaceBundleError::ManifestVerificationFailed {
             reason: format!("archive does not contain {MANIFEST_FILENAME}"),
         })?;
-    let (_, report) =
-        verify_manifest_from_parsed(zip_bytes, &parsed, m_cd, expected_verifying_key)?;
+    let (_, report) = verify_manifest_from_parsed(zip_bytes, &parsed, m_cd, Some(pinned_vk))?;
     Ok(report)
 }
 
@@ -2086,14 +2169,17 @@ fn verify_manifest_from_parsed(
                     reason: "verifying_key_sha256 digest mismatch".to_string(),
                 });
             }
-            if let Some(expected_vk) = expected_verifying_key {
-                if vk_bytes.as_slice() != expected_vk {
+            let pinned_match = if let Some(expected_vk) = expected_verifying_key {
+                if !crate::ed25519_mesh::ct_eq(vk_bytes.as_slice(), expected_vk) {
                     return Err(WorkspaceBundleError::ManifestVerificationFailed {
-                        reason: "manifest signed by an unexpected ML-DSA-65 verifying key"
+                        reason: "manifest signed by an unexpected/unpinned ML-DSA-65 verifying key"
                             .to_string(),
                     });
                 }
-            }
+                true
+            } else {
+                false
+            };
 
             let ok = verify_pq_signature(
                 &vk_bytes,
@@ -2111,13 +2197,15 @@ fn verify_manifest_from_parsed(
             }
             (
                 true,
-                true,
+                pinned_match,
                 Some(sig.signer_did.clone()),
                 Some(sig.signer_fingerprint_hex.clone()),
             )
         } else if expected_verifying_key.is_some() {
             return Err(WorkspaceBundleError::ManifestVerificationFailed {
-                reason: "expected an ML-DSA-65 signature, but manifest is unsigned".to_string(),
+                reason:
+                    "expected an ML-DSA-65 signature from pinned signer, but manifest is unsigned"
+                        .to_string(),
             });
         } else {
             (false, false, None, None)
@@ -2125,6 +2213,8 @@ fn verify_manifest_from_parsed(
 
     let trust_state = if signature_verified {
         TRUST_STATE_PQ_VERIFIED_MANIFEST.to_string()
+    } else if signature_present {
+        TRUST_STATE_UNPINNED_SELF_ASSERTED_SIGNATURE.to_string()
     } else {
         TRUST_STATE_HASH_VERIFIED_UNSIGNED.to_string()
     };
@@ -2316,6 +2406,27 @@ pub fn open_workspace_swzip(
         aad_label,
         zip_bytes: plaintext,
         inspection,
+    })
+}
+
+/// Authenticate, decrypt, and verify a `SWZIP1` encrypted workspace archive against a **required**
+/// pinned `1,952 B` FIPS 204 `ML-DSA-65` signer public key (`§4.1` signer pinning).
+///
+/// Fails closed if the decrypted archive lacks `SELFWARE_MANIFEST.sig.json`, is unsigned, or was
+/// signed by any key other than `expected_verifying_key`.
+pub fn open_workspace_swzip_pinned(
+    swzip_bytes: &[u8],
+    encryption_key: &[u8; 32],
+    expected_aad_label: Option<&str>,
+    expected_verifying_key: &[u8],
+) -> Result<OpenedSwzipArchive, WorkspaceBundleError> {
+    let opened = open_workspace_swzip(swzip_bytes, encryption_key, expected_aad_label)?;
+    let pinned_inspection =
+        inspect_workspace_zip_pinned(&opened.zip_bytes, expected_verifying_key)?;
+    Ok(OpenedSwzipArchive {
+        aad_label: opened.aad_label,
+        zip_bytes: opened.zip_bytes,
+        inspection: pinned_inspection,
     })
 }
 
@@ -2528,25 +2639,61 @@ mod tests {
             Some(commit.commit_id.as_str())
         );
 
+        // Unpinned inspection checks integrity/tamper-consistency but NEVER claims PQ signer trust.
         let inspected = inspect_workspace_zip(&packaged.zip_bytes).expect("inspect zip");
         assert!(inspected.safe_to_extract);
         assert!(inspected.manifest_present);
         assert_eq!(inspected.entry_count, 3); // 2 files + SELFWARE_MANIFEST.sig.json
-        assert_eq!(inspected.trust_state, TRUST_STATE_PQ_VERIFIED_MANIFEST);
+        assert_eq!(
+            inspected.trust_state,
+            TRUST_STATE_UNPINNED_SELF_ASSERTED_SIGNATURE
+        );
+        assert!(
+            !inspected
+                .manifest_verification
+                .as_ref()
+                .unwrap()
+                .signature_verified
+        );
         assert_eq!(inspected.cloud_egress_bytes, 0);
 
+        // Unpinned `verify_workspace_zip_manifest(..., None)` MUST fail closed (§4.1 signer pinning).
+        assert!(matches!(
+            verify_workspace_zip_manifest(&packaged.zip_bytes, None),
+            Err(WorkspaceBundleError::ManifestVerificationFailed { .. })
+        ));
+
         let vk_bytes = hex::decode(&pq_id.public().dsa_public_key_hex).expect("decode vk");
+        let pinned_inspected = inspect_workspace_zip_pinned(&packaged.zip_bytes, &vk_bytes)
+            .expect("inspect zip with pinned signer");
+        assert_eq!(
+            pinned_inspected.trust_state,
+            TRUST_STATE_PQ_VERIFIED_MANIFEST
+        );
+        assert!(
+            pinned_inspected
+                .manifest_verification
+                .as_ref()
+                .unwrap()
+                .signature_verified
+        );
+
         let verified = verify_workspace_zip_manifest(&packaged.zip_bytes, Some(&vk_bytes))
             .expect("verify with pinned key");
         assert!(verified.valid);
         assert!(verified.signature_verified);
+        assert_eq!(verified.trust_state, TRUST_STATE_PQ_VERIFIED_MANIFEST);
         assert_eq!(verified.files_verified, 2);
 
-        // Wrong expected verifying key fails closed.
+        // Wrong expected verifying key fails closed on both verify and pinned inspect.
         let other_id = PqIdentityMaterial::generate_random().expect("other pq id");
         let other_vk = hex::decode(&other_id.public().dsa_public_key_hex).expect("decode other vk");
         assert!(matches!(
             verify_workspace_zip_manifest(&packaged.zip_bytes, Some(&other_vk)),
+            Err(WorkspaceBundleError::ManifestVerificationFailed { .. })
+        ));
+        assert!(matches!(
+            inspect_workspace_zip_pinned(&packaged.zip_bytes, &other_vk),
             Err(WorkspaceBundleError::ManifestVerificationFailed { .. })
         ));
 
@@ -2775,8 +2922,24 @@ mod tests {
         assert!(opened.inspection.safe_to_extract);
         assert_eq!(
             opened.inspection.trust_state,
+            TRUST_STATE_UNPINNED_SELF_ASSERTED_SIGNATURE
+        );
+
+        let vk_bytes = hex::decode(&pq_id.public().dsa_public_key_hex).expect("decode vk");
+        let opened_pinned =
+            open_workspace_swzip_pinned(&sealed.swzip_bytes, &key, Some("enc_ws"), &vk_bytes)
+                .expect("open swzip with pinned signer");
+        assert_eq!(
+            opened_pinned.inspection.trust_state,
             TRUST_STATE_PQ_VERIFIED_MANIFEST
         );
+        let attacker_id = PqIdentityMaterial::generate_random().expect("attacker pq id");
+        let attacker_vk =
+            hex::decode(&attacker_id.public().dsa_public_key_hex).expect("attacker vk");
+        assert!(matches!(
+            open_workspace_swzip_pinned(&sealed.swzip_bytes, &key, Some("enc_ws"), &attacker_vk),
+            Err(WorkspaceBundleError::ManifestVerificationFailed { .. })
+        ));
 
         // Wrong AAD expectation fails closed.
         assert!(matches!(

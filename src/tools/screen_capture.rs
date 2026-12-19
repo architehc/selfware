@@ -208,29 +208,24 @@ fn write_to_session_dir(dir: &Path, tool: &str, png: &[u8]) -> Result<PathBuf> {
 fn write_to_output_path(tool: &str, path: &str, png: &[u8]) -> Result<String> {
     let anchored = crate::tools::workspace_root::anchor(path);
     let safety = crate::tools::file::resolve_safety_config(None);
-    crate::tools::file::validate_tool_path(&anchored, &safety)
+    crate::tools::file::validate_tool_path_for_write(&anchored, &safety)
         .map_err(|e| anyhow::anyhow!("{} output_path validation failed: {}", tool, e))?;
 
     let target = Path::new(&anchored);
-    if let Ok(meta) = std::fs::symlink_metadata(target) {
+    let check_target = match (target.parent(), target.file_name()) {
+        (Some(parent), Some(name)) => parent.join(name),
+        _ => target.to_path_buf(),
+    };
+    if let Ok(meta) = std::fs::symlink_metadata(&check_target) {
         if meta.file_type().is_symlink() {
             anyhow::bail!(
-                "{} output_path validation failed: refusing to write through symlink '{}'",
+                "{} output_path '{}' is a symlink and cannot be overwritten",
                 tool,
                 anchored
             );
         }
     }
-    if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent).with_context(|| {
-            format!(
-                "Failed to create parent directory for screenshot {}",
-                parent.display()
-            )
-        })?;
-    }
-
-    crate::session::checkpoint::write_bytes_atomically(target, png, 0o644)
+    crate::tools::file::write_bytes_atomic_checked_blocking(target, png, &safety)
         .with_context(|| format!("Failed to write screenshot to {}", anchored))?;
     Ok(anchored)
 }

@@ -2039,6 +2039,81 @@ impl GpuComputeExecutor {
 }
 
 #[cfg(unix)]
+struct FallibleBenchSync {
+    state: std::sync::Mutex<(usize, usize, bool)>,
+    cv: std::sync::Condvar,
+    expected: usize,
+}
+
+#[cfg(unix)]
+impl FallibleBenchSync {
+    fn new(expected: usize) -> Self {
+        Self {
+            state: std::sync::Mutex::new((0, 0, false)),
+            cv: std::sync::Condvar::new(),
+            expected,
+        }
+    }
+
+    fn abort(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.2 {
+            st.2 = true;
+            self.cv.notify_all();
+        }
+    }
+
+    fn arrive_or_abort(&self) -> bool {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.2 {
+            return false;
+        }
+        let my_epoch = st.1;
+        st.0 += 1;
+        if st.0 >= self.expected {
+            st.0 = 0;
+            st.1 = st.1.wrapping_add(1);
+            self.cv.notify_all();
+            return true;
+        }
+        while st.1 == my_epoch && !st.2 {
+            st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        !st.2
+    }
+}
+
+#[cfg(unix)]
+#[cfg(test)]
+thread_local! {
+    static FAIL_VK_BENCH_SPAWN_AT_TID: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(unix)]
+fn bench_cpu_matvec_single_thread_us(
+    qtype: GgmlType,
+    w_bytes: &[u8],
+    row_bytes: usize,
+    rows: usize,
+    x: &[f32],
+    act_q8: &super::k_quants::Q8_0Activation,
+    isa: CpuIsa,
+) -> Result<f64> {
+    use super::k_quants::matvec_rows_q8_0;
+    let mut cpu_out = vec![0.0f32; rows];
+    let w_slice = &w_bytes[..rows * row_bytes];
+    super::quant_kernels::pin_current_thread_to_mobile_pcores();
+    for _ in 0..2 {
+        matvec_rows_q8_0(qtype, w_slice, row_bytes, x, act_q8, &mut cpu_out, isa)?;
+    }
+    let t0 = std::time::Instant::now();
+    for _ in 0..4 {
+        matvec_rows_q8_0(qtype, w_slice, row_bytes, x, act_q8, &mut cpu_out, isa)?;
+    }
+    Ok((t0.elapsed().as_secs_f64() * 1_000_000.0 / 4.0).max(1.0))
+}
+
+#[cfg(unix)]
 fn bench_cpu_matvec_persistent_us(
     qtype: GgmlType,
     w_bytes: &[u8],
@@ -2049,15 +2124,35 @@ fn bench_cpu_matvec_persistent_us(
     isa: CpuIsa,
 ) -> Result<f64> {
     use super::k_quants::{matvec_rows_q8_0, Q8_0Activation};
-    use std::sync::Barrier;
 
     let act_q8 = Q8_0Activation::quantize(x)?;
-    let mut cpu_out = vec![0.0f32; rows];
     let n_threads = threads.clamp(1, rows.max(1));
+    if n_threads <= 1 || rows <= 1 {
+        return bench_cpu_matvec_single_thread_us(qtype, w_bytes, row_bytes, rows, x, &act_q8, isa);
+    }
+
+    let mut cpu_out = vec![0.0f32; rows];
     let chunk = rows.div_ceil(n_threads);
     let actual_workers = cpu_out.chunks_mut(chunk).len();
-    let barrier = Barrier::new(actual_workers);
+    if actual_workers <= 1 {
+        return bench_cpu_matvec_single_thread_us(qtype, w_bytes, row_bytes, rows, x, &act_q8, isa);
+    }
+
+    let sync = FallibleBenchSync::new(actual_workers);
     let mut elapsed_us = 0.0f64;
+    let mut spawn_failed = false;
+
+    struct AbortBenchOnDrop<'a> {
+        sync: &'a FallibleBenchSync,
+        completed: bool,
+    }
+    impl Drop for AbortBenchOnDrop<'_> {
+        fn drop(&mut self) {
+            if !self.completed {
+                self.sync.abort();
+            }
+        }
+    }
 
     std::thread::scope(|s| -> Result<()> {
         let mut handles = Vec::with_capacity(actual_workers);
@@ -2066,35 +2161,96 @@ fn bench_cpu_matvec_persistent_us(
             let row_cnt = out_slice.len();
             let w_slice = &w_bytes[row_start * row_bytes..(row_start + row_cnt) * row_bytes];
             let act_ref = &act_q8;
-            let bar_ref = &barrier;
-            handles.push(s.spawn(move || -> Result<Option<f64>> {
-                super::quant_kernels::pin_current_thread_to_mobile_pcores();
-                for _ in 0..2 {
-                    matvec_rows_q8_0(qtype, w_slice, row_bytes, x, act_ref, out_slice, isa)?;
-                    bar_ref.wait();
+            let sync_ref = &sync;
+
+            #[cfg(test)]
+            let injected_fail = FAIL_VK_BENCH_SPAWN_AT_TID.with(|c| c.get() == Some(tid));
+            #[cfg(not(test))]
+            let injected_fail = false;
+
+            let spawn_res = if injected_fail {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "injected selfware-vk-bench spawn failure",
+                ))
+            } else {
+                std::thread::Builder::new()
+                    .name("selfware-vk-bench".into())
+                    .spawn_scoped(s, move || -> Result<Option<f64>> {
+                        let mut guard = AbortBenchOnDrop {
+                            sync: sync_ref,
+                            completed: false,
+                        };
+                        if !sync_ref.arrive_or_abort() {
+                            guard.completed = true;
+                            return Ok(None);
+                        }
+                        super::quant_kernels::pin_current_thread_to_mobile_pcores();
+                        for _ in 0..2 {
+                            matvec_rows_q8_0(
+                                qtype, w_slice, row_bytes, x, act_ref, out_slice, isa,
+                            )?;
+                            if !sync_ref.arrive_or_abort() {
+                                guard.completed = true;
+                                return Ok(None);
+                            }
+                        }
+                        let t0 = if tid == 0 {
+                            Some(std::time::Instant::now())
+                        } else {
+                            None
+                        };
+                        for _ in 0..4 {
+                            matvec_rows_q8_0(
+                                qtype, w_slice, row_bytes, x, act_ref, out_slice, isa,
+                            )?;
+                            if !sync_ref.arrive_or_abort() {
+                                guard.completed = true;
+                                return Ok(None);
+                            }
+                        }
+                        guard.completed = true;
+                        Ok(t0.map(|st| st.elapsed().as_secs_f64() * 1_000_000.0 / 4.0))
+                    })
+            };
+
+            match spawn_res {
+                Ok(h) => handles.push(h),
+                Err(_) => {
+                    spawn_failed = true;
+                    sync.abort();
+                    break;
                 }
-                let t0 = if tid == 0 {
-                    Some(std::time::Instant::now())
-                } else {
-                    None
-                };
-                for _ in 0..4 {
-                    matvec_rows_q8_0(qtype, w_slice, row_bytes, x, act_ref, out_slice, isa)?;
-                    bar_ref.wait();
-                }
-                Ok(t0.map(|st| st.elapsed().as_secs_f64() * 1_000_000.0 / 4.0))
-            }));
-        }
-        for h in handles {
-            if let Some(us) = h
-                .join()
-                .map_err(|_| anyhow::anyhow!("CPU benchmark worker panicked"))??
-            {
-                elapsed_us = us;
             }
+        }
+        let mut first_err: Option<anyhow::Error> = None;
+        for h in handles {
+            match h.join() {
+                Ok(Ok(Some(us))) => elapsed_us = us,
+                Ok(Ok(None)) => {}
+                Ok(Err(err)) => {
+                    sync.abort();
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+                Err(_) => {
+                    sync.abort();
+                    if first_err.is_none() {
+                        first_err = Some(anyhow::anyhow!("CPU benchmark worker panicked"));
+                    }
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
         }
         Ok(())
     })?;
+
+    if spawn_failed {
+        return bench_cpu_matvec_single_thread_us(qtype, w_bytes, row_bytes, rows, x, &act_q8, isa);
+    }
     Ok(elapsed_us.max(1.0))
 }
 
@@ -3308,5 +3464,63 @@ mod tests {
             .matvec_quant_multi_token(GgmlType::Q8_0, 0, rows, cols, 0, &[], &mut empty_out)
             .is_err());
         assert!(exec.has_runtime_fallback());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bench_cpu_matvec_persistent_us_falls_back_on_spawn_error_and_aborts_cleanly_on_kernel_err() {
+        use crate::engine::quant_kernels::{quantize_q8_0_block, BYTES_Q8_0, QK_Q8_0};
+
+        let rows = 16usize;
+        let cols = 32usize;
+        let rb = BYTES_Q8_0;
+        let mut w_bytes = Vec::with_capacity(rows * rb);
+        for r in 0..rows {
+            let blk: [f32; QK_Q8_0] = std::array::from_fn(|i| ((r + i) as f32) * 0.05);
+            w_bytes.extend_from_slice(&quantize_q8_0_block(&blk));
+        }
+        let x = vec![0.25f32; cols];
+
+        // 1. Multi-thread normal benchmark succeeds.
+        let ok_us = bench_cpu_matvec_persistent_us(
+            GgmlType::Q8_0,
+            &w_bytes,
+            rb,
+            rows,
+            &x,
+            4,
+            CpuIsa::Scalar,
+        )
+        .expect("normal multi-thread bench");
+        assert!(ok_us >= 1.0);
+
+        // 2. Mid-pool worker spawn failure (`tid == 2`) wakes already-spawned workers 0..2 without
+        //    deadlocking on a Barrier and falls back cleanly to single-threaded timing.
+        FAIL_VK_BENCH_SPAWN_AT_TID.with(|c| c.set(Some(2)));
+        let fallback_res = bench_cpu_matvec_persistent_us(
+            GgmlType::Q8_0,
+            &w_bytes,
+            rb,
+            rows,
+            &x,
+            4,
+            CpuIsa::Scalar,
+        );
+        FAIL_VK_BENCH_SPAWN_AT_TID.with(|c| c.set(None));
+        let fallback_us = fallback_res.expect("mid-pool spawn failure must fall back cleanly");
+        assert!(fallback_us >= 1.0);
+
+        // 3. Kernel `Err` (unsupported qtype I32 in matvec_rows_q8_0) aborts sibling workers cleanly
+        //    and returns `Err` instead of hanging forever on a fixed-count Barrier.
+        let bad_res = bench_cpu_matvec_persistent_us(
+            GgmlType::I32,
+            &w_bytes,
+            rb,
+            rows,
+            &x,
+            4,
+            CpuIsa::Scalar,
+        );
+        assert!(bad_res.is_err());
     }
 }

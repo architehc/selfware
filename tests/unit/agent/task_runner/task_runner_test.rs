@@ -4248,21 +4248,36 @@ async fn auto_continue_aborts_without_manager_at_the_boundary() {
 }
 
 #[tokio::test]
-async fn test_enforce_hard_budgets_zero_caps_treated_as_uncapped() {
+async fn test_enforce_hard_budgets_zero_caps_rejected_fail_closed_ct3() {
     let server = MockLlmServer::builder().with_response("done").build().await;
-    let mut config = mock_agent_config(format!("{}/v1", server.url()), false);
-    config.agent.max_budget_tokens = Some(0);
-    config.agent.max_cost_usd = Some(0.0);
-    config.agent.max_wall_secs = Some(0);
+    let base = mock_agent_config(format!("{}/v1", server.url()), false);
+    for mut bad in [
+        {
+            let mut c = base.clone();
+            c.agent.max_budget_tokens = Some(0);
+            c
+        },
+        {
+            let mut c = base.clone();
+            c.agent.max_cost_usd = Some(0.0);
+            c
+        },
+        {
+            let mut c = base.clone();
+            c.agent.max_wall_secs = Some(0);
+            c
+        },
+    ] {
+        assert!(
+            Agent::new(std::mem::take(&mut bad)).await.is_err(),
+            "CT-3: explicit zero budget caps must be rejected fail-closed"
+        );
+    }
 
-    let mut agent = Agent::new(config).await.unwrap();
-    // With 0 caps filtered out, enforce_hard_budgets must succeed without bailing
+    // Omitted (`None`) caps remain uncapped and succeed cleanly.
+    let mut agent = Agent::new(base).await.unwrap();
     let result = agent.enforce_hard_budgets("test task").await;
-    assert!(
-        result.is_ok(),
-        "zero caps must be treated as uncapped: {:?}",
-        result
-    );
+    assert!(result.is_ok(), "None caps remain uncapped: {result:?}");
     server.stop().await;
 }
 

@@ -40,6 +40,12 @@ static REGEX_CACHE: LazyLock<Mutex<HashMap<String, Regex>>> =
 /// Timeout for a single grep search operation.
 const GREP_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Maximum combined `stdout + stderr` bytes captured from a `ripgrep` subprocess (4 MiB).
+pub(crate) const RG_MAX_TOTAL_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+
+/// Per-file `--max-count` limit passed to `ripgrep` so single-file match floods stop early.
+pub(crate) const RG_MAX_MATCHES_PER_FILE: usize = 50_000;
+
 /// Directory globs passed to ripgrep after caller-supplied globs so an
 /// include pattern cannot re-admit private state, generated output, or
 /// dependency trees during broad discovery. These mirror the shared
@@ -275,6 +281,7 @@ fn build_rg_command(
     )
 }
 
+#[cfg(test)]
 fn build_rg_command_inner(
     pattern: &str,
     path: &str,
@@ -283,7 +290,30 @@ fn build_rg_command_inner(
     exclude_pattern: Option<&str>,
     allow_tool_results: bool,
 ) -> std::process::Command {
-    let mut cmd = std::process::Command::new("rg");
+    build_rg_command_with_program(
+        Path::new("rg"),
+        RG_MAX_MATCHES_PER_FILE,
+        pattern,
+        path,
+        case_insensitive,
+        include_pattern,
+        exclude_pattern,
+        allow_tool_results,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_rg_command_with_program(
+    rg_program: &Path,
+    max_matches_per_file: usize,
+    pattern: &str,
+    path: &str,
+    case_insensitive: bool,
+    include_pattern: Option<&str>,
+    exclude_pattern: Option<&str>,
+    allow_tool_results: bool,
+) -> std::process::Command {
+    let mut cmd = std::process::Command::new(rg_program);
     cmd.sanitized_env();
     crate::tools::workspace_root::CommandRootExt::in_workspace_root(&mut cmd);
     cmd.arg("--json")
@@ -293,7 +323,8 @@ fn build_rg_command_inner(
         // `-g` does not case-fold unless asked, so `!.git/` must also cover `.GIT`.
         .arg("--glob-case-insensitive")
         .arg("--max-filesize")
-        .arg("10M");
+        .arg("10M")
+        .arg(format!("--max-count={}", max_matches_per_file.max(1)));
 
     if case_insensitive {
         cmd.arg("-i");
@@ -317,6 +348,337 @@ fn build_rg_command_inner(
     // Pattern bound to its flag; path after the option terminator.
     cmd.arg(format!("--regexp={}", pattern)).arg("--").arg(path);
     cmd
+}
+
+struct RgExecOptions<'a> {
+    rg_program: &'a Path,
+    timeout: Duration,
+    max_total_output_bytes: usize,
+    max_matches_per_file: usize,
+    cancel: Option<&'a std::sync::atomic::AtomicBool>,
+}
+
+impl Default for RgExecOptions<'static> {
+    fn default() -> Self {
+        Self {
+            rg_program: Path::new("rg"),
+            timeout: GREP_TIMEOUT,
+            max_total_output_bytes: RG_MAX_TOTAL_OUTPUT_BYTES,
+            max_matches_per_file: RG_MAX_MATCHES_PER_FILE,
+            cancel: None,
+        }
+    }
+}
+
+struct RgBoundedProcessOutput {
+    status: Option<std::process::ExitStatus>,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    output_capped: bool,
+}
+
+#[derive(Debug)]
+enum RgRunFailure {
+    TimedOut(Duration),
+    Cancelled,
+    Other(anyhow::Error),
+}
+
+fn trim_incomplete_trailing_json_line(mut bytes: Vec<u8>) -> Vec<u8> {
+    if bytes.is_empty() || bytes.last() == Some(&b'\n') {
+        return bytes;
+    }
+    match bytes.iter().rposition(|&b| b == b'\n') {
+        Some(last_nl) => {
+            bytes.truncate(last_nl + 1);
+            bytes
+        }
+        None => {
+            bytes.clear();
+            bytes
+        }
+    }
+}
+
+/// Spawn `cmd` in an isolated process group (`process_group(0)` on Unix) with
+/// [`crate::tools::process_guard::ProcessGroupGuard`], enforcing a hard wall-clock
+/// `timeout`, external cancellation token, and combined `max_total_output_bytes`
+/// cap across `stdout + stderr`.
+///
+/// On timeout, cancellation, or output-cap overflow, the entire child process
+/// group is killed (`killpg(SIGKILL)` while the leader is still unreaped), the
+/// leader is reaped, and process-group emptiness is verified before returning.
+fn run_rg_bounded_in_process_group(
+    cmd: &mut std::process::Command,
+    timeout: Duration,
+    max_total_output_bytes: usize,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> std::result::Result<RgBoundedProcessOutput, RgRunFailure> {
+    use std::io::Read;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{mpsc, Arc};
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    cmd.stdin(std::process::Stdio::null());
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::piped());
+
+    let mut attempt = 0u32;
+    let mut child = loop {
+        match cmd.spawn() {
+            Ok(c) => break c,
+            Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 10 => {
+                attempt += 1;
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => {
+                return Err(RgRunFailure::Other(
+                    anyhow::Error::new(err).context("Failed to spawn ripgrep"),
+                ));
+            }
+        }
+    };
+
+    let pgid = child.id();
+    let mut guard = crate::tools::process_guard::ProcessGroupGuard::new(Some(pgid));
+    let cap_exceeded = Arc::new(AtomicBool::new(false));
+    let shared_bytes_used = Arc::new(Mutex::new(0usize));
+    let reaped_lock = Arc::new(Mutex::new(false));
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    fn terminate_pg_and_reap(
+        guard: &mut crate::tools::process_guard::ProcessGroupGuard,
+        child: &mut std::process::Child,
+        reaped_lock: &Mutex<bool>,
+        pgid: u32,
+        kill_direct_child: bool,
+    ) -> std::io::Result<Option<std::process::ExitStatus>> {
+        {
+            let mut reaped = reaped_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if !*reaped {
+                guard.kill();
+                if kill_direct_child {
+                    let _ = child.kill();
+                }
+                *reaped = true;
+            } else {
+                guard.disarm();
+            }
+        }
+        let status =
+            crate::tools::process_guard::wait_std_child_bounded(child, Duration::from_millis(500))?;
+        let _ = crate::tools::process_guard::verify_process_group_empty_bounded(
+            pgid,
+            Duration::from_millis(250),
+        );
+        Ok(status)
+    }
+
+    fn spawn_capped_pipe_reader<R: Read + Send + 'static>(
+        pipe: Option<R>,
+        max_total_output_bytes: usize,
+        shared_bytes_used: Arc<Mutex<usize>>,
+        cap_exceeded: Arc<AtomicBool>,
+        reaped_lock: Arc<Mutex<bool>>,
+        pgid: u32,
+    ) -> mpsc::Receiver<std::io::Result<Vec<u8>>> {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let res = (|| -> std::io::Result<Vec<u8>> {
+                let mut buf = Vec::new();
+                let Some(mut pipe) = pipe else {
+                    return Ok(buf);
+                };
+                let mut chunk = [0u8; 8192];
+                loop {
+                    match pipe.read(&mut chunk) {
+                        Ok(0) => return Ok(buf),
+                        Ok(n) => {
+                            let (take, hit_cap) = {
+                                let mut used =
+                                    shared_bytes_used.lock().unwrap_or_else(|e| e.into_inner());
+                                let rem = max_total_output_bytes.saturating_sub(*used);
+                                if n > rem {
+                                    *used = max_total_output_bytes;
+                                    (rem, true)
+                                } else {
+                                    *used += n;
+                                    (n, false)
+                                }
+                            };
+                            if take > 0 {
+                                buf.extend_from_slice(&chunk[..take]);
+                            }
+                            if hit_cap {
+                                cap_exceeded.store(true, Ordering::Release);
+                                #[cfg(unix)]
+                                {
+                                    let reaped =
+                                        reaped_lock.lock().unwrap_or_else(|e| e.into_inner());
+                                    if !*reaped {
+                                        if let Some(pg) =
+                                            crate::tools::process_guard::valid_child_pgid(pgid)
+                                        {
+                                            use nix::sys::signal::{killpg, Signal};
+                                            let _ = killpg(pg, Signal::SIGKILL);
+                                        }
+                                    }
+                                }
+                                #[cfg(not(unix))]
+                                let _ = (&reaped_lock, pgid);
+                                return Ok(buf);
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e) => return Err(e),
+                    }
+                }
+            })();
+            let _ = tx.send(res);
+        });
+        rx
+    }
+
+    let out_rx = spawn_capped_pipe_reader(
+        stdout_pipe,
+        max_total_output_bytes,
+        Arc::clone(&shared_bytes_used),
+        Arc::clone(&cap_exceeded),
+        Arc::clone(&reaped_lock),
+        pgid,
+    );
+    let err_rx = spawn_capped_pipe_reader(
+        stderr_pipe,
+        max_total_output_bytes,
+        Arc::clone(&shared_bytes_used),
+        Arc::clone(&cap_exceeded),
+        Arc::clone(&reaped_lock),
+        pgid,
+    );
+
+    let deadline = std::time::Instant::now() + timeout;
+    #[cfg(not(unix))]
+    let mut non_unix_status: Option<std::process::ExitStatus> = None;
+
+    loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            let _ = terminate_pg_and_reap(&mut guard, &mut child, &reaped_lock, pgid, true);
+            return Err(RgRunFailure::Cancelled);
+        }
+        if cap_exceeded.load(Ordering::Acquire) {
+            let status = terminate_pg_and_reap(&mut guard, &mut child, &reaped_lock, pgid, true)
+                .ok()
+                .flatten();
+            let stdout = out_rx
+                .recv_timeout(Duration::from_secs(2))
+                .ok()
+                .and_then(std::result::Result::ok)
+                .map(trim_incomplete_trailing_json_line)
+                .unwrap_or_default();
+            let stderr = err_rx
+                .recv_timeout(Duration::from_millis(250))
+                .ok()
+                .and_then(std::result::Result::ok)
+                .unwrap_or_default();
+            return Ok(RgBoundedProcessOutput {
+                status,
+                stdout,
+                stderr,
+                output_capped: true,
+            });
+        }
+
+        #[cfg(unix)]
+        let leader_exited =
+            match crate::tools::process_guard::process_has_exited_without_reaping(pgid) {
+                Ok(exited) => exited,
+                Err(wait_err) => {
+                    let _ = terminate_pg_and_reap(&mut guard, &mut child, &reaped_lock, pgid, true);
+                    return Err(RgRunFailure::Other(anyhow::Error::new(wait_err)));
+                }
+            };
+        #[cfg(not(unix))]
+        let leader_exited = {
+            non_unix_status = child
+                .try_wait()
+                .map_err(|e| RgRunFailure::Other(anyhow::Error::new(e)))?;
+            non_unix_status.is_some()
+        };
+
+        if leader_exited {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = terminate_pg_and_reap(&mut guard, &mut child, &reaped_lock, pgid, true);
+            return Err(RgRunFailure::TimedOut(timeout));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let pipe_grace = deadline
+        .saturating_duration_since(std::time::Instant::now())
+        .min(Duration::from_millis(100));
+    let out_first = out_rx.recv_timeout(pipe_grace);
+    let err_grace = deadline
+        .saturating_duration_since(std::time::Instant::now())
+        .min(Duration::from_millis(50));
+    let err_first = err_rx.recv_timeout(err_grace);
+
+    #[cfg(unix)]
+    let status = terminate_pg_and_reap(&mut guard, &mut child, &reaped_lock, pgid, false)
+        .map_err(|e| RgRunFailure::Other(anyhow::Error::new(e)))?;
+    #[cfg(not(unix))]
+    let status = {
+        guard.disarm();
+        match non_unix_status {
+            Some(st) => Some(st),
+            None => crate::tools::process_guard::wait_std_child_bounded(
+                &mut child,
+                Duration::from_millis(500),
+            )
+            .map_err(|e| RgRunFailure::Other(anyhow::Error::new(e)))?,
+        }
+    };
+
+    let was_capped = cap_exceeded.load(Ordering::Acquire);
+    let mut stdout = match out_first {
+        Ok(res) => res.map_err(|e| RgRunFailure::Other(anyhow::Error::new(e)))?,
+        Err(_) => out_rx
+            .recv_timeout(Duration::from_millis(200))
+            .map_err(|_| {
+                RgRunFailure::Other(anyhow::anyhow!(
+                    "ripgrep stdout pipe held open past process-group kill"
+                ))
+            })?
+            .map_err(|e| RgRunFailure::Other(anyhow::Error::new(e)))?,
+    };
+    let stderr = match err_first {
+        Ok(res) => res.map_err(|e| RgRunFailure::Other(anyhow::Error::new(e)))?,
+        Err(_) => err_rx
+            .recv_timeout(Duration::from_millis(200))
+            .map_err(|_| {
+                RgRunFailure::Other(anyhow::anyhow!(
+                    "ripgrep stderr pipe held open past process-group kill"
+                ))
+            })?
+            .map_err(|e| RgRunFailure::Other(anyhow::Error::new(e)))?,
+    };
+
+    if was_capped {
+        stdout = trim_incomplete_trailing_json_line(stdout);
+    }
+
+    Ok(RgBoundedProcessOutput {
+        status,
+        stdout,
+        stderr,
+        output_capped: was_capped,
+    })
 }
 
 fn is_workspace_tool_results_path(raw: &Path) -> bool {
@@ -418,20 +780,56 @@ fn run_ripgrep(
     exclude_pattern: Option<&str>,
     safety: Option<&SafetyConfig>,
 ) -> Result<GrepSearchResult> {
+    match run_ripgrep_with_options(
+        pattern,
+        path,
+        case_insensitive,
+        context_lines,
+        max_matches,
+        skip_offset,
+        include_pattern,
+        exclude_pattern,
+        safety,
+        &RgExecOptions::default(),
+    ) {
+        Ok((res, _capped)) => Ok(res),
+        Err(RgRunFailure::TimedOut(dur)) => {
+            anyhow::bail!("grep_search timed out after {}s", dur.as_secs())
+        }
+        Err(RgRunFailure::Cancelled) => anyhow::bail!("grep_search cancelled"),
+        Err(RgRunFailure::Other(err)) => Err(err),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_ripgrep_with_options(
+    pattern: &str,
+    path: &str,
+    case_insensitive: bool,
+    context_lines: usize,
+    max_matches: usize,
+    skip_offset: usize,
+    include_pattern: Option<&str>,
+    exclude_pattern: Option<&str>,
+    safety: Option<&SafetyConfig>,
+    opts: &RgExecOptions<'_>,
+) -> std::result::Result<(GrepSearchResult, bool), RgRunFailure> {
     let search_root = Path::new(path);
     let exact_file = std::fs::symlink_metadata(search_root).is_ok_and(|m| m.file_type().is_file());
     let explicit_tool_results_root = !exact_file && is_workspace_tool_results_path(search_root);
     let broad_discovery = !exact_file && !explicit_tool_results_root;
     if exact_file {
-        validate_exact_grep_file(path, safety)?;
+        validate_exact_grep_file(path, safety).map_err(RgRunFailure::Other)?;
         let include_glob = include_pattern
             .map(glob::Pattern::new)
             .transpose()
-            .context("Invalid include pattern")?;
+            .context("Invalid include pattern")
+            .map_err(RgRunFailure::Other)?;
         let exclude_glob = exclude_pattern
             .map(glob::Pattern::new)
             .transpose()
-            .context("Invalid exclude pattern")?;
+            .context("Invalid exclude pattern")
+            .map_err(RgRunFailure::Other)?;
         let include_ok = match include_glob {
             Some(ref glob) => {
                 search_root
@@ -453,14 +851,16 @@ fn run_ripgrep(
             None => false,
         };
         if !include_ok || exclude_hit {
-            return Ok(GrepSearchResult::empty());
+            return Ok((GrepSearchResult::empty(), false));
         }
     } else if !explicit_tool_results_root && search_root_is_private(search_root) {
-        return Ok(private_discovery_root_result());
+        return Ok((private_discovery_root_result(), false));
     }
     let mut corpus_skips =
         scan_grep_corpus_skips(search_root, true, include_pattern, exclude_pattern, safety);
-    let mut cmd = build_rg_command_inner(
+    let mut cmd = build_rg_command_with_program(
+        opts.rg_program,
+        opts.max_matches_per_file,
         pattern,
         path,
         case_insensitive,
@@ -469,17 +869,28 @@ fn run_ripgrep(
         exact_file || explicit_tool_results_root,
     );
 
-    let output = cmd
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .output()
-        .context("Failed to spawn ripgrep")?;
+    let output = run_rg_bounded_in_process_group(
+        &mut cmd,
+        opts.timeout,
+        opts.max_total_output_bytes,
+        opts.cancel,
+    )?;
 
     // Exit code 1 means "no matches" — not an error for us.
-    if !output.status.success() && output.status.code() != Some(1) {
-        let raw_stderr = String::from_utf8_lossy(&output.stderr);
-        let stderr = crate::safety::redact::redact_secrets(&raw_stderr);
-        anyhow::bail!("ripgrep failed: {}", stderr);
+    // When `output_capped` is true, we intentionally killed the process group
+    // after hitting the total-output byte cap and parse the captured prefix.
+    if !output.output_capped {
+        match output.status {
+            Some(st) if st.success() || st.code() == Some(1) => {}
+            Some(_) | None => {
+                let raw_stderr = String::from_utf8_lossy(&output.stderr);
+                let stderr = crate::safety::redact::redact_secrets(&raw_stderr);
+                return Err(RgRunFailure::Other(anyhow::anyhow!(
+                    "ripgrep failed: {}",
+                    stderr
+                )));
+            }
+        }
     }
 
     // ------------------------------------------------------------------
@@ -496,6 +907,9 @@ fn run_ripgrep(
 
     let mut stored: Vec<RawMatch> = Vec::new();
     let mut non_utf8_rg_paths: HashSet<String> = HashSet::new();
+    let mut file_policy_cache: HashMap<String, bool> = HashMap::new();
+    let mut per_file_raw_counts: HashMap<String, usize> = HashMap::new();
+    let mut hit_per_file_max_count = false;
 
     for raw_line in output.stdout.split(|&b| b == b'\n') {
         if raw_line.is_empty() {
@@ -539,89 +953,109 @@ fn run_ripgrep(
         // leak its contents. `file_read` rejects these files, so a match
         // whose file the policy refuses is dropped here (before it is counted
         // or read for context), keeping the results identical to what the
-        // policy permits.
-        if explicit_tool_results_root && !is_workspace_tool_results_path(Path::new(&file)) {
-            continue;
-        }
-        if broad_discovery {
-            let reported = Path::new(&file);
-            let rel_to_root = reported.strip_prefix(search_root).unwrap_or(reported);
-            let has_dot_dir = rel_to_root
-                .parent()
-                .into_iter()
-                .flat_map(Path::components)
-                .any(|c| {
-                    matches!(
-                        c,
-                        std::path::Component::Normal(name)
-                            if crate::evolve::graph::is_dot_directory_name(name)
-                    )
-                });
-            if has_dot_dir {
-                continue;
-            }
-            if crate::safety::source_context::path_contains_private_discovery_state(reported) {
-                if !corpus_skips.counted_paths.contains(reported) {
-                    corpus_skips.counted_paths.insert(reported.to_path_buf());
-                    corpus_skips.walk_errors = corpus_skips.walk_errors.saturating_add(1);
-                    if corpus_skips.first_walk_error.is_none() {
-                        corpus_skips.first_walk_error = Some(format!(
-                            "omitted private discovery match path '{}'",
-                            reported.display()
-                        ));
+        // policy permits. Memoize per unique file path within this invocation
+        // so multi-thousand-match files do not repeat `canonicalize`,
+        // `O_NOFOLLOW`, and glob-compilation syscalls on every match line.
+        let file_admitted = if let Some(&cached_ok) = file_policy_cache.get(&file) {
+            cached_ok
+        } else {
+            let admitted = 'admit: {
+                if explicit_tool_results_root && !is_workspace_tool_results_path(Path::new(&file)) {
+                    break 'admit false;
+                }
+                if broad_discovery {
+                    let reported = Path::new(&file);
+                    let rel_to_root = reported.strip_prefix(search_root).unwrap_or(reported);
+                    let has_dot_dir = rel_to_root
+                        .parent()
+                        .into_iter()
+                        .flat_map(Path::components)
+                        .any(|c| {
+                            matches!(
+                                c,
+                                std::path::Component::Normal(name)
+                                    if crate::evolve::graph::is_dot_directory_name(name)
+                            )
+                        });
+                    if has_dot_dir {
+                        break 'admit false;
+                    }
+                    if crate::safety::source_context::path_contains_private_discovery_state(
+                        reported,
+                    ) {
+                        if !corpus_skips.counted_paths.contains(reported) {
+                            corpus_skips.counted_paths.insert(reported.to_path_buf());
+                            corpus_skips.walk_errors = corpus_skips.walk_errors.saturating_add(1);
+                            if corpus_skips.first_walk_error.is_none() {
+                                corpus_skips.first_walk_error = Some(format!(
+                                    "omitted private discovery match path '{}'",
+                                    reported.display()
+                                ));
+                            }
+                        }
+                        break 'admit false;
+                    }
+                    let Ok(canonical) = std::fs::canonicalize(reported) else {
+                        if !corpus_skips.counted_paths.contains(reported) {
+                            corpus_skips.counted_paths.insert(reported.to_path_buf());
+                            corpus_skips.walk_errors = corpus_skips.walk_errors.saturating_add(1);
+                            if corpus_skips.first_walk_error.is_none() {
+                                corpus_skips.first_walk_error = Some(format!(
+                                    "failed to canonicalize ripgrep match path '{}'",
+                                    reported.display()
+                                ));
+                            }
+                        }
+                        break 'admit false;
+                    };
+                    if crate::safety::source_context::path_contains_private_discovery_state(
+                        &canonical,
+                    ) {
+                        if !corpus_skips.counted_paths.contains(reported) {
+                            corpus_skips.counted_paths.insert(reported.to_path_buf());
+                            corpus_skips.walk_errors = corpus_skips.walk_errors.saturating_add(1);
+                            if corpus_skips.first_walk_error.is_none() {
+                                corpus_skips.first_walk_error = Some(format!(
+                                    "omitted match path resolving into private discovery state '{}'",
+                                    reported.display()
+                                ));
+                            }
+                        }
+                        break 'admit false;
+                    }
+                    if !crate::safety::source_context::broad_discovery_file_is_safe_in_root(
+                        search_root,
+                        reported,
+                    ) {
+                        if !corpus_skips.counted_paths.contains(reported) {
+                            corpus_skips.counted_paths.insert(reported.to_path_buf());
+                            corpus_skips.unreadable_files =
+                                corpus_skips.unreadable_files.saturating_add(1);
+                        }
+                        break 'admit false;
                     }
                 }
-                continue;
-            }
-            let Ok(canonical) = std::fs::canonicalize(reported) else {
-                if !corpus_skips.counted_paths.contains(reported) {
-                    corpus_skips.counted_paths.insert(reported.to_path_buf());
-                    corpus_skips.walk_errors = corpus_skips.walk_errors.saturating_add(1);
-                    if corpus_skips.first_walk_error.is_none() {
-                        corpus_skips.first_walk_error = Some(format!(
-                            "failed to canonicalize ripgrep match path '{}'",
-                            reported.display()
-                        ));
+                let policy_allows = match safety {
+                    None => true,
+                    Some(s) => validate_tool_path(&file, s).is_ok(),
+                };
+                if !policy_allows {
+                    let reported = Path::new(&file);
+                    if !is_single_link_regular_file(reported)
+                        && !corpus_skips.counted_paths.contains(reported)
+                    {
+                        corpus_skips.counted_paths.insert(reported.to_path_buf());
+                        corpus_skips.unreadable_files =
+                            corpus_skips.unreadable_files.saturating_add(1);
                     }
+                    break 'admit false;
                 }
-                continue;
+                true
             };
-            if crate::safety::source_context::path_contains_private_discovery_state(&canonical) {
-                if !corpus_skips.counted_paths.contains(reported) {
-                    corpus_skips.counted_paths.insert(reported.to_path_buf());
-                    corpus_skips.walk_errors = corpus_skips.walk_errors.saturating_add(1);
-                    if corpus_skips.first_walk_error.is_none() {
-                        corpus_skips.first_walk_error = Some(format!(
-                            "omitted match path resolving into private discovery state '{}'",
-                            reported.display()
-                        ));
-                    }
-                }
-                continue;
-            }
-            if !crate::safety::source_context::broad_discovery_file_is_safe_in_root(
-                search_root,
-                reported,
-            ) {
-                if !corpus_skips.counted_paths.contains(reported) {
-                    corpus_skips.counted_paths.insert(reported.to_path_buf());
-                    corpus_skips.unreadable_files = corpus_skips.unreadable_files.saturating_add(1);
-                }
-                continue;
-            }
-        }
-        let policy_allows = match safety {
-            None => true,
-            Some(s) => validate_tool_path(&file, s).is_ok(),
+            file_policy_cache.insert(file.clone(), admitted);
+            admitted
         };
-        if !policy_allows {
-            let reported = Path::new(&file);
-            if !is_single_link_regular_file(reported)
-                && !corpus_skips.counted_paths.contains(reported)
-            {
-                corpus_skips.counted_paths.insert(reported.to_path_buf());
-                corpus_skips.unreadable_files = corpus_skips.unreadable_files.saturating_add(1);
-            }
+        if !file_admitted {
             continue;
         }
 
@@ -655,6 +1089,12 @@ fn run_ripgrep(
             .and_then(|v| v.as_u64())
             .map(|c| (c + 1) as u32)
             .unwrap_or(1);
+
+        let per_file_seen = per_file_raw_counts.entry(file.clone()).or_insert(0);
+        *per_file_seen += 1;
+        if *per_file_seen >= opts.max_matches_per_file.max(1) {
+            hit_per_file_max_count = true;
+        }
 
         stored.push(RawMatch {
             file,
@@ -722,11 +1162,18 @@ fn run_ripgrep(
                 }
             };
             let raw_lines: Vec<String> = content.lines().map(str::to_string).collect();
-            let mut key_state = crate::safety::redact::KeyBlockState::default();
-            let redacted_lines: Vec<String> = raw_lines
-                .iter()
-                .map(|l| crate::safety::redact::redact_file_key_blocks_in_line(l, &mut key_state))
-                .collect();
+            let redacted_lines: Vec<String> =
+                if content.contains("-----BEGIN") || content.contains("Private-Lines:") {
+                    let mut key_state = crate::safety::redact::KeyBlockState::default();
+                    raw_lines
+                        .iter()
+                        .map(|l| {
+                            crate::safety::redact::redact_file_key_blocks_in_line(l, &mut key_state)
+                        })
+                        .collect()
+                } else {
+                    raw_lines.clone()
+                };
             files_read.insert(raw.file.clone(), (raw_lines, redacted_lines));
         }
         let Some((raw_lines, lines)) = files_read.get(&raw.file) else {
@@ -786,21 +1233,42 @@ fn run_ripgrep(
         });
     }
 
+    let output_capped = output.output_capped || hit_per_file_max_count;
+    if output_capped {
+        walk_errors = walk_errors.saturating_add(1);
+        if first_walk_error.is_none() {
+            first_walk_error = Some(if output.output_capped {
+                format!(
+                    "ripgrep output exceeded {}-byte stream cap; remaining output truncated",
+                    opts.max_total_output_bytes
+                )
+            } else {
+                format!(
+                    "ripgrep reached per-file --max-count={} cap; remaining matches in file truncated",
+                    opts.max_matches_per_file.max(1)
+                )
+            });
+        }
+    }
+
     let file_count = matches
         .iter()
         .map(|m| &m.file)
         .collect::<HashSet<_>>()
         .len();
 
-    Ok(GrepSearchResult {
-        matches,
-        total_matches,
-        file_count,
-        skipped_large_files,
-        unreadable_files,
-        walk_errors,
-        first_walk_error,
-    })
+    Ok((
+        GrepSearchResult {
+            matches,
+            total_matches,
+            file_count,
+            skipped_large_files,
+            unreadable_files,
+            walk_errors,
+            first_walk_error,
+        },
+        output_capped,
+    ))
 }
 
 /// Searches file contents for regex patterns, returning matching lines with context.
@@ -810,6 +1278,12 @@ pub struct GrepSearch {
     /// overrides the process-global `SAFETY_CONFIG`; when `None`, the global or
     /// the default config is used (see `resolve_safety_config`).
     pub safety_config: Option<SafetyConfig>,
+    #[cfg(test)]
+    pub(crate) rg_program_override: Option<PathBuf>,
+    #[cfg(test)]
+    pub(crate) timeout_override: Option<Duration>,
+    #[cfg(test)]
+    pub(crate) max_output_bytes_override: Option<usize>,
 }
 
 impl GrepSearch {
@@ -817,9 +1291,11 @@ impl GrepSearch {
         Self::default()
     }
 
+    #[allow(clippy::needless_update)]
     pub fn with_safety_config(config: SafetyConfig) -> Self {
         Self {
             safety_config: Some(config),
+            ..Self::default()
         }
     }
 }
@@ -1169,12 +1645,44 @@ impl Tool for GrepSearch {
 
     #[instrument(level = "info", skip(self, args), fields(tool_name = self.name()))]
     async fn execute(&self, args: Value) -> Result<Value> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        struct CancelOnDropGuard(Arc<AtomicBool>);
+        impl Drop for CancelOnDropGuard {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
         // A relative search root resolves against the agent's workspace root.
         let args = crate::tools::workspace_root::anchor_json(args, &["path"]);
         // Resolve the safety config before moving into the blocking task.
         let safety = resolve_safety_config(self.safety_config.as_ref());
+        #[cfg(test)]
+        let effective_timeout = self.timeout_override.unwrap_or(GREP_TIMEOUT);
+        #[cfg(not(test))]
+        let effective_timeout = GREP_TIMEOUT;
+
+        #[cfg(test)]
+        let rg_prog_override = self.rg_program_override.clone();
+        #[cfg(not(test))]
+        let rg_prog_override: Option<PathBuf> = None;
+
+        #[cfg(test)]
+        let max_out_bytes = self
+            .max_output_bytes_override
+            .unwrap_or(RG_MAX_TOTAL_OUTPUT_BYTES);
+        #[cfg(not(test))]
+        let max_out_bytes = RG_MAX_TOTAL_OUTPUT_BYTES;
+
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel_on_timeout = Arc::clone(&cancel_flag);
+        let _cancel_on_drop = CancelOnDropGuard(Arc::clone(&cancel_flag));
+        let outer_deadline = effective_timeout + Duration::from_secs(2);
+
         let result = tokio::time::timeout(
-            GREP_TIMEOUT,
+            outer_deadline,
             crate::tools::workspace_root::spawn_blocking(move || -> Result<Value> {
                 let pattern_str = args
                     .get("pattern")
@@ -1216,9 +1724,22 @@ impl Tool for GrepSearch {
                 let include_pattern = args.get("include").and_then(|v| v.as_str());
                 let exclude_pattern = args.get("exclude").and_then(|v| v.as_str());
 
-                // Try ripgrep first (when recursive), then fall back to built-in walker.
-                let result = if recursive && rg_available() {
-                    match run_ripgrep(
+                let use_rg = recursive && (rg_prog_override.is_some() || rg_available());
+                // Try ripgrep first (when recursive), then fall back to built-in walker
+                // ONLY for non-timeout/non-cancellation errors (timeouts kill & reap the
+                // process group and return immediately without starting a second search).
+                let (result, output_capped) = if use_rg {
+                    let rg_bin = rg_prog_override
+                        .as_deref()
+                        .unwrap_or_else(|| Path::new("rg"));
+                    let rg_opts = RgExecOptions {
+                        rg_program: rg_bin,
+                        timeout: effective_timeout,
+                        max_total_output_bytes: max_out_bytes,
+                        max_matches_per_file: RG_MAX_MATCHES_PER_FILE,
+                        cancel: Some(&cancel_flag),
+                    };
+                    match run_ripgrep_with_options(
                         pattern_str,
                         path_str,
                         case_insensitive,
@@ -1228,42 +1749,56 @@ impl Tool for GrepSearch {
                         include_pattern,
                         exclude_pattern,
                         Some(&safety),
+                        &rg_opts,
                     ) {
-                        Ok(r) => r,
-                        Err(e) => {
+                        Ok((r, capped)) => (r, capped),
+                        Err(RgRunFailure::TimedOut(dur)) => {
+                            anyhow::bail!("grep_search timed out after {:.3}s", dur.as_secs_f64());
+                        }
+                        Err(RgRunFailure::Cancelled) => {
+                            anyhow::bail!("grep_search cancelled");
+                        }
+                        Err(RgRunFailure::Other(e)) => {
                             tracing::warn!("ripgrep failed, falling back to built-in grep: {}", e);
-                            run_builtin_grep(
-                                pattern_str,
-                                path_str,
-                                recursive,
-                                case_insensitive,
-                                context_lines,
-                                max_matches,
-                                skip_offset,
-                                include_pattern,
-                                exclude_pattern,
-                                Some(&safety),
-                            )?
+                            (
+                                run_builtin_grep(
+                                    pattern_str,
+                                    path_str,
+                                    recursive,
+                                    case_insensitive,
+                                    context_lines,
+                                    max_matches,
+                                    skip_offset,
+                                    include_pattern,
+                                    exclude_pattern,
+                                    Some(&safety),
+                                )?,
+                                false,
+                            )
                         }
                     }
                 } else {
-                    run_builtin_grep(
-                        pattern_str,
-                        path_str,
-                        recursive,
-                        case_insensitive,
-                        context_lines,
-                        max_matches,
-                        skip_offset,
-                        include_pattern,
-                        exclude_pattern,
-                        Some(&safety),
-                    )?
+                    (
+                        run_builtin_grep(
+                            pattern_str,
+                            path_str,
+                            recursive,
+                            case_insensitive,
+                            context_lines,
+                            max_matches,
+                            skip_offset,
+                            include_pattern,
+                            exclude_pattern,
+                            Some(&safety),
+                        )?,
+                        false,
+                    )
                 };
 
                 let incomplete_corpus = result.skipped_large_files > 0
                     || result.unreadable_files > 0
-                    || result.walk_errors > 0;
+                    || result.walk_errors > 0
+                    || output_capped;
                 let has_more =
                     skip_offset.saturating_add(result.matches.len()) < result.total_matches;
                 let truncated = has_more || incomplete_corpus;
@@ -1273,6 +1808,7 @@ impl Tool for GrepSearch {
                     "count": result.matches.len(),
                     "total_matches": result.total_matches,
                     "truncated": truncated,
+                    "output_capped": output_capped,
                     "incomplete_corpus": incomplete_corpus,
                     "skipped_large_files": result.skipped_large_files,
                     "unreadable_files": result.unreadable_files,
@@ -1292,7 +1828,13 @@ impl Tool for GrepSearch {
             }),
         )
         .await
-        .map_err(|_| anyhow::anyhow!("grep_search timed out after {}s", GREP_TIMEOUT.as_secs()))?
+        .map_err(|_| {
+            cancel_on_timeout.store(true, Ordering::Release);
+            anyhow::anyhow!(
+                "grep_search timed out after {:.3}s",
+                effective_timeout.as_secs_f64()
+            )
+        })?
         .map_err(|e| anyhow::anyhow!("grep_search blocking task failed: {}", e))?;
 
         result

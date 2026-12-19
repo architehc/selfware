@@ -689,7 +689,7 @@ unsafe fn execute_matvec_dynamic(
                 }
                 let end = (start + job.tile_rows).min(job.total_rows);
                 let w_chunk = &w[start * t.row_bytes..end * t.row_bytes];
-                let Ok((idx, val)) = matvec_rows_q8_0_argmax(
+                let Ok(tile_best) = matvec_rows_q8_0_argmax(
                     t.qtype,
                     w_chunk,
                     t.row_bytes,
@@ -701,10 +701,15 @@ unsafe fn execute_matvec_dynamic(
                 ) else {
                     return false;
                 };
-                let idx_u32 = idx as u32;
-                if val > local_best_val || (val == local_best_val && idx_u32 < local_best_id) {
-                    local_best_val = val;
-                    local_best_id = idx_u32;
+                if let Some((idx, val)) = tile_best {
+                    let idx_u32 = idx as u32;
+                    if local_best_id == u32::MAX
+                        || val > local_best_val
+                        || (val == local_best_val && idx_u32 < local_best_id)
+                    {
+                        local_best_val = val;
+                        local_best_id = idx_u32;
+                    }
                 }
             }
             if let Some(slot) = argmax_slots.get(slot_idx) {
@@ -729,7 +734,7 @@ unsafe fn execute_matvec_dynamic(
                     break;
                 }
                 let end = (start + job.tile_rows).min(ids_len);
-                let Ok((id, val)) = matvec_indexed_rows_q8_0_argmax(
+                let Ok(tile_best) = matvec_indexed_rows_q8_0_argmax(
                     t.qtype,
                     w,
                     t.row_bytes,
@@ -741,9 +746,14 @@ unsafe fn execute_matvec_dynamic(
                 ) else {
                     return false;
                 };
-                if val > local_best_val || (val == local_best_val && id < local_best_id) {
-                    local_best_val = val;
-                    local_best_id = id;
+                if let Some((id, val)) = tile_best {
+                    if local_best_id == u32::MAX
+                        || val > local_best_val
+                        || (val == local_best_val && id < local_best_id)
+                    {
+                        local_best_val = val;
+                        local_best_id = id;
+                    }
                 }
             }
             if let Some(slot) = argmax_slots.get(slot_idx) {
@@ -1238,6 +1248,7 @@ impl MatvecPool {
     /// Parallel fused `lm_head` matvec + exact greedy argmax without writing
     /// a `vocab_size * 4 B` `logits` slice. If `shortlist_ids` is `Some(ids)`
     /// (non-empty sorted unique token IDs), evaluates only those rows.
+    /// Returns `Ok(None)` when no finite (`logit.is_finite()`) candidate exists (`A-P2-2`).
     #[allow(clippy::too_many_arguments)]
     fn matvec_argmax(
         &self,
@@ -1247,7 +1258,7 @@ impl MatvecPool {
         act_q8: &mut Q8_0Activation,
         isa: CpuIsa,
         shortlist_ids: Option<&[u32]>,
-    ) -> Result<u32> {
+    ) -> Result<Option<u32>> {
         ensure!(
             x.len() == mat.in_cols,
             "matvec_argmax dimension mismatch: mat_cols={}, x={}",
@@ -1255,16 +1266,16 @@ impl MatvecPool {
             x.len()
         );
         if mat.out_rows == 0 {
-            return Ok(0);
+            return Ok(None);
+        }
+        let work_rows = shortlist_ids.map_or(mat.out_rows, <[u32]>::len);
+        if work_rows == 0 || !x.iter().all(|v| v.is_finite()) {
+            return Ok(None);
         }
         if uses_q8_0_activation(mat.qtype) {
             act_q8.quantize_into(x)?;
         }
         let w = &raw_file[mat.range.clone()];
-        let work_rows = shortlist_ids.map_or(mat.out_rows, <[u32]>::len);
-        if work_rows == 0 {
-            return Ok(0);
-        }
 
         let work_ops = work_rows.saturating_mul(mat.in_cols);
         let use_all = self.should_use_all_cores(work_ops);
@@ -1284,7 +1295,7 @@ impl MatvecPool {
                 .is_err()
         {
             return if let Some(ids) = shortlist_ids {
-                let (best_id, _) = matvec_indexed_rows_q8_0_argmax(
+                Ok(matvec_indexed_rows_q8_0_argmax(
                     mat.qtype,
                     w,
                     mat.row_bytes,
@@ -1293,10 +1304,10 @@ impl MatvecPool {
                     x,
                     act_q8,
                     isa,
-                )?;
-                Ok(best_id)
+                )?
+                .map(|(best_id, _)| best_id))
             } else {
-                let (best_idx, _) = matvec_rows_q8_0_argmax(
+                Ok(matvec_rows_q8_0_argmax(
                     mat.qtype,
                     w,
                     mat.row_bytes,
@@ -1305,8 +1316,8 @@ impl MatvecPool {
                     x,
                     act_q8,
                     isa,
-                )?;
-                Ok(best_idx as u32)
+                )?
+                .map(|(best_idx, _)| best_idx as u32))
             };
         }
 
@@ -1382,7 +1393,7 @@ impl MatvecPool {
             bail!("matvec_argmax kernel error on {:?} matrix", mat.qtype);
         }
 
-        let mut best_id = shortlist_ids.and_then(|s| s.first().copied()).unwrap_or(0);
+        let mut best_id: Option<u32> = None;
         let mut best_val = f32::NEG_INFINITY;
         // SAFETY: `MainWaitGuard` dropped above after `active_workers == 0` (`Acquire`/`SeqCst`),
         // so all workers have finished writing their disjoint `argmax_slots`.
@@ -1390,9 +1401,12 @@ impl MatvecPool {
             for slot in self.shared.argmax_slots.iter().take(active_threads) {
                 let v = *slot.best_val.get();
                 let id = *slot.best_id.get();
-                if id != u32::MAX && (v > best_val || (v == best_val && id < best_id)) {
+                if id != u32::MAX
+                    && v.is_finite()
+                    && (best_id.is_none() || v > best_val || (v == best_val && Some(id) < best_id))
+                {
                     best_val = v;
-                    best_id = id;
+                    best_id = Some(id);
                 }
             }
         }
@@ -3798,7 +3812,10 @@ impl Gemma3VulkanDecodeState {
             if let Some(&ds) = ds_cache.get(&(b0, b1, b2, b3)) {
                 return Ok(ds);
             }
-            let ds = desc_pool.bake_desc_set(b0, b1, b2, b3)?;
+            // SAFETY: `(b0, b1, b2, b3)` are live `VkBuffer` handles allocated from the same
+            // `VkDevice` (`vk`) and retained for the full lifetime of `VulkanGemma3Workspace`
+            // and `weight_region`, outliving every command-buffer submission using `ds`.
+            let ds = unsafe { desc_pool.bake_desc_set(b0, b1, b2, b3)? };
             ds_cache.insert((b0, b1, b2, b3), ds);
             Ok(ds)
         };
@@ -4568,13 +4585,34 @@ pub struct NativeGemma3Engine {
     prefill_scratch: PrefillBatchScratch,
     pool: MatvecPool,
     greedy_argmax_only: bool,
-    last_greedy_argmax: Option<u32>,
+    last_greedy_argmax: Option<FusedGreedyOutcome>,
     router_vocab_shortlist_base: Option<Vec<u32>>,
     active_turn_shortlist: Vec<u32>,
     auto_device_selection: bool,
     last_prefill_batches_executed: usize,
     #[cfg(test)]
     on_prefill_batch_complete: Option<Box<dyn FnMut(usize) + Send>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FusedGreedyOutcome {
+    Finite(u32),
+    AllNonFinite,
+}
+
+impl FusedGreedyOutcome {
+    #[inline]
+    fn from_candidate(best_id: Option<u32>, vocab_size: usize) -> Self {
+        match best_id {
+            Some(id)
+                if id != super::gguf_loader::NON_FINITE_LOGITS_HALT_ID
+                    && (id as usize) < vocab_size =>
+            {
+                Self::Finite(id)
+            }
+            _ => Self::AllNonFinite,
+        }
+    }
 }
 
 impl NativeGemma3Engine {
@@ -5729,7 +5767,10 @@ impl NativeGemma3Engine {
                     isa,
                     shortlist,
                 )?;
-                self.last_greedy_argmax = Some(best_id);
+                self.last_greedy_argmax = Some(FusedGreedyOutcome::from_candidate(
+                    best_id,
+                    self.config.vocab_size,
+                ));
                 return Ok(());
             }
             self.pool.matvec(
@@ -6912,7 +6953,13 @@ impl NativeGemma3Engine {
         }
 
         // 4. ONE vkQueueSubmit + vkWaitForFences for the entire token!
-        vk_backend.execute_single_cb(&vk.ops_scratch)?;
+        // SAFETY: Every pre-baked `VkDescriptorSet` and `VkBuffer` handle recorded in
+        // `vk.ops_scratch` originates from `vk_backend`'s `VkDevice` (`self.vulkan_workspace`
+        // + `self.gguf` weight region), satisfies buffer bounds, and remains live until
+        // `execute_single_cb` waits on its fence and returns.
+        unsafe {
+            vk_backend.execute_single_cb(&vk.ops_scratch)?;
+        }
         vk.record_written_pos(pos);
 
         self.last_greedy_argmax = None;
@@ -6926,11 +6973,17 @@ impl NativeGemma3Engine {
                 self.cpu_isa,
                 Some(self.active_turn_shortlist.as_slice()),
             )?;
-            self.last_greedy_argmax = Some(best_id);
+            self.last_greedy_argmax = Some(FusedGreedyOutcome::from_candidate(
+                best_id,
+                self.config.vocab_size,
+            ));
         } else if use_gpu_argmax {
             let mut out_id = [0u32; 1];
             vk.argmax_out_id.read_u32(&mut out_id)?;
-            self.last_greedy_argmax = Some(out_id[0]);
+            self.last_greedy_argmax = Some(FusedGreedyOutcome::from_candidate(
+                Some(out_id[0]),
+                self.config.vocab_size,
+            ));
         } else if compute_logits {
             vk.logits.read_f32(&mut self.scratch.logits)?;
         }
@@ -7032,7 +7085,8 @@ impl NativeGemma3Engine {
                         parity_err = Some(format!("Vulkan GPU argmax failed: {err}"));
                     } else if cosine < min_cosine
                         || vk_logits_argmax != cpu_argmax
-                        || gpu_argmax != Some(cpu_argmax)
+                        || cpu_argmax == super::gguf_loader::NON_FINITE_LOGITS_HALT_ID
+                        || gpu_argmax != Some(FusedGreedyOutcome::Finite(cpu_argmax))
                     {
                         parity_err = Some(format!(
                             "Vulkan Single-CB parity mismatch on {gpu_name}: cosine={cosine:.6} (min={min_cosine:.3}), cpu_argmax={cpu_argmax}, vk_logits_argmax={vk_logits_argmax}, gpu_argmax={gpu_argmax:?}"
@@ -7473,10 +7527,16 @@ impl NativeGemma3Engine {
                 self.cpu_isa,
                 Some(self.active_turn_shortlist.as_slice()),
             )?;
-            self.last_greedy_argmax = Some(best_id);
+            self.last_greedy_argmax = Some(FusedGreedyOutcome::from_candidate(
+                best_id,
+                self.config.vocab_size,
+            ));
         } else if want_gpu_argmax {
             let tok = cl.read_u32_sync(&state.argmax_out_id)?;
-            self.last_greedy_argmax = Some(tok);
+            self.last_greedy_argmax = Some(FusedGreedyOutcome::from_candidate(
+                Some(tok),
+                self.config.vocab_size,
+            ));
         } else if compute_logits {
             cl.read_f32_sync(&state.logits, &mut self.scratch.logits)?;
             self.last_greedy_argmax = None;
@@ -7569,7 +7629,8 @@ impl NativeGemma3Engine {
                         parity_err = Some(format!("OpenCL GPU argmax failed: {err}"));
                     } else if cosine < min_cosine
                         || cl_logits_argmax != cpu_argmax
-                        || gpu_argmax != Some(cpu_argmax)
+                        || cpu_argmax == super::gguf_loader::NON_FINITE_LOGITS_HALT_ID
+                        || gpu_argmax != Some(FusedGreedyOutcome::Finite(cpu_argmax))
                     {
                         parity_err = Some(format!(
                             "OpenCL Single-Queue parity mismatch on {gpu_name}: cosine={cosine:.6} (min={min_cosine:.3}), cpu_argmax={cpu_argmax}, cl_argmax={cl_logits_argmax}, gpu_argmax={gpu_argmax:?}"
@@ -9037,9 +9098,22 @@ impl NativeGemma3Engine {
         prev_tok: Option<u32>,
     ) -> Result<u32> {
         if logit_mask.is_none() {
-            if let Some(best_id) = self.last_greedy_argmax.take() {
+            if let Some(outcome) = self.last_greedy_argmax.take() {
                 if opts.temperature <= 0.0 || !opts.temperature.is_finite() {
-                    return Ok(best_id);
+                    return match outcome {
+                        FusedGreedyOutcome::Finite(best_id) => Ok(best_id),
+                        FusedGreedyOutcome::AllNonFinite => {
+                            tracing::warn!(
+                                vocab_size = self.config.vocab_size,
+                                temperature = opts.temperature,
+                                "Gemma 3 fused greedy argmax received all-non-finite logits; failing closed instead of emitting token 0"
+                            );
+                            Err(super::gguf_loader::NonFiniteLogitsError {
+                                vocab_size: self.config.vocab_size,
+                            }
+                            .into())
+                        }
+                    };
                 }
             }
         } else {
@@ -9055,28 +9129,46 @@ impl NativeGemma3Engine {
                 let gpu_logits = &mut md.logits.as_mut_slice::<f32>()?[..self.config.vocab_size];
                 if let Some(mask) = logit_mask.as_deref_mut() {
                     mask(gpu_logits, prev_tok);
+                    return Ok(sample_logits_with_scratch(
+                        gpu_logits,
+                        opts.temperature,
+                        opts.top_k,
+                        opts.top_p,
+                        rng,
+                        &mut self.scratch.sampling,
+                    ));
                 }
-                return Ok(sample_logits_with_scratch(
+                return super::gguf_loader::try_sample_logits_with_scratch(
                     gpu_logits,
                     opts.temperature,
                     opts.top_k,
                     opts.top_p,
                     rng,
                     &mut self.scratch.sampling,
-                ));
+                )
+                .map_err(Into::into);
             }
         }
         if let Some(mask) = logit_mask.as_deref_mut() {
             mask(&mut self.scratch.logits, prev_tok);
+            return Ok(sample_logits_with_scratch(
+                &self.scratch.logits,
+                opts.temperature,
+                opts.top_k,
+                opts.top_p,
+                rng,
+                &mut self.scratch.sampling,
+            ));
         }
-        Ok(sample_logits_with_scratch(
+        super::gguf_loader::try_sample_logits_with_scratch(
             &self.scratch.logits,
             opts.temperature,
             opts.top_k,
             opts.top_p,
             rng,
             &mut self.scratch.sampling,
-        ))
+        )
+        .map_err(Into::into)
     }
 
     fn generate_streaming_inner<F>(
@@ -9348,7 +9440,15 @@ impl NativeGemma3Engine {
         };
 
         let mut next_tok =
-            self.sample_active_logits_with_mask(opts, &mut rng, &mut logit_mask, None)?;
+            match self.sample_active_logits_with_mask(opts, &mut rng, &mut logit_mask, None) {
+                Ok(tok) => tok,
+                Err(err) => {
+                    self.greedy_argmax_only = false;
+                    self.last_greedy_argmax = None;
+                    self.reset_kv();
+                    return Err(err);
+                }
+            };
         let mut pos = prompt_tokens;
         let mut decoded_bytes: Vec<u8> = Vec::with_capacity(opts.max_tokens * 4);
         let mut emitted_bytes = 0usize;
@@ -9390,12 +9490,20 @@ impl NativeGemma3Engine {
             decode_steps += 1;
             pos += 1;
             let prev_tok = next_tok;
-            next_tok = self.sample_active_logits_with_mask(
+            next_tok = match self.sample_active_logits_with_mask(
                 opts,
                 &mut rng,
                 &mut logit_mask,
                 Some(prev_tok),
-            )?;
+            ) {
+                Ok(tok) => tok,
+                Err(err) => {
+                    self.greedy_argmax_only = false;
+                    self.last_greedy_argmax = None;
+                    self.reset_kv();
+                    return Err(err);
+                }
+            };
         }
         self.greedy_argmax_only = false;
         self.last_greedy_argmax = None;
@@ -9686,6 +9794,7 @@ impl NativeCausalModel for NativeGemma3Engine {
         let outcome = if let Some(mask) = grammar_mask {
             let tok = self.tokenizer();
             if !tokenizer_has_functiongemma_special_tokens(tok) || tok.eog_ids().is_empty() {
+                self.reset_kv();
                 return Err(
                     super::native_server::NativeInferenceError::GrammarMaskFailed(
                         super::native_server::GrammarMaskError::UnsupportedModel {
@@ -9710,6 +9819,7 @@ impl NativeCausalModel for NativeGemma3Engine {
                 )
             };
             if let Some(mask_err) = mask.mask_error() {
+                self.reset_kv();
                 return Err(
                     super::native_server::NativeInferenceError::GrammarMaskFailed(mask_err.clone())
                         .into(),
@@ -9726,7 +9836,13 @@ impl NativeCausalModel for NativeGemma3Engine {
                 Some(cancel),
             )
         };
-        let (res, finish_reason, reused) = outcome?;
+        let (res, finish_reason, reused) = match outcome {
+            Ok(tuple) => tuple,
+            Err(err) => {
+                self.reset_kv();
+                return Err(err);
+            }
+        };
         Ok((
             NativeStreamResult {
                 text: res.text,
@@ -11852,7 +11968,8 @@ pub(super) mod tests {
         let mut act_mut = Q8_0Activation::quantize(&x).unwrap();
         let got_argmax = pool4
             .matvec_argmax(&raw, &m_big, &x, &mut act_mut, isa, None)
-            .unwrap();
+            .unwrap()
+            .expect("finite matvec_argmax must return Some");
         assert_eq!(got_argmax, expected_argmax);
     }
 
@@ -12532,5 +12649,161 @@ pub(super) mod tests {
             assert_eq!(res.text, expected_chip);
             assert_eq!(streamed, expected_chip);
         }
+
+        // Verify `GrammarMaskFailed` resets retained KV cache on direct `NativeCausalModel` calls.
+        let mut noop = |_s: &str| true;
+        let _ = NativeCausalModel::generate_streaming_with_prefix_reuse(
+            &mut engine,
+            prompt,
+            1,
+            0.0,
+            1,
+            1.0,
+            7,
+            &mut noop,
+        )
+        .expect("seed gemma3 KV prefix");
+        assert!(engine.cached_prefix_len() > 0);
+        let mut broken_mask =
+            FunctionGemmaCallGrammarMask::new_fast_chip(Arc::clone(&vocab), Vec::new(), 2);
+        let _ = broken_mask.advance_bytes(b"\xff");
+        let cancel = AtomicBool::new(false);
+        let mask_err = NativeCausalModel::generate_streaming_cancellable(
+            &mut engine,
+            prompt,
+            2,
+            0.0,
+            1,
+            1.0,
+            7,
+            true,
+            &cancel,
+            Some(&mut broken_mask),
+            &mut noop,
+        )
+        .expect_err("faulted grammar mask must fail closed");
+        assert!(matches!(
+            mask_err.downcast_ref::<super::super::native_server::NativeInferenceError>(),
+            Some(super::super::native_server::NativeInferenceError::GrammarMaskFailed(_))
+        ));
+        assert_eq!(engine.cached_prefix_len(), 0);
+        assert_eq!(engine.kv_stats().seq_len, 0);
+    }
+
+    #[test]
+    fn a_p2_2_gemma3_fused_greedy_argmax_halts_on_all_nan_and_all_neg_inf_logits() {
+        let isa = detect_cpu_isa();
+        let cols = 512usize;
+        let rows = 2048usize; // >1M ops -> exercises multi-threaded worker reduction as well as 1-thread
+        let f32_row_bytes = super::super::k_quants::row_byte_size(GgmlType::F32, cols).unwrap();
+        let m_f32 = MatrixRef {
+            range: 0..(rows * f32_row_bytes),
+            in_cols: cols,
+            out_rows: rows,
+            qtype: GgmlType::F32,
+            row_bytes: f32_row_bytes,
+        };
+        let pool1 = MatvecPool::new(1, 1);
+        let pool4 = MatvecPool::new(2, 4);
+        let shortlist: Vec<u32> = (0..128u32).collect();
+
+        let mut unit_x = vec![0.0f32; cols];
+        unit_x[0] = 1.0;
+        let mut act = Q8_0Activation::new();
+
+        for bad_logit in [f32::NAN, f32::NEG_INFINITY] {
+            let mut raw = vec![0u8; rows * f32_row_bytes];
+            for r in 0..rows {
+                let off = r * f32_row_bytes;
+                raw[off..off + 4].copy_from_slice(&bad_logit.to_le_bytes());
+            }
+            for pool in [&pool1, &pool4] {
+                assert_eq!(
+                    pool.matvec_argmax(&raw, &m_f32, &unit_x, &mut act, isa, None)
+                        .unwrap(),
+                    None,
+                    "contiguous matvec_argmax must return None on all-{bad_logit} logits"
+                );
+                assert_eq!(
+                    pool.matvec_argmax(
+                        &raw,
+                        &m_f32,
+                        &unit_x,
+                        &mut act,
+                        isa,
+                        Some(shortlist.as_slice()),
+                    )
+                    .unwrap(),
+                    None,
+                    "shortlisted matvec_argmax must return None on all-{bad_logit} logits"
+                );
+            }
+        }
+
+        // End-to-end NativeGemma3Engine fused greedy path (enabled via shortlist at temp=0.0):
+        // corrupting output_norm with NaN produces all-NaN normed activations -> fused greedy
+        // argmax observes zero finite logits -> generation halts immediately with typed
+        // `NonFiniteLogitsError` and emits ZERO tokens (never streaming token 0 up to max_tokens).
+        let raw_model = build_micro_functiongemma_bytes_for_test();
+        let mut engine = NativeGemma3Engine::from_gguf_with_kv_and_device(
+            GgufModelFile::from_bytes(raw_model).expect("open micro gemma3"),
+            256,
+            Some(KvPrecision::F32),
+            ComputeDevicePreference::Cpu,
+            DEFAULT_METAL_MIN_BATCH_OPS,
+        )
+        .expect("init micro gemma3");
+        let vocab_len = engine.tokenizer().vocab_size() as u32;
+        engine.set_router_vocab_shortlist((0..vocab_len).collect());
+        engine.output_norm.fill(f32::NAN);
+
+        let opts = NativeGenOptions {
+            max_tokens: 16,
+            temperature: 0.0,
+            top_k: 1,
+            top_p: 1.0,
+            seed: 42,
+            include_special_tokens: true,
+            stop_token_ids: Vec::new(),
+        };
+        let mut streamed_pieces = Vec::new();
+        let halt_err = engine
+            .generate_streaming("hello", &opts, |piece| {
+                streamed_pieces.push(piece.to_string());
+                true
+            })
+            .expect_err(
+                "all-NaN fused greedy logits must fail closed instead of streaming token 0",
+            );
+        let non_finite = halt_err
+            .downcast_ref::<super::super::gguf_loader::NonFiniteLogitsError>()
+            .expect("must return typed NonFiniteLogitsError");
+        assert_eq!(non_finite.vocab_size, engine.config.vocab_size);
+        assert!(
+            streamed_pieces.is_empty(),
+            "must emit zero tokens on all-non-finite logits, got: {streamed_pieces:?}"
+        );
+        assert_eq!(engine.cached_prefix_len(), 0);
+        assert_eq!(engine.kv_stats().seq_len, 0);
+
+        // Also verify `sample_active_logits_with_mask` directly when `scratch.logits` is all-NEG_INFINITY
+        // and when `last_greedy_argmax` is `Some(FusedGreedyOutcome::AllNonFinite)`.
+        let mut rng = SplitMix64::new(7);
+        let mut no_mask: Option<GemmaLogitMaskFn<'_>> = None;
+        engine.last_greedy_argmax = Some(FusedGreedyOutcome::AllNonFinite);
+        let fused_err = engine
+            .sample_active_logits_with_mask(&opts, &mut rng, &mut no_mask, None)
+            .expect_err("FusedGreedyOutcome::AllNonFinite must error");
+        assert!(fused_err
+            .downcast_ref::<super::super::gguf_loader::NonFiniteLogitsError>()
+            .is_some());
+
+        engine.scratch.logits.fill(f32::NEG_INFINITY);
+        let dense_neg_inf_err = engine
+            .sample_active_logits_with_mask(&opts, &mut rng, &mut no_mask, None)
+            .expect_err("all-NEG_INFINITY scratch logits must error");
+        assert!(dense_neg_inf_err
+            .downcast_ref::<super::super::gguf_loader::NonFiniteLogitsError>()
+            .is_some());
     }
 }

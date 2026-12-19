@@ -215,3 +215,180 @@ fn test_reject_outbound_credential_shapes_benign_auth_passes() {
     )
     .is_ok());
 }
+
+// ── §3.6 Response header redaction & true streamed byte accounting ───────
+
+#[tokio::test]
+async fn test_http_request_redacts_sensitive_and_secret_bearing_response_headers() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let addr = listener.local_addr().unwrap();
+
+    let gh_secret = format!("ghp_{}", "A1b2C3d4E5f6".repeat(3));
+    let gh_secret_for_srv = gh_secret.clone();
+    let srv = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = listener.accept().await {
+            let mut req = [0u8; 1024];
+            let _ = sock.read(&mut req).await;
+            let body = r#"{"ok":true}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\n\
+                 Content-Type: application/json\r\n\
+                 Set-Cookie: session_id=super_secret_cookie_value_999; HttpOnly; Secure\r\n\
+                 Set-Cookie: refresh_tok=second_cookie_secret_888; Path=/\r\n\
+                 X-Api-Key: opaque-internal-api-key-value-777\r\n\
+                 Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.leaked_auth_header\r\n\
+                 X-Auth-Token: raw-auth-token-666\r\n\
+                 X-Custom-Auth: Bearer eyJhbGciOiJIUzI1NiJ9.custom_header_bearer_555\r\n\
+                 X-Debug-Trace: trace-token={gh_secret_for_srv}\r\n\
+                 WWW-Authenticate: Bearer realm=\"selfware-api\"\r\n\
+                 X-Request-Id: req-benign-12345\r\n\
+                 Content-Length: {}\r\n\
+                 Connection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let res = HttpRequest
+        .execute(serde_json::json!({
+            "url": format!("http://127.0.0.1:{}/headers", addr.port()),
+            "timeout_secs": 5
+        }))
+        .await
+        .expect("loopback request should succeed");
+
+    let serialized = res.to_string();
+    for secret in [
+        "super_secret_cookie_value_999",
+        "second_cookie_secret_888",
+        "opaque-internal-api-key-value-777",
+        "leaked_auth_header",
+        "raw-auth-token-666",
+        "custom_header_bearer_555",
+        gh_secret.as_str(),
+    ] {
+        assert!(
+            !serialized.contains(secret),
+            "response headers leaked secret `{secret}` in tool output: {serialized}"
+        );
+    }
+
+    let hdrs = res["headers"].as_object().expect("headers object");
+    assert_eq!(hdrs["set-cookie"], "[REDACTED]");
+    assert_eq!(hdrs["x-api-key"], "[REDACTED]");
+    assert_eq!(hdrs["authorization"], "[REDACTED]");
+    assert_eq!(hdrs["x-auth-token"], "[REDACTED]");
+    assert_eq!(hdrs["x-custom-auth"], "[REDACTED]");
+    assert!(
+        hdrs["x-debug-trace"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("REDACTED"),
+        "expected secret shape in custom header to be redacted: {:?}",
+        hdrs.get("x-debug-trace")
+    );
+    // Benign metadata and bare realm challenges remain intact.
+    assert_eq!(hdrs["x-request-id"], "req-benign-12345");
+    assert_eq!(hdrs["www-authenticate"], "Bearer realm=\"selfware-api\"");
+    assert_eq!(res["truncated"], false);
+    assert_eq!(res["total_bytes"], 11);
+    assert_eq!(res["omitted_bytes"], 0);
+    assert_eq!(res["total_bytes_exact"], true);
+
+    let _ = srv.await;
+}
+
+#[tokio::test]
+async fn test_http_request_oversized_response_reports_truthful_total_and_omitted_bytes() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let addr = listener.local_addr().unwrap();
+
+    const OVERSIZED_LEN: usize = 130_000;
+    const CHUNKED_LEN: usize = 125_000;
+    let srv = tokio::spawn(async move {
+        for idx in 0..2 {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut req = [0u8; 1024];
+                let _ = sock.read(&mut req).await;
+                if idx == 0 {
+                    let payload = "x".repeat(OVERSIZED_LEN);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        payload.len(),
+                        payload
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else {
+                    // Chunked response without Content-Length header to prove bounded stream drain accounting.
+                    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(head.as_bytes()).await;
+                    let chunk_data = "y".repeat(25_000);
+                    for _ in 0..(CHUNKED_LEN / 25_000) {
+                        let frame = format!("{:X}\r\n{}\r\n", chunk_data.len(), chunk_data);
+                        let _ = sock.write_all(frame.as_bytes()).await;
+                    }
+                    let _ = sock.write_all(b"0\r\n\r\n").await;
+                }
+            }
+        }
+    });
+
+    // 1. Fixed Content-Length (130,000 bytes > 51,200 cap_bytes)
+    let fixed_res = HttpRequest
+        .execute(serde_json::json!({
+            "url": format!("http://127.0.0.1:{}/oversized-fixed", addr.port()),
+            "timeout_secs": 5
+        }))
+        .await
+        .expect("oversized fixed response should succeed");
+
+    assert_eq!(fixed_res["truncated"], true);
+    assert_eq!(fixed_res["cap_bytes"], 51_200);
+    assert_eq!(fixed_res["bytes_returned"], 50_000);
+    assert_eq!(fixed_res["total_bytes"], OVERSIZED_LEN as u64);
+    assert_eq!(fixed_res["total_bytes_exact"], true);
+    assert_eq!(fixed_res["omitted_bytes"], (OVERSIZED_LEN - 50_000) as u64);
+    assert_eq!(
+        fixed_res["omitted_bytes_at_least"],
+        (OVERSIZED_LEN - 50_000) as u64
+    );
+    let fixed_body = fixed_res["body"].as_str().expect("body string");
+    assert!(
+        fixed_body.contains("80000 omitted of 130000 total bytes"),
+        "expected truthful omitted/total byte counts in truncation marker: {}",
+        &fixed_body[fixed_body.len().saturating_sub(140)..]
+    );
+
+    // 2. Chunked Transfer-Encoding without Content-Length (125,000 bytes > 51,200 cap_bytes)
+    let chunked_res = HttpRequest
+        .execute(serde_json::json!({
+            "url": format!("http://127.0.0.1:{}/oversized-chunked", addr.port()),
+            "timeout_secs": 5
+        }))
+        .await
+        .expect("oversized chunked response should succeed");
+
+    assert_eq!(chunked_res["truncated"], true);
+    assert_eq!(chunked_res["bytes_returned"], 50_000);
+    assert_eq!(chunked_res["total_bytes"], CHUNKED_LEN as u64);
+    assert_eq!(chunked_res["total_bytes_exact"], true);
+    assert_eq!(chunked_res["omitted_bytes"], (CHUNKED_LEN - 50_000) as u64);
+    let chunked_body = chunked_res["body"].as_str().expect("body string");
+    assert!(
+        chunked_body.contains("75000 omitted of 125000 total bytes"),
+        "expected truthful chunked omitted/total byte counts in marker: {}",
+        &chunked_body[chunked_body.len().saturating_sub(140)..]
+    );
+
+    let _ = srv.await;
+}

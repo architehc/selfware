@@ -85,6 +85,11 @@ pub struct SessionResult {
     /// working tree vs `HEAD` and may include edits that predate the run).
     #[serde(default)]
     pub patch_baseline: String,
+    /// True strictly when every LLM attempt in the run reported complete,
+    /// reconciled provider token counts (including positive `total_tokens`)
+    /// with zero fallback estimates or unattributed restored floors.
+    #[serde(default)]
+    pub token_accounting_complete: bool,
     /// What the agent concluded: the final assistant response, trimmed.
     ///
     /// `None` when the run ended without a text answer (never started, failed
@@ -129,6 +134,17 @@ pub struct SessionResult {
     /// ended the run at, and the summary `line`. Omitted when none ran.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub done_check: Option<crate::agent::DoneCheckReport>,
+    /// Explicit structured backend transitions (`P1.1`) recorded during this run
+    /// (startup or mid-run offline fallback, approved provider recovery, or `/restore-primary`).
+    /// Omitted when no backend change occurred so unchanged runs preserve their byte-identical shape.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub backend_changes: Vec<crate::boot::offline_fallback::BackendChangeEvent>,
+    /// Deep-synthesis tasks queued while operating on Reflex offline fallback that remain pending.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub queued_work_pending: Vec<String>,
+    /// Deep-synthesis tasks explicitly restored when primary connectivity returned (`/restore-primary`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub queued_work_restored: Vec<String>,
 }
 
 /// Individual event emitted in `--output-format stream-json` mode.
@@ -276,8 +292,8 @@ pub fn try_emit_result_to<W: std::io::Write>(
     let json = session_result_json(result, grounding)
         .and_then(validated_jsonl_line)
         .ok_or_else(|| anyhow::anyhow!("failed to serialize headless structured session result"))?;
-    writeln!(writer, "{json}")?;
-    writer.flush()?;
+    writeln!(writer, "{json}").map_err(crate::errors::map_output_io_error)?;
+    writer.flush().map_err(crate::errors::map_output_io_error)?;
     Ok(json)
 }
 
@@ -649,7 +665,10 @@ impl JsonlProgressEmitter {
     pub fn take_io_error(&self) -> anyhow::Result<()> {
         let mut guard = self.io_error.lock().unwrap_or_else(|e| e.into_inner());
         match guard.take() {
-            Some(err) => Err(anyhow::Error::new(err).context("stream-json stdout write failed")),
+            Some(err) => {
+                Err(crate::errors::map_output_io_error(err)
+                    .context("stream-json stdout write failed"))
+            }
             None => Ok(()),
         }
     }
@@ -807,6 +826,23 @@ impl JsonlProgressEmitter {
                 serde_json::to_string(&HeadlessEvent::task_failed(reason)).ok()
             }
             ProgressEvent::TurnDecision { decision, detail } => {
+                if decision == "backend_change" {
+                    if let Ok(change) = serde_json::from_str::<
+                        crate::boot::offline_fallback::BackendChangeEvent,
+                    >(&detail)
+                    {
+                        let mut v = serde_json::to_value(&change).ok()?;
+                        if let Some(obj) = v.as_object_mut() {
+                            obj.insert("event".into(), "backend_change".into());
+                            obj.insert("decision".into(), "backend_change".into());
+                            obj.insert(
+                                "backend_change".into(),
+                                serde_json::to_value(&change).ok()?,
+                            );
+                        }
+                        return Some(v.to_string());
+                    }
+                }
                 // `reason`/`outcome` are the original (backward-compatible)
                 // keys; `decision`/`detail` name the same values plainly.
                 let mut v = serde_json::to_value(HeadlessEvent::turn_decision(
@@ -939,6 +975,7 @@ mod audit18_io_error_tests {
             outcome: "completed".to_string(),
             files_changed: 0,
             patch_baseline: "head".to_string(),
+            token_accounting_complete: true,
             answer: None,
             requirements_audit: None,
             partial: None,
@@ -946,6 +983,9 @@ mod audit18_io_error_tests {
             task_edited: None,
             review_coverage: None,
             done_check: None,
+            backend_changes: Vec::new(),
+            queued_work_pending: Vec::new(),
+            queued_work_restored: Vec::new(),
         };
         assert!(try_emit_result_to(FailingWriter, &result, None).is_err());
     }

@@ -22,12 +22,13 @@ env:
 
 permissions:
   contents: read
-  id-token: write  # Required for cosign keyless signing
 
 jobs:
   resolve:
     name: Resolve release revision
     runs-on: ubuntu-22.04
+    permissions:
+      contents: read
     outputs:
       sha: ${{ steps.resolve.outputs.sha }}
       tag: ${{ steps.resolve.outputs.tag }}
@@ -57,7 +58,7 @@ jobs:
           esac
 
       - name: Checkout release resolver
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       # Review finding: a manual dispatch could name a tag pointing at one
       # commit while building artifacts from the dispatch revision. Bind the
       # whole workflow to ONE immutable SHA up front: the existing tag's
@@ -76,7 +77,7 @@ jobs:
         run: cp scripts/resolve_release.py "$RUNNER_TEMP/resolve_release.py"
 
       - name: Checkout resolved release revision
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ steps.resolve.outputs.sha }}
 
@@ -85,10 +86,350 @@ jobs:
           RELEASE_TAG: ${{ steps.resolve.outputs.tag }}
         run: python3 "$RUNNER_TEMP/resolve_release.py" --validate-version "$RELEASE_TAG" Cargo.toml
 
+      - name: Require resolved release commit to be an ancestor of origin/main
+        env:
+          RELEASE_SHA: ${{ steps.resolve.outputs.sha }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin "+refs/heads/main:refs/remotes/origin/main" --depth=250
+          if ! git cat-file -e "${RELEASE_SHA}^{commit}" 2>/dev/null || ! git merge-base --is-ancestor "${RELEASE_SHA}" refs/remotes/origin/main 2>/dev/null; then
+            git fetch --no-tags --unshallow origin "+refs/heads/main:refs/remotes/origin/main" 2>/dev/null \
+              || git fetch --no-tags origin "+refs/heads/main:refs/remotes/origin/main"
+          fi
+          if ! git merge-base --is-ancestor "${RELEASE_SHA}" refs/remotes/origin/main; then
+            echo "::error::Refusing release: resolved commit ${RELEASE_SHA} is NOT an ancestor of origin/main (tags on unmerged side branches are forbidden)." >&2
+            exit 1
+          fi
+          echo "Verified ${RELEASE_SHA} is an ancestor of origin/main."
+
+  verify-ci-status:
+    name: Pre-sign CI & locked test gate
+    needs: resolve
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    permissions:
+      contents: read
+      checks: read
+      statuses: read
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_DEV_OPT_LEVEL: "2"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - name: Checkout resolved release revision
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+
+      - name: Verify resolved release SHA is merged on origin/main
+        env:
+          RELEASE_SHA: ${{ needs.resolve.outputs.sha }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin "+refs/heads/main:refs/remotes/origin/main" --depth=250
+          if ! git cat-file -e "${RELEASE_SHA}^{commit}" 2>/dev/null || ! git merge-base --is-ancestor "${RELEASE_SHA}" refs/remotes/origin/main 2>/dev/null; then
+            git fetch --no-tags --unshallow origin "+refs/heads/main:refs/remotes/origin/main" 2>/dev/null \
+              || git fetch --no-tags origin "+refs/heads/main:refs/remotes/origin/main"
+          fi
+          if ! git merge-base --is-ancestor "${RELEASE_SHA}" refs/remotes/origin/main; then
+            echo "::error::Refusing release: resolved commit ${RELEASE_SHA} is NOT an ancestor of origin/main." >&2
+            exit 1
+          fi
+
+      - name: Refuse release unless all paginated CI check-runs and commit statuses succeeded
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_SHA: ${{ needs.resolve.outputs.sha }}
+          RELEASE_SHA: ${{ needs.resolve.outputs.sha }}
+          CURRENT_RUN_ID: ${{ github.run_id }}
+          VERIFY_CI_MAX_WAIT_SECS: "9600"
+          VERIFY_CI_POLL_INTERVAL_SECS: "30"
+        run: |
+          set -euo pipefail
+          checks_file="${RUNNER_TEMP}/release_check_runs.ndjson"
+          statuses_file="${RUNNER_TEMP}/release_commit_statuses.ndjson"
+          verifier_py="${RUNNER_TEMP}/verify_ci_status.py"
+          cat > "$verifier_py" <<'PY'
+          import json, pathlib, re, sys
+
+          REQUIRED_CI_JOBS = (
+              "Test ubuntu-24.04 / default",
+              "Test ubuntu-24.04 / extras",
+              "Test macos-15 / default",
+              "Test macos-15 / extras",
+              "Build release ubuntu-24.04",
+              "Build release macos-15",
+              "Windows smoke (windows-2022)",
+              "Windows smoke (windows-11-arm)",
+              "Windows PowerShell installer (windows-latest)",
+              "Linux ARM64 engine & CLI checks",
+              "Red-team corpus gate ubuntu-24.04",
+              "Red-team corpus gate macos-15",
+              "Lint",
+              "Test (no default features)",
+              "Web WASM/WebGPU crate (fmt + clippy + unit tests)",
+              "Zed extension (unit tests + wasm32-wasip1)",
+              "VS Code extension (tsc + webview security unit tests)",
+              "Offline E2E, R1-R4 acceptance & editor graph journey",
+              "Docker source-build validation",
+              "Container 4-OS matrix (docker)",
+              "Container 4-OS matrix (podman)",
+              "MSRV (1.95.0) / default",
+              "MSRV (1.95.0) / extras",
+              "Benchmarks",
+              "Documentation",
+              "Security Audit",
+              "Code Coverage",
+              "Cargo Deny",
+          )
+          CONDITIONAL_SKIPPABLE_CI_JOBS = {
+              "Formal models changed?",
+              "Formal models (Lean)",
+          }
+
+          def load_json_stream(path: str) -> list[dict]:
+              raw = pathlib.Path(path).read_text(encoding="utf-8")
+              dec = json.JSONDecoder()
+              items: list[dict] = []
+              idx, n = 0, len(raw)
+              while idx < n:
+                  while idx < n and raw[idx].isspace():
+                      idx += 1
+                  if idx >= n:
+                      break
+                  obj, idx = dec.raw_decode(raw, idx)
+                  if isinstance(obj, list):
+                      items.extend(obj)
+                  elif isinstance(obj, dict):
+                      items.append(obj)
+                  else:
+                      raise ValueError(f"unexpected JSON payload in {path}: {type(obj).__name__}")
+              return items
+
+          def is_same_release_run(cr: dict, repo: str, current_run_id: str) -> bool:
+              if not current_run_id or not current_run_id.isdigit():
+                  return False
+              app_slug = ((cr.get("app") or {}).get("slug") or "").strip()
+              if app_slug and app_slug != "github-actions":
+                  return False
+              details_url = (cr.get("details_url") or "").strip()
+              if repo:
+                  prefix = f"https://github.com/{repo}/actions/runs/{current_run_id}/job/"
+                  job_tail = details_url[len(prefix):].split("?", 1)[0].split("#", 1)[0]
+                  return details_url.startswith(prefix) and job_tail.isdigit()
+              return bool(
+                  re.match(
+                      rf"^https://github\.com/[^/]+/[^/]+/actions/runs/{re.escape(current_run_id)}/job/[0-9]+(?:[?#].*)?$",
+                      details_url,
+                  )
+              )
+
+          def check_run_attempt_sort_key(cr: dict, idx: int) -> tuple:
+              cr_id = cr.get("id")
+              has_id = 1 if isinstance(cr_id, int) else 0
+              started_at = str(cr.get("started_at") or "")
+              completed_at = str(cr.get("completed_at") or "")
+              return (has_id, cr_id if isinstance(cr_id, int) else 0, started_at, completed_at, idx)
+
+          all_check_runs = load_json_stream(sys.argv[1])
+          commit_statuses = load_json_stream(sys.argv[2])
+          repo = sys.argv[3].strip()
+          current_run_id = sys.argv[4].strip()
+          allow_wait = len(sys.argv) > 5 and sys.argv[5] == "--allow-wait"
+
+          raw_other_check_runs = [
+              cr for cr in all_check_runs if not is_same_release_run(cr, repo, current_run_id)
+          ]
+
+          # A-P2-16: Collapse multiple check-run attempts for the same job identity to the latest attempt
+          # so a transient CI flake that passed on re-run is judged by its latest attempt, while a later
+          # failing or skipped re-run still fails closed.
+          latest_by_identity: dict[tuple[str, str], tuple[tuple, dict]] = {}
+          for idx, cr in enumerate(raw_other_check_runs):
+              app_slug = ((cr.get("app") or {}).get("slug") or "github-actions").strip()
+              name = (cr.get("name") or f"<unnamed-check-{idx}>").strip()
+              ident = (app_slug, name)
+              sort_key = check_run_attempt_sort_key(cr, idx)
+              prev = latest_by_identity.get(ident)
+              if prev is None or sort_key >= prev[0]:
+                  latest_by_identity[ident] = (sort_key, cr)
+
+          other_check_runs = [pair[1] for pair in latest_by_identity.values()]
+
+          incomplete_runs = [
+              (cr.get("name"), cr.get("status"), cr.get("details_url"))
+              for cr in other_check_runs
+              if cr.get("status") != "completed"
+          ]
+          bad_conclusions = []
+          for cr in other_check_runs:
+              if cr.get("status") != "completed":
+                  continue
+              c_name = (cr.get("name") or "").strip()
+              concl = cr.get("conclusion")
+              allowed = {"success", "skipped"} if c_name in CONDITIONAL_SKIPPABLE_CI_JOBS else {"success"}
+              if concl not in allowed:
+                  bad_conclusions.append((c_name, concl, cr.get("details_url")))
+
+          latest_status_by_ctx: dict[str, dict] = {}
+          for idx, st in enumerate(commit_statuses):
+              ctx = st.get("context") or f"<unnamed-{idx}>"
+              prev = latest_status_by_ctx.get(ctx)
+              if prev is None or (st.get("id") or 0) >= (prev.get("id") or 0):
+                  latest_status_by_ctx[ctx] = st
+
+          failed_statuses = [
+              (ctx, st.get("state"), st.get("target_url"))
+              for ctx, st in sorted(latest_status_by_ctx.items())
+              if st.get("state") in ("failure", "error") or st.get("state") not in ("success", "pending")
+          ]
+          pending_statuses = [
+              (ctx, st.get("state"), st.get("target_url"))
+              for ctx, st in sorted(latest_status_by_ctx.items())
+              if st.get("state") == "pending"
+          ]
+          bad_statuses = failed_statuses + pending_statuses
+
+          # Fail immediately if any latest completed check-run or commit status failed / was skipped / was neutral.
+          if bad_conclusions or failed_statuses:
+              print(
+                  "Refusing release (fail-closed CI gate): "
+                  f"bad_conclusions={bad_conclusions} failed_statuses={failed_statuses}",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          if len(other_check_runs) == 0:
+              if allow_wait:
+                  print("Waiting for CI check-runs to register on commit...", file=sys.stderr)
+                  sys.exit(2)
+              print(
+                  "Refusing release (fail-closed): zero non-self CI check-runs found for commit.",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          if incomplete_runs or pending_statuses:
+              if allow_wait:
+                  print(
+                      f"Waiting for {len(incomplete_runs)} in-progress check-run(s) and "
+                      f"{len(pending_statuses)} pending commit status(es) to complete...",
+                      file=sys.stderr,
+              )
+                  sys.exit(2)
+              print(
+                  "Refusing release (fail-closed CI gate): "
+                  f"incomplete={incomplete_runs} bad_statuses={bad_statuses}",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          succeeded_names = {
+              (cr.get("name") or "").strip()
+              for cr in other_check_runs
+              if cr.get("status") == "completed" and cr.get("conclusion") == "success"
+          }
+          missing_required = [
+              f"{req_job} (conclusion == success)"
+              for req_job in REQUIRED_CI_JOBS
+              if req_job not in succeeded_names
+          ]
+          if not (CONDITIONAL_SKIPPABLE_CI_JOBS & succeeded_names):
+              missing_required.append(
+                  "Formal models changed? or Formal models (Lean) (at least one conclusion == success)"
+              )
+
+          if missing_required:
+              if allow_wait:
+                  print(
+                      f"Waiting for {len(missing_required)} required CI job(s) to register/complete: {missing_required[:4]}...",
+                      file=sys.stderr,
+                  )
+                  sys.exit(2)
+              print(
+                  "Refusing release (fail-closed CI gate): "
+                  f"missing_required={missing_required} bad_statuses={bad_statuses}",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          if bad_statuses:
+              print(
+                  "Refusing release (fail-closed CI gate): "
+                  f"bad_statuses={bad_statuses}",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          print(
+              f"Commit CI gate passed: {len(other_check_runs)} latest non-self check-run(s) "
+              f"({len(REQUIRED_CI_JOBS)} required CI jobs green) and {len(latest_status_by_ctx)} commit status context(s) verified."
+          )
+          PY
+
+          elapsed=0
+          max_wait="${VERIFY_CI_MAX_WAIT_SECS:-0}"
+          poll_interval="${VERIFY_CI_POLL_INTERVAL_SECS:-30}"
+          while true; do
+            gh api --paginate "repos/${GITHUB_REPOSITORY}/commits/${RELEASE_SHA}/check-runs?per_page=100" \
+              --jq '.check_runs[]' > "$checks_file"
+            gh api --paginate "repos/${GITHUB_REPOSITORY}/commits/${RELEASE_SHA}/status?per_page=100" \
+              --jq '.statuses[]' > "$statuses_file"
+
+            wait_arg=()
+            if [ "$elapsed" -lt "$max_wait" ]; then
+              wait_arg=("--allow-wait")
+            fi
+
+            rc=0
+            python3 "$verifier_py" "$checks_file" "$statuses_file" "$GITHUB_REPOSITORY" "$CURRENT_RUN_ID" "${wait_arg[@]}" || rc=$?
+            if [ "$rc" -eq 0 ]; then
+              break
+            elif [ "$rc" -eq 2 ] && [ "$elapsed" -lt "$max_wait" ]; then
+              sleep "$poll_interval"
+              elapsed=$((elapsed + poll_interval))
+              continue
+            else
+              exit 1
+            fi
+          done
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libdbus-1-dev libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev libxcb-composite0-dev pkg-config
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: rustfmt
+
+      - name: Cache cargo registry
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-verify-ci-status-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-verify-ci-status-
+
+      - name: Run release integrity, formatting, web crate, and locked red-team gates
+        run: |
+          python3 -m unittest discover -s scripts/tests -v
+          cargo fmt --all -- --check
+          cargo test --locked -p selfware-web
+          cargo test --locked --test redteam_gate_test
+
   build:
     name: Build ${{ matrix.target }}
     needs: resolve
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -126,17 +467,17 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ needs.resolve.outputs.sha }}
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: ${{ matrix.target }}
 
       - name: Cache cargo registry
-        uses: actions/cache@v5
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: |
             ~/.cargo/registry
@@ -172,7 +513,7 @@ jobs:
           echo "PKG_CONFIG_PATH=/usr/lib/aarch64-linux-gnu/pkgconfig" >> $GITHUB_ENV
 
       - name: Build release binary
-        run: cargo build --release --features extras,vendored-openssl --target ${{ matrix.target }}
+        run: cargo build --release --locked --features extras,vendored-openssl --target ${{ matrix.target }}
 
       - name: Prepare archive (Linux tar.gz)
         if: matrix.archive == 'tar.gz'
@@ -203,11 +544,33 @@ jobs:
             ./dist/bin/llama-server --version
             BENCH_BOOT_DIR="$(mktemp -d)"
             cp "${MODEL_DEST}" "${BENCH_BOOT_DIR}/"
-            if ! SELFWARE_BOOT_DIR="${BENCH_BOOT_DIR}" ./dist/selfware boot --bench --json > "${{ matrix.name }}.boot-bench.json"; then
-              cat "${{ matrix.name }}.boot-bench.json" || true
+            bench_rc=0
+            SELFWARE_BOOT_DIR="${BENCH_BOOT_DIR}" ./dist/selfware boot --bench --json > "${{ matrix.name }}.boot-bench.json" || bench_rc=$?
+            if [ "$bench_rc" -ne 0 ] || [ ! -s "${{ matrix.name }}.boot-bench.json" ]; then
+              echo "::error::Linux boot --bench failed or wrote empty report (rc=${bench_rc}; all_run_axes_passed=true required)" >&2
+              cat "${{ matrix.name }}.boot-bench.json" >&2 || true
               exit 1
             fi
-            python3 -c 'import json, sys; r = json.load(open(sys.argv[1], encoding="utf-8")); assert r["axis1_passed"] == 12 and r["axis2_passed"] == 16 and r["zero_fabrication_passed"] == 8 and r["required_tool_routing_passed"] >= 7 and r["axis4_perf_status"] == "Pass" and len(r["perf_matrix"]) >= 2, r; print("Linux x86_64 boot --bench PASS:", r["axis3_note"], "|", r["axis4_note"])' "${{ matrix.name }}.boot-bench.json"
+            python3 - "${{ matrix.name }}.boot-bench.json" "${bench_rc}" <<'PY'
+            import json, sys
+            r = json.load(open(sys.argv[1], encoding="utf-8"))
+            rc = int(sys.argv[2])
+            assert rc == 0, f"boot --bench must exit 0 for release sign-off, got {rc}"
+            axis1_ok = r.get("axis1_hardware_status") == "Pass" and r.get("axis1_passed") == 12
+            axis2_ok = r.get("axis2_chaos_status") == "Pass" and r.get("axis2_passed") == 16
+            axis3_ok = r.get("axis3_functiongemma_status") == "Pass"
+            axis4_ok = (
+                r.get("axis4_perf_status") == "Pass"
+                and isinstance(r.get("perf_matrix"), list)
+                and len(r["perf_matrix"]) >= 2
+                and any(isinstance(row, dict) and row.get("measured_live") is True for row in r["perf_matrix"])
+            )
+            assert axis1_ok and axis2_ok and axis3_ok and axis4_ok, r
+            assert r.get("zero_fabrication_passed") == 8 and r.get("required_tool_routing_passed", 0) >= 7, r
+            assert "zero_egress_verified" in r and r["zero_egress_verified"] is True, r
+            assert r.get("all_run_axes_passed") is True, r
+            print("Linux x86_64 boot --bench PASS (rc=0, all_run_axes_passed=true):", r["axis3_note"], "|", r["axis4_note"])
+            PY
             rm -rf "${BENCH_BOOT_DIR}"
           elif [ "${{ matrix.target }}" = "aarch64-unknown-linux-gnu" ]; then
             LLAMA_URL="https://github.com/ggml-org/llama.cpp/releases/download/b12859/llama-b12859-bin-ubuntu-arm64.tar.gz"
@@ -253,11 +616,33 @@ jobs:
             ./dist/bin/llama-server --version
             BENCH_BOOT_DIR="$(mktemp -d)"
             cp "${MODEL_DEST}" "${BENCH_BOOT_DIR}/"
-            if ! SELFWARE_BOOT_DIR="${BENCH_BOOT_DIR}" ./dist/selfware boot --bench --json > "${{ matrix.name }}.boot-bench.json"; then
-              cat "${{ matrix.name }}.boot-bench.json" || true
+            bench_rc=0
+            SELFWARE_BOOT_DIR="${BENCH_BOOT_DIR}" ./dist/selfware boot --bench --json > "${{ matrix.name }}.boot-bench.json" || bench_rc=$?
+            if [ "$bench_rc" -ne 0 ] || [ ! -s "${{ matrix.name }}.boot-bench.json" ]; then
+              echo "::error::macOS boot --bench failed or wrote empty report (rc=${bench_rc}; all_run_axes_passed=true required)" >&2
+              cat "${{ matrix.name }}.boot-bench.json" >&2 || true
               exit 1
             fi
-            python3 -c 'import json, sys; r = json.load(open(sys.argv[1], encoding="utf-8")); assert r["axis1_passed"] == 12 and r["axis2_passed"] == 16 and r["zero_fabrication_passed"] == 8 and r["required_tool_routing_passed"] >= 7 and r["axis4_perf_status"] == "Pass" and len(r["perf_matrix"]) >= 2, r; print("macOS aarch64 boot --bench PASS:", r["axis3_note"], "|", r["axis4_note"])' "${{ matrix.name }}.boot-bench.json"
+            python3 - "${{ matrix.name }}.boot-bench.json" "${bench_rc}" <<'PY'
+            import json, sys
+            r = json.load(open(sys.argv[1], encoding="utf-8"))
+            rc = int(sys.argv[2])
+            assert rc == 0, f"boot --bench must exit 0 for release sign-off, got {rc}"
+            axis1_ok = r.get("axis1_hardware_status") == "Pass" and r.get("axis1_passed") == 12
+            axis2_ok = r.get("axis2_chaos_status") == "Pass" and r.get("axis2_passed") == 16
+            axis3_ok = r.get("axis3_functiongemma_status") == "Pass"
+            axis4_ok = (
+                r.get("axis4_perf_status") == "Pass"
+                and isinstance(r.get("perf_matrix"), list)
+                and len(r["perf_matrix"]) >= 2
+                and any(isinstance(row, dict) and row.get("measured_live") is True for row in r["perf_matrix"])
+            )
+            assert axis1_ok and axis2_ok and axis3_ok and axis4_ok, r
+            assert r.get("zero_fabrication_passed") == 8 and r.get("required_tool_routing_passed", 0) >= 7, r
+            assert "zero_egress_verified" in r and r["zero_egress_verified"] is True, r
+            assert r.get("all_run_axes_passed") is True, r
+            print("macOS aarch64 boot --bench PASS (rc=0, all_run_axes_passed=true):", r["axis3_note"], "|", r["axis4_note"])
+            PY
             rm -rf "${BENCH_BOOT_DIR}"
           fi
           cd dist
@@ -417,23 +802,53 @@ jobs:
             throw "Model SHA256 mismatch: expected $modelSha, got $actualModelSha"
           }
 
-          # End-to-end Windows smoke test: pure-Rust boot --check + live 4-axis boot --bench
-          & .\dist\selfware.exe --config dist\selfware.toml.example boot --check
-          if ($LASTEXITCODE -ne 0) {
-            throw "End-to-end Windows boot --check (FunctionGemma 270M round-trip) failed"
-          }
-          $benchBootDir = Join-Path $env:RUNNER_TEMP "selfware-bench-boot"
-          New-Item -ItemType Directory -Force -Path $benchBootDir | Out-Null
-          Copy-Item -Path $modelDest -Destination (Join-Path $benchBootDir "functiongemma-270m-it-UD-Q6_K_XL.gguf") -Force
+          # End-to-end Windows smoke test: isolated workspace boot --check + live 4-axis boot --bench
+          # Stage an archive-backed boot sandbox outside AppData (which hard-deny blocks in allowed_paths)
+          # with the verified pinned b12859 zip alongside llama-server.exe and FunctionGemma 270M GGUF.
+          $checkBootDir = Join-Path (Get-Location).Path "boot-check-sandbox"
+          $checkBinDir = Join-Path $checkBootDir "bin"
+          Remove-Item -Recurse -Force $checkBootDir -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path $checkBinDir | Out-Null
+          Copy-Item -Path "dist/bin/*" -Destination $checkBinDir -Force
+          Copy-Item -Path "llama-win.zip" -Destination (Join-Path $checkBinDir "llama-b12859-bin-win-cpu-x64.zip") -Force
+          Set-Content -LiteralPath (Join-Path $checkBinDir ".runtime-sha256") -Value $llamaSha -Encoding ascii
+          $llamaBinSha = (Get-FileHash -Path (Join-Path $checkBinDir "llama-server.exe") -Algorithm SHA256).Hash.ToLower()
+          Set-Content -LiteralPath (Join-Path $checkBinDir ".runtime-bin-sha256") -Value $llamaBinSha -Encoding ascii
+          Copy-Item -Path $modelDest -Destination (Join-Path $checkBootDir "functiongemma-270m-it-UD-Q6_K_XL.gguf") -Force
+          $checkToml = Join-Path $checkBootDir "selfware.toml"
+          @(
+            'endpoint = "http://127.0.0.1:8787/v1"',
+            'model = "boot-assistant"',
+            'max_tokens = 4096',
+            'context_length = 32768',
+            'temperature = 0.1'
+          ) | Set-Content -LiteralPath $checkToml -Encoding utf8
+
           $prevBootDir = $env:SELFWARE_BOOT_DIR
-          $env:SELFWARE_BOOT_DIR = $benchBootDir
+          $prevLlamaServer = $env:LLAMA_SERVER
+          $prevPath = $env:PATH
+          $env:SELFWARE_BOOT_DIR = $checkBootDir
+          $env:LLAMA_SERVER = (Join-Path $checkBinDir "llama-server.exe")
+          $env:PATH = "$checkBinDir;$prevPath"
           try {
-            & .\dist\selfware.exe boot --bench --json | Out-File -FilePath "${{ matrix.name }}.boot-bench.json" -Encoding utf8
+            & .\dist\selfware.exe --config $checkToml boot --check
             if ($LASTEXITCODE -ne 0) {
-              if (Test-Path "${{ matrix.name }}.boot-bench.json") {
-                Get-Content -Raw -Path "${{ matrix.name }}.boot-bench.json" | Write-Host
-              }
-              throw "Windows boot --bench --json failed"
+              throw "End-to-end Windows boot --check (FunctionGemma 270M round-trip) failed"
+            }
+
+            $prevEapBench = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            try {
+              & .\dist\selfware.exe boot --bench --json | Out-File -FilePath "${{ matrix.name }}.boot-bench.json" -Encoding utf8
+              $benchExit = $LASTEXITCODE
+            } finally {
+              $ErrorActionPreference = $prevEapBench
+            }
+            if ($benchExit -ne 0) {
+              throw "Windows boot --bench --json failed with exit code $benchExit (all_run_axes_passed=true and exit 0 required)"
+            }
+            if ((-not (Test-Path -LiteralPath "${{ matrix.name }}.boot-bench.json" -PathType Leaf)) -or ((Get-Item -LiteralPath "${{ matrix.name }}.boot-bench.json").Length -le 0)) {
+              throw "Windows boot --bench --json failed without writing a report (exit=$benchExit)"
             }
           } finally {
             if ($null -eq $prevBootDir) {
@@ -441,18 +856,32 @@ jobs:
             } else {
               $env:SELFWARE_BOOT_DIR = $prevBootDir
             }
-            Remove-Item -Recurse -Force $benchBootDir -ErrorAction SilentlyContinue
+            if ($null -eq $prevLlamaServer) {
+              Remove-Item Env:LLAMA_SERVER -ErrorAction SilentlyContinue
+            } else {
+              $env:LLAMA_SERVER = $prevLlamaServer
+            }
+            $env:PATH = $prevPath
+            Remove-Item -Recurse -Force $checkBootDir -ErrorAction SilentlyContinue
           }
-          $benchReport = Get-Content -Raw -Path "${{ matrix.name }}.boot-bench.json" | ConvertFrom-Json
-          if ($benchReport.axis1_passed -ne 12 -or $benchReport.axis2_passed -ne 16 -or $benchReport.zero_fabrication_passed -ne 8 -or $benchReport.required_tool_routing_passed -lt 7 -or $benchReport.axis4_perf_status -ne "Pass" -or $benchReport.perf_matrix.Count -lt 2) {
-            throw "Windows boot --bench regression: axis1=$($benchReport.axis1_passed)/12 axis2=$($benchReport.axis2_passed)/16 req=$($benchReport.required_tool_routing_passed)/8 axis4=$($benchReport.axis4_perf_status)"
+          $benchReport = Get-Content -Raw -Path "${{ matrix.name }}.boot-bench.json" | ConvertFrom-Json -ErrorAction Stop
+          $hasZeroEgressProp = $null -ne $benchReport.PSObject.Properties['zero_egress_verified']
+          $zeroEgressOk = $hasZeroEgressProp -and ($benchReport.zero_egress_verified -is [bool]) -and ($benchReport.zero_egress_verified -eq $true)
+          $axis1Ok = ($benchReport.axis1_hardware_status -eq "Pass") -and ($benchReport.axis1_passed -eq 12)
+          $axis2Ok = ($benchReport.axis2_chaos_status -eq "Pass") -and ($benchReport.axis2_passed -eq 16)
+          $axis3Ok = ($benchReport.axis3_functiongemma_status -eq "Pass")
+          $measuredLiveOk = @($benchReport.perf_matrix | Where-Object { $_.measured_live -eq $true }).Count -ge 1
+          $axis4Ok = ($benchReport.axis4_perf_status -eq "Pass") -and ($benchReport.perf_matrix.Count -ge 2) -and $measuredLiveOk
+          $allAxesOk = ($benchExit -eq 0) -and ($benchReport.all_run_axes_passed -eq $true) -and $axis3Ok
+          if ((-not $axis1Ok) -or (-not $axis2Ok) -or (-not $axis4Ok) -or (-not $allAxesOk) -or $benchReport.zero_fabrication_passed -ne 8 -or (-not $zeroEgressOk) -or $benchReport.required_tool_routing_passed -lt 7) {
+            throw "Windows boot --bench regression (exit=$benchExit): axis1=$($benchReport.axis1_passed)/12 ($($benchReport.axis1_hardware_status)) axis2=$($benchReport.axis2_passed)/16 ($($benchReport.axis2_chaos_status)) axis3=$($benchReport.axis3_functiongemma_status) zero_fab=$($benchReport.zero_fabrication_passed)/8 zero_egress=$zeroEgressOk req=$($benchReport.required_tool_routing_passed)/8 axis4=$($benchReport.axis4_perf_status) all_passed=$($benchReport.all_run_axes_passed)"
           }
-          Write-Host "Windows x86_64 boot --bench PASS: $($benchReport.axis3_note) | $($benchReport.axis4_note)"
+          Write-Host "Windows x86_64 boot --bench PASS (exit=0, all_run_axes_passed=true): $($benchReport.axis3_note) | $($benchReport.axis4_note)"
 
           Compress-Archive -Path "dist/*" -DestinationPath "${{ matrix.name }}.zip" -Force
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ matrix.name }}
           path: |
@@ -465,14 +894,16 @@ jobs:
     name: Generate SBOM
     needs: resolve
     runs-on: ubuntu-22.04
+    permissions:
+      contents: read
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ needs.resolve.outputs.sha }}
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       - name: Install cargo-cyclonedx
         run: cargo install cargo-cyclonedx --version 0.5.7 --locked
@@ -480,12 +911,15 @@ jobs:
       - name: Generate target-aligned CycloneDX SBOMs
         run: |
           set -euo pipefail
+          cargo metadata --locked --format-version 1 >/dev/null
           mkdir -p sbom
           while read -r target artifact; do
             rm -f selfware.cdx.json
+            cargo fetch --locked --target "$target"
             cargo cyclonedx --format json \
               --features extras,vendored-openssl \
               --target "$target"
+            git diff --exit-code -- Cargo.lock
             test -f selfware.cdx.json
             mv selfware.cdx.json "sbom/${artifact}.sbom.cdx.json"
           done <<'TARGETS'
@@ -497,36 +931,38 @@ jobs:
           TARGETS
 
       - name: Upload SBOM artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: sbom
           path: sbom/*.sbom.cdx.json
 
   release:
     name: Create Release
-    needs: [build, sbom, resolve]
+    needs: [build, sbom, verify-ci-status, resolve]
     runs-on: ubuntu-22.04
     permissions:
       contents: write
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ needs.resolve.outputs.sha }}
 
       - name: Download all artifacts
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           path: artifacts
 
       - name: List artifacts
         run: find artifacts -type f
 
-      - name: Generate SHA256SUMS manifest
+      - name: Stage Day-0 installers and generate SHA256SUMS manifest
         run: |
           set -euo pipefail
-          mkdir -p sha256-stage
+          mkdir -p artifacts/installers sha256-stage
+          cp scripts/install.sh artifacts/installers/install.sh
+          cp scripts/install.ps1 artifacts/installers/install.ps1
           release_files=(
             artifacts/selfware-linux-x86_64/selfware-linux-x86_64.tar.gz
             artifacts/selfware-linux-x86_64/selfware-linux-x86_64.boot-bench.json
@@ -542,6 +978,8 @@ jobs:
             artifacts/sbom/selfware-macos-aarch64.sbom.cdx.json
             artifacts/sbom/selfware-macos-x86_64.sbom.cdx.json
             artifacts/sbom/selfware-windows-x86_64.sbom.cdx.json
+            artifacts/installers/install.sh
+            artifacts/installers/install.ps1
           )
           for f in "${release_files[@]}"; do
             test -f "$f"
@@ -551,10 +989,19 @@ jobs:
           cat SHA256SUMS
 
       - name: Upload SHA256SUMS artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: sha256sums
           path: SHA256SUMS
+
+      - name: Upload staged installers artifact for keyless signing
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: installers
+          path: |
+            artifacts/installers/install.sh
+            artifacts/installers/install.ps1
+          if-no-files-found: error
 
       - name: Get version from tag
         id: version
@@ -562,13 +1009,13 @@ jobs:
           RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
         run: echo "version=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
 
-      - name: Create Release
-        uses: softprops/action-gh-release@v2
+      - name: Create Draft Release (unpublished until signed and verified)
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           tag_name: ${{ steps.version.outputs.version }}
           target_commitish: ${{ needs.resolve.outputs.sha }}
           name: Selfware ${{ steps.version.outputs.version }}
-          draft: ${{ github.event.inputs.draft || false }}
+          draft: true
           prerelease: ${{ contains(steps.version.outputs.version, 'alpha') || contains(steps.version.outputs.version, 'beta') || contains(steps.version.outputs.version, 'rc') }}
           generate_release_notes: true
           files: |
@@ -587,6 +1034,8 @@ jobs:
             artifacts/sbom/selfware-macos-aarch64.sbom.cdx.json
             artifacts/sbom/selfware-macos-x86_64.sbom.cdx.json
             artifacts/sbom/selfware-windows-x86_64.sbom.cdx.json
+            artifacts/installers/install.sh
+            artifacts/installers/install.ps1
 
   verify-release:
     name: Verify signed release assets and cosign blobs
@@ -596,7 +1045,7 @@ jobs:
       contents: read
     steps:
       - name: Install cosign
-        uses: sigstore/cosign-installer@v3
+        uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
 
       - name: Get version
         id: version
@@ -604,7 +1053,7 @@ jobs:
           RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
         run: echo "version=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
 
-      # Regression guard: fail if any shipped archive, target-aligned SBOM or
+      # Regression guard: fail if any shipped archive, target-aligned SBOM, installer, or
       # keyless-signing evidence is missing or fails cryptographic verification.
       - name: Download and cryptographically verify every expected asset
         env:
@@ -629,6 +1078,8 @@ jobs:
             selfware-macos-aarch64.sbom.cdx.json
             selfware-macos-x86_64.sbom.cdx.json
             selfware-windows-x86_64.sbom.cdx.json
+            install.sh
+            install.ps1
           )
           for asset in "${assets[@]}"; do
             for suffix in "" .sig .pem .cert; do
@@ -653,22 +1104,22 @@ jobs:
 
   sign-release:
     name: Sign Release Artifacts
-    needs: [release, resolve]
-    runs-on: ubuntu-latest
+    needs: [release, verify-ci-status, resolve]
+    runs-on: ubuntu-22.04
     permissions:
       id-token: write  # Required for keyless signing
       contents: write  # Required to attach signatures to release
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ needs.resolve.outputs.sha }}
 
       - name: Install cosign
-        uses: sigstore/cosign-installer@v3
+        uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
 
       - name: Download all artifacts
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           path: artifacts
 
@@ -690,11 +1141,12 @@ jobs:
         env:
           COSIGN_EXPERIMENTAL: "1"
 
-      - name: Upload signatures to release
-        uses: softprops/action-gh-release@v2
+      - name: Upload signatures to draft release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           tag_name: ${{ needs.resolve.outputs.tag }}
           target_commitish: ${{ needs.resolve.outputs.sha }}
+          draft: true
           files: |
             artifacts/selfware-*/*.sig
             artifacts/selfware-*/*.pem
@@ -705,3 +1157,23 @@ jobs:
             artifacts/sha256sums/*.sig
             artifacts/sha256sums/*.pem
             artifacts/sha256sums/*.cert
+            artifacts/installers/*.sig
+            artifacts/installers/*.pem
+            artifacts/installers/*.cert
+
+  publish-release:
+    name: Publish Verified Release
+    needs: [verify-release, sign-release, release, verify-ci-status, resolve]
+    if: ${{ !(inputs.draft || false) }}
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - name: Publish cryptographically verified draft release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+        run: |
+          set -euo pipefail
+          gh release edit "$RELEASE_TAG" --repo "${GITHUB_REPOSITORY}" --draft=false

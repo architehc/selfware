@@ -20,23 +20,54 @@ const MAX_SOURCE_SCAN_BYTES: u64 = 128 * 1024;
 static TMP_PROFILE_SEQ: AtomicU64 = AtomicU64::new(0);
 static FAILED_ARENA_PROFILE_LOADS: OnceLock<Mutex<HashMap<PathBuf, String>>> = OnceLock::new();
 static FAILED_ARENA_PROFILE_SAVES: OnceLock<Mutex<HashMap<PathBuf, String>>> = OnceLock::new();
-static ARENA_PROFILE_PROCESS_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> =
+static ARENA_PROFILE_PROCESS_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<ProcessArenaLock>>>> =
     OnceLock::new();
 
-fn process_arena_profile_lock(validated_root: &Path) -> Arc<Mutex<()>> {
+#[derive(Default)]
+struct ProcessArenaLock {
+    locked: Mutex<bool>,
+    cvar: std::sync::Condvar,
+}
+
+impl ProcessArenaLock {
+    fn lock_owned(self: Arc<Self>) -> OwnedProcessArenaGuard {
+        let mut guard = self.locked.lock().unwrap_or_else(|e| e.into_inner());
+        while *guard {
+            guard = self.cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+        *guard = true;
+        drop(guard);
+        OwnedProcessArenaGuard { lock: self }
+    }
+}
+
+struct OwnedProcessArenaGuard {
+    lock: Arc<ProcessArenaLock>,
+}
+
+impl Drop for OwnedProcessArenaGuard {
+    fn drop(&mut self) {
+        let mut guard = self.lock.locked.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = false;
+        self.lock.cvar.notify_one();
+    }
+}
+
+fn process_arena_profile_lock(validated_root: &Path) -> Arc<ProcessArenaLock> {
     let registry = ARENA_PROFILE_PROCESS_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut guard = registry.lock().unwrap_or_else(|e| e.into_inner());
     Arc::clone(
         guard
             .entry(validated_root.to_path_buf())
-            .or_insert_with(|| Arc::new(Mutex::new(()))),
+            .or_insert_with(|| Arc::new(ProcessArenaLock::default())),
     )
 }
 
 struct ArenaProfileLockGuard {
-    _process_mutex: Arc<Mutex<()>>,
-    _process_guard: std::sync::MutexGuard<'static, ()>,
+    // Declared BEFORE `_process_guard` so `ArenaProfileLockGuard::drop` unlocks `lock_file`
+    // and closes its file descriptor BEFORE `_process_guard` releases the in-process lock.
     lock_file: File,
+    _process_guard: OwnedProcessArenaGuard,
 }
 
 impl Drop for ArenaProfileLockGuard {
@@ -46,12 +77,7 @@ impl Drop for ArenaProfileLockGuard {
 }
 
 fn acquire_arena_profile_lock(validated_root: &Path) -> std::io::Result<ArenaProfileLockGuard> {
-    let process_mutex = process_arena_profile_lock(validated_root);
-    // SAFETY: `_process_mutex` keeps the `Arc<Mutex<()>>` alive for the lifetime of
-    // `ArenaProfileLockGuard`, and field drop order drops `_process_guard` BEFORE `_process_mutex`.
-    let raw_guard = process_mutex.lock().unwrap_or_else(|e| e.into_inner());
-    let static_guard: std::sync::MutexGuard<'static, ()> =
-        unsafe { std::mem::transmute(raw_guard) };
+    let process_guard = process_arena_profile_lock(validated_root).lock_owned();
 
     #[cfg(unix)]
     let lock_file = {
@@ -129,9 +155,8 @@ fn acquire_arena_profile_lock(validated_root: &Path) -> std::io::Result<ArenaPro
 
     lock_file.lock()?;
     Ok(ArenaProfileLockGuard {
-        _process_mutex: process_mutex,
-        _process_guard: static_guard,
         lock_file,
+        _process_guard: process_guard,
     })
 }
 
@@ -1030,6 +1055,15 @@ pub fn classify_debt_boss_archetype_with_completeness(
     (boss_name, effective_hp, max_hp)
 }
 
+fn value_carries_nonempty_warnings(v: &Value) -> bool {
+    v["warnings"].as_array().is_some_and(|arr| !arr.is_empty())
+        || v["warning_count"].as_u64().unwrap_or(0) > 0
+        || v["evidence"]["warnings"]
+            .as_array()
+            .is_some_and(|arr| !arr.is_empty())
+        || v["evidence"]["warning_count"].as_u64().unwrap_or(0) > 0
+}
+
 /// Compute Debt Boss state from the activity JSON returned by `read_workspace_activity`.
 pub fn compute_debt_boss_state(activity: &Value, peak_hp: u64, drill_damage: u64) -> DebtBossState {
     let status = activity["status"].as_str().unwrap_or("unavailable");
@@ -1107,10 +1141,13 @@ pub fn compute_debt_boss_state(activity: &Value, peak_hp: u64, drill_damage: u64
         && activity["signal_state"].as_str() != Some("degraded")
         && activity["trust_state"].as_str() != Some("degraded")
         && activity["health"].as_str() != Some("degraded")
+        && activity["degraded_rows"].as_u64().unwrap_or(0) == 0
         && activity["token_accounting_complete"].as_bool() != Some(false);
     let mut any_agent_warning = activity["signal_state"].as_str() == Some("warning")
         || activity["trust_state"].as_str() == Some("warning")
-        || activity["health"].as_str() == Some("warning");
+        || activity["health"].as_str() == Some("warning")
+        || activity["warning_rows"].as_u64().unwrap_or(0) > 0
+        || value_carries_nonempty_warnings(activity);
     let mut any_warning_phase = false;
     let mut unreviewed = 0u64;
     let mut untested = 0u64;
@@ -1163,6 +1200,7 @@ pub fn compute_debt_boss_state(activity: &Value, peak_hp: u64, drill_damage: u64
             || agent["signal_state"].as_str() == Some("warning")
             || agent["trust_state"].as_str() == Some("warning")
             || agent["health"].as_str() == Some("warning")
+            || value_carries_nonempty_warnings(agent)
             || agent["caveat"]
                 .as_str()
                 .is_some_and(|c| !c.trim().is_empty())
@@ -1299,6 +1337,10 @@ pub fn compute_debt_boss_state(activity: &Value, peak_hp: u64, drill_damage: u64
                 outstanding * 25
             ));
         }
+    } else if had_stale_agents || any_agent_warning || any_warning_phase {
+        quests.push(
+            "Inspect active warning / caveat signals before declaring clear (+25 XP)".to_string(),
+        );
     } else {
         quests.push(
             "All observed agent obligations cleared — press [b] for a code drill".to_string(),
@@ -1362,14 +1404,32 @@ pub fn compute_debt_boss_state(activity: &Value, peak_hp: u64, drill_damage: u64
         "observed_signals"
     };
 
-    let status_suffix = if obs_complete { "" } else { " · INCOMPLETE" };
+    // Honest status (`AGENTS.md` Rule 3): withhold `"Arena Clear (0 Observed Debt Obligations)"`
+    // whenever `trust_state` is `"warning"` or `"degraded"`, even if counted HP obligations are 0.
+    let final_boss_name = if boss_name == "Arena Clear (0 Observed Debt Obligations)" {
+        match trust_state {
+            "degraded" => "Phantom Specter (Unbounded / Uncertain Mutations)",
+            "warning" => "Sentinel Ward (Active Warning Signals — Not Clear)",
+            _ => boss_name,
+        }
+    } else {
+        boss_name
+    };
+
+    let status_suffix = if !obs_complete {
+        " · INCOMPLETE"
+    } else if trust_state == "warning" {
+        " · WARNING"
+    } else {
+        ""
+    };
     let status_label = format!(
         "{} agent(s) observed ({running} running) · failed={failed_runs} · unreviewed={unreviewed} · untested={untested}{status_suffix}",
         agents.len()
     );
 
     DebtBossState {
-        boss_name: boss_name.to_string(),
+        boss_name: final_boss_name.to_string(),
         current_hp: effective_hp,
         raw_hp,
         max_hp,
@@ -1546,38 +1606,78 @@ pub fn generate_workspace_drill(workspace_root: &Path, seed: usize) -> BossBattl
     }
 }
 
-fn resolve_grounded_symbol_span(
+fn read_workspace_relative_discovery_file(workspace_root: &Path, rel_path: &str) -> Option<String> {
+    if rel_path.is_empty() || rel_path.contains('\0') {
+        return None;
+    }
+    let rel = Path::new(rel_path);
+    if rel.is_absolute() {
+        return None;
+    }
+    let root_meta = std::fs::symlink_metadata(workspace_root).ok()?;
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return None;
+    }
+    let mut current = workspace_root.to_path_buf();
+    let comps: Vec<_> = rel.components().collect();
+    if comps.is_empty() {
+        return None;
+    }
+    for (idx, comp) in comps.iter().enumerate() {
+        let std::path::Component::Normal(seg) = comp else {
+            return None;
+        };
+        current.push(seg);
+        if idx + 1 < comps.len() {
+            let dir_meta = std::fs::symlink_metadata(&current).ok()?;
+            if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+                return None;
+            }
+        }
+    }
+    crate::evolve::graph::read_broad_discovery_utf8(&current).ok()
+}
+
+fn resolve_grounded_symbol_span_in_workspace(
+    workspace_root: &Path,
     rel_path: &str,
     target_symbol: &str,
     fallback_start: usize,
     window_lines: usize,
-) -> (usize, usize) {
-    let candidates = [
-        PathBuf::from(rel_path),
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(rel_path),
-    ];
-    for candidate in &candidates {
-        if let Ok(content) = crate::tools::file::read_to_string_capped(
-            candidate,
-            crate::tools::file::MAX_SOURCE_READ_SIZE,
-        ) {
-            let total_lines = content.lines().count().max(1);
-            if let Some(found_idx) = content.lines().position(|l| l.contains(target_symbol)) {
-                let start = found_idx + 1;
-                let end = (start + window_lines).min(total_lines);
-                return (start, end);
-            }
-            let clamped_start = fallback_start.clamp(1, total_lines);
-            let clamped_end = (clamped_start + window_lines).min(total_lines);
-            return (clamped_start, clamped_end);
+) -> (usize, usize, bool) {
+    if let Some(content) = read_workspace_relative_discovery_file(workspace_root, rel_path) {
+        let total_lines = content.lines().count().max(1);
+        if let Some(found_idx) = content.lines().position(|l| l.contains(target_symbol)) {
+            let start = found_idx + 1;
+            let end = (start + window_lines).min(total_lines);
+            return (start, end, true);
         }
+        let clamped_start = fallback_start.clamp(1, total_lines);
+        let clamped_end = (clamped_start + window_lines).min(total_lines);
+        return (clamped_start, clamped_end, false);
     }
-    (fallback_start.max(1), fallback_start.max(1) + window_lines)
+    (
+        fallback_start.max(1),
+        fallback_start.max(1) + window_lines,
+        false,
+    )
 }
 
-/// Generate a grounded 3-option Boss Battle drill JSON payload from a `CodeGraph`.
+/// Generate a grounded 3-option Boss Battle drill JSON payload from a `CodeGraph`
+/// using the current thread/task workspace root.
 pub fn generate_graph_drill(graph: &crate::evolve::Graph, seed: usize) -> Value {
-    let mut landmarks: Vec<(String, String, usize, usize)> = Vec::new();
+    let ws = crate::tools::workspace_root::current_path();
+    generate_graph_drill_in_workspace(&ws, graph, seed)
+}
+
+/// Generate a grounded 3-option Boss Battle drill JSON payload from a `CodeGraph`
+/// resolved strictly relative to `workspace_root` via `read_broad_discovery_utf8` (`O_NOFOLLOW`).
+pub fn generate_graph_drill_in_workspace(
+    workspace_root: &Path,
+    graph: &crate::evolve::Graph,
+    seed: usize,
+) -> Value {
+    let mut landmarks: Vec<(String, String, usize, usize, bool)> = Vec::new();
     for node in &graph.nodes {
         if !matches!(node.layer, crate::evolve::NodeLayer::Symbol) {
             continue;
@@ -1590,22 +1690,30 @@ pub fn generate_graph_drill(graph: &crate::evolve::Graph, seed: usize) -> Value 
             continue;
         }
         let (start, end) = node.line_range.unwrap_or((1, 5));
-        landmarks.push((sym_name.to_string(), path.clone(), start, end));
+        let grounded = read_workspace_relative_discovery_file(workspace_root, path).is_some();
+        landmarks.push((sym_name.to_string(), path.clone(), start, end, grounded));
         if landmarks.len() >= 48 {
             break;
         }
     }
 
     if landmarks.is_empty() {
-        let (p_start, p_end) =
-            resolve_grounded_symbol_span("src/phi/policy.rs", "pub struct PhiPolicy", 54, 27);
+        let (p_start, p_end, p_grounded) = resolve_grounded_symbol_span_in_workspace(
+            workspace_root,
+            "src/phi/policy.rs",
+            "pub struct PhiPolicy",
+            54,
+            27,
+        );
         landmarks.push((
             "PhiPolicy".to_string(),
             "src/phi/policy.rs".to_string(),
             p_start,
             p_end,
+            p_grounded,
         ));
-        let (d_start, d_end) = resolve_grounded_symbol_span(
+        let (d_start, d_end, d_grounded) = resolve_grounded_symbol_span_in_workspace(
+            workspace_root,
             "src/evolve/dedup.rs",
             "pub struct DeduplicationAnalyzer",
             38,
@@ -1616,23 +1724,30 @@ pub fn generate_graph_drill(graph: &crate::evolve::Graph, seed: usize) -> Value 
             "src/evolve/dedup.rs".to_string(),
             d_start,
             d_end,
+            d_grounded,
         ));
-        let (v_start, v_end) =
-            resolve_grounded_symbol_span("src/phi/viseme.rs", "pub enum Viseme", 8, 13);
+        let (v_start, v_end, v_grounded) = resolve_grounded_symbol_span_in_workspace(
+            workspace_root,
+            "src/phi/viseme.rs",
+            "pub enum Viseme",
+            8,
+            13,
+        );
         landmarks.push((
             "Viseme".to_string(),
             "src/phi/viseme.rs".to_string(),
             v_start,
             v_end,
+            v_grounded,
         ));
     }
 
     let target = &landmarks[seed % landmarks.len()];
-    let (sym, path, start_line, end_line) = target;
+    let (sym, path, start_line, end_line, grounded) = target;
     let citation = format!("{path}:{start_line}");
 
     let mut distractors = Vec::new();
-    for (_, cand_path, _, _) in &landmarks {
+    for (_, cand_path, _, _, _) in &landmarks {
         if cand_path != path && !distractors.contains(cand_path) {
             distractors.push(cand_path.clone());
             if distractors.len() == 2 {
@@ -1680,6 +1795,7 @@ pub fn generate_graph_drill(graph: &crate::evolve::Graph, seed: usize) -> Value 
         "path": path,
         "start_line": start_line,
         "end_line": end_line,
+        "grounded": *grounded,
         "options": options,
         "correct_index": correct_index,
     })
@@ -3253,6 +3369,13 @@ pub fn read_rsi_umbrella_summary(workspace_root: &Path) -> Value {
 
 /// Generate a 3-option Lean 4 Formal Proof Drill for TUI (`PhiArenaPane`) and Web (`/api/phi/arena/drill`).
 pub fn generate_formal_drill(seed: usize) -> BossBattleDrill {
+    let ws = crate::tools::workspace_root::current_path();
+    generate_formal_drill_in_workspace(&ws, seed)
+}
+
+/// Generate a 3-option Lean 4 Formal Proof Drill resolving source line spans strictly
+/// relative to `workspace_root` via `read_broad_discovery_utf8` (`O_NOFOLLOW`).
+pub fn generate_formal_drill_in_workspace(workspace_root: &Path, seed: usize) -> BossBattleDrill {
     struct ProofQuestion {
         id: &'static str,
         question: &'static str,
@@ -3872,7 +3995,13 @@ pub fn generate_formal_drill(seed: usize) -> BossBattleDrill {
     let (raw_path, raw_line) = q.citation.rsplit_once(':').unwrap_or((q.citation, "1"));
     let fallback_line: usize = raw_line.parse().unwrap_or(1);
     let target_sym = formal_drill_target_symbol(q.id);
-    let (resolved_start, _) = resolve_grounded_symbol_span(raw_path, target_sym, fallback_line, 12);
+    let (resolved_start, _, _) = resolve_grounded_symbol_span_in_workspace(
+        workspace_root,
+        raw_path,
+        target_sym,
+        fallback_line,
+        12,
+    );
     let resolved_citation = format!("{raw_path}:{resolved_start}");
     let correct_slot = seed % 3;
     let mut options = [String::new(), String::new(), String::new()];
@@ -3994,9 +4123,60 @@ pub fn find_formal_drill_seed(id_or_prefix: &str) -> Option<usize> {
     None
 }
 
+/// Return `true` strictly when `drill.citation`'s target file exists inside
+/// `workspace_root` as a regular non-symlink single-link file (`read_broad_discovery_utf8`)
+/// and contains the drill's target symbol or code anchor (`AGENTS.md` Rule 3).
+pub fn is_drill_citation_grounded_in_workspace(
+    workspace_root: &Path,
+    drill: &BossBattleDrill,
+) -> bool {
+    let (path, line_str) = drill
+        .citation
+        .rsplit_once(':')
+        .unwrap_or((drill.citation.as_str(), "1"));
+    let fallback_line: usize = line_str.parse().unwrap_or(1);
+    let is_formal = drill.symbol_name.contains(':')
+        && (drill.symbol_name.starts_with("PA")
+            || drill.symbol_name.starts_with("PT")
+            || drill.symbol_name.starts_with("W"));
+    if is_formal {
+        let target_sym = formal_drill_target_symbol(&drill.symbol_name);
+        let (_, _, grounded) = resolve_grounded_symbol_span_in_workspace(
+            workspace_root,
+            path,
+            target_sym,
+            fallback_line,
+            12,
+        );
+        grounded
+    } else {
+        read_workspace_relative_discovery_file(workspace_root, path)
+            .is_some_and(|content| content.contains(&drill.symbol_name))
+    }
+}
+
 /// Human-readable grounded explanation for a graded [`BossBattleDrill`].
 pub fn explain_graded_drill(drill: &BossBattleDrill, correct: bool) -> String {
-    let verdict = if correct { "Verified" } else { "Incorrect" };
+    let ws = crate::tools::workspace_root::current_path();
+    explain_graded_drill_in_workspace(&ws, drill, correct)
+}
+
+/// Human-readable explanation for a graded [`BossBattleDrill`] evaluated against
+/// `workspace_root`: emits `"Verified"` ONLY when `correct` and the cited target
+/// file is verified inside `workspace_root` via `read_broad_discovery_utf8`, and
+/// `"Correct"` when `correct` but the target file is absent from `workspace_root`.
+pub fn explain_graded_drill_in_workspace(
+    workspace_root: &Path,
+    drill: &BossBattleDrill,
+    correct: bool,
+) -> String {
+    let verdict = if !correct {
+        "Incorrect"
+    } else if is_drill_citation_grounded_in_workspace(workspace_root, drill) {
+        "Verified"
+    } else {
+        "Correct"
+    };
     let correct_answer = &drill.options[drill.correct_index];
     format!(
         "{verdict} `{}` (`{}`): {correct_answer}. Formal/code anchor: `{}`.",
@@ -4006,15 +4186,28 @@ pub fn explain_graded_drill(drill: &BossBattleDrill, correct: bool) -> String {
 
 /// Serialize `generate_formal_drill(seed)` into the JSON shape consumed by `/api/phi/arena/drill`.
 pub fn generate_formal_drill_json(seed: usize) -> Value {
-    let drill = generate_formal_drill(seed);
+    let ws = crate::tools::workspace_root::current_path();
+    generate_formal_drill_json_in_workspace(&ws, seed)
+}
+
+/// Serialize `generate_formal_drill_in_workspace(workspace_root, seed)` into the JSON shape
+/// consumed by `/api/phi/arena/drill`, resolving spans strictly relative to `workspace_root`.
+pub fn generate_formal_drill_json_in_workspace(workspace_root: &Path, seed: usize) -> Value {
+    let drill = generate_formal_drill_in_workspace(workspace_root, seed);
     let (path, line_str) = drill
         .citation
         .rsplit_once(':')
         .unwrap_or((drill.citation.as_str(), "1"));
     let fallback_line: usize = line_str.parse().unwrap_or(1);
     let target_sym = formal_drill_target_symbol(&drill.symbol_name);
-    let (start_line, end_line) = resolve_grounded_symbol_span(path, target_sym, fallback_line, 12);
-    let explanation = explain_graded_drill(&drill, true);
+    let (start_line, end_line, grounded) = resolve_grounded_symbol_span_in_workspace(
+        workspace_root,
+        path,
+        target_sym,
+        fallback_line,
+        12,
+    );
+    let explanation = explain_graded_drill_in_workspace(workspace_root, &drill, true);
     json!({
         "seed": seed,
         "kind": "formal_proof",
@@ -4026,6 +4219,7 @@ pub fn generate_formal_drill_json(seed: usize) -> Value {
         "path": path,
         "start_line": start_line,
         "end_line": end_line,
+        "grounded": grounded,
         "options": drill.options,
         "correct_index": drill.correct_index,
     })
@@ -4684,5 +4878,174 @@ mod tests {
                 "{explanation}"
             );
         }
+    }
+
+    #[test]
+    fn debt_boss_withholds_arena_clear_on_warning_or_degraded_and_drills_ground_in_workspace() {
+        // 1. Non-empty `"warnings"` array with 0 counted debt obligations must keep `trust_state == "warning"`
+        //    and NEVER claim `"Arena Clear (0 Observed Debt Obligations)"`.
+        let warnings_array_snapshot = json!({
+            "status": "available",
+            "reason": null,
+            "agents": [{
+                "status": "available",
+                "phase": "completed",
+                "warnings": ["lint check skipped"],
+                "evidence": {
+                    "unreviewed_lines": 0,
+                    "untested_lines": 0,
+                    "outstanding": 0,
+                    "removal_obligations": 0,
+                    "failed_runs": 0,
+                    "unknown_runs": 0,
+                    "unknown_size_obligations": 0,
+                    "unattributed_mutations": 0,
+                    "possible_unrecorded_mutations": 0
+                }
+            }]
+        });
+        let warn_boss = compute_debt_boss_state(&warnings_array_snapshot, 100, 0);
+        assert_eq!(warn_boss.trust_state, "warning");
+        assert_eq!(warn_boss.current_hp, 0);
+        assert!(
+            !warn_boss.boss_name.contains("Arena Clear"),
+            "warning trust_state must withhold Arena Clear label: {}",
+            warn_boss.boss_name
+        );
+        assert!(
+            !warn_boss
+                .quests
+                .iter()
+                .any(|q| q.contains("All observed debt obligations cleared")),
+            "warning trust_state must withhold all-cleared quest: {:?}",
+            warn_boss.quests
+        );
+
+        let degraded_zero_hp_snapshot = json!({
+            "status": "available",
+            "signal_state": "degraded",
+            "reason": null,
+            "agents": [{
+                "status": "available",
+                "phase": "completed",
+                "evidence": {
+                    "unreviewed_lines": 0,
+                    "untested_lines": 0,
+                    "outstanding": 0,
+                    "failed_runs": 0
+                }
+            }]
+        });
+        let deg_boss = compute_debt_boss_state(&degraded_zero_hp_snapshot, 100, 0);
+        assert_eq!(deg_boss.trust_state, "degraded");
+        assert!(!deg_boss.boss_name.contains("Arena Clear"));
+
+        // 2. Formal drill span resolution relative to `workspace_root` via `read_broad_discovery_utf8`:
+        //    absent target file -> `grounded == false` and `"Correct"` (never `"Verified"`).
+        let empty_ws = tempfile::tempdir().expect("tempdir");
+        let w4_seed = find_formal_drill_seed("W4").expect("W4 seed");
+        let ungrounded_json = generate_formal_drill_json_in_workspace(empty_ws.path(), w4_seed);
+        assert_eq!(ungrounded_json["grounded"], false);
+        let ungrounded_drill = generate_formal_drill_in_workspace(empty_ws.path(), w4_seed);
+        let ungrounded_exp =
+            explain_graded_drill_in_workspace(empty_ws.path(), &ungrounded_drill, true);
+        assert!(
+            ungrounded_exp.starts_with("Correct ") && !ungrounded_exp.starts_with("Verified "),
+            "ungrounded workspace must emit Correct rather than Verified: {ungrounded_exp}"
+        );
+
+        // Present regular file inside `workspace_root` -> `grounded == true` and `"Verified"`.
+        let cp_dir = empty_ws.path().join("src/orchestration/workflows");
+        std::fs::create_dir_all(&cp_dir).unwrap();
+        let cp_file = cp_dir.join("checkpoint.rs");
+        std::fs::write(
+            &cp_file,
+            "// line 1\n// line 2\npub fn step_effective_resume_fingerprint() {}\n",
+        )
+        .unwrap();
+        let grounded_json = generate_formal_drill_json_in_workspace(empty_ws.path(), w4_seed);
+        assert_eq!(grounded_json["grounded"], true);
+        assert_eq!(grounded_json["start_line"], 3);
+        let grounded_drill = generate_formal_drill_in_workspace(empty_ws.path(), w4_seed);
+        let grounded_exp =
+            explain_graded_drill_in_workspace(empty_ws.path(), &grounded_drill, true);
+        assert!(
+            grounded_exp.starts_with("Verified "),
+            "grounded workspace file must emit Verified: {grounded_exp}"
+        );
+
+        // Symlinked target file inside `workspace_root` -> rejected by `O_NOFOLLOW` -> `"Correct"`.
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(&cp_file).unwrap();
+            let outside = tempfile::tempdir().expect("outside");
+            let outside_cp = outside.path().join("checkpoint.rs");
+            std::fs::write(
+                &outside_cp,
+                "pub fn step_effective_resume_fingerprint() {}\n",
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(&outside_cp, &cp_file).unwrap();
+            let sym_json = generate_formal_drill_json_in_workspace(empty_ws.path(), w4_seed);
+            assert_eq!(
+                sym_json["grounded"], false,
+                "O_NOFOLLOW must reject symlinked formal drill target"
+            );
+            let sym_drill = generate_formal_drill_in_workspace(empty_ws.path(), w4_seed);
+            let sym_exp = explain_graded_drill_in_workspace(empty_ws.path(), &sym_drill, true);
+            assert!(sym_exp.starts_with("Correct "));
+        }
+    }
+
+    #[test]
+    fn process_arena_lock_serializes_contending_threads_and_drops_soundly_after_registry_eviction()
+    {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let ws = tempfile::tempdir().expect("tempdir");
+        let canon = std::fs::canonicalize(ws.path()).unwrap();
+
+        // 1. Even if the global registry entry is evicted while a guard is live,
+        //    `OwnedProcessArenaGuard` retains its own `Arc<ProcessArenaLock>` safely
+        //    with zero `unsafe` or dangling borrows (`MD #19`).
+        {
+            let guard = acquire_arena_profile_lock(&canon).expect("acquire arena lock");
+            if let Some(reg) = ARENA_PROFILE_PROCESS_LOCKS.get() {
+                reg.lock().unwrap().remove(&canon);
+            }
+            drop(guard);
+        }
+
+        // 2. Multi-threaded contention serializes access strictly (active_in_cs <= 1)
+        //    and releases cleanly for all 8 threads.
+        let active_in_cs = Arc::new(AtomicUsize::new(0));
+        let max_concurrent = Arc::new(AtomicUsize::new(0));
+        let completed = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let root = canon.clone();
+            let active = Arc::clone(&active_in_cs);
+            let max_c = Arc::clone(&max_concurrent);
+            let done = Arc::clone(&completed);
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..6 {
+                    let _guard = acquire_arena_profile_lock(&root).expect("contend lock");
+                    let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_c.fetch_max(cur, Ordering::SeqCst);
+                    std::thread::yield_now();
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    done.fetch_add(1, Ordering::SeqCst);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("thread join");
+        }
+        assert_eq!(completed.load(Ordering::SeqCst), 48);
+        assert_eq!(
+            max_concurrent.load(Ordering::SeqCst),
+            1,
+            "ArenaProfileLockGuard must enforce strict mutual exclusion across threads"
+        );
     }
 }

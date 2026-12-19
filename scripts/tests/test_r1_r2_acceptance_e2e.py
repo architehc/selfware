@@ -1891,21 +1891,28 @@ class TestTier1FeatureCoverage(unittest.TestCase):
             )
             self.assertEqual(pwsh_res.returncode, 0, pwsh_res.stdout + pwsh_res.stderr)
 
-        # 3. `docs/getting-started.md`: wax-seal + cargo install preservation + Day-0 docs
+        # 3. `docs/getting-started.md`: wax-seal + cargo install preservation + Day-0 release-hosted installers & verification
         _require_or_skip(self, GETTING_STARTED_MD.is_file(), "docs/getting-started.md missing")
         doc_text = GETTING_STARTED_MD.read_text(encoding="utf-8")
         for req in (
             '<img src="../assets/logo/selfware-seal.png"',
             "cargo install --git",
             "cargo install --path .",
-            "scripts/install.sh",
-            "scripts/install.ps1",
+            "https://github.com/architehc/selfware/releases/latest/download/install.sh",
+            "https://github.com/architehc/selfware/releases/latest/download/install.ps1",
+            "SHA-256",
+            "cosign",
+            "--sha256",
+            "-Sha256",
+            "--allow-unverified-cosign",
+            "-AllowUnverifiedCosign",
+            "--dry-run",
+            "-DryRun",
             "selfware boot",
             "selfware guide",
         ):
             self.assertIn(req, doc_text, f"docs/getting-started.md missing `{req}`")
-        self.assertTrue("--sha256" in doc_text or "-Sha256" in doc_text)
-        self.assertTrue("--dry-run" in doc_text or "-DryRun" in doc_text)
+        self.assertNotIn("raw.githubusercontent.com", doc_text)
 
 
 # ---------------------------------------------------------------------------

@@ -1,5 +1,5 @@
 /*
- * Selfware Mobile Core C99 ABI Header (selfware-mobile v0.9.22)
+ * Selfware Mobile Core C99 ABI Header (selfware-mobile v0.9.23)
  *
  * Crash-safe FFI bridge for iOS (Swift) and Android (JNI / Kotlin).
  * All JSON strings returned by `sw_mobile_*` functions are heap-allocated

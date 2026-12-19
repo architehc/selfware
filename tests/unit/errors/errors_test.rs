@@ -329,9 +329,11 @@ fn shutdown_reason_maps_sigterm_to_terminated_exit_143() {
 
 #[test]
 fn shutdown_reason_maps_internal_timeout_to_cancelled_with_reason() {
+    // CT-9: Internal timeout maps to EXIT_ERROR (1); EXIT_INTERRUPTED (130) is reserved
+    // strictly for external POSIX SIGINT / user Ctrl+C interrupts.
     let err = AgentError::from_shutdown_reason(Some(crate::ShutdownReason::Timeout));
     assert!(matches!(err, AgentError::CancelledWithReason(ref s) if s == "timeout"));
-    assert_eq!(get_exit_code(&anyhow::Error::from(err)), EXIT_INTERRUPTED);
+    assert_eq!(get_exit_code(&anyhow::Error::from(err)), EXIT_ERROR);
 }
 
 #[test]
@@ -514,8 +516,23 @@ fn process_exit_code_reports_the_shutdown_signal_on_ok() {
     );
     assert_eq!(
         process_exit_code(&ok, Some(crate::ShutdownReason::Timeout)),
-        130
+        EXIT_ERROR
     );
+
+    let timeout_api_err: anyhow::Result<()> =
+        Err(ApiError::ShutdownRequested("wall-clock timeout".into()).into());
+    assert_eq!(
+        process_exit_code(&timeout_api_err, Some(crate::ShutdownReason::Timeout)),
+        EXIT_ERROR
+    );
+    assert_eq!(
+        process_exit_code(&timeout_api_err, Some(crate::ShutdownReason::UserInterrupt)),
+        EXIT_INTERRUPTED
+    );
+
+    let timeout_agent_err: anyhow::Result<()> =
+        Err(AgentError::CancelledWithReason("timeout".into()).into());
+    assert_eq!(process_exit_code(&timeout_agent_err, None), EXIT_ERROR);
 }
 
 /// A user interrupt is its own outcome, never `failed`; SIGTERM is
@@ -684,4 +701,26 @@ fn wrapped_selfware_api_and_agent_errors_unwrap_through_helpers() {
     .context("outer layer");
     assert!(is_stream_truncated_error(&wrapped_truncated));
     assert!(!is_stream_truncated_error(&wrapped_gateway));
+}
+
+#[test]
+fn broken_output_pipe_maps_to_exit_141_without_misclassifying_generic_io_errors() {
+    let broken = map_output_io_error(std::io::Error::new(
+        std::io::ErrorKind::BrokenPipe,
+        "broken pipe",
+    ))
+    .context("writing headless stdout");
+    assert!(is_broken_output_pipe_error(&broken));
+    assert_eq!(
+        get_exit_code(&broken),
+        crate::output::BROKEN_PIPE_EXIT_CODE as u8
+    );
+    assert_eq!(get_exit_code(&broken), 141);
+    let broken_res: anyhow::Result<()> = Err(broken);
+    assert_eq!(process_exit_code(&broken_res, None), 141);
+
+    let enospc =
+        map_output_io_error(std::io::Error::other("No space left on device")).context("flush");
+    assert!(!is_broken_output_pipe_error(&enospc));
+    assert_eq!(get_exit_code(&enospc), EXIT_ERROR);
 }

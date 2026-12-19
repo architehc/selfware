@@ -1674,6 +1674,18 @@ fn validate_runtime_pack_dir_tree(boot_dir: &Path, bin_dir: &Path) -> Result<()>
 /// marker verifying both the archive digest and the extracted binary's size +
 /// SHA-256 so a modified, replaced, or older binary never short-circuits install.
 pub async fn ensure_runtime_pack(boot_dir: &Path, pack: &RuntimePackSpec) -> Result<PathBuf> {
+    ensure_runtime_pack_with_offline(boot_dir, pack, false).await
+}
+
+/// Download, SHA-256 verify, and extract a pinned [`RuntimePackSpec`], failing closed
+/// with [`crate::boot::offline_fallback::OfflineEgressBlockedError`] whenever either
+/// `config_offline` or process-wide `--offline` / `SELFWARE_OFFLINE` / `HF_HUB_OFFLINE`
+/// is active and the pack is not already verified in local cache (`A-P2-21`).
+pub async fn ensure_runtime_pack_with_offline(
+    boot_dir: &Path,
+    pack: &RuntimePackSpec,
+    config_offline: bool,
+) -> Result<PathBuf> {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use futures::StreamExt;
@@ -1687,6 +1699,23 @@ pub async fn ensure_runtime_pack(boot_dir: &Path, pack: &RuntimePackSpec) -> Res
     let bin_name = pack.family.binary_name(pack.os);
     if let Some(verified) = verify_cached_runtime_pack(&bin_dir, pack) {
         return Ok(verified);
+    }
+    let trimmed_url = pack.url.trim();
+    let offline_active = config_offline
+        || crate::boot::offline_fallback::is_process_offline_mode()
+        || crate::boot::offline_fallback::env_flag_truthy("SELFWARE_OFFLINE")
+        || crate::boot::hf_hub::is_hf_offline_env();
+    if offline_active
+        && !(cfg!(test) && crate::boot::offline_fallback::is_offline_loopback_url(trimmed_url))
+    {
+        return Err(crate::boot::offline_fallback::offline_egress_blocked_error(
+            "runtime_pack_download",
+            trimmed_url,
+            format!(
+                "Refusing outbound runtime pack download for `{}` while offline mode is active",
+                pack.archive_name
+            ),
+        ));
     }
     let expected_bin = bin_dir.join(bin_name);
 
@@ -3852,6 +3881,52 @@ mod tests {
                 !outside.path().join("boot_sub").exists(),
                 "create_dir_all must not follow symlinked boot_dir ancestor"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_p2_21_ensure_runtime_pack_refuses_remote_download_under_process_or_config_offline() {
+        let _env = crate::test_support::EnvGuard::capture(&[
+            "SELFWARE_OFFLINE",
+            "HF_HUB_OFFLINE",
+            "TRANSFORMERS_OFFLINE",
+        ]);
+        std::env::remove_var("SELFWARE_OFFLINE");
+        std::env::remove_var("HF_HUB_OFFLINE");
+        std::env::remove_var("TRANSFORMERS_OFFLINE");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let pack = &RUNTIME_PACKS[0];
+        assert!(!crate::boot::offline_fallback::is_offline_loopback_url(
+            pack.url
+        ));
+
+        // 1. Process-wide `--offline` latch (`is_process_offline_mode()`) fails closed before creating dirs.
+        {
+            let _offline = crate::boot::offline_fallback::ScopedProcessOfflineMode::enter(true);
+            let boot_sub = tmp.path().join("proc_offline_boot");
+            let err = ensure_runtime_pack(&boot_sub, pack)
+                .await
+                .expect_err("process offline mode must block runtime pack download");
+            assert!(
+                err.to_string().contains("offline_egress_blocked"),
+                "unexpected err: {err}"
+            );
+            assert!(!boot_sub.exists(), "must fail before creating boot_dir");
+        }
+
+        // 2. Config `offline_mode = true` (`config_offline`) fails closed even when process latch is false.
+        {
+            let _offline = crate::boot::offline_fallback::ScopedProcessOfflineMode::enter(false);
+            let boot_sub = tmp.path().join("cfg_offline_boot");
+            let err = ensure_runtime_pack_with_offline(&boot_sub, pack, true)
+                .await
+                .expect_err("config offline mode must block runtime pack download");
+            assert!(
+                err.to_string().contains("offline_egress_blocked"),
+                "unexpected err: {err}"
+            );
+            assert!(!boot_sub.exists(), "must fail before creating boot_dir");
         }
     }
 }

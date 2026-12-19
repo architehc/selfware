@@ -70,6 +70,11 @@ impl LongRunningRunner {
 
     /// Run a single test task.
     pub async fn run_task(&self, task: &TestTask, work_dir: &Path) -> ProjectResult {
+        if let Err(e) = crate::boot::offline_fallback::ensure_endpoint_allowed_in_offline_mode(
+            &self.config.endpoint,
+        ) {
+            return self.create_error_result(&task.name, &e.to_string());
+        }
         let task_start = Instant::now();
 
         // Setup project
@@ -109,6 +114,9 @@ impl LongRunningRunner {
             .arg(work_dir);
         if self.config.yolo_mode {
             cmd.arg("--yolo");
+        }
+        if crate::boot::offline_fallback::is_process_offline_mode() {
+            cmd.arg("--offline");
         }
         cmd.arg("--ascii")
             .arg("--no-color")

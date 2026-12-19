@@ -1,3 +1,5 @@
+import Security
+import SelfwareCoreBridge
 import SwiftUI
 import XCTest
 @testable import SelfwareSubstrateUI
@@ -42,16 +44,37 @@ final class SovereignModelHealthTests: XCTestCase {
     }
 
     func testHonestBadgeInvariantForbidsGreenVerifiedIfAnySingleAxisFailsOrIsUnchecked() {
-        let baseAxes = SovereignModelDoctorReport.functionGemma270mV5_1.normalizedAxes
+        let baseAxes = ModelDoctorAxis.allCases.map { axis in
+            ModelDoctorAxisResult(
+                axis: axis,
+                status: .passed,
+                metricTag: "MEASURED PASS",
+                summary: "Live verified pass for \(axis.wireId)"
+            )
+        }
         let cleanLoop = SovereignModelDoctorReport.functionGemma270mV5_1.loopTelemetry
 
-        // Baseline 10/10 PASS earns verifiedFullAuto
+        // 10/10 PASS WITHOUT hasLiveProbeReceipt MUST hold in .sandboxedDraftOnly (AGENTS.md Rule 3)
         XCTAssertEqual(
-            SovereignModelTrustBadge.derive(axisResults: baseAxes, loopTelemetry: cleanLoop),
+            SovereignModelTrustBadge.derive(
+                axisResults: baseAxes,
+                loopTelemetry: cleanLoop,
+                hasLiveProbeReceipt: false
+            ),
+            .sandboxedDraftOnly
+        )
+
+        // Baseline 10/10 PASS WITH hasLiveProbeReceipt == true earns verifiedFullAuto
+        XCTAssertEqual(
+            SovereignModelTrustBadge.derive(
+                axisResults: baseAxes,
+                loopTelemetry: cleanLoop,
+                hasLiveProbeReceipt: true
+            ),
             .verifiedFullAuto
         )
 
-        // Mutating ANY 1 of the 10 axes to ANY non-passing status MUST forbid green Verified
+        // Mutating ANY 1 of the 10 axes to ANY non-passing status MUST forbid green Verified even with hasLiveProbeReceipt == true
         let nonPassing: [ModelDoctorAxisStatus] = [.failed, .unchecked, .degraded, .sandboxed, .clamped]
         for axis in ModelDoctorAxis.allCases {
             for badStatus in nonPassing {
@@ -66,7 +89,11 @@ final class SovereignModelHealthTests: XCTestCase {
                     }
                     return item
                 }
-                let derived = SovereignModelTrustBadge.derive(axisResults: mutated, loopTelemetry: cleanLoop)
+                let derived = SovereignModelTrustBadge.derive(
+                    axisResults: mutated,
+                    loopTelemetry: cleanLoop,
+                    hasLiveProbeReceipt: true
+                )
                 XCTAssertNotEqual(
                     derived,
                     .verifiedFullAuto,
@@ -90,7 +117,11 @@ final class SovereignModelHealthTests: XCTestCase {
         for omittedAxis in ModelDoctorAxis.allCases {
             let partial = baseAxes.filter { $0.axis != omittedAxis }
             XCTAssertEqual(partial.count, 9)
-            let derived = SovereignModelTrustBadge.derive(axisResults: partial, loopTelemetry: cleanLoop)
+            let derived = SovereignModelTrustBadge.derive(
+                axisResults: partial,
+                loopTelemetry: cleanLoop,
+                hasLiveProbeReceipt: true
+            )
             XCTAssertEqual(derived, .sandboxedDraftOnly, "Missing axis \(omittedAxis.wireId) must fail closed to sandbox")
             XCTAssertFalse(derived.isGreenVerified)
         }
@@ -105,7 +136,11 @@ final class SovereignModelHealthTests: XCTestCase {
             ),
         ]
         XCTAssertEqual(
-            SovereignModelTrustBadge.derive(axisResults: conflicting, loopTelemetry: cleanLoop),
+            SovereignModelTrustBadge.derive(
+                axisResults: conflicting,
+                loopTelemetry: cleanLoop,
+                hasLiveProbeReceipt: true
+            ),
             .quarantinedBlocked
         )
 
@@ -123,7 +158,8 @@ final class SovereignModelHealthTests: XCTestCase {
             SovereignModelTrustBadge.derive(
                 axisResults: baseAxes,
                 loopTelemetry: cleanLoop,
-                circuitBreakerLedger: [leakedEvent]
+                circuitBreakerLedger: [leakedEvent],
+                hasLiveProbeReceipt: true
             ),
             .quarantinedBlocked
         )
@@ -133,11 +169,14 @@ final class SovereignModelHealthTests: XCTestCase {
         XCTAssertEqual(SovereignModelDoctorReport.builtInProfiles.count, 5)
 
         let fg = SovereignModelDoctorReport.functionGemma270mV5_1
-        XCTAssertEqual(fg.derivedBadge, .verifiedFullAuto)
-        XCTAssertEqual(fg.passedAxisCount, 10)
+        XCTAssertEqual(fg.derivedBadge, .sandboxedDraftOnly, "Unprobed catalog target without hasLiveProbeReceipt must not render green verifiedFullAuto")
+        XCTAssertFalse(fg.derivedBadge.isGreenVerified)
+        XCTAssertEqual(fg.passedAxisCount, 1)
         XCTAssertEqual(fg.failedAxisCount, 0)
-        XCTAssertEqual(fg.uncheckedAxisCount, 0)
-        XCTAssertTrue(fg.isZeroEgressVerified)
+        XCTAssertEqual(fg.uncheckedAxisCount, 9)
+        XCTAssertFalse(fg.isZeroEgressVerified)
+        XCTAssertFalse(fg.loopTelemetry.thermalCelsiusMeasured)
+        XCTAssertEqual(fg.loopTelemetry.thermalDisplayText, "NOMINAL")
         XCTAssertTrue(fg.loopTelemetry.satisfiesLt2MobileBounds)
 
         let ouro = SovereignModelDoctorReport.ouro1_4bThinkingQatHawq
@@ -235,8 +274,8 @@ final class SovereignModelHealthTests: XCTestCase {
         let fgSandboxedTwice = fgSandboxed.applying(.keepInWardenSandbox)
         XCTAssertEqual(Set(fgSandboxedTwice.circuitBreakerLedger.map(\.id)).count, fgSandboxedTwice.circuitBreakerLedger.count)
 
-        // 2. Verified -> Clamp Loops (L<=2) -> Loop Clamped
-        let fgClamped = SovereignModelDoctorReport.functionGemma270mV5_1.applying(.clampLoopsL2)
+        // 2. Ouro Loop-Clamped -> Clamp Loops (L<=2) -> Loop Clamped
+        let fgClamped = SovereignModelDoctorReport.ouro1_4bThinkingQatHawq.applying(.clampLoopsL2)
         XCTAssertEqual(fgClamped.derivedBadge, .loopClamped)
         XCTAssertTrue(fgClamped.loopTelemetry.isClamped)
 
@@ -244,20 +283,31 @@ final class SovereignModelHealthTests: XCTestCase {
         let ouroSandboxed = SovereignModelDoctorReport.ouro1_4bThinkingQatHawq.applying(.keepInWardenSandbox)
         XCTAssertEqual(ouroSandboxed.derivedBadge, .sandboxedDraftOnly)
 
-        // 4. Quarantined (LFM3-1.7B-Base) CANNOT be un-quarantined by Sandbox, Clamp, or 15s Doctor
+        // 4. Quarantined (LFM3-1.7B-Base) CANNOT be un-quarantined by Sandbox, Clamp, or 15s Doctor.
+        // IO-1 Honesty Invariant: applying(.run15sModelDoctor) without a live FFI probe MUST NOT fabricate a duration!
         let lfm3Q = SovereignModelDoctorReport.lfm3_1_7bBaseQuarantined
         XCTAssertEqual(lfm3Q.applying(.keepInWardenSandbox).derivedBadge, .quarantinedBlocked)
         XCTAssertEqual(lfm3Q.applying(.clampLoopsL2).derivedBadge, .quarantinedBlocked)
-        let lfm3Doctor = lfm3Q.applying(.run15sModelDoctor)
-        XCTAssertEqual(lfm3Doctor.derivedBadge, .quarantinedBlocked)
-        XCTAssertEqual(lfm3Doctor.doctorRunCount, lfm3Q.doctorRunCount + 1)
-        XCTAssertLessThanOrEqual(lfm3Doctor.lastDoctorDurationSeconds ?? 99.0, 15.0)
+        let lfm3Unmeasured = lfm3Q.applying(.run15sModelDoctor)
+        XCTAssertEqual(lfm3Unmeasured.derivedBadge, .quarantinedBlocked)
+        XCTAssertNil(lfm3Unmeasured.lastDoctorDurationSeconds)
+        XCTAssertFalse(lfm3Unmeasured.hasLiveProbeReceipt)
+        XCTAssertEqual(lfm3Unmeasured.probeStatusBadgeText, "UNMEASURED · NOT RUN")
 
-        // 5. Quarantined -> Switch to Verified Model -> Verified FunctionGemma baseline
+        let lfm3Measured = lfm3Q.running15sModelDoctor(measuredDurationSeconds: 0.125)
+        XCTAssertEqual(lfm3Measured.derivedBadge, .quarantinedBlocked)
+        XCTAssertTrue(lfm3Measured.hasLiveProbeReceipt)
+        XCTAssertEqual(lfm3Measured.doctorRunCount, 1)
+        XCTAssertEqual(lfm3Measured.lastDoctorDurationSeconds ?? -1.0, 0.125, accuracy: 0.0001)
+        XCTAssertTrue(lfm3Measured.probeStatusBadgeText.contains("MEASURED"))
+
+        // 5. Quarantined -> Switch to Verified Model selects catalog target without fabricating live probe receipt or green shield
         let switched = lfm3Q.applying(.switchToVerifiedModel)
         XCTAssertEqual(switched.profileId, SovereignModelDoctorReport.functionGemma270mV5_1.profileId)
-        XCTAssertEqual(switched.derivedBadge, .verifiedFullAuto)
-        XCTAssertTrue(switched.derivedBadge.isGreenVerified)
+        XCTAssertEqual(switched.derivedBadge, .sandboxedDraftOnly)
+        XCTAssertFalse(switched.derivedBadge.isGreenVerified)
+        XCTAssertFalse(switched.hasLiveProbeReceipt)
+        XCTAssertEqual(switched.probeStatusBadgeText, "UNMEASURED · NOT RUN")
 
         // 6. Sandboxed draft & Degraded LAN offload NEVER fabricate green after 15s Doctor sweep
         let omniDoctor = SovereignModelDoctorReport.lfm3Omni2bLoopedLatentDraft.applying(.run15sModelDoctor)
@@ -303,5 +353,171 @@ final class SovereignModelHealthTests: XCTestCase {
             let sheet = SovereignModelHealthSheet(initialReport: profile)
             XCTAssertEqual(sheet.availableProfiles.count, 5)
         }
+    }
+
+    func testIO1UnmeasuredDefaultDisplaysNotRunAndZeroFabricatedReceipts() {
+        let def = SovereignModelDoctorReport.unmeasuredLiveDefault()
+        XCTAssertFalse(def.hasLiveProbeReceipt)
+        XCTAssertNil(def.lastDoctorDurationSeconds)
+        XCTAssertEqual(def.doctorRunCount, 0)
+        XCTAssertEqual(def.probeStatusBadgeText, "UNMEASURED · NOT RUN")
+        XCTAssertTrue(def.circuitBreakerLedger.isEmpty)
+        XCTAssertEqual(def.uncheckedAxisCount, 10)
+        XCTAssertEqual(def.passedAxisCount, 0)
+        XCTAssertEqual(def.derivedBadge, .sandboxedDraftOnly)
+        XCTAssertFalse(def.derivedBadge.isGreenVerified)
+        XCTAssertTrue(def.normalizedAxes.allSatisfy { $0.metricTag == "NOT RUN" })
+
+        for profile in SovereignModelDoctorReport.builtInProfiles {
+            XCTAssertNil(profile.lastDoctorDurationSeconds)
+            XCTAssertEqual(profile.doctorRunCount, 0)
+            XCTAssertFalse(profile.hasLiveProbeReceipt)
+            XCTAssertTrue(profile.circuitBreakerLedger.isEmpty)
+            XCTAssertEqual(profile.probeStatusBadgeText, "UNMEASURED · NOT RUN")
+        }
+    }
+
+    func testIO4KeychainLegacyMigrationNeverDeletesLegacyKeyBeforeVerifiedReplacement() throws {
+        final class MockKeychainStore: @unchecked Sendable {
+            struct SlotKey: Hashable {
+                let service: String
+                let account: String
+                let synchronizable: Bool
+            }
+            var items: [SlotKey: [String: Any]] = [:]
+            var deleteCalls: [[String: Any]] = []
+            var failAddWith: OSStatus? = nil
+            var corruptReadBackOnLocal: Bool = false
+
+            func makeOps() -> KeychainSecOperations {
+                KeychainSecOperations(
+                    copyMatching: { [weak self] rawQuery, outPtr in
+                        guard let self, let q = rawQuery as? [String: Any],
+                              let svc = q[kSecAttrService as String] as? String,
+                              let acc = q[kSecAttrAccount as String] as? String
+                        else {
+                            return errSecParam
+                        }
+                        let syncObj = q[kSecAttrSynchronizable as String]
+                        let candidates: [SlotKey]
+                        if let syncStr = syncObj as? String, syncStr == (kSecAttrSynchronizableAny as String) {
+                            candidates = [
+                                SlotKey(service: svc, account: acc, synchronizable: false),
+                                SlotKey(service: svc, account: acc, synchronizable: true),
+                            ]
+                        } else {
+                            let syncBool = (syncObj as? Bool) ?? false
+                            candidates = [SlotKey(service: svc, account: acc, synchronizable: syncBool)]
+                        }
+                        for ck in candidates {
+                            if var entry = self.items[ck] {
+                                if self.corruptReadBackOnLocal && !ck.synchronizable {
+                                    entry[kSecValueData as String] = Data(repeating: 0xEE, count: 32)
+                                }
+                                outPtr?.pointee = entry as CFDictionary
+                                return errSecSuccess
+                            }
+                        }
+                        return errSecItemNotFound
+                    },
+                    add: { [weak self] rawAttrs, _ in
+                        guard let self, let attrs = rawAttrs as? [String: Any],
+                              let svc = attrs[kSecAttrService as String] as? String,
+                              let acc = attrs[kSecAttrAccount as String] as? String
+                        else {
+                            return errSecParam
+                        }
+                        if let err = self.failAddWith {
+                            return err
+                        }
+                        let syncBool = (attrs[kSecAttrSynchronizable as String] as? Bool) ?? false
+                        let sk = SlotKey(service: svc, account: acc, synchronizable: syncBool)
+                        if self.items[sk] != nil {
+                            return errSecDuplicateItem
+                        }
+                        self.items[sk] = attrs
+                        return errSecSuccess
+                    },
+                    update: { [weak self] rawQuery, rawAttrs in
+                        guard let self,
+                              let q = rawQuery as? [String: Any],
+                              let upd = rawAttrs as? [String: Any],
+                              let svc = q[kSecAttrService as String] as? String,
+                              let acc = q[kSecAttrAccount as String] as? String
+                        else {
+                            return errSecParam
+                        }
+                        let syncBool = (q[kSecAttrSynchronizable as String] as? Bool) ?? false
+                        let sk = SlotKey(service: svc, account: acc, synchronizable: syncBool)
+                        guard var existing = self.items[sk] else {
+                            return errSecItemNotFound
+                        }
+                        for (k, v) in upd {
+                            existing[k] = v
+                        }
+                        self.items[sk] = existing
+                        return errSecSuccess
+                    },
+                    delete: { [weak self] rawQuery in
+                        guard let self, let q = rawQuery as? [String: Any],
+                              let svc = q[kSecAttrService as String] as? String,
+                              let acc = q[kSecAttrAccount as String] as? String
+                        else {
+                            return errSecParam
+                        }
+                        self.deleteCalls.append(q)
+                        let syncObj = q[kSecAttrSynchronizable as String]
+                        if let syncStr = syncObj as? String, syncStr == (kSecAttrSynchronizableAny as String) {
+                            self.items.removeValue(forKey: SlotKey(service: svc, account: acc, synchronizable: false))
+                            self.items.removeValue(forKey: SlotKey(service: svc, account: acc, synchronizable: true))
+                        } else {
+                            let syncBool = (syncObj as? Bool) ?? false
+                            self.items.removeValue(forKey: SlotKey(service: svc, account: acc, synchronizable: syncBool))
+                        }
+                        return errSecSuccess
+                    }
+                )
+            }
+        }
+
+        let legacyKey = Data((0..<32).map { UInt8($0 + 1) })
+        let svc = "design.selfware.test.io4"
+        let acc = "master-v1"
+        let legacySlot = MockKeychainStore.SlotKey(service: svc, account: acc, synchronizable: true)
+        let localSlot = MockKeychainStore.SlotKey(service: svc, account: acc, synchronizable: false)
+
+        // 1. SecItemAdd failure MUST NOT delete legacy synchronizable item
+        let store1 = MockKeychainStore()
+        store1.items[legacySlot] = [
+            kSecAttrService as String: svc,
+            kSecAttrAccount as String: acc,
+            kSecValueData as String: legacyKey,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock as String,
+            kSecAttrSynchronizable as String: true,
+        ]
+        store1.failAddWith = errSecInteractionNotAllowed
+        let kc1 = SelfwareKeychainVaultKey(service: svc, account: acc, secOps: store1.makeOps())
+        XCTAssertThrowsError(try kc1.loadOrCreateKey32())
+        XCTAssertTrue(store1.deleteCalls.isEmpty, "SecItemDelete MUST NOT run when SecItemAdd fails")
+        XCTAssertEqual(store1.items[legacySlot]?[kSecValueData as String] as? Data, legacyKey)
+
+        // 2. Read-back mismatch MUST NOT delete legacy synchronizable item
+        let store2 = MockKeychainStore()
+        store2.items[legacySlot] = store1.items[legacySlot]
+        store2.corruptReadBackOnLocal = true
+        let kc2 = SelfwareKeychainVaultKey(service: svc, account: acc, secOps: store2.makeOps())
+        XCTAssertThrowsError(try kc2.loadOrCreateKey32())
+        XCTAssertTrue(store2.deleteCalls.isEmpty, "SecItemDelete MUST NOT run when read-back verification fails")
+        XCTAssertEqual(store2.items[legacySlot]?[kSecValueData as String] as? Data, legacyKey)
+
+        // 3. Successful add + verified read-back migrates cleanly and removes ONLY the legacy synchronizable slot
+        let store3 = MockKeychainStore()
+        store3.items[legacySlot] = store1.items[legacySlot]
+        let kc3 = SelfwareKeychainVaultKey(service: svc, account: acc, secOps: store3.makeOps())
+        let migrated = try kc3.loadOrCreateKey32WithProvenance()
+        XCTAssertEqual(migrated.key, legacyKey)
+        XCTAssertNil(store3.items[legacySlot], "Legacy synchronizable slot removed after verified migration")
+        XCTAssertEqual(store3.items[localSlot]?[kSecValueData as String] as? Data, legacyKey)
+        XCTAssertEqual(store3.deleteCalls.count, 1)
     }
 }

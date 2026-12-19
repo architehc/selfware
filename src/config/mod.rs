@@ -41,6 +41,7 @@ pub use api_key::{
 pub use auto_config::*;
 pub use debug::DebugConfig;
 pub(crate) use loader::normalize_legacy_model_override;
+pub use loader::{endpoints_share_origin, host_scoped_env_api_key, normalized_endpoint_origin};
 pub use model::*;
 pub use model_profiles::{
     apply_profile as apply_model_defaults_profile, builtin_profiles,
@@ -105,6 +106,16 @@ pub(crate) const UNKNOWN_MODEL_CONTEXT_LENGTH: usize = 32_768;
 /// so both layers judge a config the same way.
 pub(crate) const MIN_CONVERSATION_TOKENS: usize = 2048;
 
+/// Initial unconfigured schema default endpoint.
+///
+/// **Safety Invariants (`P0.1` / `P0.2`)**:
+/// - Whenever [`Config::is_local_backend_intent`] holds (loopback URL `127.0.0.1` / `localhost` /
+///   `::1`, local boot server port, `--offline`, or a pinned local boot model spec), failed local
+///   startup MUST fail closed with deterministic offline remediation and MUST NEVER revert or fall
+///   back to this hosted URL.
+/// - Unconfigured unattended/headless runs ([`requires_explicit_unattended_provider_decision`])
+///   MUST fail closed (`EXIT_CONFIRMATION_REQUIRED`, exit `6`) rather than silently transmitting
+///   workspace prompts to this compiled hosted default without an explicit host/provider choice.
 pub fn default_endpoint() -> String {
     "https://llm.selfware.design/v1".to_string()
 }
@@ -339,6 +350,77 @@ impl std::fmt::Display for BudgetValidationError {
 impl std::error::Error for BudgetValidationError {}
 
 impl Config {
+    /// Validate unified budget, token, and timeout invariants shared 1-to-1
+    /// across [`Config::validate`] and [`crate::api::ApiClient::new`] (`CT-3`):
+    /// - Strictly positive required bounds (`max_tokens`, `context_length`,
+    ///   `agent.max_iterations`, `agent.step_timeout_secs`, `agent.token_budget`,
+    ///   and `agent.stream_stall_timeout_secs` when `Some`) reject `0`.
+    /// - Optional `Option<...>` caps (`agent.max_budget_tokens`, `agent.max_wall_secs`,
+    ///   `agent.max_cost_usd`, `agent.max_call_secs`) treat `None` as uncapped and
+    ///   reject explicit `0` / `0.0` / `-0.0`, negative, non-finite, or overflow values.
+    pub fn validate_budget_invariants(&self) -> std::result::Result<(), BudgetValidationError> {
+        if self.max_tokens == 0 {
+            return Err(BudgetValidationError::new(
+                "max_tokens",
+                "max_tokens must be greater than 0",
+            ));
+        }
+        if self.max_tokens > MAX_TOKEN_LIMIT {
+            return Err(BudgetValidationError::new(
+                "max_tokens",
+                format!(
+                    "max_tokens ({}) exceeds maximum allowed ({MAX_TOKEN_LIMIT})",
+                    self.max_tokens
+                ),
+            ));
+        }
+        if self.context_length == 0 {
+            return Err(BudgetValidationError::new(
+                "context_length",
+                "context_length must be greater than 0",
+            ));
+        }
+        if self.agent.max_iterations == 0 {
+            return Err(BudgetValidationError::new(
+                "agent.max_iterations",
+                "agent.max_iterations must be greater than 0",
+            ));
+        }
+        if self.agent.step_timeout_secs == 0 {
+            return Err(BudgetValidationError::new(
+                "agent.step_timeout_secs",
+                "agent.step_timeout_secs must be greater than 0",
+            ));
+        }
+        if self.agent.token_budget == 0 {
+            return Err(BudgetValidationError::new(
+                "agent.token_budget",
+                "agent.token_budget must be greater than 0",
+            ));
+        }
+        if self.agent.token_budget > MAX_TOKEN_LIMIT {
+            return Err(BudgetValidationError::new(
+                "agent.token_budget",
+                format!(
+                    "agent.token_budget ({}) exceeds maximum allowed ({MAX_TOKEN_LIMIT})",
+                    self.agent.token_budget
+                ),
+            ));
+        }
+        if self.agent.stream_stall_timeout_secs == Some(0) {
+            return Err(BudgetValidationError::new(
+                "agent.stream_stall_timeout_secs",
+                "agent.stream_stall_timeout_secs must be greater than 0 when set \
+                 (0 would time out every stream immediately)",
+            ));
+        }
+        validate_token_budget_cap(self.agent.max_budget_tokens)?;
+        validate_cost_cap_usd(self.agent.max_cost_usd)?;
+        validate_wall_cap_secs(self.agent.max_wall_secs)?;
+        validate_call_cap_secs(self.agent.max_call_secs)?;
+        Ok(())
+    }
+
     /// Look up where a top-level field's effective value originated.
     ///
     /// Keys use dotted notation matching the TOML schema, e.g. `"endpoint"`,
@@ -348,6 +430,26 @@ impl Config {
             .get(key)
             .cloned()
             .unwrap_or(ConfigSource::Default)
+    }
+
+    /// Returns `true` whenever this configuration expresses local-backend intent (`P0.1`):
+    /// - `--offline` / `SELFWARE_OFFLINE=1` / `agent.offline_mode = true`,
+    /// - a loopback or local boot-server endpoint (`127.0.0.1`, `localhost`, `::1`, `[::1]`, `:8787..=8797`), or
+    /// - a pinned local GGUF boot model slug (`boot-assistant`, `lfm3-*`, `bonsai`, `inkling`)
+    ///   without an explicit remote endpoint override.
+    ///
+    /// When `is_local_backend_intent()` is `true`, startup and recovery paths MUST NEVER
+    /// silently fall back to [`default_endpoint`] (`https://llm.selfware.design/v1`).
+    pub fn is_local_backend_intent(&self) -> bool {
+        if crate::boot::offline_fallback::is_offline_forced(self)
+            || crate::boot::model::is_boot_server_endpoint(&self.endpoint)
+            || crate::config::is_local_endpoint(&self.endpoint)
+            || crate::boot::offline_fallback::is_offline_loopback_url(&self.endpoint)
+        {
+            return true;
+        }
+        crate::boot::model::find_boot_model_spec(&self.model).is_some()
+            && self.source_of("endpoint") == ConfigSource::Default
     }
 
     /// Derive the usable conversation budget (tokens) from `context_length`
@@ -364,6 +466,36 @@ impl Config {
     /// the context window itself is too small to hold even the minimal
     /// conversation floor.
     pub fn derive_context_budget(&self) -> Result<(usize, usize)> {
+        let context = self.context_length;
+        self.derive_context_budget_with_overhead_reserve(context / 5)
+    }
+
+    /// Derive the usable conversation budget (`(max_context_tokens, effective_output_reservation)`),
+    /// maintaining the baseline 20% safety margin and expanding the reserve whenever measured
+    /// tool-schema and system-prompt framing tokens (`SM-5`, `A-P2-5`, `AGENTS.md` Rule 4) plus a
+    /// bounded chat-template cushion exceed 20% across all context window sizes (including `< 16k`).
+    pub fn derive_context_budget_with_measured_overhead(
+        &self,
+        measured_overhead_tokens: usize,
+    ) -> Result<(usize, usize)> {
+        let context = self.context_length;
+        let base_margin = context / 5;
+        let max_overhead = context
+            .saturating_sub(MIN_CONVERSATION_TOKENS)
+            .saturating_sub(1024.min(context / 4));
+        let cushion = 512.min(context / 8);
+        let overhead_reserve = base_margin.max(
+            measured_overhead_tokens
+                .saturating_add(cushion)
+                .min(max_overhead),
+        );
+        self.derive_context_budget_with_overhead_reserve(overhead_reserve)
+    }
+
+    fn derive_context_budget_with_overhead_reserve(
+        &self,
+        safety_margin: usize,
+    ) -> Result<(usize, usize)> {
         if self.max_tokens == 0 {
             return Err(anyhow::Error::new(BudgetValidationError::new(
                 "max_tokens",
@@ -371,7 +503,6 @@ impl Config {
             )));
         }
         let context = self.context_length;
-        let safety_margin = context / 5;
         let max_reservable = context
             .saturating_sub(safety_margin)
             .saturating_sub(MIN_CONVERSATION_TOKENS);
@@ -469,6 +600,47 @@ impl Config {
                 .unwrap_or(false)
         })
     }
+}
+
+/// Returns `true` when an unattended/headless LLM task execution has no loaded config file,
+/// no explicit `endpoint` selection (`--endpoint`, `SELFWARE_ENDPOINT`, or local backend),
+/// no `--offline` / `agent.offline_mode` flag, and no `SELFWARE_BOOT_MODEL` override (`P0.2`).
+///
+/// Note (`§2.2`): A `--model` CLI flag or `SELFWARE_MODEL` env override alone while `endpoint`
+/// remains the compiled hosted default MUST NOT approve unattended egress to [`default_endpoint`].
+///
+/// When `true`, headless/non-TTY execution MUST fail closed (`EXIT_CONFIRMATION_REQUIRED`,
+/// exit `6`) before making any network call instead of silently sending workspace prompts
+/// to [`default_endpoint`].
+pub fn requires_explicit_unattended_provider_decision(
+    config: &Config,
+    offline_forced: bool,
+) -> bool {
+    let boot_env = std::env::var("SELFWARE_BOOT_MODEL").ok();
+    requires_explicit_unattended_provider_decision_with_boot_env(
+        config,
+        offline_forced,
+        boot_env.as_deref(),
+    )
+}
+
+/// Hermetic variant of [`requires_explicit_unattended_provider_decision`] accepting an explicit
+/// `SELFWARE_BOOT_MODEL` lookup value for deterministic unit tests.
+pub fn requires_explicit_unattended_provider_decision_with_boot_env(
+    config: &Config,
+    offline_forced: bool,
+    boot_model_env: Option<&str>,
+) -> bool {
+    if offline_forced || crate::boot::offline_fallback::is_offline_forced(config) {
+        return false;
+    }
+    if boot_model_env.is_some_and(|v| !v.trim().is_empty()) {
+        return false;
+    }
+    config.loaded_config_path().is_none()
+        && config.source_of("endpoint") == ConfigSource::Default
+        && config.endpoint == default_endpoint()
+        && !crate::config::is_local_endpoint(&config.endpoint)
 }
 
 /// JSON view of a config section with every secret redacted

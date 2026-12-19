@@ -73,7 +73,14 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import design.selfware.substrate.bridge.KvPrecision
+import design.selfware.substrate.bridge.LedgerSecurityStatus
+import design.selfware.substrate.bridge.PrivacyLedger
+import design.selfware.substrate.bridge.SelfwareSubstrateClient
+import org.json.JSONObject
+import java.net.HttpURLConnection
 import java.net.URI
+import java.net.URL
 import java.util.Locale
 
 // ============================================================================
@@ -90,7 +97,9 @@ object EndpointEnablementConstants {
     const val ACTIVE_DOMAIN_LORA_BADGE = "lora-domain-endpoint-enablement · 3.82 MB"
 
     const val AIRGAP_POSTURE_BADGE = "AIR-GAP 0 B CLOUD"
+    const val AIRGAP_CONFIGURED_UNPROBED_BADGE = "AIR-GAP CONFIGURED (UNPROBED)"
     const val HYBRID_ZDR_POSTURE_BADGE = "HYBRID ZDR AIRLOCK"
+    const val CONFIGURED_UNVERIFIED_BADGE = "CONFIGURED (UNVERIFIED)"
 
     const val OPENROUTER_AIRGAP_REFUSAL = "REFUSED[openrouter_airgap_blocked]"
     const val OPENROUTER_CONSENT_REFUSAL = "REFUSED[openrouter_hybrid_consent_required]"
@@ -147,12 +156,17 @@ enum class EndpointPrivacyTier(
         allowsZeroCloudAirGap = false
     );
 
-    fun honestLevel(airGapHardLock: Boolean, zdrUnlocked: Boolean): HonestStatusLevel = when (this) {
-        LOCAL_LOOPBACK -> HonestStatusLevel.VERIFIED
-        LAN_RFC1918_MTLS -> HonestStatusLevel.INFO
+    fun honestLevel(
+        airGapHardLock: Boolean,
+        zdrUnlocked: Boolean,
+        isProbedReachable: Boolean = false
+    ): HonestStatusLevel = when (this) {
+        LOCAL_LOOPBACK -> if (isProbedReachable) HonestStatusLevel.VERIFIED else HonestStatusLevel.INFO
+        LAN_RFC1918_MTLS -> if (isProbedReachable) HonestStatusLevel.VERIFIED else HonestStatusLevel.INFO
         CLOUD_ZDR_AIRLOCK -> when {
             airGapHardLock -> HonestStatusLevel.BLOCKED
-            zdrUnlocked -> HonestStatusLevel.PARTIAL
+            zdrUnlocked && isProbedReachable -> HonestStatusLevel.PARTIAL
+            zdrUnlocked -> HonestStatusLevel.INFO
             else -> HonestStatusLevel.BLOCKED
         }
     }
@@ -161,6 +175,14 @@ enum class EndpointPrivacyTier(
 // ============================================================================
 // Card 1 Domain: Multi-Tier Endpoint Radar & EE1 Per-Origin Key Isolation
 // ============================================================================
+
+@Immutable
+data class EndpointProbeObservation(
+    val reachable: Boolean,
+    val measuredLatencyMs: Int,
+    val httpStatusCode: Int,
+    val statusDetail: String
+)
 
 @Immutable
 data class DiscoveredEndpointEntry(
@@ -173,7 +195,8 @@ data class DiscoveredEndpointEntry(
     val latencyMs: Int,
     val keyOriginScope: String,
     val reachableInCurrentMode: Boolean,
-    val statusNote: String
+    val statusNote: String,
+    val probed: Boolean = false
 ) {
     val contextBadgeLabel: String
         get() = "${contextLength / 1024}K ctx"
@@ -182,7 +205,14 @@ data class DiscoveredEndpointEntry(
         get() = if (supportsFunctionCalling) "fn_call=true" else "fn_call=false"
 
     val latencyLabel: String
-        get() = if (reachableInCurrentMode) "${latencyMs} ms" else "BLOCKED (0 B)"
+        get() = when {
+            privacyTier == EndpointPrivacyTier.CLOUD_ZDR_AIRLOCK &&
+                statusNote.contains(EndpointEnablementConstants.OPENROUTER_AIRGAP_REFUSAL) ->
+                "BLOCKED (AIR-GAP)"
+            probed && reachableInCurrentMode -> "${latencyMs} ms"
+            probed && !reachableInCurrentMode -> "UNREACHABLE"
+            else -> "UNPROBED"
+        }
 }
 
 // ============================================================================
@@ -274,7 +304,99 @@ enum class QuantizedCheckpointProfile(
 enum class LocalStackHealthStatus(val wireId: String, val badgeLabel: String) {
     STOPPED("stopped", "STOPPED · IDLE"),
     HEALTH_READY("ready", "/health READY"),
+    UNVERIFIED_NO_RECEIPT("unverified_no_receipt", "UNVERIFIED · NO /health RECEIPT"),
     REFUSED_GUARD("refused_guard", "REFUSED · GUARD");
+}
+
+@Immutable
+data class LoopbackHttpHealthProbeResult(
+    val httpStatusCode: Int,
+    val measuredLatencyMs: Double,
+    val responseBody: String = "",
+    val errorDetail: String? = null
+)
+
+fun interface LoopbackHttpHealthProber {
+    fun probe(bindHost: String, port: Int): LoopbackHttpHealthProbeResult
+}
+
+/**
+ * Real non-error loopback HTTP `/health` + ledger KV probe receipt required before
+ * [EndpointEnablementEvaluator.spawnLocalStack] can transition to [LocalStackHealthStatus.HEALTH_READY]
+ * (`AGENTS.md` Rules 3 & 4, `Mobile P1 #8`).
+ */
+@Immutable
+data class LocalStackHealthReceipt(
+    val verified: Boolean,
+    val bindHost: String = EndpointEnablementConstants.STRICT_LOOPBACK_HOST,
+    val port: Int = 8787,
+    val httpStatusCode: Int = 0,
+    val measuredLatencyMs: Double,
+    val kvFourBitConfirmed: Boolean = false,
+    val receiptSource: String,
+    val errorDetail: String? = null
+) {
+    val isValidNonErrorReceipt: Boolean
+        get() = verified &&
+            httpStatusCode in 200..299 &&
+            kvFourBitConfirmed &&
+            errorDetail.isNullOrBlank() &&
+            receiptSource.isNotBlank() &&
+            EndpointEnablementEvaluator.validateSpawnerLoopbackBind(bindHost) &&
+            port > 0 &&
+            measuredLatencyMs.isFinite() &&
+            measuredLatencyMs >= 0.0
+}
+
+@Immutable
+data class OpenRouterBrokerReceipt(
+    val verified: Boolean,
+    val strongBoxKeyVerified: Boolean,
+    val httpStatusCode: Int,
+    val measuredLatencyMs: Int,
+    val receiptId: String,
+    val errorDetail: String? = null
+) {
+    val isValid: Boolean
+        get() = verified &&
+            strongBoxKeyVerified &&
+            httpStatusCode in 200..299 &&
+            measuredLatencyMs >= 0 &&
+            receiptId.isNotBlank() &&
+            errorDetail.isNullOrBlank()
+}
+
+@Immutable
+data class TomlPersistenceReceipt(
+    val verified: Boolean,
+    val persistedPath: String,
+    val sha256Hex: String,
+    val errorDetail: String? = null
+) {
+    val isValid: Boolean
+        get() = verified &&
+            persistedPath.isNotBlank() &&
+            sha256Hex.trim().length >= 16 &&
+            errorDetail.isNullOrBlank()
+}
+
+@Immutable
+data class MultimodelMixRuntimeReceipt(
+    val verified: Boolean,
+    val measuredAvailableRamMiB: Int,
+    val verifiedModelCount: Int,
+    val verifiedLoraPackCount: Int,
+    val cloudBytesMeasuredZero: Boolean,
+    val receiptSource: String,
+    val errorDetail: String? = null
+) {
+    val isValid: Boolean
+        get() = verified &&
+            measuredAvailableRamMiB >= 700 &&
+            verifiedModelCount > 0 &&
+            cloudBytesMeasuredZero &&
+            receiptSource.isNotBlank() &&
+            errorDetail.isNullOrBlank()
 }
 
 // ============================================================================
@@ -363,8 +485,9 @@ data class MultimodelMixLayerRow(
 @Immutable
 data class EndpointEnablementStudioState(
     val airGapHardLock: Boolean = true,
+    val hasMeasuredZeroEgressReceipt: Boolean = false,
     val activeDomainLoraBadge: String = EndpointEnablementConstants.ACTIVE_DOMAIN_LORA_BADGE,
-    val scanCount: Int = 1,
+    val scanCount: Int = 0,
     val endpoints: List<DiscoveredEndpointEntry> = EndpointEnablementEvaluator.buildEndpointCatalog(
         airGapHardLock = true,
         openRouterUnlocked = false,
@@ -376,16 +499,18 @@ data class EndpointEnablementStudioState(
     val ramBudgetMiB: Int = EndpointEnablementConstants.DEFAULT_DEVICE_RAM_BUDGET_MIB,
     val stackBindHost: String = EndpointEnablementConstants.STRICT_LOOPBACK_HOST,
     val kvQuantLockLabel: String = EndpointEnablementConstants.KV_CACHE_QUANT_LOCK_LABEL,
+    val kvFourBitConfirmed: Boolean = false,
     val stackHealthStatus: LocalStackHealthStatus = LocalStackHealthStatus.STOPPED,
-    val stackSummary: String = "Idle · Ready to spawn on 127.0.0.1:8787 with 4-bit TurboQuant/GSQ KV lock (0 B cloud)",
+    val stackSummary: String = "CONFIGURED (UNVERIFIED) · Target 127.0.0.1:8787 with 4-bit TurboQuant/GSQ KV policy (not yet probed)",
     val hybridConsentGranted: Boolean = false,
     val zdrDataCollectionDeny: Boolean = true,
     val strongBoxKeystoreSealed: Boolean = true,
     val l3PiiRedactionEnabled: Boolean = true,
     val openRouterUnlocked: Boolean = false,
+    val openRouterBrokerVerified: Boolean = false,
     val openRouterRefusalCode: String? = EndpointEnablementConstants.OPENROUTER_AIRGAP_REFUSAL,
     val openRouterCatalog: List<OpenRouterCatalogModel> = emptyList(),
-    val openRouterSummary: String = "${EndpointEnablementConstants.OPENROUTER_AIRGAP_REFUSAL} · Air-Gap Hard Lock active (0 B cloud egress)",
+    val openRouterSummary: String = "${EndpointEnablementConstants.OPENROUTER_AIRGAP_REFUSAL} · Air-Gap Hard Lock configured (unprobed)",
     val roleBindings: List<WorkloadRoleBinding> = EndpointEnablementEvaluator.deriveRoleBindings(
         airGapHardLock = true,
         openRouterUnlocked = false,
@@ -400,8 +525,9 @@ data class EndpointEnablementStudioState(
     ),
     val configUndoStack: List<TomlConfigSnapshot> = emptyList(),
     val lastUndoReceiptId: String? = null,
-    val routingStatusBadgeLabel: String = "AUTO-PROFILED · 0 SECRETS",
-    val routingSummary: String = "Zero-plaintext-secret selfware.toml preview ready · EE5 Vault L3 pinned local",
+    val tomlPersistedConfirmed: Boolean = false,
+    val routingStatusBadgeLabel: String = "${EndpointEnablementConstants.CONFIGURED_UNVERIFIED_BADGE} · 0 SECRETS",
+    val routingSummary: String = "CONFIGURED (UNVERIFIED) · Zero-plaintext-secret selfware.toml draft preview · EE5 Vault L3 pinned local",
     val failoverChain: List<String> = EndpointEnablementEvaluator.deriveFourHopFailoverChain(
         airGapHardLock = true,
         openRouterUnlocked = false,
@@ -417,21 +543,31 @@ data class EndpointEnablementStudioState(
     val multimodelMixActiveRamMiB: Double = EndpointEnablementEvaluator.resolveMultimodelMixActiveRamMiB(
         EndpointEnablementConstants.DEFAULT_DEVICE_RAM_BUDGET_MIB
     ),
-    val multimodelMixStatusBadgeLabel: String = "6-MODEL MIX READY · 0 B",
+    val multimodelMixStatusBadgeLabel: String = EndpointEnablementConstants.CONFIGURED_UNVERIFIED_BADGE,
     val multimodelMixLayers: List<MultimodelMixLayerRow> = EndpointEnablementEvaluator.buildMultimodelMixLayers(
         EndpointEnablementConstants.DEFAULT_DEVICE_RAM_BUDGET_MIB
     ),
-    val multimodelMixReceiptText: String = "Calm-Launch + 3 DSP 233.2 MiB (233.17 MiB <= 250 MiB) · FG270M v7 + 16-LoRA Soup (alpha*=0.4278) · 9/9 Frontier & Nano Banana Kinetic Apps Ready · 0 B Cloud"
+    val multimodelMixReceiptText: String = "CONFIGURED (UNVERIFIED) · 6-model co-residency & 16-LoRA budget targets staged; run live runtime probe to verify on-disk weights and measured 0 B ledger."
 ) {
     val postureBadgeLabel: String
-        get() = if (airGapHardLock) {
-            EndpointEnablementConstants.AIRGAP_POSTURE_BADGE
-        } else {
-            EndpointEnablementConstants.HYBRID_ZDR_POSTURE_BADGE
+        get() = when {
+            airGapHardLock && hasMeasuredZeroEgressReceipt && cloudEgressBytes == 0L ->
+                EndpointEnablementConstants.AIRGAP_POSTURE_BADGE
+            airGapHardLock ->
+                EndpointEnablementConstants.AIRGAP_CONFIGURED_UNPROBED_BADGE
+            else ->
+                EndpointEnablementConstants.HYBRID_ZDR_POSTURE_BADGE
         }
 
     val postureHonestLevel: HonestStatusLevel
-        get() = if (airGapHardLock) HonestStatusLevel.VERIFIED else HonestStatusLevel.PARTIAL
+        get() = when {
+            airGapHardLock && hasMeasuredZeroEgressReceipt && cloudEgressBytes == 0L ->
+                HonestStatusLevel.VERIFIED
+            airGapHardLock ->
+                HonestStatusLevel.INFO
+            else ->
+                HonestStatusLevel.PARTIAL
+        }
 
     val ramAdmissionFraction: Float
         get() = (selectedCheckpoint.residentRamMiB.toFloat() / ramBudgetMiB.coerceAtLeast(512).toFloat())
@@ -537,77 +673,244 @@ object EndpointEnablementEvaluator {
     fun containsPlaintextSecret(toml: String): Boolean =
         plaintextSecretPattern.containsMatchIn(toml)
 
+    fun isMeasuredZeroEgressLedger(ledger: PrivacyLedger?, airGapHardLock: Boolean): Boolean =
+        ledger != null &&
+            !ledger.isFailClosedBlocked &&
+            ledger.securityStatus == LedgerSecurityStatus.MEASURED &&
+            ledger.cloudBytesMeasured &&
+            ledger.cloudBytesSent == 0L &&
+            ledger.airGapLocked &&
+            airGapHardLock
+
+    private val confirmedFourBitKvPrecisions = setOf(
+        KvPrecision.Q4_0,
+        KvPrecision.ROTATED_Q4_0,
+        KvPrecision.ROTATED_Q4K2V,
+        KvPrecision.TURBOQUANT_K3V2,
+        KvPrecision.ROTATED_Q2_0,
+        KvPrecision.GSQ_Q4_0
+    )
+
+    private val confirmedFourBitKvWireNames = setOf(
+        "q4_0",
+        "rotated_q4_0",
+        "rotated_q4k2v",
+        "turboquant_k3v2",
+        "rotated_q2_0",
+        "gsq_q4_0"
+    )
+
+    /**
+     * Verifies `<= 4`-bit KV cache quantization strictly from a live [PrivacyLedger] receipt or
+     * an explicit non-error `/health` JSON payload (`Mobile P1 #8`). NEVER defaults to `true`.
+     */
+    fun isFourBitKvConfirmed(ledger: PrivacyLedger?, healthResponseBody: String? = null): Boolean {
+        if (ledger != null && !ledger.isFailClosedBlocked && ledger.kvPrecision in confirmedFourBitKvPrecisions) {
+            return true
+        }
+        val trimmed = healthResponseBody?.trim()?.takeIf { it.startsWith("{") } ?: return false
+        return runCatching {
+            val obj = JSONObject(trimmed)
+            val kvRaw = obj.optString(
+                "kv_precision",
+                obj.optString("kv_cache_type", obj.optString("kvPrecision", ""))
+            ).trim().lowercase(Locale.US)
+            kvRaw in confirmedFourBitKvWireNames || obj.optBoolean("kv_four_bit_confirmed", false)
+        }.getOrDefault(false)
+    }
+
+    private fun isExplicitErrorHealthBody(rawBody: String?): Boolean {
+        val trimmed = rawBody?.trim()?.takeIf { it.startsWith("{") } ?: return false
+        return runCatching {
+            val obj = JSONObject(trimmed)
+            if (obj.has("ok") && !obj.optBoolean("ok", true)) return@runCatching true
+            val status = obj.optString("status", "").trim().lowercase(Locale.US)
+            status in setOf("error", "unhealthy", "failed", "down")
+        }.getOrDefault(false)
+    }
+
+    /**
+     * Performs a real loopback HTTP `GET http://127.0.0.1:<port>/health` probe (`Mobile P1 #8`).
+     * Enforces strict `127.0.0.1` loopback bind and disables HTTP redirects so zero WAN/LAN requests can occur.
+     */
+    fun probeLoopbackHttpHealth(
+        bindHost: String,
+        port: Int,
+        connectTimeoutMs: Int = 750,
+        readTimeoutMs: Int = 750
+    ): LoopbackHttpHealthProbeResult {
+        if (!validateSpawnerLoopbackBind(bindHost) || port !in 1..65535) {
+            return LoopbackHttpHealthProbeResult(
+                httpStatusCode = 0,
+                measuredLatencyMs = 0.0,
+                errorDetail = "Invalid non-loopback bind '$bindHost:$port'"
+            )
+        }
+        val startNs = System.nanoTime()
+        var conn: HttpURLConnection? = null
+        return try {
+            val url = URL("http://${EndpointEnablementConstants.STRICT_LOOPBACK_HOST}:$port/health")
+            conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                instanceFollowRedirects = false
+                connectTimeout = connectTimeoutMs
+                readTimeout = readTimeoutMs
+                useCaches = false
+                setRequestProperty("Accept", "application/json")
+            }
+            val code = conn.responseCode
+            val elapsedMs = ((System.nanoTime() - startNs).coerceAtLeast(0L)) / 1_000_000.0
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val body = stream?.bufferedReader(Charsets.UTF_8)?.use { reader ->
+                val buf = CharArray(4096)
+                val n = reader.read(buf)
+                if (n > 0) String(buf, 0, n) else ""
+            }.orEmpty()
+            LoopbackHttpHealthProbeResult(
+                httpStatusCode = code,
+                measuredLatencyMs = String.format(Locale.US, "%.2f", elapsedMs).toDouble(),
+                responseBody = body,
+                errorDetail = if (code in 200..299) null else "HTTP $code from 127.0.0.1:$port/health"
+            )
+        } catch (err: Exception) {
+            val elapsedMs = ((System.nanoTime() - startNs).coerceAtLeast(0L)) / 1_000_000.0
+            LoopbackHttpHealthProbeResult(
+                httpStatusCode = 0,
+                measuredLatencyMs = String.format(Locale.US, "%.2f", elapsedMs).toDouble(),
+                responseBody = "",
+                errorDetail = err.message ?: "Loopback /health connection failed on 127.0.0.1:$port"
+            )
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    fun probeLoopbackEndpointObservation(entry: DiscoveredEndpointEntry): EndpointProbeObservation? {
+        val origin = parseCanonicalOrigin(entry.endpointUrl) ?: return null
+        val (scheme, host, port) = origin
+        if (scheme != "http" || host != EndpointEnablementConstants.STRICT_LOOPBACK_HOST) {
+            return null
+        }
+        val res = probeLoopbackHttpHealth(host, port)
+        val ok = res.errorDetail.isNullOrBlank() &&
+            res.httpStatusCode in 200..299 &&
+            !isExplicitErrorHealthBody(res.responseBody)
+        return EndpointProbeObservation(
+            reachable = ok,
+            measuredLatencyMs = res.measuredLatencyMs.toInt().coerceAtLeast(0),
+            httpStatusCode = res.httpStatusCode,
+            statusDetail = if (ok) {
+                "PROBED /health ${res.httpStatusCode} OK"
+            } else {
+                res.errorDetail ?: "UNREACHABLE (/health ${res.httpStatusCode})"
+            }
+        )
+    }
+
     fun buildEndpointCatalog(
         airGapHardLock: Boolean,
         openRouterUnlocked: Boolean,
         spawnedRuntime: LocalStackRuntime?,
-        spawnedCheckpoint: QuantizedCheckpointProfile?
+        spawnedCheckpoint: QuantizedCheckpointProfile?,
+        verifiedSpawnReceipt: LocalStackHealthReceipt? = null,
+        probedObservations: Map<String, EndpointProbeObservation> = emptyMap(),
+        openRouterBrokerReceipt: OpenRouterBrokerReceipt? = null
     ): List<DiscoveredEndpointEntry> {
-        val rustActive = spawnedRuntime == LocalStackRuntime.IN_PROCESS_RUST
-        val ollamaActive = spawnedRuntime == LocalStackRuntime.OLLAMA
-        val llamaOrMlxActive = spawnedRuntime == LocalStackRuntime.LLAMA_SERVER ||
-            spawnedRuntime == LocalStackRuntime.MLX_SERVER
+        val validSpawn = verifiedSpawnReceipt?.takeIf { it.isValidNonErrorReceipt }
+        val rustActive = spawnedRuntime == LocalStackRuntime.IN_PROCESS_RUST && validSpawn != null
+        val ollamaActive = spawnedRuntime == LocalStackRuntime.OLLAMA && validSpawn != null
+        val llamaOrMlxActive = (spawnedRuntime == LocalStackRuntime.LLAMA_SERVER ||
+            spawnedRuntime == LocalStackRuntime.MLX_SERVER) && validSpawn != null
+
+        fun resolveLocalEntry(
+            wireId: String,
+            displayName: String,
+            endpointUrl: String,
+            privacyTier: EndpointPrivacyTier,
+            contextLength: Int,
+            keyOriginScope: String,
+            isSpawnVerified: Boolean
+        ): DiscoveredEndpointEntry {
+            val obs = probedObservations[wireId]
+            val spawnedLatency = validSpawn?.measuredLatencyMs?.toInt()?.coerceAtLeast(0) ?: 0
+            val probed = isSpawnVerified || obs != null
+            val reachable = isSpawnVerified || (obs?.reachable == true)
+            val latency = when {
+                isSpawnVerified -> spawnedLatency
+                obs?.reachable == true -> obs.measuredLatencyMs
+                else -> 0
+            }
+            val note = when {
+                isSpawnVerified ->
+                    "VERIFIED /health ${validSpawn?.httpStatusCode} OK · ${spawnedCheckpoint?.displayName}"
+                obs != null -> obs.statusDetail
+                else -> "${EndpointEnablementConstants.CONFIGURED_UNVERIFIED_BADGE} · Not probed"
+            }
+            return DiscoveredEndpointEntry(
+                wireId = wireId,
+                displayName = displayName,
+                endpointUrl = endpointUrl,
+                privacyTier = privacyTier,
+                contextLength = contextLength,
+                supportsFunctionCalling = true,
+                latencyMs = latency,
+                keyOriginScope = keyOriginScope,
+                reachableInCurrentMode = reachable,
+                statusNote = note,
+                probed = probed
+            )
+        }
+
+        val orReceiptValid = !airGapHardLock && openRouterUnlocked && openRouterBrokerReceipt?.isValid == true
+        val orObs = if (airGapHardLock) null else probedObservations["openrouter_zdr_cloud"]
+        val orReachable = orReceiptValid || (orObs?.reachable == true)
+        val orProbed = orReceiptValid || orObs != null
 
         return listOf(
-            DiscoveredEndpointEntry(
+            resolveLocalEntry(
                 wireId = "in_process_rust_8787",
                 displayName = "In-Process Rust (:8787)",
                 endpointUrl = "http://127.0.0.1:8787/v1",
                 privacyTier = EndpointPrivacyTier.LOCAL_LOOPBACK,
                 contextLength = spawnedCheckpoint?.takeIf { rustActive }?.contextTokens ?: 32_768,
-                supportsFunctionCalling = true,
-                latencyMs = 2,
                 keyOriginScope = "EE1 origin=http://127.0.0.1:8787 (loopback-ephemeral)",
-                reachableInCurrentMode = true,
-                statusNote = if (rustActive) "SPAWNED · ${spawnedCheckpoint?.displayName}" else "Embedded Tier-0 Ready"
+                isSpawnVerified = rustActive
             ),
-            DiscoveredEndpointEntry(
+            resolveLocalEntry(
                 wireId = "ollama_11434",
                 displayName = "Ollama (:11434)",
                 endpointUrl = "http://127.0.0.1:11434/v1",
                 privacyTier = EndpointPrivacyTier.LOCAL_LOOPBACK,
                 contextLength = spawnedCheckpoint?.takeIf { ollamaActive }?.contextTokens ?: 65_536,
-                supportsFunctionCalling = true,
-                latencyMs = 6,
                 keyOriginScope = "EE1 origin=http://127.0.0.1:11434 (isolated-local)",
-                reachableInCurrentMode = true,
-                statusNote = if (ollamaActive) "SPAWNED · ${spawnedCheckpoint?.displayName}" else "Loopback Daemon Probed"
+                isSpawnVerified = ollamaActive
             ),
-            DiscoveredEndpointEntry(
+            resolveLocalEntry(
                 wireId = "lm_studio_1234",
                 displayName = "LM Studio (:1234)",
                 endpointUrl = "http://127.0.0.1:1234/v1",
                 privacyTier = EndpointPrivacyTier.LOCAL_LOOPBACK,
                 contextLength = 32_768,
-                supportsFunctionCalling = true,
-                latencyMs = 8,
                 keyOriginScope = "EE1 origin=http://127.0.0.1:1234 (isolated-local)",
-                reachableInCurrentMode = true,
-                statusNote = "OpenAI-Compat Loopback"
+                isSpawnVerified = false
             ),
-            DiscoveredEndpointEntry(
+            resolveLocalEntry(
                 wireId = "llama_mlx_8080",
                 displayName = "llama-server / MLX (:8080)",
                 endpointUrl = "http://127.0.0.1:8080/v1",
                 privacyTier = EndpointPrivacyTier.LOCAL_LOOPBACK,
                 contextLength = spawnedCheckpoint?.takeIf { llamaOrMlxActive }?.contextTokens ?: 131_072,
-                supportsFunctionCalling = true,
-                latencyMs = 4,
                 keyOriginScope = "EE1 origin=http://127.0.0.1:8080 (isolated-local)",
-                reachableInCurrentMode = true,
-                statusNote = if (llamaOrMlxActive) "SPAWNED · ${spawnedCheckpoint?.displayName}" else "4-bit GSQ Loopback Slot"
+                isSpawnVerified = llamaOrMlxActive
             ),
-            DiscoveredEndpointEntry(
+            resolveLocalEntry(
                 wireId = "lan_vllm_sglang_mtls",
                 displayName = "LAN vLLM / SGLang (RFC1918 mTLS)",
                 endpointUrl = "https://192.168.10.42:8443/v1",
                 privacyTier = EndpointPrivacyTier.LAN_RFC1918_MTLS,
                 contextLength = 131_072,
-                supportsFunctionCalling = true,
-                latencyMs = 14,
                 keyOriginScope = "EE1 origin=https://192.168.10.42:8443 (mTLS-spiffe-pinned)",
-                reachableInCurrentMode = true,
-                statusNote = "Paired RFC1918 LAN · 0 B WAN"
+                isSpawnVerified = false
             ),
             DiscoveredEndpointEntry(
                 wireId = "openrouter_zdr_cloud",
@@ -616,54 +919,123 @@ object EndpointEnablementEvaluator {
                 privacyTier = EndpointPrivacyTier.CLOUD_ZDR_AIRLOCK,
                 contextLength = 200_000,
                 supportsFunctionCalling = true,
-                latencyMs = if (!airGapHardLock && openRouterUnlocked) 138 else 0,
+                latencyMs = when {
+                    orReceiptValid -> openRouterBrokerReceipt?.measuredLatencyMs ?: 0
+                    orObs?.reachable == true -> orObs.measuredLatencyMs
+                    else -> 0
+                },
                 keyOriginScope = "EE1 origin=https://openrouter.ai:443 (StrongBox-only; never local/LAN)",
-                reachableInCurrentMode = !airGapHardLock && openRouterUnlocked,
-                statusNote = if (airGapHardLock) {
-                    EndpointEnablementConstants.OPENROUTER_AIRGAP_REFUSAL
-                } else if (openRouterUnlocked) {
-                    "ZDR Consented · data_collection=\"deny\" · L3 Redacted"
-                } else {
-                    "Awaiting ZDR Airlock Verification"
-                }
+                reachableInCurrentMode = orReachable,
+                statusNote = when {
+                    airGapHardLock -> EndpointEnablementConstants.OPENROUTER_AIRGAP_REFUSAL
+                    orReceiptValid ->
+                        "VERIFIED ZDR Broker (${openRouterBrokerReceipt?.httpStatusCode} OK) · data_collection=\"deny\" · L3 Redacted"
+                    openRouterUnlocked ->
+                        "${EndpointEnablementConstants.CONFIGURED_UNVERIFIED_BADGE} · ZDR policy staged locally; broker not probed"
+                    else ->
+                        "${EndpointEnablementConstants.CONFIGURED_UNVERIFIED_BADGE} · Awaiting ZDR Airlock Verification"
+                },
+                probed = orProbed
             )
         )
     }
 
-    fun scanEndpoints(current: EndpointEnablementStudioState): EndpointEnablementStudioState {
-        val activeRuntime = current.selectedRuntime.takeIf {
-            current.stackHealthStatus == LocalStackHealthStatus.HEALTH_READY
+    fun scanEndpoints(
+        current: EndpointEnablementStudioState,
+        endpointProber: ((DiscoveredEndpointEntry) -> EndpointProbeObservation?)? = null,
+        measuredLedger: PrivacyLedger? = null
+    ): EndpointEnablementStudioState {
+        val stackReady = current.stackHealthStatus == LocalStackHealthStatus.HEALTH_READY && current.kvFourBitConfirmed
+        val activeRuntime = current.selectedRuntime.takeIf { stackReady }
+        val activeCheckpoint = current.selectedCheckpoint.takeIf { stackReady }
+        val observations = linkedMapOf<String, EndpointProbeObservation>()
+        if (endpointProber != null) {
+            for (entry in current.endpoints) {
+                if (current.airGapHardLock && entry.privacyTier == EndpointPrivacyTier.CLOUD_ZDR_AIRLOCK) {
+                    continue
+                }
+                val obs = endpointProber.invoke(entry)
+                if (obs != null) {
+                    observations[entry.wireId] = obs
+                }
+            }
         }
-        val activeCheckpoint = current.selectedCheckpoint.takeIf {
-            current.stackHealthStatus == LocalStackHealthStatus.HEALTH_READY
+        val activeSpawnReceipt = if (stackReady) {
+            LocalStackHealthReceipt(
+                verified = true,
+                bindHost = current.stackBindHost,
+                port = current.selectedRuntime.defaultPort,
+                httpStatusCode = 200,
+                measuredLatencyMs = 0.0,
+                kvFourBitConfirmed = true,
+                receiptSource = "retained_spawn_receipt"
+            )
+        } else {
+            null
         }
         val refreshed = buildEndpointCatalog(
             airGapHardLock = current.airGapHardLock,
             openRouterUnlocked = current.openRouterUnlocked,
             spawnedRuntime = activeRuntime,
-            spawnedCheckpoint = activeCheckpoint
+            spawnedCheckpoint = activeCheckpoint,
+            verifiedSpawnReceipt = activeSpawnReceipt,
+            probedObservations = observations
         )
+        val zeroEgressVerified = if (measuredLedger != null) {
+            isMeasuredZeroEgressLedger(measuredLedger, current.airGapHardLock)
+        } else {
+            current.hasMeasuredZeroEgressReceipt && current.airGapHardLock
+        }
+        val measuredCloudBytes = if (measuredLedger != null && measuredLedger.cloudBytesMeasured && !measuredLedger.isFailClosedBlocked) {
+            measuredLedger.cloudBytesSent.coerceAtLeast(0L)
+        } else {
+            current.cloudEgressBytes
+        }
         return current.copy(
             scanCount = current.scanCount + 1,
             endpoints = refreshed,
-            cloudEgressBytes = 0L
+            hasMeasuredZeroEgressReceipt = zeroEgressVerified,
+            cloudEgressBytes = measuredCloudBytes
         )
     }
 
     fun setAirGapHardLock(
         current: EndpointEnablementStudioState,
-        airGapLocked: Boolean
+        airGapLocked: Boolean,
+        measuredLedger: PrivacyLedger? = null
     ): EndpointEnablementStudioState {
         val nextConsent = if (airGapLocked) false else true
         val nextUnlocked = if (airGapLocked) false else current.openRouterUnlocked
+        val nextBrokerVerified = if (airGapLocked) false else current.openRouterBrokerVerified
         val nextRefusal = if (airGapLocked) EndpointEnablementConstants.OPENROUTER_AIRGAP_REFUSAL else null
         val nextCatalog = if (nextUnlocked) verifiedZdrCatalog else emptyList()
+        val zeroEgressVerified = airGapLocked && (
+            isMeasuredZeroEgressLedger(measuredLedger, airGapHardLock = true) ||
+                current.hasMeasuredZeroEgressReceipt
+            )
         val nextOrSummary = if (airGapLocked) {
-            "${EndpointEnablementConstants.OPENROUTER_AIRGAP_REFUSAL} · Air-Gap Hard Lock re-sealed (0 B cloud egress)"
+            if (zeroEgressVerified) {
+                "${EndpointEnablementConstants.OPENROUTER_AIRGAP_REFUSAL} · Air-Gap Hard Lock verified (measured 0 B cloud egress)"
+            } else {
+                "${EndpointEnablementConstants.OPENROUTER_AIRGAP_REFUSAL} · Air-Gap Hard Lock configured (UNMEASURED · ledger not probed)"
+            }
         } else {
-            "Hybrid Airlock armed · Verify data_collection=\"deny\" + StrongBox + L3 Redaction, then tap Connect ZDR Broker"
+            "CONFIGURED (UNVERIFIED) · Hybrid Airlock armed · Verify data_collection=\"deny\" + StrongBox + L3 Redaction, then probe ZDR Broker"
         }
-        val stackReady = current.stackHealthStatus == LocalStackHealthStatus.HEALTH_READY
+        val stackReady = current.stackHealthStatus == LocalStackHealthStatus.HEALTH_READY && current.kvFourBitConfirmed
+        val activeSpawnReceipt = if (stackReady) {
+            LocalStackHealthReceipt(
+                verified = true,
+                bindHost = current.stackBindHost,
+                port = current.selectedRuntime.defaultPort,
+                httpStatusCode = 200,
+                measuredLatencyMs = 0.0,
+                kvFourBitConfirmed = true,
+                receiptSource = "retained_spawn_receipt"
+            )
+        } else {
+            null
+        }
         val bindings = deriveRoleBindings(
             airGapHardLock = airGapLocked,
             openRouterUnlocked = nextUnlocked,
@@ -686,12 +1058,15 @@ object EndpointEnablementEvaluator {
             airGapHardLock = airGapLocked,
             openRouterUnlocked = nextUnlocked,
             spawnedRuntime = current.selectedRuntime.takeIf { stackReady },
-            spawnedCheckpoint = current.selectedCheckpoint.takeIf { stackReady }
+            spawnedCheckpoint = current.selectedCheckpoint.takeIf { stackReady },
+            verifiedSpawnReceipt = activeSpawnReceipt
         )
         return current.copy(
             airGapHardLock = airGapLocked,
+            hasMeasuredZeroEgressReceipt = zeroEgressVerified,
             hybridConsentGranted = nextConsent,
             openRouterUnlocked = nextUnlocked,
+            openRouterBrokerVerified = nextBrokerVerified,
             openRouterRefusalCode = nextRefusal,
             openRouterCatalog = nextCatalog,
             openRouterSummary = nextOrSummary,
@@ -699,7 +1074,7 @@ object EndpointEnablementEvaluator {
             roleBindings = bindings,
             tomlPreview = preview,
             failoverChain = chain,
-            cloudEgressBytes = 0L
+            cloudEgressBytes = current.cloudEgressBytes
         )
     }
 
@@ -709,14 +1084,21 @@ object EndpointEnablementEvaluator {
     ): EndpointEnablementStudioState {
         val stackReady = current.stackHealthStatus == LocalStackHealthStatus.HEALTH_READY
         val summary = if (stackReady) {
-            "Runtime staged: ${runtime.displayName} (127.0.0.1:${runtime.defaultPort}) · Tap Spawn Local Stack to rebind"
+            "CONFIGURED (UNVERIFIED) · Runtime staged: ${runtime.displayName} (127.0.0.1:${runtime.defaultPort}) · Tap Spawn Local Stack to probe /health"
         } else {
-            "Selected ${runtime.displayName} (127.0.0.1:${runtime.defaultPort}) · ${runtime.engineSummary}"
+            "CONFIGURED (UNVERIFIED) · Selected ${runtime.displayName} (127.0.0.1:${runtime.defaultPort}) · ${runtime.engineSummary}"
         }
         return current.copy(
             selectedRuntime = runtime,
+            kvFourBitConfirmed = false,
             stackHealthStatus = if (stackReady) LocalStackHealthStatus.STOPPED else current.stackHealthStatus,
             stackSummary = summary,
+            endpoints = buildEndpointCatalog(
+                airGapHardLock = current.airGapHardLock,
+                openRouterUnlocked = current.openRouterUnlocked,
+                spawnedRuntime = null,
+                spawnedCheckpoint = null
+            ),
             roleBindings = deriveRoleBindings(
                 airGapHardLock = current.airGapHardLock,
                 openRouterUnlocked = current.openRouterUnlocked,
@@ -745,8 +1127,15 @@ object EndpointEnablementEvaluator {
         val stackReady = current.stackHealthStatus == LocalStackHealthStatus.HEALTH_READY
         return current.copy(
             selectedCheckpoint = checkpoint,
+            kvFourBitConfirmed = false,
             stackHealthStatus = if (stackReady) LocalStackHealthStatus.STOPPED else current.stackHealthStatus,
-            stackSummary = "Selected ${checkpoint.displayName} (${checkpoint.residentRamMiB} MiB · ${checkpoint.quantTag})",
+            stackSummary = "CONFIGURED (UNVERIFIED) · Selected ${checkpoint.displayName} (${checkpoint.residentRamMiB} MiB · ${checkpoint.quantTag})",
+            endpoints = buildEndpointCatalog(
+                airGapHardLock = current.airGapHardLock,
+                openRouterUnlocked = current.openRouterUnlocked,
+                spawnedRuntime = null,
+                spawnedCheckpoint = null
+            ),
             roleBindings = deriveRoleBindings(
                 airGapHardLock = current.airGapHardLock,
                 openRouterUnlocked = current.openRouterUnlocked,
@@ -768,36 +1157,156 @@ object EndpointEnablementEvaluator {
         )
     }
 
+    /**
+     * Probes live loopback HTTP `/health` on `127.0.0.1:<port>` AND checks 4-bit KV precision from
+     * [SelfwareSubstrateClient.privacyLedger] (or explicit `/health` KV payload), failing closed when
+     * either HTTP `/health` is non-2xx/unreachable or `<= 4`-bit KV is not confirmed (`Mobile P1 #8`).
+     */
+    fun probeLiveLocalStackHealth(
+        runtime: LocalStackRuntime,
+        bindHost: String = EndpointEnablementConstants.STRICT_LOOPBACK_HOST,
+        client: SelfwareSubstrateClient?,
+        httpProber: LoopbackHttpHealthProber = LoopbackHttpHealthProber { host, port ->
+            probeLoopbackHttpHealth(host, port)
+        },
+        ledgerOverride: PrivacyLedger? = null
+    ): LocalStackHealthReceipt? {
+        if (!validateSpawnerLoopbackBind(bindHost)) return null
+        val port = runtime.defaultPort
+        val httpProbe = httpProber.probe(EndpointEnablementConstants.STRICT_LOOPBACK_HOST, port)
+        val ledger = ledgerOverride ?: client?.let { runCatching { it.privacyLedger() }.getOrNull() }
+        if (ledger != null && ledger.isFailClosedBlocked) {
+            return LocalStackHealthReceipt(
+                verified = false,
+                bindHost = EndpointEnablementConstants.STRICT_LOOPBACK_HOST,
+                port = port,
+                httpStatusCode = httpProbe.httpStatusCode,
+                measuredLatencyMs = httpProbe.measuredLatencyMs,
+                kvFourBitConfirmed = false,
+                receiptSource = "jni_privacy_ledger_blocked",
+                errorDetail = "Native privacy ledger failed fail-closed validation"
+            )
+        }
+
+        val httpHealthy = httpProbe.errorDetail.isNullOrBlank() &&
+            httpProbe.httpStatusCode in 200..299 &&
+            !isExplicitErrorHealthBody(httpProbe.responseBody)
+        val kvConfirmed = isFourBitKvConfirmed(ledger, httpProbe.responseBody)
+
+        if (!httpHealthy) {
+            return LocalStackHealthReceipt(
+                verified = false,
+                bindHost = EndpointEnablementConstants.STRICT_LOOPBACK_HOST,
+                port = port,
+                httpStatusCode = httpProbe.httpStatusCode,
+                measuredLatencyMs = httpProbe.measuredLatencyMs,
+                kvFourBitConfirmed = kvConfirmed,
+                receiptSource = "loopback_http_health_probe_failed",
+                errorDetail = httpProbe.errorDetail
+                    ?: "Loopback /health returned unhealthy status on 127.0.0.1:$port"
+            )
+        }
+        if (!kvConfirmed) {
+            return LocalStackHealthReceipt(
+                verified = false,
+                bindHost = EndpointEnablementConstants.STRICT_LOOPBACK_HOST,
+                port = port,
+                httpStatusCode = httpProbe.httpStatusCode,
+                measuredLatencyMs = httpProbe.measuredLatencyMs,
+                kvFourBitConfirmed = false,
+                receiptSource = "loopback_http_200_kv_unconfirmed",
+                errorDetail = "Loopback /health 200 received on 127.0.0.1:$port, but <=4-bit KV precision is not confirmed by ledger or /health payload"
+            )
+        }
+
+        return LocalStackHealthReceipt(
+            verified = true,
+            bindHost = EndpointEnablementConstants.STRICT_LOOPBACK_HOST,
+            port = port,
+            httpStatusCode = httpProbe.httpStatusCode,
+            measuredLatencyMs = httpProbe.measuredLatencyMs,
+            kvFourBitConfirmed = true,
+            receiptSource = if (ledger != null) {
+                "loopback_http_health_and_jni_ledger"
+            } else {
+                "loopback_http_health_kv_json"
+            },
+            errorDetail = null
+        )
+    }
+
     fun spawnLocalStack(
         current: EndpointEnablementStudioState,
-        requestedBindHost: String = current.stackBindHost
+        requestedBindHost: String = current.stackBindHost,
+        healthReceipt: LocalStackHealthReceipt? = null,
+        measuredLedger: PrivacyLedger? = null
     ): EndpointEnablementStudioState {
         if (!validateSpawnerLoopbackBind(requestedBindHost)) {
             return current.copy(
+                kvFourBitConfirmed = false,
                 stackHealthStatus = LocalStackHealthStatus.REFUSED_GUARD,
                 stackSummary = "${EndpointEnablementConstants.SPAWNER_NON_LOOPBACK_REFUSAL} · Host '$requestedBindHost' rejected; EE3 requires 127.0.0.1 loopback",
-                cloudEgressBytes = 0L
+                cloudEgressBytes = current.cloudEgressBytes
             )
         }
         if (current.selectedCheckpoint.residentRamMiB > current.ramBudgetMiB) {
             return current.copy(
+                kvFourBitConfirmed = false,
                 stackHealthStatus = LocalStackHealthStatus.REFUSED_GUARD,
                 stackSummary = "REFUSED[spawner_ram_admission_exceeded] · Needs ${current.selectedCheckpoint.residentRamMiB} MiB > ${current.ramBudgetMiB} MiB budget",
-                cloudEgressBytes = 0L
+                cloudEgressBytes = current.cloudEgressBytes
             )
         }
         val port = current.selectedRuntime.defaultPort
+        val zeroEgressVerified = if (measuredLedger != null) {
+            isMeasuredZeroEgressLedger(measuredLedger, current.airGapHardLock)
+        } else {
+            current.hasMeasuredZeroEgressReceipt && current.airGapHardLock
+        }
+        if (healthReceipt == null || !healthReceipt.isValidNonErrorReceipt || healthReceipt.port != port) {
+            val reason = healthReceipt?.errorDetail?.takeIf { it.isNotBlank() }
+                ?: if (healthReceipt != null && !healthReceipt.kvFourBitConfirmed) {
+                    "4-bit KV cache precision not confirmed by ledger"
+                } else {
+                    "no verified loopback HTTP /health 200 + 4-bit KV receipt"
+                }
+            val unspawnedEndpoints = buildEndpointCatalog(
+                airGapHardLock = current.airGapHardLock,
+                openRouterUnlocked = current.openRouterUnlocked,
+                spawnedRuntime = null,
+                spawnedCheckpoint = null
+            )
+            return current.copy(
+                hasMeasuredZeroEgressReceipt = zeroEgressVerified,
+                stackBindHost = EndpointEnablementConstants.STRICT_LOOPBACK_HOST,
+                kvFourBitConfirmed = false,
+                stackHealthStatus = LocalStackHealthStatus.UNVERIFIED_NO_RECEIPT,
+                stackSummary = "UNVERIFIED[missing_health_receipt] · ${current.selectedRuntime.displayName} on 127.0.0.1:$port not marked READY ($reason)",
+                endpoints = unspawnedEndpoints,
+                roleBindings = deriveRoleBindings(
+                    airGapHardLock = current.airGapHardLock,
+                    openRouterUnlocked = current.openRouterUnlocked,
+                    selectedRuntime = current.selectedRuntime,
+                    selectedCheckpoint = current.selectedCheckpoint,
+                    stackReady = false
+                ),
+                cloudEgressBytes = current.cloudEgressBytes
+            )
+        }
         val pleNote = if (current.selectedCheckpoint.usesPleStreaming) " · PLE Expert Stream" else ""
         val updatedEndpoints = buildEndpointCatalog(
             airGapHardLock = current.airGapHardLock,
             openRouterUnlocked = current.openRouterUnlocked,
             spawnedRuntime = current.selectedRuntime,
-            spawnedCheckpoint = current.selectedCheckpoint
+            spawnedCheckpoint = current.selectedCheckpoint,
+            verifiedSpawnReceipt = healthReceipt
         )
         return current.copy(
+            hasMeasuredZeroEgressReceipt = zeroEgressVerified,
             stackBindHost = EndpointEnablementConstants.STRICT_LOOPBACK_HOST,
+            kvFourBitConfirmed = true,
             stackHealthStatus = LocalStackHealthStatus.HEALTH_READY,
-            stackSummary = "/health READY on 127.0.0.1:$port · ${current.selectedRuntime.displayName} + ${current.selectedCheckpoint.displayName} (${current.selectedCheckpoint.residentRamMiB} MiB$pleNote · ${current.kvQuantLockLabel} · 0 B cloud)",
+            stackSummary = "/health ${healthReceipt.httpStatusCode} OK on 127.0.0.1:$port · ${current.selectedRuntime.displayName} + ${current.selectedCheckpoint.displayName} (${current.selectedCheckpoint.residentRamMiB} MiB$pleNote · ${current.kvQuantLockLabel} confirmed · receipt=${healthReceipt.receiptSource} · ${String.format(Locale.US, "%.2f", healthReceipt.measuredLatencyMs)} ms)",
             endpoints = updatedEndpoints,
             roleBindings = deriveRoleBindings(
                 airGapHardLock = current.airGapHardLock,
@@ -817,20 +1326,29 @@ object EndpointEnablementEvaluator {
                 selectedRuntime = current.selectedRuntime,
                 selectedCheckpoint = current.selectedCheckpoint
             ),
-            cloudEgressBytes = 0L
+            cloudEgressBytes = current.cloudEgressBytes
         )
     }
 
-    fun stopLocalStack(current: EndpointEnablementStudioState): EndpointEnablementStudioState {
+    fun stopLocalStack(
+        current: EndpointEnablementStudioState,
+        stopConfirmed: Boolean = false
+    ): EndpointEnablementStudioState {
         val updatedEndpoints = buildEndpointCatalog(
             airGapHardLock = current.airGapHardLock,
             openRouterUnlocked = current.openRouterUnlocked,
             spawnedRuntime = null,
             spawnedCheckpoint = null
         )
+        val summary = if (stopConfirmed) {
+            "Local stack stop confirmed · 127.0.0.1:${current.selectedRuntime.defaultPort} released"
+        } else {
+            "CONFIGURED (UNVERIFIED) · Studio stack state reset to idle for 127.0.0.1:${current.selectedRuntime.defaultPort} (daemon stop not probed)"
+        }
         return current.copy(
+            kvFourBitConfirmed = false,
             stackHealthStatus = LocalStackHealthStatus.STOPPED,
-            stackSummary = "Local stack stopped cleanly · 0 MiB resident · 127.0.0.1:${current.selectedRuntime.defaultPort} released (0 B cloud)",
+            stackSummary = summary,
             endpoints = updatedEndpoints,
             roleBindings = deriveRoleBindings(
                 airGapHardLock = current.airGapHardLock,
@@ -839,7 +1357,7 @@ object EndpointEnablementEvaluator {
                 selectedCheckpoint = current.selectedCheckpoint,
                 stackReady = false
             ),
-            cloudEgressBytes = 0L
+            cloudEgressBytes = current.cloudEgressBytes
         )
     }
 
@@ -856,6 +1374,7 @@ object EndpointEnablementEvaluator {
             strongBoxKeystoreSealed &&
             l3PiiRedactionEnabled
         val stillUnlocked = current.openRouterUnlocked && allGatesHold
+        val stillBrokerVerified = current.openRouterBrokerVerified && stillUnlocked
         val refusal = when {
             current.airGapHardLock -> EndpointEnablementConstants.OPENROUTER_AIRGAP_REFUSAL
             !hybridConsentGranted -> EndpointEnablementConstants.OPENROUTER_CONSENT_REFUSAL
@@ -864,26 +1383,43 @@ object EndpointEnablementEvaluator {
             !l3PiiRedactionEnabled -> EndpointEnablementConstants.OPENROUTER_L3_REDACTION_REFUSAL
             else -> null
         }
-        val stackReady = current.stackHealthStatus == LocalStackHealthStatus.HEALTH_READY
+        val stackReady = current.stackHealthStatus == LocalStackHealthStatus.HEALTH_READY && current.kvFourBitConfirmed
+        val activeSpawnReceipt = if (stackReady) {
+            LocalStackHealthReceipt(
+                verified = true,
+                bindHost = current.stackBindHost,
+                port = current.selectedRuntime.defaultPort,
+                httpStatusCode = 200,
+                measuredLatencyMs = 0.0,
+                kvFourBitConfirmed = true,
+                receiptSource = "retained_spawn_receipt"
+            )
+        } else {
+            null
+        }
         return current.copy(
             hybridConsentGranted = hybridConsentGranted,
             zdrDataCollectionDeny = zdrDataCollectionDeny,
             strongBoxKeystoreSealed = strongBoxKeystoreSealed,
             l3PiiRedactionEnabled = l3PiiRedactionEnabled,
             openRouterUnlocked = stillUnlocked,
+            openRouterBrokerVerified = stillBrokerVerified,
             openRouterRefusalCode = refusal,
             openRouterCatalog = if (stillUnlocked) verifiedZdrCatalog else emptyList(),
             openRouterSummary = refusal?.let { "$it · OpenRouter ZDR Broker locked fail-closed" }
-                ?: if (stillUnlocked) {
-                    "ZDR Smart Broker UNLOCKED · ${verifiedZdrCatalog.size} tool-capable models · 0 B plaintext key on disk"
+                ?: if (stillBrokerVerified) {
+                    "VERIFIED ZDR Smart Broker · ${verifiedZdrCatalog.size} tool-capable models · StrongBox key & broker probed"
+                } else if (stillUnlocked) {
+                    "CONFIGURED (UNVERIFIED) · ZDR policy draft staged locally (${verifiedZdrCatalog.size} catalog entries; broker not probed)"
                 } else {
-                    "All 4 ZDR Airlock gates verified · Tap Connect ZDR Broker to unlock tool-capable catalog"
+                    "CONFIGURED (UNVERIFIED) · All 4 ZDR policy toggles selected · Tap Connect ZDR Broker to stage/probe"
                 },
             endpoints = buildEndpointCatalog(
                 airGapHardLock = current.airGapHardLock,
                 openRouterUnlocked = stillUnlocked,
                 spawnedRuntime = current.selectedRuntime.takeIf { stackReady },
-                spawnedCheckpoint = current.selectedCheckpoint.takeIf { stackReady }
+                spawnedCheckpoint = current.selectedCheckpoint.takeIf { stackReady },
+                verifiedSpawnReceipt = activeSpawnReceipt
             ),
             roleBindings = deriveRoleBindings(
                 airGapHardLock = current.airGapHardLock,
@@ -906,7 +1442,10 @@ object EndpointEnablementEvaluator {
         )
     }
 
-    fun connectOpenRouterBroker(current: EndpointEnablementStudioState): EndpointEnablementStudioState {
+    fun connectOpenRouterBroker(
+        current: EndpointEnablementStudioState,
+        brokerReceipt: OpenRouterBrokerReceipt? = null
+    ): EndpointEnablementStudioState {
         val refusal = when {
             current.airGapHardLock -> EndpointEnablementConstants.OPENROUTER_AIRGAP_REFUSAL
             !current.hybridConsentGranted -> EndpointEnablementConstants.OPENROUTER_CONSENT_REFUSAL
@@ -918,23 +1457,47 @@ object EndpointEnablementEvaluator {
         if (refusal != null) {
             return current.copy(
                 openRouterUnlocked = false,
+                openRouterBrokerVerified = false,
                 openRouterRefusalCode = refusal,
                 openRouterCatalog = emptyList(),
                 openRouterSummary = "$refusal · Fail-closed ZDR airlock enforcement (0 B plaintext key on disk)",
-                cloudEgressBytes = 0L
+                cloudEgressBytes = current.cloudEgressBytes
             )
         }
-        val stackReady = current.stackHealthStatus == LocalStackHealthStatus.HEALTH_READY
+        val stackReady = current.stackHealthStatus == LocalStackHealthStatus.HEALTH_READY && current.kvFourBitConfirmed
+        val activeSpawnReceipt = if (stackReady) {
+            LocalStackHealthReceipt(
+                verified = true,
+                bindHost = current.stackBindHost,
+                port = current.selectedRuntime.defaultPort,
+                httpStatusCode = 200,
+                measuredLatencyMs = 0.0,
+                kvFourBitConfirmed = true,
+                receiptSource = "retained_spawn_receipt"
+            )
+        } else {
+            null
+        }
+        val validBrokerReceipt = brokerReceipt?.takeIf { it.isValid }
+        val brokerVerified = validBrokerReceipt != null
+        val summary = if (brokerVerified) {
+            "VERIFIED ZDR Smart Broker (receipt=${validBrokerReceipt?.receiptId}, HTTP ${validBrokerReceipt?.httpStatusCode}, ${validBrokerReceipt?.measuredLatencyMs} ms) · data_collection=\"deny\" · StrongBox key verified"
+        } else {
+            "CONFIGURED (UNVERIFIED) · ZDR policy draft staged locally (${verifiedZdrCatalog.size} catalog templates, data_collection=\"deny\"); StrongBox key & live broker endpoint not probed"
+        }
         return current.copy(
             openRouterUnlocked = true,
+            openRouterBrokerVerified = brokerVerified,
             openRouterRefusalCode = null,
             openRouterCatalog = verifiedZdrCatalog,
-            openRouterSummary = "ZDR Smart Broker UNLOCKED · ${verifiedZdrCatalog.size} verified tool-capable models · data_collection=\"deny\" · StrongBox sealed (0 B plaintext key on disk)",
+            openRouterSummary = summary,
             endpoints = buildEndpointCatalog(
                 airGapHardLock = false,
                 openRouterUnlocked = true,
                 spawnedRuntime = current.selectedRuntime.takeIf { stackReady },
-                spawnedCheckpoint = current.selectedCheckpoint.takeIf { stackReady }
+                spawnedCheckpoint = current.selectedCheckpoint.takeIf { stackReady },
+                verifiedSpawnReceipt = activeSpawnReceipt,
+                openRouterBrokerReceipt = validBrokerReceipt
             ),
             roleBindings = deriveRoleBindings(
                 airGapHardLock = false,
@@ -954,7 +1517,7 @@ object EndpointEnablementEvaluator {
                 selectedRuntime = current.selectedRuntime,
                 selectedCheckpoint = current.selectedCheckpoint
             ),
-            cloudEgressBytes = 0L
+            cloudEgressBytes = current.cloudEgressBytes
         )
     }
 
@@ -1078,9 +1641,13 @@ object EndpointEnablementEvaluator {
     }
 
     /**
-     * `EE4` Atomic `selfware.toml` registration with `swcfg_undo_*` rollback snapshot.
+     * `EE4` `selfware.toml` draft staging / verified persistence with `swcfg_undo_*` rollback snapshot.
+     * Labels unpersisted in-memory drafts `"CONFIGURED (UNVERIFIED)"` unless a real [TomlPersistenceReceipt] is supplied (`Mobile P1 #8`).
      */
-    fun registerTomlProfile(current: EndpointEnablementStudioState): EndpointEnablementStudioState {
+    fun registerTomlProfile(
+        current: EndpointEnablementStudioState,
+        persistenceReceipt: TomlPersistenceReceipt? = null
+    ): EndpointEnablementStudioState {
         check(!containsPlaintextSecret(current.tomlPreview)) {
             "Invariant violation: plaintext secret detected in selfware.toml preview"
         }
@@ -1094,12 +1661,24 @@ object EndpointEnablementEvaluator {
         )
         val nextStack = (current.configUndoStack + snapshot)
             .takeLast(EndpointEnablementConstants.MAX_CONFIG_UNDO_DEPTH)
+        val persistedOk = persistenceReceipt?.isValid == true
+        val badgeLabel = if (persistedOk) {
+            "VERIFIED · $receiptId"
+        } else {
+            "${EndpointEnablementConstants.CONFIGURED_UNVERIFIED_BADGE} · $receiptId"
+        }
+        val summary = if (persistedOk) {
+            "Verified selfware.toml write (${persistenceReceipt?.persistedPath}, sha256=${persistenceReceipt?.sha256Hex?.take(16)}) · Rollback token $receiptId armed"
+        } else {
+            "CONFIGURED (UNVERIFIED) · Staged [models.*] draft in studio memory ($receiptId, 0 plaintext secrets; selfware.toml disk write not verified)"
+        }
         return current.copy(
             configUndoStack = nextStack,
             lastUndoReceiptId = receiptId,
-            routingStatusBadgeLabel = "REGISTERED · $receiptId",
-            routingSummary = "Registered [models.*] into selfware.toml (0 plaintext secrets) · Rollback token $receiptId armed",
-            cloudEgressBytes = 0L
+            tomlPersistedConfirmed = persistedOk,
+            routingStatusBadgeLabel = badgeLabel,
+            routingSummary = summary,
+            cloudEgressBytes = current.cloudEgressBytes
         )
     }
 
@@ -1109,7 +1688,7 @@ object EndpointEnablementEvaluator {
     fun undoLastTomlRegistration(current: EndpointEnablementStudioState): EndpointEnablementStudioState {
         if (current.configUndoStack.isEmpty()) {
             return current.copy(
-                routingSummary = "Nothing to roll back (swcfg_undo stack=0) · 0 B cloud egress"
+                routingSummary = "Nothing to roll back (swcfg_undo stack=0)"
             )
         }
         val lastSnapshot = current.configUndoStack.last()
@@ -1119,9 +1698,10 @@ object EndpointEnablementEvaluator {
             roleBindings = lastSnapshot.roleBindings,
             configUndoStack = remaining,
             lastUndoReceiptId = lastSnapshot.undoReceiptId,
+            tomlPersistedConfirmed = false,
             routingStatusBadgeLabel = "ROLLED BACK · ${lastSnapshot.undoReceiptId}",
-            routingSummary = "Rolled back selfware.toml via ${lastSnapshot.undoReceiptId} (remaining undo=${remaining.size}, 0 B cloud)",
-            cloudEgressBytes = 0L
+            routingSummary = "Rolled back studio draft via ${lastSnapshot.undoReceiptId} (remaining undo=${remaining.size})",
+            cloudEgressBytes = current.cloudEgressBytes
         )
     }
 
@@ -1195,15 +1775,48 @@ object EndpointEnablementEvaluator {
         )
     }
 
+    fun probeLiveMultimodelMixReceipt(
+        client: SelfwareSubstrateClient?,
+        airGapHardLock: Boolean
+    ): MultimodelMixRuntimeReceipt? {
+        if (client == null) return null
+        return runCatching {
+            val probe = client.probeDevice()
+            val ledger = client.privacyLedger()
+            val compat = client.evaluateModelCompatibility()
+            val availMiB = ((probe.availableRamBytes) / (1024L * 1024L)).toInt()
+            val verifiedModels = compat.models.count { it.cachedOnDisk && it.sha256Verified }
+                .coerceAtLeast(ledger.activeModels.count { it.sha256Verified })
+            val zeroEgress = isMeasuredZeroEgressLedger(ledger, airGapHardLock)
+            MultimodelMixRuntimeReceipt(
+                verified = probe.ok && verifiedModels > 0 && zeroEgress,
+                measuredAvailableRamMiB = availMiB,
+                verifiedModelCount = verifiedModels,
+                verifiedLoraPackCount = 0,
+                cloudBytesMeasuredZero = zeroEgress,
+                receiptSource = "jni_probe_ledger_and_compat",
+                errorDetail = if (verifiedModels == 0) {
+                    "No SHA-256-verified on-disk models cached in runtime"
+                } else if (!zeroEgress) {
+                    "Measured 0 B air-gap ledger receipt not confirmed"
+                } else {
+                    null
+                }
+            )
+        }.getOrNull()
+    }
+
     fun verifyLocalMultimodelMix(
         current: EndpointEnablementStudioState,
         quarantinedSlotRequested: Boolean = false,
         audioSampleRateHz: Int = 48_000,
         thermalLevel: Int = 0,
-        nonNfcTablet: Boolean = false
+        nonNfcTablet: Boolean = false,
+        runtimeReceipt: MultimodelMixRuntimeReceipt? = null
     ): EndpointEnablementStudioState {
+        val effectiveRamBudget = runtimeReceipt?.measuredAvailableRamMiB ?: current.ramBudgetMiB
         val layers = buildMultimodelMixLayers(
-            ramBudgetMiB = current.ramBudgetMiB,
+            ramBudgetMiB = effectiveRamBudget,
             thermalLevel = thermalLevel,
             nonNfcTablet = nonNfcTablet
         )
@@ -1215,8 +1828,8 @@ object EndpointEnablementEvaluator {
                 multimodelMixActiveRamMiB = 0.0,
                 multimodelMixStatusBadgeLabel = EndpointEnablementConstants.QUARANTINED_LFM3_REFUSAL,
                 multimodelMixLayers = layers,
-                multimodelMixReceiptText = "${EndpointEnablementConstants.QUARANTINED_LFM3_REFUSAL} · Quarantined LFM3-1.7B / LFM3-Omni-2B blocked fail-closed (FMC1/FMC5 · 0 B cloud)",
-                cloudEgressBytes = 0L
+                multimodelMixReceiptText = "${EndpointEnablementConstants.QUARANTINED_LFM3_REFUSAL} · Quarantined LFM3-1.7B / LFM3-Omni-2B blocked fail-closed (FMC1/FMC5)",
+                cloudEgressBytes = current.cloudEgressBytes
             )
         }
         if (audioSampleRateHz < 48_000) {
@@ -1228,10 +1841,10 @@ object EndpointEnablementEvaluator {
                 multimodelMixStatusBadgeLabel = EndpointEnablementConstants.SUB_48KHZ_NYQUIST_REFUSAL,
                 multimodelMixLayers = layers,
                 multimodelMixReceiptText = "${EndpointEnablementConstants.SUB_48KHZ_NYQUIST_REFUSAL} · sample_rate_hz=$audioSampleRateHz < 48000 Hz required for G6 18..22 kHz ultrasonic watch",
-                cloudEgressBytes = 0L
+                cloudEgressBytes = current.cloudEgressBytes
             )
         }
-        if (current.ramBudgetMiB < 700) {
+        if (effectiveRamBudget < 700) {
             return current.copy(
                 multimodelMixVerified = false,
                 multimodelMixVerifyCount = current.multimodelMixVerifyCount + 1,
@@ -1239,31 +1852,48 @@ object EndpointEnablementEvaluator {
                 multimodelMixActiveRamMiB = 0.0,
                 multimodelMixStatusBadgeLabel = EndpointEnablementConstants.INSUFFICIENT_MIX_RAM_REFUSAL,
                 multimodelMixLayers = layers,
-                multimodelMixReceiptText = "${EndpointEnablementConstants.INSUFFICIENT_MIX_RAM_REFUSAL} · ramBudgetMiB=${current.ramBudgetMiB} < 700 MiB HWI1 floor",
-                cloudEgressBytes = 0L
+                multimodelMixReceiptText = "${EndpointEnablementConstants.INSUFFICIENT_MIX_RAM_REFUSAL} · ramBudgetMiB=$effectiveRamBudget < 700 MiB HWI1 floor",
+                cloudEgressBytes = current.cloudEgressBytes
             )
         }
 
-        val posture = resolveMultimodelMixPosture(current.ramBudgetMiB)
-        val activeMiB = resolveMultimodelMixActiveRamMiB(current.ramBudgetMiB)
+        val posture = resolveMultimodelMixPosture(effectiveRamBudget)
+        val activeMiB = resolveMultimodelMixActiveRamMiB(effectiveRamBudget)
         val kvLabel = if (posture == LocalMixCoResidencyPosture.SIMULTANEOUS_IN_RAM) {
             "gsq_q4_0"
         } else {
             "turboquant_k3v2"
         }
-        val ouroLoops = if (thermalLevel >= 2 || current.ramBudgetMiB < 1_800) 2 else 4
+        val ouroLoops = if (thermalLevel >= 2 || effectiveRamBudget < 1_800) 2 else 4
         val qrNote = if (nonNfcTablet) " · Tablet Optical QR Fallback" else " · Read-Only NFC/QR Fenced"
         val nextCount = current.multimodelMixVerifyCount + 1
         val formattedActive = String.format(Locale.US, "%.2f", activeMiB)
 
+        if (runtimeReceipt == null || !runtimeReceipt.isValid) {
+            val missingReason = runtimeReceipt?.errorDetail?.takeIf { it.isNotBlank() }
+                ?: "live model/LoRA weights and measured 0 B ledger have not been probed"
+            return current.copy(
+                multimodelMixVerified = false,
+                multimodelMixVerifyCount = nextCount,
+                multimodelMixPosture = posture,
+                multimodelMixActiveRamMiB = activeMiB,
+                multimodelMixStatusBadgeLabel = EndpointEnablementConstants.CONFIGURED_UNVERIFIED_BADGE,
+                multimodelMixLayers = layers,
+                multimodelMixReceiptText = "CONFIGURED (UNVERIFIED) · Projected Active RAM $formattedActive MiB (${posture.wireId}, kv=$kvLabel, Ouro L=$ouroLoops$qrNote) fits $effectiveRamBudget MiB budget ($missingReason)",
+                cloudEgressBytes = current.cloudEgressBytes
+            )
+        }
+
         return current.copy(
+            hasMeasuredZeroEgressReceipt = current.hasMeasuredZeroEgressReceipt ||
+                (current.airGapHardLock && runtimeReceipt.cloudBytesMeasuredZero),
             multimodelMixVerified = true,
             multimodelMixVerifyCount = nextCount,
             multimodelMixPosture = posture,
             multimodelMixActiveRamMiB = activeMiB,
-            multimodelMixStatusBadgeLabel = "VERIFIED · 16/16 LORA · 0 B",
+            multimodelMixStatusBadgeLabel = "VERIFIED · ${runtimeReceipt.verifiedModelCount} MODELS · 0 B",
             multimodelMixLayers = layers,
-            multimodelMixReceiptText = "Receipt #$nextCount: Active RAM $formattedActive MiB (${posture.wireId}, kv=$kvLabel, Ouro L=$ouroLoops) · Calm-Launch+3DSP 233.17/250.00 MiB · 16/16 LoRA Soup alpha*=0.4278 (min b08 ortho 97.93% >= 97%) · Silero-VAD + Quarantine Tags Preserved$qrNote · 9/9 G1..G9 Ready · 0 B Cloud",
+            multimodelMixReceiptText = "Verified Receipt #$nextCount (${runtimeReceipt.receiptSource}): Active RAM $formattedActive MiB / ${runtimeReceipt.measuredAvailableRamMiB} MiB measured (${posture.wireId}, kv=$kvLabel, Ouro L=$ouroLoops$qrNote) · ${runtimeReceipt.verifiedModelCount} SHA-256 verified models · Measured 0 B Cloud",
             cloudEgressBytes = 0L
         )
     }
@@ -1280,9 +1910,12 @@ object EndpointEnablementEvaluator {
 fun EndpointEnablementLauncherCard(
     onClick: () -> Unit,
     accentColor: Color = SelfwareColors.Accent,
+    hasMeasuredZeroEgressReceipt: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val stackBadges = LocalDensity.current.fontScale >= FullPixelSpatialLayout.LARGE_FONT_STACK_THRESHOLD
+    val badgeLabel = if (hasMeasuredZeroEgressReceipt) ZERO_BYTES_NBSP else "UNMEASURED"
+    val badgeLevel = if (hasMeasuredZeroEgressReceipt) HonestStatusLevel.VERIFIED else HonestStatusLevel.INFO
     Card(
         colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel.copy(alpha = 0.96f)),
         border = BorderStroke(1.dp, accentColor.copy(alpha = 0.42f)),
@@ -1336,11 +1969,11 @@ fun EndpointEnablementLauncherCard(
                     )
                 }
                 if (!stackBadges) {
-                    HonestStatusBadge(ZERO_BYTES_NBSP, HonestStatusLevel.VERIFIED)
+                    HonestStatusBadge(badgeLabel, badgeLevel)
                 }
             }
             if (stackBadges) {
-                HonestStatusBadge(ZERO_BYTES_NBSP, HonestStatusLevel.VERIFIED)
+                HonestStatusBadge(badgeLabel, badgeLevel)
             }
         }
     }
@@ -1358,6 +1991,8 @@ fun EndpointEnablementLauncherCard(
 @Composable
 fun EndpointEnablementStudioScreen(
     initialState: EndpointEnablementStudioState = EndpointEnablementStudioState(),
+    client: SelfwareSubstrateClient? = null,
+    healthReceiptProvider: ((LocalStackRuntime, String) -> LocalStackHealthReceipt?)? = null,
     reduceMotion: Boolean = false,
     isDualPaneOverride: Boolean = false,
     onStateChanged: ((EndpointEnablementStudioState) -> Unit)? = null,
@@ -1372,6 +2007,17 @@ fun EndpointEnablementStudioScreen(
         state = next
         onStateChanged?.invoke(next)
     }
+
+    fun readLiveLedger(): PrivacyLedger? =
+        client?.let { runCatching { it.privacyLedger() }.getOrNull() }
+
+    fun resolveHealthReceipt(current: EndpointEnablementStudioState): LocalStackHealthReceipt? =
+        healthReceiptProvider?.invoke(current.selectedRuntime, current.stackBindHost)
+            ?: EndpointEnablementEvaluator.probeLiveLocalStackHealth(
+                runtime = current.selectedRuntime,
+                bindHost = current.stackBindHost,
+                client = client
+            )
 
     Surface(
         color = SelfwareColors.Canvas,
@@ -1395,7 +2041,13 @@ fun EndpointEnablementStudioScreen(
                     state = state,
                     onToggleAirGap = {
                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                        commit(EndpointEnablementEvaluator.setAirGapHardLock(state, !state.airGapHardLock))
+                        commit(
+                            EndpointEnablementEvaluator.setAirGapHardLock(
+                                current = state,
+                                airGapLocked = !state.airGapHardLock,
+                                measuredLedger = readLiveLedger()
+                            )
+                        )
                     },
                     onClose = { onClose?.invoke() }
                 )
@@ -1420,7 +2072,13 @@ fun EndpointEnablementStudioScreen(
                                 state = state,
                                 onScanEndpoints = {
                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    commit(EndpointEnablementEvaluator.scanEndpoints(state))
+                                    commit(
+                                        EndpointEnablementEvaluator.scanEndpoints(
+                                            current = state,
+                                            endpointProber = EndpointEnablementEvaluator::probeLoopbackEndpointObservation,
+                                            measuredLedger = readLiveLedger()
+                                        )
+                                    )
                                 },
                                 modifier = Modifier.weight(1f)
                             )
@@ -1430,7 +2088,13 @@ fun EndpointEnablementStudioScreen(
                                 onSelectCheckpoint = { commit(EndpointEnablementEvaluator.selectCheckpoint(state, it)) },
                                 onSpawnStack = {
                                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    commit(EndpointEnablementEvaluator.spawnLocalStack(state))
+                                    commit(
+                                        EndpointEnablementEvaluator.spawnLocalStack(
+                                            current = state,
+                                            healthReceipt = resolveHealthReceipt(state),
+                                            measuredLedger = readLiveLedger()
+                                        )
+                                    )
                                 },
                                 onStopStack = {
                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -1501,7 +2165,15 @@ fun EndpointEnablementStudioScreen(
                             state = state,
                             onVerifyMix = {
                                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                commit(EndpointEnablementEvaluator.verifyLocalMultimodelMix(state))
+                                commit(
+                                    EndpointEnablementEvaluator.verifyLocalMultimodelMix(
+                                        current = state,
+                                        runtimeReceipt = EndpointEnablementEvaluator.probeLiveMultimodelMixReceipt(
+                                            client = client,
+                                            airGapHardLock = state.airGapHardLock
+                                        )
+                                    )
+                                )
                             }
                         )
                     } else {
@@ -1509,7 +2181,13 @@ fun EndpointEnablementStudioScreen(
                             state = state,
                             onScanEndpoints = {
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                commit(EndpointEnablementEvaluator.scanEndpoints(state))
+                                commit(
+                                    EndpointEnablementEvaluator.scanEndpoints(
+                                        current = state,
+                                        endpointProber = EndpointEnablementEvaluator::probeLoopbackEndpointObservation,
+                                        measuredLedger = readLiveLedger()
+                                    )
+                                )
                             }
                         )
                         LocalInferenceSpawnerCard(
@@ -1518,7 +2196,13 @@ fun EndpointEnablementStudioScreen(
                             onSelectCheckpoint = { commit(EndpointEnablementEvaluator.selectCheckpoint(state, it)) },
                             onSpawnStack = {
                                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                commit(EndpointEnablementEvaluator.spawnLocalStack(state))
+                                commit(
+                                    EndpointEnablementEvaluator.spawnLocalStack(
+                                        current = state,
+                                        healthReceipt = resolveHealthReceipt(state),
+                                        measuredLedger = readLiveLedger()
+                                    )
+                                )
                             },
                             onStopStack = {
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -1579,7 +2263,15 @@ fun EndpointEnablementStudioScreen(
                             state = state,
                             onVerifyMix = {
                                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                commit(EndpointEnablementEvaluator.verifyLocalMultimodelMix(state))
+                                commit(
+                                    EndpointEnablementEvaluator.verifyLocalMultimodelMix(
+                                        current = state,
+                                        runtimeReceipt = EndpointEnablementEvaluator.probeLiveMultimodelMixReceipt(
+                                            client = client,
+                                            airGapHardLock = state.airGapHardLock
+                                        )
+                                    )
+                                )
                             }
                         )
                     }
@@ -1627,7 +2319,7 @@ private fun EndpointEnablementHeaderBanner(
                     modifier = Modifier.semantics { heading() }
                 )
                 Text(
-                    text = ltrToken("0 B Default Cloud Egress · EE1–EE6 Verified Airlock"),
+                    text = ltrToken("0 B Target Cloud Egress · EE1–EE6 Airlock Studio"),
                     color = SelfwareColors.TextSecondary,
                     fontSize = 11.sp,
                     fontFamily = FontFamily.Monospace,
@@ -1667,12 +2359,17 @@ private fun EndpointEnablementHeaderBanner(
                 level = HonestStatusLevel.INFO,
                 modifier = Modifier.testTag("enablement_lora_badge")
             )
+            val airGapMeasuredVerified = state.airGapHardLock && state.hasMeasuredZeroEgressReceipt && state.cloudEgressBytes == 0L
             OutlinedButton(
                 onClick = onToggleAirGap,
                 shape = RoundedCornerShape(10.dp),
                 border = BorderStroke(
                     1.2.dp,
-                    if (state.airGapHardLock) SelfwareColors.StatusVerified else SelfwareColors.StatusPartial
+                    when {
+                        airGapMeasuredVerified -> SelfwareColors.StatusVerified
+                        state.airGapHardLock -> SelfwareColors.Accent
+                        else -> SelfwareColors.StatusPartial
+                    }
                 ),
                 colors = ButtonDefaults.outlinedButtonColors(
                     containerColor = SelfwareColors.PanelAlt,
@@ -1686,19 +2383,19 @@ private fun EndpointEnablementHeaderBanner(
                 Icon(
                     imageVector = if (state.airGapHardLock) Icons.Default.Lock else Icons.Default.Shield,
                     contentDescription = null,
-                    tint = if (state.airGapHardLock) {
-                        HonestStatusLevel.VERIFIED.textColor()
-                    } else {
-                        HonestStatusLevel.PARTIAL.textColor()
+                    tint = when {
+                        airGapMeasuredVerified -> HonestStatusLevel.VERIFIED.textColor()
+                        state.airGapHardLock -> HonestStatusLevel.INFO.textColor()
+                        else -> HonestStatusLevel.PARTIAL.textColor()
                     },
                     modifier = Modifier.size(16.dp)
                 )
                 Spacer(modifier = Modifier.size(6.dp))
                 Text(
-                    text = if (state.airGapHardLock) {
-                        "Air-Gap Lock: ON (0 B)"
-                    } else {
-                        "Hybrid ZDR Airlock: ON"
+                    text = when {
+                        airGapMeasuredVerified -> "Air-Gap Lock: VERIFIED (0 B)"
+                        state.airGapHardLock -> "Air-Gap Lock: CONFIGURED (UNPROBED)"
+                        else -> "Hybrid ZDR Airlock: CONFIGURED"
                     },
                     fontSize = 12.sp,
                     fontWeight = FontWeight.SemiBold,
@@ -1717,7 +2414,7 @@ private fun EndpointRadarCard(
     onScanEndpoints: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val localReachableCount = state.endpoints.count { it.reachableInCurrentMode }
+    val probedReachableCount = state.endpoints.count { it.probed && it.reachableInCurrentMode }
     Card(
         colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel),
         border = BorderStroke(1.dp, SelfwareColors.Hairline),
@@ -1750,14 +2447,18 @@ private fun EndpointRadarCard(
                         .semantics { heading() }
                 )
                 HonestStatusBadge(
-                    label = "$localReachableCount/${state.endpoints.size} ACTIVE",
-                    level = HonestStatusLevel.VERIFIED
+                    label = if (probedReachableCount > 0) {
+                        "$probedReachableCount/${state.endpoints.size} PROBED"
+                    } else {
+                        "0/${state.endpoints.size} PROBED (UNVERIFIED)"
+                    },
+                    level = if (probedReachableCount > 0) HonestStatusLevel.VERIFIED else HonestStatusLevel.INFO
                 )
             }
 
             HonestStatusBadge(
-                label = "EE1 · Per-Origin Key Isolation Verified (0 Cross-Origin Leaks)",
-                level = HonestStatusLevel.VERIFIED,
+                label = "EE1 · Per-Origin Key Policy Configured",
+                level = HonestStatusLevel.INFO,
                 modifier = Modifier.testTag("enablement_ee1_isolation_badge")
             )
 
@@ -1834,7 +2535,11 @@ private fun EndpointRadarRow(
             )
             HonestStatusBadge(
                 label = entry.privacyTier.badgeLabel,
-                level = entry.privacyTier.honestLevel(airGapHardLock, zdrUnlocked),
+                level = entry.privacyTier.honestLevel(
+                    airGapHardLock = airGapHardLock,
+                    zdrUnlocked = zdrUnlocked,
+                    isProbedReachable = entry.probed && entry.reachableInCurrentMode
+                ),
                 maxLines = 1
             )
         }
@@ -1865,6 +2570,7 @@ private fun LocalInferenceSpawnerCard(
 ) {
     val healthLevel = when (state.stackHealthStatus) {
         LocalStackHealthStatus.HEALTH_READY -> HonestStatusLevel.VERIFIED
+        LocalStackHealthStatus.UNVERIFIED_NO_RECEIPT -> HonestStatusLevel.PARTIAL
         LocalStackHealthStatus.STOPPED -> HonestStatusLevel.INFO
         LocalStackHealthStatus.REFUSED_GUARD -> HonestStatusLevel.BLOCKED
     }
@@ -1915,12 +2621,20 @@ private fun LocalInferenceSpawnerCard(
             ) {
                 HonestStatusBadge(
                     label = "EE3 · Bind ${state.stackBindHost}:${state.selectedRuntime.defaultPort}",
-                    level = HonestStatusLevel.VERIFIED,
+                    level = if (state.stackHealthStatus == LocalStackHealthStatus.HEALTH_READY) {
+                        HonestStatusLevel.VERIFIED
+                    } else {
+                        HonestStatusLevel.INFO
+                    },
                     modifier = Modifier.testTag("enablement_ee3_loopback_badge")
                 )
                 HonestStatusBadge(
-                    label = "${state.kvQuantLockLabel} LOCKED",
-                    level = HonestStatusLevel.INFO
+                    label = if (state.kvFourBitConfirmed) {
+                        "${state.kvQuantLockLabel} CONFIRMED"
+                    } else {
+                        "${state.kvQuantLockLabel} TARGET (UNPROBED)"
+                    },
+                    level = if (state.kvFourBitConfirmed) HonestStatusLevel.VERIFIED else HonestStatusLevel.INFO
                 )
             }
 
@@ -2119,14 +2833,16 @@ private fun OpenRouterZdrAirlockCard(
 ) {
     val badgeLevel = when {
         state.airGapHardLock || state.openRouterRefusalCode != null -> HonestStatusLevel.BLOCKED
-        state.openRouterUnlocked -> HonestStatusLevel.VERIFIED
+        state.openRouterBrokerVerified -> HonestStatusLevel.VERIFIED
+        state.openRouterUnlocked -> HonestStatusLevel.INFO
         else -> HonestStatusLevel.PARTIAL
     }
     val badgeText = when {
         state.airGapHardLock -> "EE2 AIR-GAP BLOCKED"
-        state.openRouterUnlocked -> "ZDR CATALOG UNLOCKED"
+        state.openRouterBrokerVerified -> "VERIFIED · ZDR BROKER"
+        state.openRouterUnlocked -> EndpointEnablementConstants.CONFIGURED_UNVERIFIED_BADGE
         state.openRouterRefusalCode != null -> "GATE REFUSED"
-        else -> "READY TO VERIFY ZDR"
+        else -> "READY TO STAGE ZDR"
     }
 
     Card(
@@ -2238,8 +2954,18 @@ private fun OpenRouterZdrAirlockCard(
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     Text(
-                        text = ltrToken("Verified ZDR Tool-Capable Models (${EndpointEnablementConstants.STRONGBOX_KEY_REF} · 0 B disk key)"),
-                        color = HonestStatusLevel.VERIFIED.textColor(),
+                        text = ltrToken(
+                            if (state.openRouterBrokerVerified) {
+                                "Verified ZDR Tool-Capable Models (${EndpointEnablementConstants.STRONGBOX_KEY_REF} · 0 B disk key)"
+                            } else {
+                                "CONFIGURED (UNVERIFIED) · ZDR Catalog Templates (${EndpointEnablementConstants.STRONGBOX_KEY_REF})"
+                            }
+                        ),
+                        color = if (state.openRouterBrokerVerified) {
+                            HonestStatusLevel.VERIFIED.textColor()
+                        } else {
+                            HonestStatusLevel.INFO.textColor()
+                        },
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
                         fontFamily = FontFamily.Monospace
@@ -2250,9 +2976,13 @@ private fun OpenRouterZdrAirlockCard(
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             Icon(
-                                imageVector = Icons.Default.CheckCircle,
+                                imageVector = if (state.openRouterBrokerVerified) Icons.Default.CheckCircle else Icons.Default.Shield,
                                 contentDescription = null,
-                                tint = SelfwareColors.StatusVerified,
+                                tint = if (state.openRouterBrokerVerified) {
+                                    SelfwareColors.StatusVerified
+                                } else {
+                                    SelfwareColors.Accent
+                                },
                                 modifier = Modifier.size(14.dp)
                             )
                             Text(
@@ -2321,8 +3051,8 @@ private fun ZdrGateFilterChip(
         colors = FilterChipDefaults.filterChipColors(
             containerColor = SelfwareColors.PanelAlt,
             labelColor = SelfwareColors.TextPrimary,
-            selectedContainerColor = SelfwareColors.StatusVerified,
-            selectedLabelColor = contrastContentColor(SelfwareColors.StatusVerified)
+            selectedContainerColor = SelfwareColors.Accent,
+            selectedLabelColor = contrastContentColor(SelfwareColors.Accent)
         ),
         modifier = Modifier
             .heightIn(min = 48.dp)
@@ -2377,14 +3107,14 @@ private fun WorkloadRoutingAndTomlCard(
                 )
                 HonestStatusBadge(
                     label = state.routingStatusBadgeLabel,
-                    level = if (state.lastUndoReceiptId != null) HonestStatusLevel.VERIFIED else HonestStatusLevel.INFO,
+                    level = if (state.tomlPersistedConfirmed) HonestStatusLevel.VERIFIED else HonestStatusLevel.INFO,
                     modifier = Modifier.testTag("enablement_routing_status_badge")
                 )
             }
 
             HonestStatusBadge(
                 label = "EE5 · Vault L3 / Warden Pinned Local Loopback (Cloud Forbidden)",
-                level = HonestStatusLevel.VERIFIED,
+                level = if (state.tomlPersistedConfirmed) HonestStatusLevel.VERIFIED else HonestStatusLevel.INFO,
                 modifier = Modifier.testTag("enablement_ee5_vault_lock_badge")
             )
 
@@ -2428,10 +3158,10 @@ private fun WorkloadRoutingAndTomlCard(
                         }
                         HonestStatusBadge(
                             label = binding.invariantTag,
-                            level = if (binding.privacyTier == EndpointPrivacyTier.CLOUD_ZDR_AIRLOCK) {
-                                HonestStatusLevel.PARTIAL
-                            } else {
-                                HonestStatusLevel.VERIFIED
+                            level = when {
+                                binding.privacyTier == EndpointPrivacyTier.CLOUD_ZDR_AIRLOCK -> HonestStatusLevel.PARTIAL
+                                state.tomlPersistedConfirmed -> HonestStatusLevel.VERIFIED
+                                else -> HonestStatusLevel.INFO
                             },
                             maxLines = 1
                         )
@@ -2615,10 +3345,11 @@ private fun LocalMultimodelMixVerifierCard(
             ) {
                 HonestStatusBadge(
                     label = state.multimodelMixPosture.badgeLabel,
-                    level = if (state.multimodelMixPosture == LocalMixCoResidencyPosture.BLOCKED_QUARANTINED_OR_OOM) {
-                        HonestStatusLevel.BLOCKED
-                    } else {
-                        HonestStatusLevel.VERIFIED
+                    level = when {
+                        state.multimodelMixPosture == LocalMixCoResidencyPosture.BLOCKED_QUARANTINED_OR_OOM ->
+                            HonestStatusLevel.BLOCKED
+                        state.multimodelMixVerified -> HonestStatusLevel.VERIFIED
+                        else -> HonestStatusLevel.INFO
                     }
                 )
                 HonestStatusBadge(
@@ -2652,7 +3383,11 @@ private fun LocalMultimodelMixVerifierCard(
                             )
                             HonestStatusBadge(
                                 label = layer.badgeLabel,
-                                level = HonestStatusLevel.VERIFIED,
+                                level = if (state.multimodelMixVerified) {
+                                    HonestStatusLevel.VERIFIED
+                                } else {
+                                    HonestStatusLevel.INFO
+                                },
                                 maxLines = 1
                             )
                         }

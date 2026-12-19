@@ -4,8 +4,6 @@
 
     <!-- Microphone access strictly for 100% on-device speech recognition (API 31+ createOnDeviceSpeechRecognizer; 16 kHz local PCM fallback on API 29-30). -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
-    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
-    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
     <!-- Local tactile feedback via AndroidPeripheralBridge (VibratorManager / VibrationEffect). -->
@@ -19,6 +17,14 @@
 
     <!-- Android 13+ (API 33+) runtime notification permission for local-only timer, habit, and GGUF download completion alerts. -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <!-- Legacy Android 10-11 (API 29-30) Bluetooth adapter access without location permissions (zero ACCESS_FINE_LOCATION / ACCESS_COARSE_LOCATION). -->
+    <uses-permission
+        android:name="android.permission.BLUETOOTH"
+        android:maxSdkVersion="30" />
+    <uses-permission
+        android:name="android.permission.BLUETOOTH_ADMIN"
+        android:maxSdkVersion="30" />
 
     <!-- Android 12+ (API 31+) local BLE GATT scanning with neverForLocation so OS never forces GPS location for peripheral discovery. -->
     <uses-permission
@@ -135,6 +141,12 @@
                 android:name="android.support.FILE_PROVIDER_PATHS"
                 android:resource="@xml/file_paths" />
         </provider>
+
+        <!-- Offline-only JobService (NETWORK_TYPE_NONE, 0 B egress) for verified OS JobScheduler receipts (AN-2). -->
+        <service
+            android:name=".bridge.SovereignBackgroundJobService"
+            android:permission="android.permission.BIND_JOB_SERVICE"
+            android:exported="false" />
     </application>
 
 </manifest>

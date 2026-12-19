@@ -95,6 +95,9 @@ pub struct PtySession {
     shell_path: String,
     /// Trusted, validated working directory carried between commands.
     cwd: std::path::PathBuf,
+    /// Pinned `(path, st_dev, st_ino)` identity of `cwd` on Unix to defeat symlink/directory swaps.
+    #[cfg(unix)]
+    cwd_identity: Option<(std::path::PathBuf, u64, u64)>,
     /// Path policy used for persistent `cd` state transitions.
     safety_config: SafetyConfig,
     /// Last time a command was sent.
@@ -124,13 +127,171 @@ fn ensure_host_pty_allowed_in_current_sandbox_mode() -> Result<()> {
     Ok(())
 }
 
+fn resolve_initial_pty_cwd(
+    cwd: Option<&str>,
+    safety_config: &SafetyConfig,
+) -> Result<std::path::PathBuf> {
+    let canon_ws = crate::tools::workspace_root::current_path()
+        .canonicalize()
+        .context("Failed to resolve PTY workspace root")?;
+    if !canon_ws.is_dir() {
+        bail!(
+            "PTY workspace root is not a directory: {}",
+            canon_ws.display()
+        );
+    }
+    let Some(raw) = cwd else {
+        return Ok(canon_ws);
+    };
+    if raw.trim().is_empty() {
+        bail!("PTY cwd must not be empty");
+    }
+    if raw.contains('\0') {
+        bail!("PTY cwd contains null bytes");
+    }
+    let raw_path = std::path::Path::new(raw);
+    if raw_path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        bail!("PTY cwd must not contain path traversal (..): {raw}");
+    }
+    if crate::safety::source_context::path_contains_private_discovery_state(raw_path) {
+        bail!("PTY cwd must not enter private or VCS directory: {raw}");
+    }
+    let candidate = if raw_path.is_absolute() {
+        raw_path.to_path_buf()
+    } else {
+        canon_ws.join(raw_path)
+    };
+    let candidate_display = candidate.to_string_lossy();
+    validate_tool_path(&candidate_display, safety_config)
+        .with_context(|| format!("PTY cwd target rejected: {raw}"))?;
+    let canonical = candidate
+        .canonicalize()
+        .with_context(|| format!("PTY cwd target does not exist: {raw}"))?;
+    if !canonical.is_dir() {
+        bail!("PTY cwd target is not a directory: {}", canonical.display());
+    }
+    if !canonical.starts_with(&canon_ws) {
+        bail!(
+            "PTY cwd '{}' resolves outside workspace root '{}'",
+            raw,
+            canon_ws.display()
+        );
+    }
+    if let Ok(rel) = canonical.strip_prefix(&canon_ws) {
+        if crate::safety::source_context::path_contains_private_discovery_state(rel) {
+            bail!(
+                "PTY cwd '{}' resolves inside a private or VCS directory",
+                canonical.display()
+            );
+        }
+    }
+    let canonical_display = canonical.to_string_lossy();
+    validate_tool_path(&canonical_display, safety_config).with_context(|| {
+        format!("PTY cwd target rejected after resolving links: {canonical_display}")
+    })?;
+    Ok(canonical)
+}
+
+#[cfg(unix)]
+fn open_verified_pty_cwd_dir_unix(
+    target: &std::path::Path,
+    safety_config: &SafetyConfig,
+    expected_identity: Option<&(std::path::PathBuf, u64, u64)>,
+) -> Result<(std::fs::File, std::path::PathBuf, (u64, u64))> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let canon_ws = crate::tools::workspace_root::current_path()
+        .canonicalize()
+        .context("Failed to resolve PTY workspace root")?;
+    let target_display = target.to_string_lossy();
+    validate_tool_path(&target_display, safety_config)
+        .with_context(|| format!("PTY cwd target rejected: {target_display}"))?;
+
+    let dir_file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(target)
+        .with_context(|| {
+            format!(
+                "PTY cwd '{}' could not be opened safely (missing, not a directory, or swapped with a symlink)",
+                target.display()
+            )
+        })?;
+    let meta = dir_file
+        .metadata()
+        .with_context(|| format!("Failed to stat PTY cwd descriptor: {}", target.display()))?;
+    if !meta.is_dir() {
+        bail!(
+            "PTY cwd descriptor is not a directory: {}",
+            target.display()
+        );
+    }
+    let dev = meta.dev();
+    let ino = meta.ino();
+
+    if let Some((pinned_path, exp_dev, exp_ino)) = expected_identity {
+        if pinned_path == target && (dev != *exp_dev || ino != *exp_ino) {
+            bail!(
+                "PTY cwd '{}' directory identity (dev:ino) changed unexpectedly ({}:{} -> {}:{})",
+                target.display(),
+                exp_dev,
+                exp_ino,
+                dev,
+                ino
+            );
+        }
+    }
+
+    let real_path =
+        crate::safety::path_validator::fd_real_path(&dir_file, target).with_context(|| {
+            format!(
+                "Failed to resolve real path for PTY cwd fd: {}",
+                target.display()
+            )
+        })?;
+    if !real_path.starts_with(&canon_ws) {
+        bail!(
+            "PTY cwd '{}' resolves outside workspace root '{}'",
+            real_path.display(),
+            canon_ws.display()
+        );
+    }
+    if let Ok(rel) = real_path.strip_prefix(&canon_ws) {
+        if crate::safety::source_context::path_contains_private_discovery_state(rel) {
+            bail!(
+                "PTY cwd '{}' resolves inside a private or VCS directory",
+                real_path.display()
+            );
+        }
+    }
+    let real_display = real_path.to_string_lossy();
+    validate_tool_path(&real_display, safety_config).with_context(|| {
+        format!("PTY cwd descriptor rejected after resolving links: {real_display}")
+    })?;
+
+    Ok((dir_file, real_path, (dev, ino)))
+}
+
 impl PtySession {
-    /// Spawn a new shell session.
+    /// Spawn a new shell session in the workspace root.
     ///
     /// `shell` defaults to a validated `$SHELL` or `/bin/bash` on Unix, `cmd`
     /// on Windows. An unsafe `$SHELL` value is ignored rather than spawned.
     pub async fn new(shell: Option<&str>, safety_config: SafetyConfig) -> Result<Self> {
+        Self::new_with_cwd(shell, None, safety_config).await
+    }
+
+    /// Spawn a new shell session with an optional workspace-confined `cwd`.
+    pub async fn new_with_cwd(
+        shell: Option<&str>,
+        cwd: Option<&str>,
+        safety_config: SafetyConfig,
+    ) -> Result<Self> {
         ensure_host_pty_allowed_in_current_sandbox_mode()?;
+        let resolved_cwd = resolve_initial_pty_cwd(cwd, &safety_config)?;
         let env_shell = std::env::var("SHELL").ok();
         let shell_path = select_shell_argument(
             shell,
@@ -182,6 +343,10 @@ impl PtySession {
         cmd.process_group(0);
 
         #[cfg(unix)]
+        let (pinned_cwd_dir_file, resolved_cwd, initial_dev_ino) =
+            open_verified_pty_cwd_dir_unix(&resolved_cwd, &safety_config, None)?;
+
+        #[cfg(unix)]
         let (control_reader, control_writer) = {
             use std::os::fd::AsRawFd;
             use std::os::unix::process::CommandExt;
@@ -192,10 +357,16 @@ impl PtySession {
                 .set_nonblocking(true)
                 .context("Failed to configure PTY completion channel")?;
             let writer_fd = writer.as_raw_fd();
+            let cwd_dir_fd = pinned_cwd_dir_file.as_raw_fd();
             // SAFETY: the closure calls only async-signal-safe libc functions
-            // between fork and exec. `writer` remains alive through spawn.
+            // between fork and exec. `writer` and `pinned_cwd_dir_file` remain
+            // alive through spawn; `fchdir` runs BEFORE `dup2` in case `cwd_dir_fd`
+            // happened to receive descriptor 3 in the parent process.
             unsafe {
                 cmd.as_std_mut().pre_exec(move || {
+                    if libc::fchdir(cwd_dir_fd) == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
                     if libc::dup2(writer_fd, CONTROL_FD) == -1 {
                         return Err(std::io::Error::last_os_error());
                     }
@@ -213,8 +384,14 @@ impl PtySession {
             (reader, writer)
         };
 
-        // Start the session in the calling agent's workspace root.
-        crate::tools::workspace_root::CommandRootExt::in_workspace_root(&mut cmd);
+        // Start the session in the validated workspace-confined `resolved_cwd`.
+        // On Unix, `fchdir(cwd_dir_fd)` in `pre_exec` enters the verified `O_DIRECTORY | O_NOFOLLOW`
+        // descriptor directly, eliminating canonicalize-to-spawn path TOCTOU.
+        #[cfg(not(unix))]
+        {
+            crate::tools::workspace_root::CommandRootExt::in_workspace_root(&mut cmd);
+            cmd.current_dir(&resolved_cwd);
+        }
 
         // Disable history and prompts to keep output clean.
         cmd.env("HISTFILE", "/dev/null")
@@ -223,16 +400,16 @@ impl PtySession {
             .env("TERM", "dumb");
         // git in this session must not run what an untrusted repository
         // configured (see `git_exec::shell_git_env`).
-        crate::safety::git_exec::apply_shell_git_env(
-            &mut cmd,
-            &crate::tools::workspace_root::current_path(),
-        );
+        crate::safety::git_exec::apply_shell_git_env(&mut cmd, &resolved_cwd);
+        crate::tools::apply_offline_child_env(&mut cmd);
 
         let mut child = cmd
             .spawn()
             .with_context(|| format!("Failed to spawn shell: {}", shell_path))?;
         #[cfg(unix)]
         drop(control_writer);
+        #[cfg(unix)]
+        drop(pinned_cwd_dir_file);
 
         #[cfg(unix)]
         let stdin = tokio::net::UnixStream::from_std(script_writer)
@@ -252,9 +429,7 @@ impl PtySession {
             .context("Failed to capture child stderr")?;
 
         let now = Instant::now();
-        let cwd = crate::tools::workspace_root::current_path()
-            .canonicalize()
-            .context("Failed to resolve PTY workspace root")?;
+        let cwd = resolved_cwd;
 
         // Capture the process-group id at spawn. The session child runs in its
         // own process group (see `process_group(0)` above), so the pgid equals
@@ -278,6 +453,8 @@ impl PtySession {
                     .context("Failed to register PTY completion channel")?,
             ),
             shell_path,
+            #[cfg(unix)]
+            cwd_identity: Some((cwd.clone(), initial_dev_ino.0, initial_dev_ino.1)),
             cwd,
             safety_config,
             last_command_at: now - MIN_COMMAND_INTERVAL, // allow immediate first command
@@ -331,6 +508,13 @@ impl PtySession {
     /// variables, functions, aliases, traps or PATH changes across calls.
     pub async fn send_command(&mut self, cmd: &str, timeout_secs: u64) -> Result<CommandOutput> {
         ensure_host_pty_allowed_in_current_sandbox_mode()?;
+        self.validate_command_cd_targets(cmd)?;
+        crate::tools::enforce_offline_shell_command(
+            cmd,
+            &std::collections::HashMap::new(),
+            Some(&self.cwd),
+            "pty_shell",
+        )?;
         #[cfg(unix)]
         {
             return self.send_command_unix(cmd, timeout_secs).await;
@@ -352,11 +536,22 @@ impl PtySession {
         self.last_command_at = Instant::now();
         self.last_activity = Instant::now();
 
+        // Verify current `self.cwd` was not swapped with a symlink or replaced inode before anything else.
+        let (_pre_dir_guard, verified_cwd, verified_id) = open_verified_pty_cwd_dir_unix(
+            &self.cwd,
+            &self.safety_config,
+            self.cwd_identity.as_ref(),
+        )?;
+        self.cwd = verified_cwd;
+        self.cwd_identity = Some((self.cwd.clone(), verified_id.0, verified_id.1));
+
         if let Some(new_cwd) = self.persistent_cd_target(cmd)? {
-            self.cwd = new_cwd;
+            let (_new_dir_guard, canon_new_cwd, new_id) =
+                open_verified_pty_cwd_dir_unix(&new_cwd, &self.safety_config, None)?;
+            self.cwd = canon_new_cwd;
+            self.cwd_identity = Some((self.cwd.clone(), new_id.0, new_id.1));
             return Ok(CommandOutput::empty(0, false));
         }
-        self.cwd = self.canonicalize_safe_cwd(&self.cwd)?;
 
         // Quote both operands instead of interpolating the user program into
         // the trusted parent shell's syntax. Descriptor 3 and stdin are closed
@@ -365,14 +560,25 @@ impl PtySession {
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or_default();
+        let offline_env_prefix = if crate::boot::offline_fallback::is_process_offline_mode() {
+            "HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 CARGO_NET_OFFLINE=true PIP_NO_INDEX=1 npm_config_offline=true NO_PROXY='*' no_proxy='*' HTTP_PROXY='' HTTPS_PROXY='' ALL_PROXY='' http_proxy='' https_proxy='' all_proxy='' "
+        } else {
+            ""
+        };
         let interpreter = if shell_name == "busybox" {
             format!(
-                "{} sh -c {}",
+                "{}{} sh -c {}",
+                offline_env_prefix,
                 shell_quote(&self.shell_path),
                 shell_quote(cmd)
             )
         } else {
-            format!("{} -c {}", shell_quote(&self.shell_path), shell_quote(cmd))
+            format!(
+                "{}{} -c {}",
+                offline_env_prefix,
+                shell_quote(&self.shell_path),
+                shell_quote(cmd)
+            )
         };
         // Bind the completion message to this command. The nonce exists only
         // in the trusted supervisor's pending script, and that script travels
@@ -381,7 +587,7 @@ impl PtySession {
         // own behind the running command.
         let control_nonce = Uuid::new_v4().simple().to_string();
         let full_cmd = format!(
-            "cd -- {} && {} </dev/null 3>&-\n__selfware_ec=$?\nprintf '%s:%s\\n' {} \"$__selfware_ec\" >&3\n",
+            "cd -P -- {} && {} </dev/null 3>&-\n__selfware_ec=$?\nprintf '%s:%s\\n' {} \"$__selfware_ec\" >&3\n",
             shell_quote(&self.cwd.to_string_lossy()),
             interpreter,
             shell_quote(&control_nonce),
@@ -568,38 +774,265 @@ impl PtySession {
         ))
     }
 
+    fn validate_command_cd_targets(&self, command: &str) -> Result<()> {
+        self.validate_cd_in_script_recursive(
+            command,
+            &self.cwd,
+            &std::collections::HashMap::new(),
+            0,
+        )?;
+        Ok(())
+    }
+
+    fn validate_cd_in_script_recursive(
+        &self,
+        script: &str,
+        initial_cwd: &std::path::Path,
+        env_map: &std::collections::HashMap<String, String>,
+        depth: usize,
+    ) -> Result<std::path::PathBuf> {
+        if depth > 6 {
+            bail!("PTY command exceeds nested shell inspection depth");
+        }
+        let expanded = crate::tools::expand_shell_env_references(script, env_map);
+
+        // Inspect any `$(...)` and `` `...` `` command substitutions first.
+        for sub in extract_pty_command_substitutions(&expanded) {
+            self.validate_cd_in_script_recursive(&sub, initial_cwd, env_map, depth + 1)?;
+        }
+
+        let mut simulated_cwd = initial_cwd.to_path_buf();
+        let mut dir_stack: Vec<std::path::PathBuf> = Vec::new();
+        let mut effective_env = env_map.clone();
+
+        for seg in split_pty_shell_segments(&expanded) {
+            let trimmed = seg.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let mut words = tokenize_pty_shell_words(trimmed)?;
+            if words.is_empty() {
+                continue;
+            }
+            harvest_pty_inline_env(&words, &mut effective_env);
+            if !effective_env.is_empty() && trimmed.contains('$') {
+                let reexpanded = crate::tools::expand_shell_env_references(trimmed, &effective_env);
+                words = tokenize_pty_shell_words(&reexpanded)?;
+            }
+
+            let mut idx = 0usize;
+            while idx < words.len() {
+                let w = words[idx].as_str();
+                if matches!(w, "{" | "}") || is_pty_env_assignment(w) {
+                    idx += 1;
+                    continue;
+                }
+                let base = w
+                    .trim()
+                    .replace('\\', "/")
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(w)
+                    .to_ascii_lowercase();
+                if matches!(base.as_str(), "builtin" | "command") {
+                    idx += 1;
+                    while idx < words.len() && words[idx].starts_with('-') {
+                        let is_v = matches!(words[idx].as_str(), "-v" | "-V");
+                        let stop = words[idx] == "--";
+                        idx += 1;
+                        if is_v {
+                            idx = words.len();
+                            break;
+                        }
+                        if stop {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                break;
+            }
+            if idx >= words.len() {
+                continue;
+            }
+            let raw_prog = words[idx].as_str();
+            let prog = raw_prog
+                .trim()
+                .replace('\\', "/")
+                .rsplit('/')
+                .next()
+                .unwrap_or(raw_prog)
+                .to_ascii_lowercase();
+            let args = &words[idx + 1..];
+
+            if prog == "eval" && !args.is_empty() {
+                simulated_cwd = self.validate_cd_in_script_recursive(
+                    &args.join(" "),
+                    &simulated_cwd,
+                    &effective_env,
+                    depth + 1,
+                )?;
+                continue;
+            }
+
+            if matches!(
+                prog.as_str(),
+                "sh" | "bash" | "zsh" | "dash" | "ksh" | "ash" | "pwsh" | "powershell" | "cmd"
+            ) {
+                let mut ai = 0usize;
+                while ai < args.len() {
+                    let a = args[ai].as_str();
+                    let low = a.to_ascii_lowercase();
+                    if a == "--" {
+                        break;
+                    }
+                    let is_c = matches!(low.as_str(), "-c" | "/c" | "-command" | "--command")
+                        || (low.starts_with('-') && !low.starts_with("--") && low.ends_with('c'));
+                    if is_c {
+                        if let Some(sub_payload) = args.get(ai + 1) {
+                            self.validate_cd_in_script_recursive(
+                                sub_payload,
+                                &simulated_cwd,
+                                &effective_env,
+                                depth + 1,
+                            )?;
+                        }
+                        break;
+                    }
+                    ai += 1;
+                }
+                continue;
+            }
+
+            if prog == "popd" {
+                let Some(prev) = dir_stack.pop() else {
+                    bail!("`popd` without a matching workspace-confined `pushd` is refused in pty_shell");
+                };
+                simulated_cwd = self.canonicalize_safe_cwd(&prev)?;
+                continue;
+            }
+
+            if matches!(
+                prog.as_str(),
+                "cd" | "chdir" | "pushd" | "set-location" | "sl"
+            ) {
+                let new_cwd = self.resolve_validated_cd_args(&prog, args, &simulated_cwd)?;
+                if prog == "pushd" {
+                    dir_stack.push(simulated_cwd);
+                }
+                simulated_cwd = new_cwd;
+            }
+        }
+
+        Ok(simulated_cwd)
+    }
+
+    fn resolve_validated_cd_args(
+        &self,
+        prog: &str,
+        args: &[String],
+        base_cwd: &std::path::Path,
+    ) -> Result<std::path::PathBuf> {
+        let mut end_of_opts = false;
+        let mut targets: Vec<&str> = Vec::new();
+        for a in args {
+            let s = a.as_str();
+            if !end_of_opts && s == "--" {
+                end_of_opts = true;
+                continue;
+            }
+            if !end_of_opts && matches!(s, "-L" | "-P" | "-e" | "-@" | "-LP" | "-PL") {
+                continue;
+            }
+            if cfg!(not(unix)) && !end_of_opts && s.eq_ignore_ascii_case("/d") {
+                continue;
+            }
+            if !end_of_opts && (s.starts_with('-') || (prog == "pushd" && s.starts_with('+'))) {
+                bail!(
+                    "PTY `{prog} {s}` is refused: only explicit workspace-confined directory paths are permitted"
+                );
+            }
+            targets.push(s);
+        }
+
+        if targets.is_empty() {
+            bail!(
+                "Bare `{prog}` without an explicit workspace-confined target directory is refused in pty_shell"
+            );
+        }
+        if targets.len() > 1 {
+            bail!("`{prog}` with multiple directory operands is refused in pty_shell");
+        }
+        let raw_target = targets[0];
+        if raw_target.is_empty() {
+            bail!("PTY `{prog}` target must not be empty");
+        }
+        if raw_target == "-" || raw_target == "~" || raw_target.starts_with('~') {
+            bail!(
+                "PTY `{prog} {raw_target}` is refused: directory changes must target an explicit workspace-confined path"
+            );
+        }
+        if raw_target.contains(['$', '`', '*', '?', '[', '\0']) {
+            bail!(
+                "PTY `{prog} {raw_target}` contains unexpanded shell metacharacters and cannot be verified workspace-confined"
+            );
+        }
+        let path = std::path::Path::new(raw_target);
+        let candidate = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            base_cwd.join(path)
+        };
+        self.canonicalize_safe_cwd(&candidate)
+    }
+
     fn persistent_cd_target(&self, command: &str) -> Result<Option<std::path::PathBuf>> {
+        let trimmed = command.trim();
+        if trimmed.chars().any(|c| {
+            matches!(
+                c,
+                '&' | '|' | ';' | '<' | '>' | '(' | ')' | '\r' | '\n' | '$' | '`'
+            )
+        }) {
+            return Ok(None);
+        }
         #[cfg(unix)]
-        let operand = {
-            let Some(words) = shlex::split(command) else {
+        let args_opt: Option<Vec<String>> = {
+            let Some(words) = shlex::split(trimmed) else {
                 return Ok(None);
             };
-            if words.first().map(String::as_str) != Some("cd") || words.len() > 2 {
-                return Ok(None);
+            if words.first().map(String::as_str) != Some("cd") {
+                None
+            } else {
+                Some(words[1..].to_vec())
             }
-            words.get(1).cloned()
         };
         #[cfg(not(unix))]
-        let Some(operand) = parse_nonunix_standalone_cd(command) else {
-            return Ok(None);
+        let args_opt: Option<Vec<String>> = {
+            parse_nonunix_standalone_cd(trimmed).map(|opt| match opt {
+                Some(p) => vec![p],
+                None => Vec::new(),
+            })
         };
 
-        let candidate = match operand.as_deref() {
-            None => crate::tools::workspace_root::current_path(),
-            Some("-") | Some("~") => return Ok(None),
-            Some(path) => {
-                let path = std::path::Path::new(path);
-                if path.is_absolute() {
-                    path.to_path_buf()
-                } else {
-                    self.cwd.join(path)
-                }
-            }
+        let Some(cd_args) = args_opt else {
+            return Ok(None);
         };
-        Ok(Some(self.canonicalize_safe_cwd(&candidate)?))
+        Ok(Some(
+            self.resolve_validated_cd_args("cd", &cd_args, &self.cwd)?,
+        ))
     }
 
     fn canonicalize_safe_cwd(&self, candidate: &std::path::Path) -> Result<std::path::PathBuf> {
+        let canon_ws = crate::tools::workspace_root::current_path()
+            .canonicalize()
+            .context("Failed to resolve PTY workspace root")?;
+        if !canon_ws.is_dir() {
+            bail!(
+                "PTY workspace root is not a directory: {}",
+                canon_ws.display()
+            );
+        }
         let display = candidate.to_string_lossy();
         validate_tool_path(&display, &self.safety_config)
             .with_context(|| format!("PTY cwd target rejected: {display}"))?;
@@ -608,6 +1041,21 @@ impl PtySession {
             .with_context(|| format!("PTY cwd target does not exist: {display}"))?;
         if !canonical.is_dir() {
             bail!("PTY cwd target is not a directory: {}", canonical.display());
+        }
+        if !canonical.starts_with(&canon_ws) {
+            bail!(
+                "PTY cwd '{}' resolves outside workspace root '{}'",
+                display,
+                canon_ws.display()
+            );
+        }
+        if let Ok(rel) = canonical.strip_prefix(&canon_ws) {
+            if crate::safety::source_context::path_contains_private_discovery_state(rel) {
+                bail!(
+                    "PTY cwd '{}' resolves inside a private or VCS directory",
+                    canonical.display()
+                );
+            }
         }
         let canonical_display = canonical.to_string_lossy();
         validate_tool_path(&canonical_display, &self.safety_config).with_context(|| {
@@ -642,6 +1090,7 @@ impl PtySession {
         // environment or shell-function state from poisoning later calls.
         let mut command = Command::new(&self.shell_path);
         crate::safety::process_env::sanitize_command_env(&mut command);
+        crate::tools::apply_offline_child_env(&mut command);
         let shell_name = std::path::Path::new(&self.shell_path)
             .file_stem()
             .and_then(|name| name.to_str())
@@ -1324,19 +1773,82 @@ fn format_captured_output(bytes: &[u8], byte_truncated: bool, max_lines: Option<
     format_captured_output_meta(bytes, byte_truncated, bytes.len() as u64, max_lines).text
 }
 
+/// Advance `cut` past any inline `[REDACTED...]` marker (and optional immediately
+/// following closing quote) so head/tail slicing never bisects a redaction marker.
+fn advance_past_redaction_marker(text: &str, mut cut: usize) -> usize {
+    cut = text.floor_char_boundary(cut.min(text.len()));
+    let win_start = text.floor_char_boundary(cut.saturating_sub(64));
+    if let Some(rel_open) = text[win_start..cut].rfind("[REDACTED") {
+        let marker_start = win_start + rel_open;
+        if let Some(rel_close) = text[marker_start..].find(']') {
+            let mut marker_end = marker_start + rel_close + 1;
+            if marker_end >= cut && !text[marker_start + 1..marker_end - 1].contains('[') {
+                if text
+                    .as_bytes()
+                    .get(marker_end)
+                    .is_some_and(|b| matches!(b, b'"' | b'\''))
+                {
+                    marker_end += 1;
+                }
+                return marker_end.min(text.len());
+            }
+        }
+    }
+    cut
+}
+
 fn format_captured_output_meta(
     bytes: &[u8],
     byte_truncated: bool,
     total_bytes: u64,
     max_lines: Option<usize>,
 ) -> FormattedStream {
+    const STREAM_BOUNDED_REDACT_THRESHOLD: usize = 8 * 1024 * 1024;
     let total_bytes = total_bytes.max(bytes.len() as u64);
     let head_cap = MAX_OUTPUT_BYTES / 3;
+    let tail_cap = MAX_OUTPUT_BYTES.saturating_sub(head_cap);
     if byte_truncated && bytes.len() > head_cap {
-        let head_raw = utf8_trim_incomplete_end(&bytes[..head_cap]);
-        let tail_raw = utf8_trim_leading_continuations(&bytes[head_cap..]);
-        let head_clean = strip_ansi(&String::from_utf8_lossy(head_raw));
-        let tail_clean = strip_ansi(&String::from_utf8_lossy(tail_raw));
+        let (head_clean, tail_clean) = if bytes.len() > STREAM_BOUNDED_REDACT_THRESHOLD {
+            crate::safety::redact::redact_large_stream_head_tail(
+                bytes, true, head_cap, tail_cap, strip_ansi,
+            )
+        } else {
+            let joined_clean = match (
+                total_bytes <= bytes.len() as u64,
+                std::str::from_utf8(bytes),
+            ) {
+                (true, Ok(valid)) => strip_ansi(valid),
+                _ => {
+                    let head_raw = utf8_trim_incomplete_end(&bytes[..head_cap]);
+                    let tail_raw = utf8_trim_leading_continuations(&bytes[head_cap..]);
+                    let mut s = strip_ansi(&String::from_utf8_lossy(head_raw));
+                    s.push_str(&strip_ansi(&String::from_utf8_lossy(tail_raw)));
+                    s
+                }
+            };
+            // Redact the complete captured stream ONCE BEFORE splitting into head and tail
+            // so split secrets and PEM blocks straddling `head_cap` never leak across the cut!
+            let whole_redacted =
+                crate::safety::redact::redact_stream_before_truncation(&joined_clean, true);
+            let split_at = advance_past_redaction_marker(&whole_redacted, head_cap);
+            let head_slice = &whole_redacted[..split_at];
+            let raw_tail_slice = &whole_redacted[split_at..];
+            let tail_slice = if raw_tail_slice.len() > tail_cap {
+                let tail_from = raw_tail_slice
+                    .ceil_char_boundary(raw_tail_slice.len().saturating_sub(tail_cap));
+                let tail_from = advance_past_redaction_marker(raw_tail_slice, tail_from);
+                &raw_tail_slice[tail_from..]
+            } else {
+                raw_tail_slice
+            };
+            let head_checked =
+                crate::safety::redact::redact_stream_before_truncation(head_slice, true);
+            let tail_checked = crate::safety::redact::redact_stream_before_truncation(
+                tail_slice.trim_matches(['\r', '\n']),
+                true,
+            );
+            (head_checked, tail_checked)
+        };
         let head_trimmed = head_clean.trim_end_matches(['\r', '\n']);
         let tail_trimmed = tail_clean.trim_matches(['\r', '\n']);
         let (head_out, tail_out) = if let Some(max_lines) = max_lines {
@@ -1361,8 +1873,10 @@ fn format_captured_output_meta(
         };
     }
 
-    let cleaned = strip_ansi(&String::from_utf8_lossy(bytes));
-    let cleaned = cleaned.trim_end_matches(['\r', '\n']);
+    let cleaned_raw = strip_ansi(&String::from_utf8_lossy(bytes));
+    let cleaned_redacted =
+        crate::safety::redact::redact_stream_before_truncation(&cleaned_raw, byte_truncated);
+    let cleaned = cleaned_redacted.trim_end_matches(['\r', '\n']);
     if let Some(max_lines) = max_lines {
         let (output, line_truncated, kept_bytes) = format_lines_head_tail(cleaned, max_lines);
         if byte_truncated {
@@ -1458,6 +1972,358 @@ fn parse_nonunix_standalone_cd(command: &str) -> Option<Option<String>> {
         _ => operand,
     };
     Some(Some(path.to_string()))
+}
+
+fn is_pty_env_assignment(word: &str) -> bool {
+    let Some((name, _)) = word.split_once('=') else {
+        return false;
+    };
+    if name.is_empty() {
+        return false;
+    }
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn harvest_pty_inline_env(words: &[String], env: &mut std::collections::HashMap<String, String>) {
+    let mut start = 0usize;
+    if words
+        .first()
+        .is_some_and(|w| matches!(w.as_str(), "export" | "local" | "readonly"))
+    {
+        start = 1;
+    }
+    for w in &words[start..] {
+        if is_pty_env_assignment(w) {
+            if let Some((k, v)) = w.split_once('=') {
+                env.insert(k.to_string(), v.to_string());
+            }
+        } else if start == 0 {
+            break;
+        }
+    }
+}
+
+fn extract_pty_command_substitutions(cmd: &str) -> Vec<String> {
+    let mut subs = Vec::new();
+    let chars: Vec<(usize, char)> = cmd.char_indices().collect();
+    let mut i = 0usize;
+    let mut in_single = false;
+    while i < chars.len() {
+        let (_, c) = chars[i];
+        if c == '\'' && (i == 0 || chars[i - 1].1 != '\\') {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        let is_sub = !in_single
+            && matches!(c, '$' | '<' | '>')
+            && (c == '$' || i == 0 || chars[i - 1].1 != c)
+            && i + 1 < chars.len()
+            && chars[i + 1].1 == '(';
+        if is_sub {
+            let start = chars.get(i + 2).map_or(cmd.len(), |(idx, _)| *idx);
+            let mut depth = 1usize;
+            let mut sub_single = false;
+            i += 2;
+            let mut end = cmd.len();
+            while i < chars.len() {
+                if chars[i].1 == '\'' && chars[i - 1].1 != '\\' {
+                    sub_single = !sub_single;
+                } else if !sub_single && chars[i].1 == '(' && chars[i - 1].1 != '\\' {
+                    depth += 1;
+                } else if !sub_single && chars[i].1 == ')' && chars[i - 1].1 != '\\' {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = chars[i].0;
+                        break;
+                    }
+                }
+                i += 1;
+            }
+            if start < end {
+                subs.push(cmd[start..end].to_string());
+            }
+        } else if !in_single && c == '`' && (i == 0 || chars[i - 1].1 != '\\') {
+            let start = chars.get(i + 1).map_or(cmd.len(), |(idx, _)| *idx);
+            i += 1;
+            let mut end = cmd.len();
+            while i < chars.len() {
+                if chars[i].1 == '`' && chars[i - 1].1 != '\\' {
+                    end = chars[i].0;
+                    break;
+                }
+                i += 1;
+            }
+            if start < end {
+                subs.push(cmd[start..end].to_string());
+            }
+        }
+        i += 1;
+    }
+    subs
+}
+
+fn split_pty_shell_segments(cmd: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let bytes = cmd.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut quote: u8 = 0;
+    let mut in_backtick = false;
+    let mut cmd_sub_depth = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if quote != 0 {
+            if b == b'\\' && quote == b'"' && cfg!(unix) && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == quote {
+                quote = 0;
+            }
+            i += 1;
+            continue;
+        }
+        if cfg!(unix) && b == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if in_backtick {
+            if b == b'`' {
+                in_backtick = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'`' {
+            in_backtick = true;
+            i += 1;
+            continue;
+        }
+        if b == b'\'' || b == b'"' {
+            quote = b;
+            i += 1;
+            continue;
+        }
+        if matches!(b, b'$' | b'<' | b'>') && i + 1 < bytes.len() && bytes[i + 1] == b'(' {
+            cmd_sub_depth += 1;
+            i += 2;
+            continue;
+        }
+        if cmd_sub_depth > 0 {
+            if b == b'(' {
+                cmd_sub_depth += 1;
+            } else if b == b')' {
+                cmd_sub_depth -= 1;
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(b, b';' | b'\n' | b'\r' | b'(' | b')') {
+            if start < i {
+                parts.push(&cmd[start..i]);
+            }
+            start = i + 1;
+        } else if (b == b'|' || b == b'&') && i + 1 < bytes.len() && bytes[i + 1] == b {
+            if start < i {
+                parts.push(&cmd[start..i]);
+            }
+            start = i + 2;
+            i += 1;
+        } else if b == b'|' {
+            if start < i {
+                parts.push(&cmd[start..i]);
+            }
+            if i + 1 < bytes.len() && bytes[i + 1] == b'&' {
+                start = i + 2;
+                i += 1;
+            } else {
+                start = i + 1;
+            }
+        } else if b == b'&' {
+            let prev_redir = i > 0 && (bytes[i - 1] == b'>' || bytes[i - 1] == b'<');
+            let next_redir = i + 1 < bytes.len() && bytes[i + 1] == b'>';
+            if !prev_redir && !next_redir {
+                if start < i {
+                    parts.push(&cmd[start..i]);
+                }
+                start = i + 1;
+            }
+        }
+        i += 1;
+    }
+    if start < bytes.len() {
+        parts.push(&cmd[start..]);
+    }
+    parts
+}
+
+fn tokenize_pty_shell_words(seg: &str) -> Result<Vec<String>> {
+    enum RawTok {
+        Word(String),
+        Redir,
+    }
+
+    let bytes = seg.as_bytes();
+    let mut raw: Vec<RawTok> = Vec::new();
+    let mut cur = String::new();
+    let mut has_tok = false;
+    let mut quote: u8 = 0;
+    let mut i = 0usize;
+
+    let flush = |raw: &mut Vec<RawTok>, cur: &mut String, has_tok: &mut bool| {
+        if *has_tok {
+            raw.push(RawTok::Word(std::mem::take(cur)));
+            *has_tok = false;
+        }
+    };
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if quote != 0 {
+            if cfg!(unix) && b == b'\\' && quote == b'"' && i + 1 < bytes.len() {
+                i += 1;
+                let ch = seg[i..].chars().next().unwrap_or(' ');
+                cur.push(ch);
+                i += ch.len_utf8();
+                has_tok = true;
+                continue;
+            }
+            if b == quote {
+                quote = 0;
+                i += 1;
+                has_tok = true;
+                continue;
+            }
+            let ch = seg[i..].chars().next().unwrap_or(' ');
+            cur.push(ch);
+            i += ch.len_utf8();
+            has_tok = true;
+            continue;
+        }
+        if b == b'\'' || b == b'"' {
+            quote = b;
+            has_tok = true;
+            i += 1;
+            continue;
+        }
+        if cfg!(unix) && b == b'\\' && i + 1 < bytes.len() {
+            i += 1;
+            let ch = seg[i..].chars().next().unwrap_or(' ');
+            if ch != '\n' {
+                cur.push(ch);
+                has_tok = true;
+            }
+            i += ch.len_utf8();
+            continue;
+        }
+        if matches!(b, b'$' | b'<' | b'>') && i + 1 < bytes.len() && bytes[i + 1] == b'(' {
+            let start = i;
+            let mut depth = 1usize;
+            let mut sq: u8 = 0;
+            i += 2;
+            while i < bytes.len() {
+                let sb = bytes[i];
+                if sq != 0 {
+                    if sb == b'\\' && sq == b'"' && i + 1 < bytes.len() {
+                        i += 2;
+                        continue;
+                    }
+                    if sb == sq {
+                        sq = 0;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if sb == b'\'' || sb == b'"' {
+                    sq = sb;
+                    i += 1;
+                    continue;
+                }
+                if sb == b'(' {
+                    depth += 1;
+                } else if sb == b')' {
+                    depth -= 1;
+                    if depth == 0 {
+                        i += 1;
+                        break;
+                    }
+                }
+                i += 1;
+            }
+            cur.push_str(&seg[start..i]);
+            has_tok = true;
+            continue;
+        }
+        if matches!(b, b'<' | b'>') || (b == b'&' && i + 1 < bytes.len() && bytes[i + 1] == b'>') {
+            if has_tok && !cur.is_empty() && cur.bytes().all(|d| d.is_ascii_digit()) {
+                cur.clear();
+                has_tok = false;
+            } else {
+                flush(&mut raw, &mut cur, &mut has_tok);
+            }
+            if b == b'&' {
+                i += 2;
+                if i < bytes.len() && bytes[i] == b'>' {
+                    i += 1;
+                }
+            } else {
+                let op_ch = b;
+                i += 1;
+                while i < bytes.len() && matches!(bytes[i], b'<' | b'>' | b'&' | b'|' | b'-') {
+                    if bytes[i] != op_ch && !matches!(bytes[i], b'&' | b'|' | b'-') {
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            raw.push(RawTok::Redir);
+            continue;
+        }
+        let ch = seg[i..].chars().next().unwrap_or(' ');
+        if ch.is_whitespace() {
+            flush(&mut raw, &mut cur, &mut has_tok);
+            i += ch.len_utf8();
+            continue;
+        }
+        cur.push(ch);
+        has_tok = true;
+        i += ch.len_utf8();
+    }
+    flush(&mut raw, &mut cur, &mut has_tok);
+
+    if quote != 0 {
+        let mentions_cd = raw.iter().any(|t| {
+            matches!(t, RawTok::Word(w) if matches!(w.to_ascii_lowercase().as_str(), "cd" | "chdir" | "pushd" | "popd"))
+        });
+        if mentions_cd {
+            bail!("Unmatched quote in PTY directory change command");
+        }
+    }
+
+    let mut words = Vec::with_capacity(raw.len());
+    let mut idx = 0usize;
+    while idx < raw.len() {
+        match &raw[idx] {
+            RawTok::Word(w) => {
+                words.push(w.clone());
+                idx += 1;
+            }
+            RawTok::Redir => {
+                idx += if matches!(raw.get(idx + 1), Some(RawTok::Word(_))) {
+                    2
+                } else {
+                    1
+                };
+            }
+        }
+    }
+    Ok(words)
 }
 
 #[cfg(not(unix))]
@@ -1733,6 +2599,8 @@ struct PtyArgs {
     command: Option<String>,
     #[serde(default)]
     shell: Option<String>,
+    #[serde(default)]
+    cwd: Option<String>,
     #[serde(default = "default_timeout")]
     timeout_secs: u64,
     #[serde(default)]
@@ -1780,6 +2648,10 @@ impl Tool for PtyShellTool {
                 "shell": {
                     "type": "string",
                     "description": "Shell to use (for 'start' action; defaults to a validated $SHELL or /bin/bash)"
+                },
+                "cwd": {
+                    "type": "string",
+                    "description": "Initial working directory (for 'start' action; must resolve inside the workspace root)"
                 },
                 "timeout_secs": {
                     "type": "integer",
@@ -1855,7 +2727,7 @@ impl PtyShellTool {
         let session_id = Uuid::new_v4().to_string();
         let shell = args.shell.as_deref();
         let safety = resolve_safety_config(self.safety_config.as_ref());
-        let session = PtySession::new(shell, safety).await?;
+        let session = PtySession::new_with_cwd(shell, args.cwd.as_deref(), safety).await?;
         let cwd = session.cwd.display().to_string();
         let pid = session.pid();
         let shared = Arc::new(Mutex::new(session));
@@ -1932,6 +2804,23 @@ impl PtyShellTool {
                 "Command exceeds maximum length of {} characters",
                 MAX_COMMAND_LENGTH
             );
+        }
+
+        // Enforce `--offline` zero-egress policy before dangerous-pattern checks or session lookup,
+        // matching `shell_exec` so blocked commands always report `offline_egress_blocked`.
+        if crate::boot::offline_fallback::is_process_offline_mode() {
+            let session_cwd = SESSIONS
+                .read()
+                .await
+                .get(session_id)
+                .cloned()
+                .and_then(|s| s.try_lock().ok().map(|g| g.cwd.clone()));
+            crate::tools::enforce_offline_shell_command(
+                command,
+                &std::collections::HashMap::new(),
+                session_cwd.as_deref(),
+                "pty_shell",
+            )?;
         }
 
         // Check dangerous patterns.
@@ -2141,6 +3030,7 @@ mod persist_failure_tests {
             session_id: None,
             command: None,
             shell: Some("/bin/sh".to_string()),
+            cwd: None,
             timeout_secs: default_timeout(),
             cols: None,
             rows: None,
@@ -2215,5 +3105,312 @@ mod persist_failure_tests {
         );
 
         pre_sandbox_session.close().await;
+    }
+
+    #[test]
+    fn p1_3_pty_format_captured_output_redacts_split_secrets_and_pem_tails_across_truncation() {
+        let head_cap = MAX_OUTPUT_BYTES / 3;
+        let pad_len = head_cap.saturating_sub(24);
+        let mut raw = "a".repeat(pad_len);
+        // Secret quoted value cut right across `head_cap`, followed by a headless PEM tail
+        // ending with `-----END RSA PRIVATE KEY-----` in the post-truncation tail segment!
+        raw.push_str("\nAPI_SECRET=\"PtyHeadCutSecretValue1234567890\"\n");
+        raw.push_str(&"b\n".repeat(400));
+        raw.push_str("MIIEpAIBAAKCAQEAPtyTailPemBodySecret9999==\n-----END RSA PRIVATE KEY-----\n");
+        let formatted = format_captured_output(raw.as_bytes(), true, None);
+        assert!(
+            formatted.contains("... [output truncated at "),
+            "{formatted}"
+        );
+        assert!(
+            !formatted.contains("PtyHeadCutSecretValue")
+                && !formatted.contains("ecretValue1234567890")
+                && !formatted.contains("PtyTailPemBodySecret9999"),
+            "pty format_captured_output leaked secret across head/tail truncation: {formatted}"
+        );
+
+        // Also verify a PEM block whose BEGIN header is in head and body+END span across `head_cap` into tail!
+        let mut split_pem = "x".repeat(head_cap.saturating_sub(40));
+        split_pem.push_str("\n-----BEGIN RSA PRIVATE KEY-----\n");
+        split_pem.push_str(&"MIIEpAIBAAKCAQEASplitAcrossHeadTailPemLine8888==\n".repeat(40));
+        split_pem.push_str("-----END RSA PRIVATE KEY-----\nafter_pem_ok\n");
+        let fmt_pem = format_captured_output(split_pem.as_bytes(), true, None);
+        assert!(fmt_pem.contains("after_pem_ok"), "{fmt_pem}");
+        assert!(
+            !fmt_pem.contains("SplitAcrossHeadTailPemLine8888"),
+            "split PEM across head_cap leaked: {fmt_pem}"
+        );
+    }
+
+    #[tokio::test]
+    async fn p1_2_pty_shell_start_cwd_rejects_outside_workspace_symlinks_and_private_dirs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws = std::fs::canonicalize(dir.path()).expect("canon ws");
+        let outside = tempfile::tempdir().expect("outside tempdir");
+        let sub_ok = ws.join("sub_ok");
+        let dot_git = ws.join(".git");
+        std::fs::create_dir_all(&sub_ok).unwrap();
+        std::fs::create_dir_all(&dot_git).unwrap();
+        std::os::unix::fs::symlink(outside.path(), ws.join("escape_link")).unwrap();
+        std::os::unix::fs::symlink(&dot_git, ws.join("git_link")).unwrap();
+
+        let tool = PtyShellTool::new();
+        assert!(tool.schema()["properties"]["cwd"].is_object());
+
+        let ws_root = crate::tools::workspace_root::WorkspaceRoot::fixed(ws.clone());
+        for bad_cwd in [
+            "../outside",
+            "/etc",
+            outside.path().to_str().unwrap(),
+            "escape_link",
+            ".git",
+            "git_link",
+            "",
+        ] {
+            let res = crate::tools::workspace_root::scope(
+                ws_root.clone(),
+                crate::tools::shell_exec::scope_test_container_sandbox_enabled(
+                    false,
+                    PtySession::new_with_cwd(
+                        Some("/bin/sh"),
+                        Some(bad_cwd),
+                        SafetyConfig::default(),
+                    ),
+                ),
+            )
+            .await;
+            if let Ok(mut unexpected) = res {
+                unexpected.close().await;
+                panic!("expected PTY start cwd `{bad_cwd}` to be rejected");
+            }
+        }
+
+        let mut ok_session = crate::tools::workspace_root::scope(
+            ws_root.clone(),
+            crate::tools::shell_exec::scope_test_container_sandbox_enabled(
+                false,
+                PtySession::new_with_cwd(Some("/bin/sh"), Some("sub_ok"), SafetyConfig::default()),
+            ),
+        )
+        .await
+        .expect("valid workspace subdirectory cwd must succeed");
+        assert_eq!(ok_session.cwd, sub_ok);
+        let pwd_out = crate::tools::workspace_root::scope(
+            ws_root,
+            crate::tools::shell_exec::scope_test_container_sandbox_enabled(
+                false,
+                ok_session.send_command("pwd", 5),
+            ),
+        )
+        .await
+        .expect("pwd");
+        assert_eq!(std::path::Path::new(pwd_out.stdout.trim()), sub_ok);
+        ok_session.close().await;
+    }
+
+    #[tokio::test]
+    async fn p1_2_pty_shell_session_id_cwd_bound_and_reverified_by_device_mesh_baseline() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws = std::fs::canonicalize(dir.path()).expect("canon ws");
+        let sub_a = ws.join("sub_a");
+        let sub_b = ws.join("sub_b");
+        std::fs::create_dir_all(&sub_a).unwrap();
+        std::fs::create_dir_all(&sub_b).unwrap();
+
+        let tool = PtyShellTool::new();
+        let ws_root = crate::tools::workspace_root::WorkspaceRoot::fixed(ws.clone());
+        let started = crate::tools::workspace_root::scope(
+            ws_root.clone(),
+            crate::tools::shell_exec::scope_test_container_sandbox_enabled(
+                false,
+                tool.execute(serde_json::json!({
+                    "action": "start",
+                    "cwd": "sub_a"
+                })),
+            ),
+        )
+        .await
+        .expect("start pty session");
+        let sid = started["session_id"].as_str().unwrap().to_string();
+
+        let send_args = serde_json::json!({
+            "action": "send",
+            "session_id": sid,
+            "command": "touch local.txt"
+        });
+        let can_args = crate::evolve::server::device_mesh::canonicalize_json_bytes(&send_args);
+        let (_root, snap, _payload) =
+            crate::evolve::server::device_mesh::capture_shell_workspace_baseline(
+                &ws,
+                "pty_shell",
+                &send_args,
+                &can_args,
+            )
+            .expect("capture pty_shell session_id baseline");
+        assert_eq!(snap.effective_cwd, sub_a);
+        assert_eq!(
+            snap.pty_session_binding.as_ref().map(|(_, p)| p.as_path()),
+            Some(sub_a.as_path())
+        );
+        assert!(
+            snap.targets
+                .iter()
+                .any(|t| t.path == sub_a.join("local.txt")),
+            "pty_shell relative write target must resolve against persistent session cwd `sub_a`"
+        );
+
+        // Mutate the live session's `cwd` to `sub_b` and verify `verify_shell_workspace_snapshot_live` fails closed!
+        {
+            let sessions = SESSIONS.read().await;
+            let shared = sessions.get(&sid).expect("live session");
+            let mut guard = shared.lock().await;
+            guard.cwd = sub_b.clone();
+        }
+        let args_sha = crate::evolve::server::device_mesh::sha256_hex(&can_args);
+        let drift_err = crate::evolve::server::device_mesh::verify_shell_workspace_snapshot_live(
+            &snap,
+            "pty_shell",
+            &can_args,
+            &args_sha,
+        )
+        .expect_err("live pty_shell session_id cwd drift must fail TOCTOU revalidation");
+        assert!(
+            drift_err.contains("drifted"),
+            "unexpected pty_shell cwd drift error: {drift_err}"
+        );
+        // Verify closing the session causes subsequent staging for `sid` to fail closed!
+        let _ = crate::tools::workspace_root::scope(
+            ws_root,
+            tool.execute(serde_json::json!({
+                "action": "close",
+                "session_id": sid
+            })),
+        )
+        .await;
+        assert!(
+            crate::evolve::server::device_mesh::capture_shell_workspace_baseline(
+                &ws,
+                "pty_shell",
+                &send_args,
+                &can_args,
+            )
+            .is_err(),
+            "closed pty_shell session_id must fail closed"
+        );
+    }
+
+    #[tokio::test]
+    async fn p2_6_pty_send_command_rejects_bare_cd_outside_cd_compound_cd_and_symlink_swap() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws = std::fs::canonicalize(dir.path()).expect("canon ws");
+        let outside = tempfile::tempdir().expect("outside tempdir");
+        let sub_a = ws.join("sub_a");
+        let sub_b = ws.join("sub_b");
+        std::fs::create_dir_all(&sub_a).unwrap();
+        std::fs::create_dir_all(&sub_b).unwrap();
+        std::os::unix::fs::symlink(outside.path(), ws.join("outside_link")).unwrap();
+
+        let ws_root = crate::tools::workspace_root::WorkspaceRoot::fixed(ws.clone());
+        // Even with an overly broad `allowed_paths: ["/**"]`, PTY cwd MUST stay confined to `ws`!
+        let broad_safety = SafetyConfig {
+            allowed_paths: vec!["/**".to_string()],
+            denied_paths: Vec::new(),
+            ..Default::default()
+        };
+
+        let mut session = crate::tools::workspace_root::scope(
+            ws_root.clone(),
+            crate::tools::shell_exec::scope_test_container_sandbox_enabled(
+                false,
+                PtySession::new(Some("/bin/sh"), broad_safety),
+            ),
+        )
+        .await
+        .expect("spawn confined PTY session");
+
+        // 1. Bare `cd`, `cd /etc`, `cd /etc && pwd`, `cd ~`, `cd -`, `pushd /etc`, subshells, and
+        //    symlinks escaping workspace must ALL be rejected before reaching the shell!
+        for bad_cmd in [
+            "cd",
+            "cd /etc",
+            "cd /etc && pwd",
+            "cd /etc; pwd",
+            "false || cd /etc",
+            "(cd /etc && pwd)",
+            "pushd /etc",
+            "pushd",
+            "cd ~",
+            "cd -",
+            "cd outside_link && pwd",
+            "cd sub_a && cd ../.. && pwd",
+            "sh -c 'cd /etc && pwd'",
+        ] {
+            let err = crate::tools::workspace_root::scope(
+                ws_root.clone(),
+                crate::tools::shell_exec::scope_test_container_sandbox_enabled(
+                    false,
+                    session.send_command(bad_cmd, 5),
+                ),
+            )
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("expected `{bad_cmd}` to be rejected in pty_shell"));
+            assert!(
+                !err.to_string().is_empty(),
+                "expected non-empty error for `{bad_cmd}`"
+            );
+            assert_eq!(
+                session.cwd, ws,
+                "rejected command `{bad_cmd}` must leave session.cwd unchanged"
+            );
+        }
+
+        // 2. Valid standalone `cd sub_a` and compound `cd sub_b && pwd` inside workspace succeed.
+        crate::tools::workspace_root::scope(
+            ws_root.clone(),
+            crate::tools::shell_exec::scope_test_container_sandbox_enabled(
+                false,
+                session.send_command("cd sub_a", 5),
+            ),
+        )
+        .await
+        .expect("cd sub_a inside workspace must succeed");
+        assert_eq!(session.cwd, sub_a);
+
+        let compound_ok = crate::tools::workspace_root::scope(
+            ws_root.clone(),
+            crate::tools::shell_exec::scope_test_container_sandbox_enabled(
+                false,
+                session.send_command("cd ../sub_b && pwd", 5),
+            ),
+        )
+        .await
+        .expect("compound cd ../sub_b && pwd inside workspace must succeed");
+        assert_eq!(std::path::Path::new(compound_ok.stdout.trim()), sub_b);
+        assert_eq!(
+            session.cwd, sub_a,
+            "isolated compound command must keep persistent session.cwd at sub_a"
+        );
+
+        // 3. Swap `sub_a` with a symlink after `cd sub_a` — `O_DIRECTORY | O_NOFOLLOW` + `(st_dev, st_ino)`
+        //    pinning must detect the swap immediately before command execution!
+        std::fs::remove_dir(&sub_a).unwrap();
+        std::os::unix::fs::symlink(outside.path(), &sub_a).unwrap();
+        let swap_err = crate::tools::workspace_root::scope(
+            ws_root,
+            crate::tools::shell_exec::scope_test_container_sandbox_enabled(
+                false,
+                session.send_command("pwd", 5),
+            ),
+        )
+        .await
+        .err()
+        .expect("swapping session.cwd with a symlink must fail closed before execution");
+        assert!(
+            swap_err.to_string().contains("PTY cwd"),
+            "unexpected symlink-swap error: {swap_err:#}"
+        );
+
+        session.close().await;
     }
 }

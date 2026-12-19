@@ -178,14 +178,11 @@ fn fit_entry_to_budget(mut entry: MemoryEntry, max_memory_tokens: usize) -> Opti
 
 impl AgentMemory {
     pub fn new(config: &Config) -> Result<Self> {
-        // Memory must never exceed the real context window.  Derive the cap
-        // from `context_length` (the actual context window the model will
-        // use), bounded by the resource quota as a secondary safety net.
+        // Reserve 5% of the effective memory cap (`min(context_length, max_context_tokens)`)
+        // as verified by Lean 4 theorem `PA24` (`memory_retention:quota_bounds_context_length`).
         let memory_token_cap = config
             .context_length
             .min(config.resources.quotas.max_context_tokens);
-
-        // Reserve 5 % for tool definitions, formatting, and estimation variance.
         let max_memory_tokens = memory_token_cap.saturating_mul(95) / 100;
         Ok(Self {
             context_window: config.context_length,

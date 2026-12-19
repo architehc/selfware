@@ -9880,9 +9880,10 @@ unsafe fn vec_dot_repacked_q8_0x4_neon_dotprod(
 }
 
 /// Fused quantized matvec + exact greedy argmax over `n_rows` contiguous weight
-/// rows `[row_base .. row_base + n_rows)`, returning `(best_global_row, best_val)`
+/// rows `[row_base .. row_base + n_rows)`, returning `Some((best_global_row, best_val))`
 /// strictly in registers without materializing a `262,144 * 4 B = 1.05 MiB`
-/// `logits` buffer. Preserves exact first-max tie-breaking (`val > best_val`).
+/// `logits` buffer, or `None` when no finite (`logit.is_finite()`) candidate exists
+/// (`A-P2-2` / `ME-4`). Preserves exact first-max tie-breaking (`val > best_val`).
 #[allow(clippy::too_many_arguments)]
 pub fn matvec_rows_q8_0_argmax(
     qtype: GgmlType,
@@ -9893,7 +9894,7 @@ pub fn matvec_rows_q8_0_argmax(
     x_f32: &[f32],
     act_q8: &Q8_0Activation,
     isa: CpuIsa,
-) -> Result<(usize, f32)> {
+) -> Result<Option<(usize, f32)>> {
     let expected_row = row_byte_size(qtype, x_f32.len())?;
     ensure!(
         row_bytes == expected_row,
@@ -9916,13 +9917,18 @@ pub fn matvec_rows_q8_0_argmax(
         );
     }
     if n_rows == 0 {
-        return Ok((row_base, f32::NEG_INFINITY));
+        return Ok(None);
     }
     if x_f32.is_empty() {
-        return Ok((row_base, 0.0));
+        return Ok(Some((row_base, 0.0)));
+    }
+    if !x_f32.iter().all(|v| v.is_finite())
+        || (uses_q8_0_activation(qtype) && !act_q8.scales.iter().all(|s| s.is_finite()))
+    {
+        return Ok(None);
     }
 
-    let mut best_idx = row_base;
+    let mut best_idx: Option<usize> = None;
     let mut best_val = f32::NEG_INFINITY;
     let mut r = 0usize;
 
@@ -9946,9 +9952,9 @@ pub fn matvec_rows_q8_0_argmax(
                         vec_dot_8rows_q4_0_q8_0_neon_dotprod_fp16(w8, row_bytes, act_q8, n_blocks)
                     };
                     for (k, &v) in vals.iter().enumerate() {
-                        if v > best_val {
+                        if v.is_finite() && (best_idx.is_none() || v > best_val) {
                             best_val = v;
-                            best_idx = row_base + r + k;
+                            best_idx = Some(row_base + r + k);
                         }
                     }
                     r += 8;
@@ -9963,9 +9969,9 @@ pub fn matvec_rows_q8_0_argmax(
                         vec_dot_8rows_q8_0_q8_0_neon_dotprod_fp16(w8, row_bytes, act_q8, n_blocks)
                     };
                     for (k, &v) in vals.iter().enumerate() {
-                        if v > best_val {
+                        if v.is_finite() && (best_idx.is_none() || v > best_val) {
                             best_val = v;
-                            best_idx = row_base + r + k;
+                            best_idx = Some(row_base + r + k);
                         }
                     }
                     r += 8;
@@ -9978,9 +9984,9 @@ pub fn matvec_rows_q8_0_argmax(
         let w4 = &w_rows[r * row_bytes..(r + 4) * row_bytes];
         let vals = vec_dot_4rows_q8_0_validated(qtype, w4, row_bytes, x_f32, act_q8, isa)?;
         for (k, &v) in vals.iter().enumerate() {
-            if v > best_val {
+            if v.is_finite() && (best_idx.is_none() || v > best_val) {
                 best_val = v;
-                best_idx = row_base + r + k;
+                best_idx = Some(row_base + r + k);
             }
         }
         r += 4;
@@ -9988,17 +9994,18 @@ pub fn matvec_rows_q8_0_argmax(
     while r < n_rows {
         let row_slice = &w_rows[r * row_bytes..(r + 1) * row_bytes];
         let v = vec_dot_row_q8_0(qtype, row_slice, x_f32, act_q8, isa)?;
-        if v > best_val {
+        if v.is_finite() && (best_idx.is_none() || v > best_val) {
             best_val = v;
-            best_idx = row_base + r;
+            best_idx = Some(row_base + r);
         }
         r += 1;
     }
-    Ok((best_idx, best_val))
+    Ok(best_idx.map(|idx| (idx, best_val)))
 }
 
 /// Fused gathered-row matvec + exact greedy argmax over an arbitrary slice of
 /// sorted vocabulary `row_ids` (used for verified active-vocabulary shortlists).
+/// Returns `None` when no finite (`logit.is_finite()`) candidate exists (`A-P2-2`).
 #[allow(clippy::too_many_arguments)]
 pub fn matvec_indexed_rows_q8_0_argmax(
     qtype: GgmlType,
@@ -10009,7 +10016,7 @@ pub fn matvec_indexed_rows_q8_0_argmax(
     x_f32: &[f32],
     act_q8: &Q8_0Activation,
     isa: CpuIsa,
-) -> Result<(u32, f32)> {
+) -> Result<Option<(u32, f32)>> {
     let expected_row = row_byte_size(qtype, x_f32.len())?;
     ensure!(
         row_bytes == expected_row,
@@ -10024,10 +10031,7 @@ pub fn matvec_indexed_rows_q8_0_argmax(
         w_all.len()
     );
     if row_ids.is_empty() {
-        return Ok((0, f32::NEG_INFINITY));
-    }
-    if x_f32.is_empty() {
-        return Ok((row_ids[0], 0.0));
+        return Ok(None);
     }
     for &id in row_ids {
         ensure!(
@@ -10035,8 +10039,16 @@ pub fn matvec_indexed_rows_q8_0_argmax(
             "shortlist row_id {id} out of range for vocab_size {total_vocab_rows}"
         );
     }
+    if x_f32.is_empty() {
+        return Ok(Some((row_ids[0], 0.0)));
+    }
+    if !x_f32.iter().all(|v| v.is_finite())
+        || (uses_q8_0_activation(qtype) && !act_q8.scales.iter().all(|s| s.is_finite()))
+    {
+        return Ok(None);
+    }
 
-    let mut best_id = row_ids[0];
+    let mut best_id: Option<u32> = None;
     let mut best_val = f32::NEG_INFINITY;
     let mut i = 0usize;
 
@@ -10070,9 +10082,9 @@ pub fn matvec_indexed_rows_q8_0_argmax(
             };
             let ids = [id0, id1, id2, id3];
             for k in 0..4 {
-                if vals[k] > best_val {
+                if vals[k].is_finite() && (best_id.is_none() || vals[k] > best_val) {
                     best_val = vals[k];
-                    best_id = ids[k];
+                    best_id = Some(ids[k]);
                 }
             }
             i += 4;
@@ -10083,13 +10095,13 @@ pub fn matvec_indexed_rows_q8_0_argmax(
         let id = row_ids[i];
         let off = (id as usize) * row_bytes;
         let v = vec_dot_row_q8_0(qtype, &w_all[off..off + row_bytes], x_f32, act_q8, isa)?;
-        if v > best_val {
+        if v.is_finite() && (best_id.is_none() || v > best_val) {
             best_val = v;
-            best_id = id;
+            best_id = Some(id);
         }
         i += 1;
     }
-    Ok((best_id, best_val))
+    Ok(best_id.map(|id| (id, best_val)))
 }
 
 /// Multi-threaded quantized matrix-vector product `out[r] = dot(W[r], x)`
@@ -22656,7 +22668,8 @@ mod tests {
             }
             let (got_idx, got_val) =
                 matvec_rows_q8_0_argmax(qtype, &weights, row_bytes, rows, 100, &x, &act, isa)
-                    .unwrap();
+                    .unwrap()
+                    .expect("finite rows must return Some");
             assert_eq!(got_idx, 100 + ref_idx);
             assert_eq!(got_val.to_bits(), ref_val.to_bits());
 
@@ -22673,9 +22686,189 @@ mod tests {
             let (got_sid, got_sval) = matvec_indexed_rows_q8_0_argmax(
                 qtype, &weights, row_bytes, rows, &shortlist, &x, &act, isa,
             )
-            .unwrap();
+            .unwrap()
+            .expect("finite shortlist must return Some");
             assert_eq!(got_sid, s_ref_id);
             assert_eq!(got_sval.to_bits(), s_ref_val.to_bits());
+        }
+    }
+
+    #[test]
+    fn a_p2_2_fused_argmax_returns_none_on_all_nan_and_all_neg_inf_logits() {
+        let isa = detect_cpu_isa();
+        let cols = 32usize;
+        let rows = 19usize; // exercises 8-row NEON, 4-row, and scalar tail
+        let mut unit_x = vec![0.0f32; cols];
+        unit_x[0] = 1.0;
+        let dummy_act = Q8_0Activation::new();
+        let shortlist = [0u32, 3, 7, 11, 15, 18];
+
+        // 1. All-NaN, all-NEG_INFINITY, and all-INFINITY logit slices via F32 rows.
+        let f32_row_bytes = row_byte_size(GgmlType::F32, cols).unwrap();
+        for bad_logit in [f32::NAN, f32::NEG_INFINITY, f32::INFINITY] {
+            let mut w_f32 = vec![0u8; rows * f32_row_bytes];
+            for r in 0..rows {
+                let off = r * f32_row_bytes;
+                w_f32[off..off + 4].copy_from_slice(&bad_logit.to_le_bytes());
+            }
+            assert_eq!(
+                matvec_rows_q8_0_argmax(
+                    GgmlType::F32,
+                    &w_f32,
+                    f32_row_bytes,
+                    rows,
+                    0,
+                    &unit_x,
+                    &dummy_act,
+                    isa,
+                )
+                .unwrap(),
+                None,
+                "contiguous fused argmax must return None instead of token 0 for all-{bad_logit} logits"
+            );
+            assert_eq!(
+                matvec_indexed_rows_q8_0_argmax(
+                    GgmlType::F32,
+                    &w_f32,
+                    f32_row_bytes,
+                    rows,
+                    &shortlist,
+                    &unit_x,
+                    &dummy_act,
+                    isa,
+                )
+                .unwrap(),
+                None,
+                "indexed fused argmax must return None instead of token 0 for all-{bad_logit} logits"
+            );
+        }
+
+        // 2. Partial non-finite rows (row 0 = +inf, row 1 = NaN, row 2 = -inf) must be ignored
+        //    when at least one finite row exists (even a negative finite logit).
+        let mut mixed_f32 = vec![0u8; rows * f32_row_bytes];
+        for r in 0..rows {
+            let val = match r {
+                0 => f32::INFINITY,
+                1 => f32::NAN,
+                2 => f32::NEG_INFINITY,
+                15 => -3.5,
+                _ => f32::NAN,
+            };
+            let off = r * f32_row_bytes;
+            mixed_f32[off..off + 4].copy_from_slice(&val.to_le_bytes());
+        }
+        assert_eq!(
+            matvec_rows_q8_0_argmax(
+                GgmlType::F32,
+                &mixed_f32,
+                f32_row_bytes,
+                rows,
+                0,
+                &unit_x,
+                &dummy_act,
+                isa,
+            )
+            .unwrap(),
+            Some((15, -3.5))
+        );
+        assert_eq!(
+            matvec_indexed_rows_q8_0_argmax(
+                GgmlType::F32,
+                &mixed_f32,
+                f32_row_bytes,
+                rows,
+                &shortlist,
+                &unit_x,
+                &dummy_act,
+                isa,
+            )
+            .unwrap(),
+            Some((15, -3.5))
+        );
+
+        // 3. Q4_0 and Q8_0 quantized rows with non-finite f16 scales (NaN = 0x7E00, -Inf = 0xFC00)
+        //    and non-finite activation slices (all-NaN and all-NEG_INFINITY).
+        let finite_x = vec![1.0f32; cols];
+        let finite_act = Q8_0Activation::quantize(&finite_x).unwrap();
+        for (qtype, block_bytes) in [(GgmlType::Q4_0, BYTES_Q4_0), (GgmlType::Q8_0, BYTES_Q8_0)] {
+            for f16_bits in [0x7E00u16, 0xFC00u16] {
+                let mut w_q = vec![0u8; rows * block_bytes];
+                for r in 0..rows {
+                    let off = r * block_bytes;
+                    w_q[off..off + 2].copy_from_slice(&f16_bits.to_le_bytes());
+                    for b in &mut w_q[off + 2..off + block_bytes] {
+                        *b = if qtype == GgmlType::Q4_0 { 0xFF } else { 0x05 };
+                    }
+                }
+                assert_eq!(
+                    matvec_rows_q8_0_argmax(
+                        qtype,
+                        &w_q,
+                        block_bytes,
+                        rows,
+                        0,
+                        &finite_x,
+                        &finite_act,
+                        isa,
+                    )
+                    .unwrap(),
+                    None
+                );
+                assert_eq!(
+                    matvec_indexed_rows_q8_0_argmax(
+                        qtype,
+                        &w_q,
+                        block_bytes,
+                        rows,
+                        &shortlist,
+                        &finite_x,
+                        &finite_act,
+                        isa,
+                    )
+                    .unwrap(),
+                    None
+                );
+            }
+
+            // Valid finite weights with all-NaN or all-NEG_INFINITY activation vector `x_f32`.
+            let mut valid_w = vec![0u8; rows * block_bytes];
+            for r in 0..rows {
+                let off = r * block_bytes;
+                let sc = f32_to_f16(0.25);
+                valid_w[off..off + 2].copy_from_slice(&sc.to_le_bytes());
+                valid_w[off + 2] = 0x7F;
+            }
+            for bad_x in [vec![f32::NAN; cols], vec![f32::NEG_INFINITY; cols]] {
+                let bad_act = Q8_0Activation::quantize(&bad_x).unwrap();
+                assert_eq!(
+                    matvec_rows_q8_0_argmax(
+                        qtype,
+                        &valid_w,
+                        block_bytes,
+                        rows,
+                        0,
+                        &bad_x,
+                        &bad_act,
+                        isa,
+                    )
+                    .unwrap(),
+                    None
+                );
+                assert_eq!(
+                    matvec_indexed_rows_q8_0_argmax(
+                        qtype,
+                        &valid_w,
+                        block_bytes,
+                        rows,
+                        &shortlist,
+                        &bad_x,
+                        &bad_act,
+                        isa,
+                    )
+                    .unwrap(),
+                    None
+                );
+            }
         }
     }
 

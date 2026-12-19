@@ -7,7 +7,16 @@ const VALID_EMOTIONS = new Set([
 ]);
 
 const VALID_TRUST_STATES = new Set([
-  'structural', 'observed_signals', 'table_conformance_verified', 'degraded', 'unverified_model', 'example_preview'
+  'structural',
+  'observed_signals',
+  'table_conformance_verified',
+  'partial_table_conformance_unverified',
+  'warning',
+  'withheld',
+  'unverified',
+  'degraded',
+  'unverified_model',
+  'example_preview'
 ]);
 
 export const QUICK_CHIPS = Object.freeze([
@@ -55,8 +64,20 @@ export function formatBotCitation(citation) {
 }
 
 export function deriveBotEmotion(signals = {}, fallback = 'curious') {
+  if (!signals || typeof signals !== 'object') {
+    return VALID_EMOTIONS.has(fallback) ? fallback : 'curious';
+  }
   if (signals.gate_passed === false || Number(signals.failed_runs) > 0) return 'error';
-  if (Number(signals.unreviewed_lines) > 0 || Number(signals.untested_lines) > 0) return 'skeptical';
+  if (signals.signal_state === 'degraded' || signals.activity_status === 'incomplete') return 'guard';
+  if (
+    Number(signals.unreviewed_lines) > 0 ||
+    Number(signals.untested_lines) > 0 ||
+    Number(signals.removal_obligations) > 0 ||
+    Number(signals.outstanding) > 0 ||
+    signals.signal_state === 'warning'
+  ) {
+    return 'skeptical';
+  }
   if (Number(signals.running_agents) > 0) return 'working';
   return VALID_EMOTIONS.has(fallback) ? fallback : 'curious';
 }
@@ -195,7 +216,14 @@ export function parseArenaPayload(raw) {
         correct_index: Number.isInteger(raw.drill.correct_index) ? raw.drill.correct_index : 0
       }
     : null;
+  const rawTrust = typeof raw.trust_state === 'string'
+    ? raw.trust_state
+    : (typeof raw.signals?.signal_state === 'string' ? raw.signals.signal_state : 'observed_signals');
+  const trustState = VALID_TRUST_STATES.has(rawTrust) ? rawTrust : 'observed_signals';
+  const signals = raw.signals && typeof raw.signals === 'object' ? { ...raw.signals } : {};
   return {
+    trust_state: trustState,
+    signals,
     profile: {
       xp,
       level,
@@ -208,7 +236,8 @@ export function parseArenaPayload(raw) {
     formal: raw.formal && typeof raw.formal === 'object' ? raw.formal : null,
     correct: Boolean(raw.correct),
     xp_gained: Number.isFinite(raw.xp_gained) ? raw.xp_gained : 0,
-    unlocked: Array.isArray(raw.unlocked) ? raw.unlocked : []
+    unlocked: Array.isArray(raw.unlocked) ? raw.unlocked : [],
+    explanation: typeof raw.explanation === 'string' ? raw.explanation : null
   };
 }
 
@@ -547,6 +576,13 @@ export class PhiBotUI {
       const parsed = parseArenaPayload(body);
       this.renderArenaProfile(parsed.profile);
       if (parsed.drill) this.currentDrill = parsed.drill;
+      const badge = document.getElementById('phi-bot-trust-badge');
+      if (badge && parsed.trust_state) {
+        badge.textContent = parsed.trust_state.toUpperCase();
+      }
+      if (parsed.signals && Object.keys(parsed.signals).length > 0) {
+        this.onSetEmotion?.(deriveBotEmotion(parsed.signals, 'curious'));
+      }
       return parsed;
     } catch (_) {
       return null;

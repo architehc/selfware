@@ -18,8 +18,11 @@
 //! - `<vault_root>/workspaces/<ws_id>/commits/<cid>.enc`: immutable encrypted commit
 //!   objects (AAD `selfware-mobile:v1:ws:<ws_id>:commit:<cid>`).
 
-use std::collections::{BTreeMap, HashSet};
-use std::path::PathBuf;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::{File, OpenOptions};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -27,14 +30,147 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
+use crate::ed25519_mesh::ct_eq;
 use crate::medical_templates::is_ephemeral_only_app_id;
 use crate::micro_app::validate_app_id;
-use crate::pq_identity::{verify_pq_signature, PqIdentityMaterial};
+use crate::pq_identity::{verify_pq_signature, PqIdentityMaterial, ML_DSA_65_VK_BYTES};
 use crate::vault::{
     atomic_write_file_confined, confined_path_exists, ensure_private_dir_confined,
     read_dir_confined, read_regular_file_confined, verify_confined_path_no_symlinks,
     EncryptedVault, MicroAppDataStore, StoredBundleEnvelope, VaultError,
 };
+
+/// Domain-separated FIPS 204 `ML-DSA-65` signing context for workspace commits.
+pub const WORKSPACE_COMMIT_SIGNING_CONTEXT: &str = "selfware-ws-commit-v1";
+
+const MAX_SCM_CAS_RETRIES: usize = 8;
+
+thread_local! {
+    static HELD_SCM_LOCK_PATHS: RefCell<HashSet<PathBuf>> = RefCell::new(HashSet::new());
+}
+
+fn scm_process_lock_table() -> &'static Mutex<HashMap<PathBuf, Arc<Mutex<()>>>> {
+    static TABLE: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    TABLE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct ScmStoreLockGuard {
+    key_path: PathBuf,
+    is_outermost: bool,
+    file: Option<File>,
+    _mem_guard: Option<MutexGuard<'static, ()>>,
+}
+
+impl Drop for ScmStoreLockGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(ref f) = self.file {
+            use std::os::fd::AsRawFd;
+            // SAFETY: `f` is a live open lockfile descriptor exclusively locked by this guard.
+            unsafe {
+                let _ = libc::flock(f.as_raw_fd(), libc::LOCK_UN);
+            }
+        }
+        self.file = None;
+        self._mem_guard = None;
+        if self.is_outermost {
+            HELD_SCM_LOCK_PATHS.with(|held| {
+                held.borrow_mut().remove(&self.key_path);
+            });
+        }
+    }
+}
+
+fn acquire_scm_store_flock_exclusive(
+    vault_root: &Path,
+    lock_parent_dir: &Path,
+    lock_filename: &str,
+) -> Result<ScmStoreLockGuard, WorkspaceScmError> {
+    ensure_private_dir_confined(vault_root, lock_parent_dir)?;
+    let raw_lock_path = lock_parent_dir.join(lock_filename);
+    verify_confined_path_no_symlinks(vault_root, &raw_lock_path, true)?;
+    let key_path = std::fs::canonicalize(lock_parent_dir)
+        .unwrap_or_else(|_| lock_parent_dir.to_path_buf())
+        .join(lock_filename);
+
+    let already_held = HELD_SCM_LOCK_PATHS.with(|held| held.borrow().contains(&key_path));
+    if already_held {
+        return Ok(ScmStoreLockGuard {
+            key_path,
+            is_outermost: false,
+            file: None,
+            _mem_guard: None,
+        });
+    }
+
+    let arc_mu = {
+        let mut map = scm_process_lock_table()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            map.entry(key_path.clone())
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
+    };
+    let raw_mem_guard = arc_mu.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: `arc_mu` is retained in the `'static` `scm_process_lock_table` map and never dropped,
+    // and `_mem_guard` is dropped inside `ScmStoreLockGuard::drop`.
+    let static_mem_guard: MutexGuard<'static, ()> = unsafe {
+        std::mem::transmute::<MutexGuard<'_, ()>, MutexGuard<'static, ()>>(raw_mem_guard)
+    };
+
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600)
+            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+    }
+    let file = opts.open(&raw_lock_path).map_err(|e| VaultError::Io {
+        path: raw_lock_path.display().to_string(),
+        reason: format!("failed opening SCM advisory lockfile: {e}"),
+    })?;
+
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let rc = loop {
+            // SAFETY: `file` owns a live open descriptor.
+            let r = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+            if r == 0 {
+                break 0;
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(VaultError::Io {
+                path: raw_lock_path.display().to_string(),
+                reason: format!("flock(LOCK_EX) failed on SCM advisory lockfile: {err}"),
+            }
+            .into());
+        };
+        let _ = rc;
+    }
+
+    HELD_SCM_LOCK_PATHS.with(|held| {
+        held.borrow_mut().insert(key_path.clone());
+    });
+
+    Ok(ScmStoreLockGuard {
+        key_path,
+        is_outermost: true,
+        file: Some(file),
+        _mem_guard: Some(static_mem_guard),
+    })
+}
+
+#[derive(Debug, Clone)]
+struct ScmCasToken {
+    expected_revision: u64,
+    expected_raw_sha256: Option<[u8; 32]>,
+}
 
 /// Schema version for persisted workspace registry, metadata, and commit objects.
 pub const WORKSPACE_SCHEMA_VERSION: u32 = 1;
@@ -212,6 +348,14 @@ pub enum WorkspaceScmError {
         /// Human-readable diagnostic.
         reason: String,
     },
+    /// Compare-and-swap persistence conflict detected when concurrent writers modified metadata.
+    #[error("workspace CAS conflict on '{artifact}': {reason}")]
+    CasConflict {
+        /// Conflicting metadata artifact label.
+        artifact: String,
+        /// Diagnostic detail.
+        reason: String,
+    },
     /// Underlying [`EncryptedVault`] I/O, key-zeroization, or AEAD tamper failure.
     #[error("vault error: {0}")]
     Vault(#[from] VaultError),
@@ -357,6 +501,9 @@ pub struct WorkspaceMeta {
     pub linked_app_ids: Vec<String>,
     /// Monotonic per-workspace commit counter used in the commit hash preimage.
     pub next_commit_seq: u64,
+    /// Monotonic compare-and-swap persistence generation counter for `meta.enc`.
+    #[serde(default)]
+    pub revision: u64,
 }
 
 /// Persisted global workspace summary returned by [`WorkspaceScm`].
@@ -407,6 +554,8 @@ struct WorkspaceRegistry {
     active_workspace_id: Option<String>,
     #[serde(default)]
     workspace_ids: Vec<String>,
+    #[serde(default)]
+    revision: u64,
 }
 
 impl Default for WorkspaceRegistry {
@@ -415,6 +564,7 @@ impl Default for WorkspaceRegistry {
             schema_version: WORKSPACE_SCHEMA_VERSION,
             active_workspace_id: None,
             workspace_ids: Vec::new(),
+            revision: 0,
         }
     }
 }
@@ -680,48 +830,64 @@ impl<'a> WorkspaceScm<'a> {
         validate_workspace_id(workspace_id)?;
         let normalized_desc = normalize_optional_text("description", description)?;
 
-        let mut registry = self.load_registry()?;
-        let ws_dir = self.workspace_dir(workspace_id);
-        if registry.workspace_ids.iter().any(|id| id == workspace_id)
-            || confined_path_exists(self.vault.root_dir(), &ws_dir)?
-        {
-            return Err(WorkspaceScmError::WorkspaceAlreadyExists {
+        for _attempt in 0..MAX_SCM_CAS_RETRIES {
+            let _reg_lock = self.lock_registry_exclusive()?;
+            let (mut registry, reg_cas) = self.load_registry_with_cas()?;
+            let ws_dir = self.workspace_dir(workspace_id);
+            if registry.workspace_ids.iter().any(|id| id == workspace_id)
+                || confined_path_exists(self.vault.root_dir(), &ws_dir)?
+            {
+                return Err(WorkspaceScmError::WorkspaceAlreadyExists {
+                    workspace_id: workspace_id.to_string(),
+                });
+            }
+
+            ensure_private_dir_confined(self.vault.root_dir(), &ws_dir)?;
+            ensure_private_dir_confined(self.vault.root_dir(), &self.blobs_dir(workspace_id))?;
+            ensure_private_dir_confined(self.vault.root_dir(), &self.commits_dir(workspace_id))?;
+
+            let _ws_lock = self.lock_workspace_exclusive(workspace_id)?;
+            let now = current_unix_secs();
+            let mut branches = BTreeMap::new();
+            branches.insert(DEFAULT_BRANCH_NAME.to_string(), None);
+
+            let mut meta = WorkspaceMeta {
+                schema_version: WORKSPACE_SCHEMA_VERSION,
                 workspace_id: workspace_id.to_string(),
-            });
+                description: normalized_desc.clone(),
+                created_at_unix: now,
+                updated_at_unix: now,
+                active_branch: DEFAULT_BRANCH_NAME.to_string(),
+                branches,
+                working_files: BTreeMap::new(),
+                linked_app_ids: Vec::new(),
+                next_commit_seq: 1,
+                revision: 0,
+            };
+            let init_cas = ScmCasToken {
+                expected_revision: 0,
+                expected_raw_sha256: None,
+            };
+            self.save_meta_cas(workspace_id, &mut meta, &init_cas)?;
+
+            registry.workspace_ids.push(workspace_id.to_string());
+            registry.workspace_ids.sort();
+            registry.workspace_ids.dedup();
+            if registry.active_workspace_id.is_none() {
+                registry.active_workspace_id = Some(workspace_id.to_string());
+            }
+            match self.save_registry_cas(&mut registry, &reg_cas) {
+                Ok(()) => {
+                    return self.summarize_meta(&meta, registry.active_workspace_id.as_deref())
+                }
+                Err(WorkspaceScmError::CasConflict { .. }) => continue,
+                Err(e) => return Err(e),
+            }
         }
-
-        ensure_private_dir_confined(self.vault.root_dir(), &self.workspaces_root())?;
-        ensure_private_dir_confined(self.vault.root_dir(), &ws_dir)?;
-        ensure_private_dir_confined(self.vault.root_dir(), &self.blobs_dir(workspace_id))?;
-        ensure_private_dir_confined(self.vault.root_dir(), &self.commits_dir(workspace_id))?;
-
-        let now = current_unix_secs();
-        let mut branches = BTreeMap::new();
-        branches.insert(DEFAULT_BRANCH_NAME.to_string(), None);
-
-        let meta = WorkspaceMeta {
-            schema_version: WORKSPACE_SCHEMA_VERSION,
-            workspace_id: workspace_id.to_string(),
-            description: normalized_desc,
-            created_at_unix: now,
-            updated_at_unix: now,
-            active_branch: DEFAULT_BRANCH_NAME.to_string(),
-            branches,
-            working_files: BTreeMap::new(),
-            linked_app_ids: Vec::new(),
-            next_commit_seq: 1,
-        };
-        self.save_meta(workspace_id, &meta)?;
-
-        registry.workspace_ids.push(workspace_id.to_string());
-        registry.workspace_ids.sort();
-        registry.workspace_ids.dedup();
-        if registry.active_workspace_id.is_none() {
-            registry.active_workspace_id = Some(workspace_id.to_string());
-        }
-        self.save_registry(&registry)?;
-
-        self.summarize_meta(&meta, registry.active_workspace_id.as_deref())
+        Err(WorkspaceScmError::CasConflict {
+            artifact: "workspaces/index.enc".to_string(),
+            reason: "exceeded CAS retry ceiling while creating workspace".to_string(),
+        })
     }
 
     /// List all workspaces and their branch/dirty summaries.
@@ -747,16 +913,28 @@ impl<'a> WorkspaceScm<'a> {
     ) -> Result<WorkspaceSummary, WorkspaceScmError> {
         self.ensure_active_key()?;
         validate_workspace_id(workspace_id)?;
-        let mut registry = self.load_registry()?;
-        if !registry.workspace_ids.iter().any(|id| id == workspace_id) {
-            return Err(WorkspaceScmError::WorkspaceNotFound {
-                workspace_id: workspace_id.to_string(),
-            });
+        for _attempt in 0..MAX_SCM_CAS_RETRIES {
+            let _reg_lock = self.lock_registry_exclusive()?;
+            let (mut registry, reg_cas) = self.load_registry_with_cas()?;
+            if !registry.workspace_ids.iter().any(|id| id == workspace_id) {
+                return Err(WorkspaceScmError::WorkspaceNotFound {
+                    workspace_id: workspace_id.to_string(),
+                });
+            }
+            let meta = self.load_meta(workspace_id)?;
+            registry.active_workspace_id = Some(workspace_id.to_string());
+            match self.save_registry_cas(&mut registry, &reg_cas) {
+                Ok(()) => {
+                    return self.summarize_meta(&meta, registry.active_workspace_id.as_deref())
+                }
+                Err(WorkspaceScmError::CasConflict { .. }) => continue,
+                Err(e) => return Err(e),
+            }
         }
-        let meta = self.load_meta(workspace_id)?;
-        registry.active_workspace_id = Some(workspace_id.to_string());
-        self.save_registry(&registry)?;
-        self.summarize_meta(&meta, registry.active_workspace_id.as_deref())
+        Err(WorkspaceScmError::CasConflict {
+            artifact: "workspaces/index.enc".to_string(),
+            reason: "exceeded CAS retry ceiling while switching active workspace".to_string(),
+        })
     }
 
     /// Link a Micro-App ID to `workspace_id` so subsequent commits checkpoint its vault state.
@@ -778,13 +956,16 @@ impl<'a> WorkspaceScm<'a> {
         }
         validate_app_id(app_id).map_err(VaultError::from)?;
         let registry = self.load_registry()?;
-        let mut meta = self.load_meta(workspace_id)?;
-        if !meta.linked_app_ids.iter().any(|id| id == app_id) {
-            meta.linked_app_ids.push(app_id.to_string());
-            meta.linked_app_ids.sort();
-            meta.updated_at_unix = current_unix_secs();
-            self.save_meta(workspace_id, &meta)?;
-        }
+        let meta = self.mutate_workspace_meta_cas(workspace_id, |meta| {
+            if !meta.linked_app_ids.iter().any(|id| id == app_id) {
+                meta.linked_app_ids.push(app_id.to_string());
+                meta.linked_app_ids.sort();
+                meta.updated_at_unix = current_unix_secs();
+                Ok((meta.clone(), true))
+            } else {
+                Ok((meta.clone(), false))
+            }
+        })?;
         self.summarize_meta(&meta, registry.active_workspace_id.as_deref())
     }
 
@@ -815,29 +996,28 @@ impl<'a> WorkspaceScm<'a> {
             });
         }
 
-        let mut meta = self.load_meta(workspace_id)?;
-        if !meta.working_files.contains_key(&norm_path)
-            && meta.working_files.len() >= MAX_FILES_PER_WORKSPACE
-        {
-            return Err(WorkspaceScmError::CapacityExceeded {
-                reason: format!(
-                    "workspace '{workspace_id}' reached {MAX_FILES_PER_WORKSPACE} file limit"
-                ),
-            });
-        }
-
-        let sha256 = self.store_blob_bytes(workspace_id, content)?;
-        let now = current_unix_secs();
-        let entry = WorkspaceFileEntry {
-            path: norm_path.clone(),
-            sha256,
-            size_bytes: content.len() as u64,
-            updated_at_unix: now,
-        };
-        meta.working_files.insert(norm_path, entry.clone());
-        meta.updated_at_unix = now;
-        self.save_meta(workspace_id, &meta)?;
-        Ok(entry)
+        self.mutate_workspace_meta_cas(workspace_id, |meta| {
+            if !meta.working_files.contains_key(&norm_path)
+                && meta.working_files.len() >= MAX_FILES_PER_WORKSPACE
+            {
+                return Err(WorkspaceScmError::CapacityExceeded {
+                    reason: format!(
+                        "workspace '{workspace_id}' reached {MAX_FILES_PER_WORKSPACE} file limit"
+                    ),
+                });
+            }
+            let sha256 = self.store_blob_bytes(workspace_id, content)?;
+            let now = current_unix_secs();
+            let entry = WorkspaceFileEntry {
+                path: norm_path.clone(),
+                sha256,
+                size_bytes: content.len() as u64,
+                updated_at_unix: now,
+            };
+            meta.working_files.insert(norm_path.clone(), entry.clone());
+            meta.updated_at_unix = now;
+            Ok((entry, true))
+        })
     }
 
     /// Write UTF-8 text to `rel_path` inside `workspace_id`.
@@ -896,13 +1076,13 @@ impl<'a> WorkspaceScm<'a> {
         self.ensure_active_key()?;
         validate_workspace_id(workspace_id)?;
         let norm_path = normalize_virtual_path(rel_path)?;
-        let mut meta = self.load_meta(workspace_id)?;
-        let removed = meta.working_files.remove(&norm_path).is_some();
-        if removed {
-            meta.updated_at_unix = current_unix_secs();
-            self.save_meta(workspace_id, &meta)?;
-        }
-        Ok(removed)
+        self.mutate_workspace_meta_cas(workspace_id, |meta| {
+            let removed = meta.working_files.remove(&norm_path).is_some();
+            if removed {
+                meta.updated_at_unix = current_unix_secs();
+            }
+            Ok((removed, removed))
+        })
     }
 
     /// List sorted file entries currently in the workspace working tree.
@@ -963,6 +1143,7 @@ impl<'a> WorkspaceScm<'a> {
         self.ensure_active_key()?;
         validate_workspace_id(workspace_id)?;
         let norm_path = normalize_virtual_path(rel_path)?;
+        let _ws_lock = self.lock_workspace_exclusive(workspace_id)?;
         let (entry, utf8) = self.read_utf8_file(workspace_id, &norm_path)?;
         let old_sha256 = entry.sha256.clone();
 
@@ -1088,130 +1269,293 @@ impl<'a> WorkspaceScm<'a> {
         validate_workspace_id(workspace_id)?;
         let norm_msg = normalize_required_text("message", message)?;
 
-        let mut meta = self.load_meta(workspace_id)?;
-        meta.linked_app_ids
-            .retain(|id| !is_ephemeral_only_app_id(id));
-        meta.working_files
-            .retain(|path, _| !is_ephemeral_workspace_path(path));
-        let branch = meta.active_branch.clone();
-        let parent_commit_id = meta.branches.get(&branch).cloned().flatten();
-        let tree = meta.working_files.clone();
+        self.mutate_workspace_meta_cas(workspace_id, |meta| {
+            meta.linked_app_ids
+                .retain(|id| !is_ephemeral_only_app_id(id));
+            meta.working_files
+                .retain(|path, _| !is_ephemeral_workspace_path(path));
+            let branch = meta.active_branch.clone();
+            let parent_commit_id = meta.branches.get(&branch).cloned().flatten();
+            let tree = meta.working_files.clone();
 
-        // Ensure all working tree blobs are intact before recording a commit referencing them.
-        for entry in tree.values() {
-            let _ = self.read_blob_bytes(workspace_id, &entry.sha256, Some(entry.size_bytes))?;
-        }
-
-        let mut micro_app_checkpoints = BTreeMap::new();
-        for app_id in &meta.linked_app_ids {
-            if is_ephemeral_only_app_id(app_id) {
-                continue;
+            // Ensure all working tree blobs are intact before recording a commit referencing them.
+            for entry in tree.values() {
+                let _ =
+                    self.read_blob_bytes(workspace_id, &entry.sha256, Some(entry.size_bytes))?;
             }
-            match self.vault.load_bundle_envelope(app_id) {
-                Ok(envelope) => {
-                    let data = self.vault.load_data(app_id)?;
-                    let env_bytes = Zeroizing::new(serde_json::to_vec(&envelope)?);
-                    let data_bytes = Zeroizing::new(serde_json::to_vec(&data)?);
-                    let bundle_blob_sha256 = self.store_blob_bytes(workspace_id, &env_bytes)?;
-                    let data_blob_sha256 = self.store_blob_bytes(workspace_id, &data_bytes)?;
-                    micro_app_checkpoints.insert(
-                        app_id.clone(),
-                        MicroAppCheckpointRef {
-                            app_id: app_id.clone(),
-                            bundle_version: envelope.version,
-                            data_revision: data.revision,
-                            bundle_blob_sha256,
-                            data_blob_sha256,
-                        },
-                    );
+
+            let mut micro_app_checkpoints = BTreeMap::new();
+            for app_id in &meta.linked_app_ids {
+                if is_ephemeral_only_app_id(app_id) {
+                    continue;
                 }
-                Err(VaultError::AppNotFound { .. }) => {
-                    // Linked app has not been saved into `apps/` yet; skip cleanly.
+                match self.vault.load_bundle_envelope(app_id) {
+                    Ok(envelope) => {
+                        let data = self.vault.load_data(app_id)?;
+                        let env_bytes = Zeroizing::new(serde_json::to_vec(&envelope)?);
+                        let data_bytes = Zeroizing::new(serde_json::to_vec(&data)?);
+                        let bundle_blob_sha256 = self.store_blob_bytes(workspace_id, &env_bytes)?;
+                        let data_blob_sha256 = self.store_blob_bytes(workspace_id, &data_bytes)?;
+                        micro_app_checkpoints.insert(
+                            app_id.clone(),
+                            MicroAppCheckpointRef {
+                                app_id: app_id.clone(),
+                                bundle_version: envelope.version,
+                                data_revision: data.revision,
+                                bundle_blob_sha256,
+                                data_blob_sha256,
+                            },
+                        );
+                    }
+                    Err(VaultError::AppNotFound { .. }) => {
+                        // Linked app has not been saved into `apps/` yet; skip cleanly.
+                    }
+                    Err(err) => return Err(err.into()),
                 }
-                Err(err) => return Err(err.into()),
             }
-        }
 
-        let sequence = meta.next_commit_seq;
-        let created_at_unix = current_unix_secs();
-        let commit_id = compute_commit_id(
-            WORKSPACE_SCHEMA_VERSION,
-            workspace_id,
-            &branch,
-            parent_commit_id.as_deref(),
-            sequence,
-            created_at_unix,
-            &norm_msg,
-            &tree,
-            &micro_app_checkpoints,
-        );
+            let sequence = meta.next_commit_seq;
+            let created_at_unix = current_unix_secs();
+            let commit_id = compute_commit_id(
+                WORKSPACE_SCHEMA_VERSION,
+                workspace_id,
+                &branch,
+                parent_commit_id.as_deref(),
+                sequence,
+                created_at_unix,
+                &norm_msg,
+                &tree,
+                &micro_app_checkpoints,
+            );
 
-        let pq_attestation = if let Some(id) = pq_identity {
-            let proof = id
-                .sign_challenge(commit_id.as_bytes(), "selfware-ws-commit-v1")
-                .map_err(|e| WorkspaceScmError::PqAttestationFailed {
-                    workspace_id: workspace_id.to_string(),
-                    reason: e.to_string(),
-                })?;
-            Some(WorkspaceCommitPqAttestation {
-                schema_version: 1,
-                signer_fingerprint_hex: id.public().recovery_fingerprint_hex.clone(),
-                alg: proof.algorithm,
-                context: proof.context,
+            let pq_attestation = if let Some(id) = pq_identity {
+                let proof = id
+                    .sign_challenge(commit_id.as_bytes(), WORKSPACE_COMMIT_SIGNING_CONTEXT)
+                    .map_err(|e| WorkspaceScmError::PqAttestationFailed {
+                        workspace_id: workspace_id.to_string(),
+                        reason: e.to_string(),
+                    })?;
+                Some(WorkspaceCommitPqAttestation {
+                    schema_version: 1,
+                    signer_fingerprint_hex: id.public().recovery_fingerprint_hex.clone(),
+                    alg: proof.algorithm,
+                    context: proof.context,
+                    commit_id: commit_id.clone(),
+                    mldsa_vk_hex: id.public().dsa_public_key_hex.clone(),
+                    mldsa_vk_sha256: id.public().dsa_public_key_sha256.clone(),
+                    mldsa_sig_hex: proof.signature_hex,
+                })
+            } else {
+                None
+            };
+
+            let commit = WorkspaceCommit {
+                schema_version: WORKSPACE_SCHEMA_VERSION,
                 commit_id: commit_id.clone(),
-                mldsa_vk_hex: id.public().dsa_public_key_hex.clone(),
-                mldsa_vk_sha256: id.public().dsa_public_key_sha256.clone(),
-                mldsa_sig_hex: proof.signature_hex,
-            })
-        } else {
-            None
-        };
+                workspace_id: workspace_id.to_string(),
+                branch: branch.clone(),
+                parent_commit_id: parent_commit_id.clone(),
+                sequence,
+                message: norm_msg.clone(),
+                created_at_unix,
+                tree,
+                micro_app_checkpoints,
+                pq_attestation,
+            };
+            self.save_commit(workspace_id, &commit)?;
 
-        let commit = WorkspaceCommit {
-            schema_version: WORKSPACE_SCHEMA_VERSION,
-            commit_id: commit_id.clone(),
-            workspace_id: workspace_id.to_string(),
-            branch: branch.clone(),
-            parent_commit_id: parent_commit_id.clone(),
-            sequence,
-            message: norm_msg.clone(),
-            created_at_unix,
-            tree,
-            micro_app_checkpoints,
-            pq_attestation,
-        };
-        self.save_commit(workspace_id, &commit)?;
+            meta.branches
+                .insert(branch.clone(), Some(commit_id.clone()));
+            meta.next_commit_seq = meta.next_commit_seq.saturating_add(1);
+            meta.updated_at_unix = created_at_unix;
 
-        meta.branches
-            .insert(branch.clone(), Some(commit_id.clone()));
-        meta.next_commit_seq = meta.next_commit_seq.saturating_add(1);
-        meta.updated_at_unix = created_at_unix;
-        self.save_meta(workspace_id, &meta)?;
-
-        Ok(CommitReceipt {
-            workspace_id: workspace_id.to_string(),
-            commit_id,
-            parent_commit_id,
-            branch,
-            message: norm_msg,
-            file_count: commit.tree.len(),
-            micro_app_checkpoint_count: commit.micro_app_checkpoints.len(),
-            created_at_unix,
+            Ok((
+                CommitReceipt {
+                    workspace_id: workspace_id.to_string(),
+                    commit_id,
+                    parent_commit_id,
+                    branch,
+                    message: norm_msg.clone(),
+                    file_count: commit.tree.len(),
+                    micro_app_checkpoint_count: commit.micro_app_checkpoints.len(),
+                    created_at_unix,
+                },
+                true,
+            ))
         })
     }
 
-    /// Walk the active branch from `HEAD` back to root, verifying every commit
-    /// hash, every referenced encrypted blob digest, and every attached FIPS 204
-    /// `ML-DSA-65` post-quantum attestation fail-closed.
+    fn load_pinned_vault_verifying_key(
+        &self,
+        workspace_id: &str,
+    ) -> Result<Vec<u8>, WorkspaceScmError> {
+        let enrolled = PqIdentityMaterial::load_existing_in_vault(self.vault)
+            .map_err(|e| WorkspaceScmError::PqAttestationFailed {
+                workspace_id: workspace_id.to_string(),
+                reason: format!("failed loading enrolled vault PQ identity: {e}"),
+            })?
+            .ok_or_else(|| WorkspaceScmError::PqAttestationFailed {
+                workspace_id: workspace_id.to_string(),
+                reason: "no enrolled PQ signer root in vault (identity/pq_root_v2.enc missing); refusing unpinned commit verification"
+                    .to_string(),
+            })?;
+        hex::decode(&enrolled.public().dsa_public_key_hex).map_err(|e| {
+            WorkspaceScmError::PqAttestationFailed {
+                workspace_id: workspace_id.to_string(),
+                reason: format!("corrupt enrolled ML-DSA-65 public key hex: {e}"),
+            }
+        })
+    }
+
+    fn verify_commit_attestation_against_pinned_vk(
+        &self,
+        workspace_id: &str,
+        commit: &WorkspaceCommit,
+        pinned_vk_bytes: &[u8],
+    ) -> Result<(), WorkspaceScmError> {
+        if pinned_vk_bytes.len() != ML_DSA_65_VK_BYTES {
+            return Err(WorkspaceScmError::PqAttestationFailed {
+                workspace_id: workspace_id.to_string(),
+                reason: format!(
+                    "pinned ML-DSA-65 verifying key must be {ML_DSA_65_VK_BYTES} bytes (got {})",
+                    pinned_vk_bytes.len()
+                ),
+            });
+        }
+        let att = commit.pq_attestation.as_ref().ok_or_else(|| {
+            WorkspaceScmError::PqAttestationFailed {
+                workspace_id: workspace_id.to_string(),
+                reason: format!(
+                    "commit '{}' is unsigned (missing ML-DSA-65 pq_attestation)",
+                    commit.commit_id
+                ),
+            }
+        })?;
+        if att.commit_id != commit.commit_id {
+            return Err(WorkspaceScmError::PqAttestationFailed {
+                workspace_id: workspace_id.to_string(),
+                reason: format!("attestation commit_id mismatch on '{}'", commit.commit_id),
+            });
+        }
+        if att.alg != "ML-DSA-65" || att.context != WORKSPACE_COMMIT_SIGNING_CONTEXT {
+            return Err(WorkspaceScmError::PqAttestationFailed {
+                workspace_id: workspace_id.to_string(),
+                reason: format!(
+                    "unexpected attestation alg '{}' or context '{}' on '{}'",
+                    att.alg, att.context, commit.commit_id
+                ),
+            });
+        }
+        let vk_bytes =
+            hex::decode(&att.mldsa_vk_hex).map_err(|e| WorkspaceScmError::PqAttestationFailed {
+                workspace_id: workspace_id.to_string(),
+                reason: format!("invalid ML-DSA vk hex on '{}': {e}", commit.commit_id),
+            })?;
+        if vk_bytes.len() != ML_DSA_65_VK_BYTES {
+            return Err(WorkspaceScmError::PqAttestationFailed {
+                workspace_id: workspace_id.to_string(),
+                reason: format!(
+                    "invalid embedded ML-DSA-65 public key length {} on '{}'",
+                    vk_bytes.len(),
+                    commit.commit_id
+                ),
+            });
+        }
+        let computed_vk_sha = hex::encode(Sha256::digest(&vk_bytes));
+        if !ct_eq(
+            att.mldsa_vk_sha256.trim().to_ascii_lowercase().as_bytes(),
+            computed_vk_sha.as_bytes(),
+        ) {
+            return Err(WorkspaceScmError::PqAttestationFailed {
+                workspace_id: workspace_id.to_string(),
+                reason: format!(
+                    "mldsa_vk_sha256 digest mismatch on commit '{}'",
+                    commit.commit_id
+                ),
+            });
+        }
+        if !ct_eq(&vk_bytes, pinned_vk_bytes) {
+            return Err(WorkspaceScmError::PqAttestationFailed {
+                workspace_id: workspace_id.to_string(),
+                reason: format!(
+                    "commit '{}' signed by unpinned/unexpected ML-DSA-65 public key (self-asserted signer rejected)",
+                    commit.commit_id
+                ),
+            });
+        }
+        let sig_bytes = hex::decode(&att.mldsa_sig_hex).map_err(|e| {
+            WorkspaceScmError::PqAttestationFailed {
+                workspace_id: workspace_id.to_string(),
+                reason: format!("invalid ML-DSA sig hex on '{}': {e}", commit.commit_id),
+            }
+        })?;
+        let ok = verify_pq_signature(
+            &vk_bytes,
+            commit.commit_id.as_bytes(),
+            WORKSPACE_COMMIT_SIGNING_CONTEXT,
+            &sig_bytes,
+        )
+        .map_err(|e| WorkspaceScmError::PqAttestationFailed {
+            workspace_id: workspace_id.to_string(),
+            reason: format!("ML-DSA verification error on '{}': {e}", commit.commit_id),
+        })?;
+        if !ok {
+            return Err(WorkspaceScmError::PqAttestationFailed {
+                workspace_id: workspace_id.to_string(),
+                reason: format!("ML-DSA signature invalid on commit '{}'", commit.commit_id),
+            });
+        }
+        Ok(())
+    }
+
+    /// Walk the active branch from `HEAD` back to root, verifying every commit hash, every
+    /// referenced encrypted blob digest, and every FIPS 204 `ML-DSA-65` commit attestation
+    /// against the vault's **enrolled** PQ signer root (`identity/pq_root_v2.enc`) fail-closed
+    /// (`§4.1` signer pinning).
+    ///
+    /// Fails closed if no PQ signer root is enrolled in the vault, if the active branch has zero
+    /// commits, if any commit in the chain is unsigned, or if any commit's `mldsa_vk_hex` does
+    /// not match the enrolled signer.
     pub fn verify_commit_chain(
         &self,
         workspace_id: &str,
     ) -> Result<CommitChainVerification, WorkspaceScmError> {
         self.ensure_active_key()?;
         validate_workspace_id(workspace_id)?;
+        let pinned_vk = self.load_pinned_vault_verifying_key(workspace_id)?;
+        self.verify_commit_chain_against_signer(workspace_id, &pinned_vk)
+    }
+
+    /// Walk the active branch from `HEAD` back to root, verifying every commit hash, every
+    /// referenced encrypted blob digest, and every FIPS 204 `ML-DSA-65` signature against an
+    /// explicit pinned `1,952 B` `expected_verifying_key` fail-closed (`§4.1` signer pinning).
+    pub fn verify_commit_chain_against_signer(
+        &self,
+        workspace_id: &str,
+        expected_verifying_key: &[u8],
+    ) -> Result<CommitChainVerification, WorkspaceScmError> {
+        self.ensure_active_key()?;
+        validate_workspace_id(workspace_id)?;
+        if expected_verifying_key.len() != ML_DSA_65_VK_BYTES {
+            return Err(WorkspaceScmError::PqAttestationFailed {
+                workspace_id: workspace_id.to_string(),
+                reason: format!(
+                    "expected_verifying_key must be {ML_DSA_65_VK_BYTES} bytes (got {})",
+                    expected_verifying_key.len()
+                ),
+            });
+        }
         let meta = self.load_meta(workspace_id)?;
         let branch = meta.active_branch.clone();
         let mut cursor = meta.branches.get(&branch).cloned().flatten();
+        if cursor.is_none() {
+            return Err(WorkspaceScmError::PqAttestationFailed {
+                workspace_id: workspace_id.to_string(),
+                reason: format!(
+                    "verified commit chain requires at least one PQ-signed commit on branch '{branch}', but branch is unborn"
+                ),
+            });
+        }
         let mut seen = HashSet::new();
         let mut commits_checked = 0usize;
         let mut pq_signed_commits = 0usize;
@@ -1245,43 +1589,12 @@ impl<'a> WorkspaceScm<'a> {
                 let _ =
                     self.read_blob_bytes(workspace_id, &entry.sha256, Some(entry.size_bytes))?;
             }
-            if let Some(att) = &commit.pq_attestation {
-                if att.commit_id != commit.commit_id {
-                    return Err(WorkspaceScmError::PqAttestationFailed {
-                        workspace_id: workspace_id.to_string(),
-                        reason: format!("attestation commit_id mismatch on '{cid}'"),
-                    });
-                }
-                let vk_bytes = hex::decode(&att.mldsa_vk_hex).map_err(|e| {
-                    WorkspaceScmError::PqAttestationFailed {
-                        workspace_id: workspace_id.to_string(),
-                        reason: format!("invalid ML-DSA vk hex on '{cid}': {e}"),
-                    }
-                })?;
-                let sig_bytes = hex::decode(&att.mldsa_sig_hex).map_err(|e| {
-                    WorkspaceScmError::PqAttestationFailed {
-                        workspace_id: workspace_id.to_string(),
-                        reason: format!("invalid ML-DSA sig hex on '{cid}': {e}"),
-                    }
-                })?;
-                let ok = verify_pq_signature(
-                    &vk_bytes,
-                    commit.commit_id.as_bytes(),
-                    &att.context,
-                    &sig_bytes,
-                )
-                .map_err(|e| WorkspaceScmError::PqAttestationFailed {
-                    workspace_id: workspace_id.to_string(),
-                    reason: format!("ML-DSA verification error on '{cid}': {e}"),
-                })?;
-                if !ok {
-                    return Err(WorkspaceScmError::PqAttestationFailed {
-                        workspace_id: workspace_id.to_string(),
-                        reason: format!("ML-DSA signature invalid on commit '{cid}'"),
-                    });
-                }
-                pq_signed_commits += 1;
-            }
+            self.verify_commit_attestation_against_pinned_vk(
+                workspace_id,
+                &commit,
+                expected_verifying_key,
+            )?;
+            pq_signed_commits += 1;
             commits_checked += 1;
             cursor = commit.parent_commit_id;
         }
@@ -1305,84 +1618,154 @@ impl<'a> WorkspaceScm<'a> {
         validate_workspace_id(workspace_id)?;
         validate_branch_name(branch_name)?;
         let registry = self.load_registry()?;
-        let mut meta = self.load_meta(workspace_id)?;
-        if meta.branches.contains_key(branch_name) {
-            return Err(WorkspaceScmError::BranchAlreadyExists {
-                workspace_id: workspace_id.to_string(),
-                branch: branch_name.to_string(),
-            });
-        }
-        let current_head = meta.branches.get(&meta.active_branch).cloned().flatten();
-        meta.branches.insert(branch_name.to_string(), current_head);
-        meta.updated_at_unix = current_unix_secs();
-        self.save_meta(workspace_id, &meta)?;
+        let meta = self.mutate_workspace_meta_cas(workspace_id, |meta| {
+            if meta.branches.contains_key(branch_name) {
+                return Err(WorkspaceScmError::BranchAlreadyExists {
+                    workspace_id: workspace_id.to_string(),
+                    branch: branch_name.to_string(),
+                });
+            }
+            let current_head = meta.branches.get(&meta.active_branch).cloned().flatten();
+            meta.branches.insert(branch_name.to_string(), current_head);
+            meta.updated_at_unix = current_unix_secs();
+            Ok((meta.clone(), true))
+        })?;
         self.summarize_meta(&meta, registry.active_workspace_id.as_deref())
     }
 
     /// Switch to `branch_name`, failing with [`WorkspaceScmError::DirtyWorkingTree`] if uncommitted changes exist.
+    ///
+    /// Whenever the target branch's `HEAD` commit carries a `pq_attestation`, it is verified
+    /// fail-closed against the vault's enrolled PQ signer root. For strict verified checkout
+    /// requiring a PQ-signed target commit, call [`Self::switch_branch_verified`].
     pub fn switch_branch(
         &self,
         workspace_id: &str,
         branch_name: &str,
     ) -> Result<BranchOrRollbackOutcome, WorkspaceScmError> {
+        self.switch_branch_inner(workspace_id, branch_name, false, None)
+    }
+
+    /// Switch to `branch_name`, requiring the target branch's `HEAD` commit to be present and
+    /// signed by `expected_verifying_key` (or the vault's enrolled PQ signer root when `None`).
+    pub fn switch_branch_verified(
+        &self,
+        workspace_id: &str,
+        branch_name: &str,
+        expected_verifying_key: Option<&[u8]>,
+    ) -> Result<BranchOrRollbackOutcome, WorkspaceScmError> {
+        self.switch_branch_inner(workspace_id, branch_name, true, expected_verifying_key)
+    }
+
+    fn switch_branch_inner(
+        &self,
+        workspace_id: &str,
+        branch_name: &str,
+        require_signed_pin: bool,
+        expected_verifying_key: Option<&[u8]>,
+    ) -> Result<BranchOrRollbackOutcome, WorkspaceScmError> {
         self.ensure_active_key()?;
         validate_workspace_id(workspace_id)?;
         validate_branch_name(branch_name)?;
-        let mut meta = self.load_meta(workspace_id)?;
-        let Some(target_head) = meta.branches.get(branch_name).cloned() else {
-            return Err(WorkspaceScmError::BranchNotFound {
-                workspace_id: workspace_id.to_string(),
-                branch: branch_name.to_string(),
-            });
-        };
-
-        if self.is_dirty(workspace_id, &meta)? {
-            return Err(WorkspaceScmError::DirtyWorkingTree {
-                workspace_id: workspace_id.to_string(),
-                branch: meta.active_branch.clone(),
-            });
-        }
-
-        if branch_name == meta.active_branch {
-            return Ok(BranchOrRollbackOutcome {
-                workspace_id: workspace_id.to_string(),
-                branch: meta.active_branch,
-                head_commit: target_head,
-                file_count: meta.working_files.len(),
-                restored_app_count: 0,
-            });
-        }
-
-        let restored_tree = match &target_head {
-            Some(cid) => {
-                let commit = self.load_commit(workspace_id, cid)?;
-                let mut filtered = BTreeMap::new();
-                for (path, entry) in commit.tree {
-                    if is_ephemeral_workspace_path(&path) {
-                        continue;
-                    }
-                    let _ =
-                        self.read_blob_bytes(workspace_id, &entry.sha256, Some(entry.size_bytes))?;
-                    filtered.insert(path, entry);
-                }
-                filtered
+        let pinned_vk_owned = if require_signed_pin {
+            match expected_verifying_key {
+                Some(vk) => Some(vk.to_vec()),
+                None => Some(self.load_pinned_vault_verifying_key(workspace_id)?),
             }
-            None => BTreeMap::new(),
+        } else {
+            expected_verifying_key.map(|vk| vk.to_vec())
         };
 
-        meta.active_branch = branch_name.to_string();
-        meta.working_files = restored_tree;
-        meta.linked_app_ids
-            .retain(|id| !is_ephemeral_only_app_id(id));
-        meta.updated_at_unix = current_unix_secs();
-        self.save_meta(workspace_id, &meta)?;
+        self.mutate_workspace_meta_cas(workspace_id, |meta| {
+            let Some(target_head) = meta.branches.get(branch_name).cloned() else {
+                return Err(WorkspaceScmError::BranchNotFound {
+                    workspace_id: workspace_id.to_string(),
+                    branch: branch_name.to_string(),
+                });
+            };
 
-        Ok(BranchOrRollbackOutcome {
-            workspace_id: workspace_id.to_string(),
-            branch: meta.active_branch,
-            head_commit: target_head,
-            file_count: meta.working_files.len(),
-            restored_app_count: 0,
+            if self.is_dirty(workspace_id, meta)? {
+                return Err(WorkspaceScmError::DirtyWorkingTree {
+                    workspace_id: workspace_id.to_string(),
+                    branch: meta.active_branch.clone(),
+                });
+            }
+
+            if require_signed_pin && target_head.is_none() {
+                return Err(WorkspaceScmError::PqAttestationFailed {
+                    workspace_id: workspace_id.to_string(),
+                    reason: format!(
+                        "verified checkout of branch '{branch_name}' requires a PQ-signed HEAD commit, but branch has no commits"
+                    ),
+                });
+            }
+
+            if branch_name == meta.active_branch && !require_signed_pin {
+                return Ok((
+                    BranchOrRollbackOutcome {
+                        workspace_id: workspace_id.to_string(),
+                        branch: meta.active_branch.clone(),
+                        head_commit: target_head,
+                        file_count: meta.working_files.len(),
+                        restored_app_count: 0,
+                    },
+                    false,
+                ));
+            }
+
+            let restored_tree = match &target_head {
+                Some(cid) => {
+                    let commit = self.load_commit(workspace_id, cid)?;
+                    if let Some(ref pinned_vk) = pinned_vk_owned {
+                        self.verify_commit_attestation_against_pinned_vk(
+                            workspace_id,
+                            &commit,
+                            pinned_vk,
+                        )?;
+                    } else if commit.pq_attestation.is_some() {
+                        let vault_vk = self.load_pinned_vault_verifying_key(workspace_id)?;
+                        self.verify_commit_attestation_against_pinned_vk(
+                            workspace_id,
+                            &commit,
+                            &vault_vk,
+                        )?;
+                    }
+                    let mut filtered = BTreeMap::new();
+                    for (path, entry) in commit.tree {
+                        if is_ephemeral_workspace_path(&path) {
+                            continue;
+                        }
+                        let _ = self.read_blob_bytes(
+                            workspace_id,
+                            &entry.sha256,
+                            Some(entry.size_bytes),
+                        )?;
+                        filtered.insert(path, entry);
+                    }
+                    filtered
+                }
+                None => BTreeMap::new(),
+            };
+
+            let changed = meta.active_branch != branch_name || meta.working_files != restored_tree;
+            meta.active_branch = branch_name.to_string();
+            meta.working_files = restored_tree;
+            meta.linked_app_ids
+                .retain(|id| !is_ephemeral_only_app_id(id));
+            if changed {
+                meta.updated_at_unix = current_unix_secs();
+            }
+
+            Ok((
+                BranchOrRollbackOutcome {
+                    workspace_id: workspace_id.to_string(),
+                    branch: meta.active_branch.clone(),
+                    head_commit: target_head,
+                    file_count: meta.working_files.len(),
+                    restored_app_count: 0,
+                },
+                changed,
+            ))
         })
     }
 
@@ -1390,88 +1773,154 @@ impl<'a> WorkspaceScm<'a> {
     /// Micro-App checkpoints) to `target_commit_or_branch` (`"HEAD"`, branch name, full 64-char
     /// hex commit ID, or unique `>= 7` hex prefix).
     ///
-    /// Verifies the target commit, all file blobs, and all Micro-App checkpoint blobs BEFORE
-    /// mutating `meta.enc` or any Micro-App state in [`EncryptedVault`].
+    /// Verifies the target commit (including pinned signer verification whenever `pq_attestation`
+    /// is attached), all file blobs, and all Micro-App checkpoint blobs BEFORE mutating `meta.enc`
+    /// or any Micro-App state in [`EncryptedVault`]. For strict verified rollback requiring a
+    /// PQ-signed target commit, call [`Self::rollback_verified`].
     pub fn rollback(
         &self,
         workspace_id: &str,
         target_commit_or_branch: &str,
     ) -> Result<BranchOrRollbackOutcome, WorkspaceScmError> {
+        self.rollback_inner(workspace_id, target_commit_or_branch, false, None)
+    }
+
+    /// Atomically roll back `workspace_id` to `target_commit_or_branch`, requiring the target
+    /// commit to carry a valid `ML-DSA-65` signature matching `expected_verifying_key` (or the
+    /// vault's enrolled PQ signer root when `None`).
+    pub fn rollback_verified(
+        &self,
+        workspace_id: &str,
+        target_commit_or_branch: &str,
+        expected_verifying_key: Option<&[u8]>,
+    ) -> Result<BranchOrRollbackOutcome, WorkspaceScmError> {
+        self.rollback_inner(
+            workspace_id,
+            target_commit_or_branch,
+            true,
+            expected_verifying_key,
+        )
+    }
+
+    fn rollback_inner(
+        &self,
+        workspace_id: &str,
+        target_commit_or_branch: &str,
+        require_signed_pin: bool,
+        expected_verifying_key: Option<&[u8]>,
+    ) -> Result<BranchOrRollbackOutcome, WorkspaceScmError> {
         self.ensure_active_key()?;
         validate_workspace_id(workspace_id)?;
-        let mut meta = self.load_meta(workspace_id)?;
-        let target_cid =
-            self.resolve_rollback_target(workspace_id, &meta, target_commit_or_branch)?;
-        let commit = self.load_commit(workspace_id, &target_cid)?;
-
-        // Verify every referenced file blob before mutating workspace metadata.
-        for (path, entry) in &commit.tree {
-            if is_ephemeral_workspace_path(path) {
-                continue;
+        let pinned_vk_owned = if require_signed_pin {
+            match expected_verifying_key {
+                Some(vk) => Some(vk.to_vec()),
+                None => Some(self.load_pinned_vault_verifying_key(workspace_id)?),
             }
-            let _ = self.read_blob_bytes(workspace_id, &entry.sha256, Some(entry.size_bytes))?;
-        }
+        } else {
+            expected_verifying_key.map(|vk| vk.to_vec())
+        };
 
-        // Verify and decode every linked Micro-App checkpoint before mutating metadata or apps.
-        let mut decoded_checkpoints = Vec::with_capacity(commit.micro_app_checkpoints.len());
-        for (app_id, cp) in &commit.micro_app_checkpoints {
-            if is_ephemeral_only_app_id(app_id) {
-                continue;
-            }
-            let env_bytes = self.read_blob_bytes(workspace_id, &cp.bundle_blob_sha256, None)?;
-            let envelope: StoredBundleEnvelope = serde_json::from_slice(&env_bytes)?;
-            let data_bytes = self.read_blob_bytes(workspace_id, &cp.data_blob_sha256, None)?;
-            let data: MicroAppDataStore = serde_json::from_slice(&data_bytes)?;
-            if envelope.bundle.id != *app_id || data.app_id != *app_id {
-                return Err(VaultError::TamperDetected {
-                    artifact: format!("{workspace_id}/commits/{target_cid}.enc"),
-                    reason: format!(
-                        "checkpoint app_id mismatch for '{app_id}' (bundle='{}', data='{}')",
-                        envelope.bundle.id, data.app_id
-                    ),
+        let (outcome, decoded_checkpoints) =
+            self.mutate_workspace_meta_cas(workspace_id, |meta| {
+                let target_cid =
+                    self.resolve_rollback_target(workspace_id, meta, target_commit_or_branch)?;
+                let commit = self.load_commit(workspace_id, &target_cid)?;
+                if let Some(ref pinned_vk) = pinned_vk_owned {
+                    self.verify_commit_attestation_against_pinned_vk(
+                        workspace_id,
+                        &commit,
+                        pinned_vk,
+                    )?;
+                } else if commit.pq_attestation.is_some() {
+                    let vault_vk = self.load_pinned_vault_verifying_key(workspace_id)?;
+                    self.verify_commit_attestation_against_pinned_vk(
+                        workspace_id,
+                        &commit,
+                        &vault_vk,
+                    )?;
                 }
-                .into());
-            }
-            if is_ephemeral_only_app_id(&envelope.bundle.id)
-                || is_ephemeral_only_app_id(&data.app_id)
-            {
-                continue;
-            }
-            decoded_checkpoints.push((envelope, data));
-        }
 
-        let active_branch = meta.active_branch.clone();
-        meta.working_files = commit
-            .tree
-            .into_iter()
-            .filter(|(path, _)| !is_ephemeral_workspace_path(path))
-            .collect();
-        meta.linked_app_ids
-            .retain(|id| !is_ephemeral_only_app_id(id));
-        meta.branches
-            .insert(active_branch.clone(), Some(commit.commit_id.clone()));
-        meta.updated_at_unix = current_unix_secs();
-        self.save_meta(workspace_id, &meta)?;
+                // Verify every referenced file blob before mutating workspace metadata.
+                for (path, entry) in &commit.tree {
+                    if is_ephemeral_workspace_path(path) {
+                        continue;
+                    }
+                    let _ = self.read_blob_bytes(
+                        workspace_id,
+                        &entry.sha256,
+                        Some(entry.size_bytes),
+                    )?;
+                }
+
+                // Verify and decode every linked Micro-App checkpoint before mutating metadata or apps.
+                let mut decoded = Vec::with_capacity(commit.micro_app_checkpoints.len());
+                for (app_id, cp) in &commit.micro_app_checkpoints {
+                    if is_ephemeral_only_app_id(app_id) {
+                        continue;
+                    }
+                    let env_bytes =
+                        self.read_blob_bytes(workspace_id, &cp.bundle_blob_sha256, None)?;
+                    let envelope: StoredBundleEnvelope = serde_json::from_slice(&env_bytes)?;
+                    let data_bytes =
+                        self.read_blob_bytes(workspace_id, &cp.data_blob_sha256, None)?;
+                    let data: MicroAppDataStore = serde_json::from_slice(&data_bytes)?;
+                    if envelope.bundle.id != *app_id || data.app_id != *app_id {
+                        return Err(VaultError::TamperDetected {
+                            artifact: format!("{workspace_id}/commits/{target_cid}.enc"),
+                            reason: format!(
+                                "checkpoint app_id mismatch for '{app_id}' (bundle='{}', data='{}')",
+                                envelope.bundle.id, data.app_id
+                            ),
+                        }
+                        .into());
+                    }
+                    if is_ephemeral_only_app_id(&envelope.bundle.id)
+                        || is_ephemeral_only_app_id(&data.app_id)
+                    {
+                        continue;
+                    }
+                    decoded.push((envelope, data));
+                }
+
+                let active_branch = meta.active_branch.clone();
+                meta.working_files = commit
+                    .tree
+                    .into_iter()
+                    .filter(|(path, _)| !is_ephemeral_workspace_path(path))
+                    .collect();
+                meta.linked_app_ids
+                    .retain(|id| !is_ephemeral_only_app_id(id));
+                meta.branches
+                    .insert(active_branch.clone(), Some(commit.commit_id.clone()));
+                meta.updated_at_unix = current_unix_secs();
+
+                let out = BranchOrRollbackOutcome {
+                    workspace_id: workspace_id.to_string(),
+                    branch: active_branch,
+                    head_commit: Some(commit.commit_id),
+                    file_count: meta.working_files.len(),
+                    restored_app_count: decoded.len(),
+                };
+                Ok(((out, decoded), true))
+            })?;
 
         for (envelope, data) in &decoded_checkpoints {
             self.vault
                 .restore_checkpoint_bundle_and_data(envelope, data)?;
         }
 
-        Ok(BranchOrRollbackOutcome {
-            workspace_id: workspace_id.to_string(),
-            branch: active_branch,
-            head_commit: Some(commit.commit_id),
-            file_count: meta.working_files.len(),
-            restored_app_count: decoded_checkpoints.len(),
-        })
+        Ok(outcome)
     }
 
     /// Return the active branch's commit history (newest-first) for `workspace_id`.
+    ///
+    /// Reports `pq_signed == true` ONLY when a commit carries an `ML-DSA-65` attestation that
+    /// cryptographically verifies against the vault's enrolled PQ signer root.
     pub fn log(&self, workspace_id: &str) -> Result<Vec<CommitLogEntry>, WorkspaceScmError> {
         self.ensure_active_key()?;
         validate_workspace_id(workspace_id)?;
         let meta = self.load_meta(workspace_id)?;
+        let enrolled_vk_opt = self.load_pinned_vault_verifying_key(workspace_id).ok();
         let mut cursor = meta.branches.get(&meta.active_branch).cloned().flatten();
         let mut out = Vec::new();
         let mut visited = HashSet::new();
@@ -1486,9 +1935,17 @@ impl<'a> WorkspaceScm<'a> {
             }
             let commit = self.load_commit(workspace_id, &cid)?;
             cursor = commit.parent_commit_id.clone();
+            let verified_pinned = match (&commit.pq_attestation, &enrolled_vk_opt) {
+                (Some(_), Some(pinned_vk)) => self
+                    .verify_commit_attestation_against_pinned_vk(workspace_id, &commit, pinned_vk)
+                    .is_ok(),
+                _ => false,
+            };
             let (pq_signed, pq_alg, pq_signer_fingerprint_hex) = match commit.pq_attestation {
-                Some(att) => (true, Some(att.alg), Some(att.signer_fingerprint_hex)),
-                None => (false, None, None),
+                Some(att) if verified_pinned => {
+                    (true, Some(att.alg), Some(att.signer_fingerprint_hex))
+                }
+                _ => (false, None, None),
             };
             out.push(CommitLogEntry {
                 commit_id: commit.commit_id,
@@ -1553,12 +2010,76 @@ impl<'a> WorkspaceScm<'a> {
             .join(format!("{commit_id}.enc"))
     }
 
+    fn lock_registry_exclusive(&self) -> Result<ScmStoreLockGuard, WorkspaceScmError> {
+        acquire_scm_store_flock_exclusive(
+            self.vault.root_dir(),
+            &self.workspaces_root(),
+            ".scm_registry.lock",
+        )
+    }
+
+    fn lock_workspace_exclusive(
+        &self,
+        workspace_id: &str,
+    ) -> Result<ScmStoreLockGuard, WorkspaceScmError> {
+        let ws_dir = self.workspace_dir(workspace_id);
+        if !confined_path_exists(self.vault.root_dir(), &ws_dir)? {
+            return Err(WorkspaceScmError::WorkspaceNotFound {
+                workspace_id: workspace_id.to_string(),
+            });
+        }
+        acquire_scm_store_flock_exclusive(self.vault.root_dir(), &ws_dir, ".meta.lock")
+    }
+
+    fn mutate_workspace_meta_cas<T, F>(
+        &self,
+        workspace_id: &str,
+        mut op: F,
+    ) -> Result<T, WorkspaceScmError>
+    where
+        F: FnMut(&mut WorkspaceMeta) -> Result<(T, bool), WorkspaceScmError>,
+    {
+        for _attempt in 0..MAX_SCM_CAS_RETRIES {
+            let _ws_lock = self.lock_workspace_exclusive(workspace_id)?;
+            let (mut meta, cas) = self.load_meta_with_cas(workspace_id)?;
+            let (out, should_persist) = op(&mut meta)?;
+            if !should_persist {
+                return Ok(out);
+            }
+            match self.save_meta_cas(workspace_id, &mut meta, &cas) {
+                Ok(()) => return Ok(out),
+                Err(WorkspaceScmError::CasConflict { .. }) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(WorkspaceScmError::CasConflict {
+            artifact: format!("workspaces/{workspace_id}/meta.enc"),
+            reason: "exceeded CAS retry ceiling on concurrent workspace metadata updates"
+                .to_string(),
+        })
+    }
+
     fn load_registry(&self) -> Result<WorkspaceRegistry, WorkspaceScmError> {
+        Ok(self.load_registry_with_cas()?.0)
+    }
+
+    fn load_registry_with_cas(
+        &self,
+    ) -> Result<(WorkspaceRegistry, ScmCasToken), WorkspaceScmError> {
         let path = self.index_path();
         if !confined_path_exists(self.vault.root_dir(), &path)? {
-            return Ok(WorkspaceRegistry::default());
+            let reg = WorkspaceRegistry::default();
+            return Ok((
+                reg,
+                ScmCasToken {
+                    expected_revision: 0,
+                    expected_raw_sha256: None,
+                },
+            ));
         }
         let raw = read_regular_file_confined(self.vault.root_dir(), &path)?;
+        let mut raw_sha = [0u8; 32];
+        raw_sha.copy_from_slice(&Sha256::digest(&raw));
         let plaintext = Zeroizing::new(self.vault.decrypt_scoped_bytes(
             "selfware-mobile:v1:ws-registry",
             &raw,
@@ -1576,20 +2097,56 @@ impl<'a> WorkspaceScm<'a> {
             }
             .into());
         }
-        Ok(reg)
+        let cas = ScmCasToken {
+            expected_revision: reg.revision,
+            expected_raw_sha256: Some(raw_sha),
+        };
+        Ok((reg, cas))
     }
 
-    fn save_registry(&self, registry: &WorkspaceRegistry) -> Result<(), WorkspaceScmError> {
+    fn save_registry_cas(
+        &self,
+        registry: &mut WorkspaceRegistry,
+        cas: &ScmCasToken,
+    ) -> Result<(), WorkspaceScmError> {
         ensure_private_dir_confined(self.vault.root_dir(), &self.workspaces_root())?;
+        let path = self.index_path();
+        let live_sha = if confined_path_exists(self.vault.root_dir(), &path)? {
+            let live_raw = read_regular_file_confined(self.vault.root_dir(), &path)?;
+            let mut sha = [0u8; 32];
+            sha.copy_from_slice(&Sha256::digest(&live_raw));
+            Some(sha)
+        } else {
+            None
+        };
+        let cas_matches = match (&cas.expected_raw_sha256, &live_sha) {
+            (None, None) => true,
+            (Some(exp), Some(cur)) => ct_eq(exp, cur),
+            _ => false,
+        };
+        if !cas_matches {
+            return Err(WorkspaceScmError::CasConflict {
+                artifact: "workspaces/index.enc".to_string(),
+                reason: "registry ciphertext digest changed between read and write".to_string(),
+            });
+        }
+        registry.revision = cas.expected_revision.saturating_add(1);
         let plaintext = Zeroizing::new(serde_json::to_vec(registry)?);
         let ciphertext = self
             .vault
             .encrypt_scoped_bytes("selfware-mobile:v1:ws-registry", &plaintext)?;
-        atomic_write_file_confined(self.vault.root_dir(), &self.index_path(), &ciphertext)?;
+        atomic_write_file_confined(self.vault.root_dir(), &path, &ciphertext)?;
         Ok(())
     }
 
     fn load_meta(&self, workspace_id: &str) -> Result<WorkspaceMeta, WorkspaceScmError> {
+        Ok(self.load_meta_with_cas(workspace_id)?.0)
+    }
+
+    fn load_meta_with_cas(
+        &self,
+        workspace_id: &str,
+    ) -> Result<(WorkspaceMeta, ScmCasToken), WorkspaceScmError> {
         let path = self.meta_path(workspace_id);
         if !confined_path_exists(self.vault.root_dir(), &path)? {
             return Err(WorkspaceScmError::WorkspaceNotFound {
@@ -1597,6 +2154,8 @@ impl<'a> WorkspaceScm<'a> {
             });
         }
         let raw = read_regular_file_confined(self.vault.root_dir(), &path)?;
+        let mut raw_sha = [0u8; 32];
+        raw_sha.copy_from_slice(&Sha256::digest(&raw));
         let aad = meta_aad(workspace_id);
         let label = format!("workspaces/{workspace_id}/meta.enc");
         let plaintext = Zeroizing::new(self.vault.decrypt_scoped_bytes(&aad, &raw, &label)?);
@@ -1625,21 +2184,63 @@ impl<'a> WorkspaceScm<'a> {
             }
             .into());
         }
-        Ok(meta)
+        let cas = ScmCasToken {
+            expected_revision: meta.revision,
+            expected_raw_sha256: Some(raw_sha),
+        };
+        Ok((meta, cas))
     }
 
+    #[cfg(test)]
     fn save_meta(&self, workspace_id: &str, meta: &WorkspaceMeta) -> Result<(), WorkspaceScmError> {
+        let _ws_lock = self.lock_workspace_exclusive(workspace_id)?;
+        let cas = if confined_path_exists(self.vault.root_dir(), &self.meta_path(workspace_id))? {
+            self.load_meta_with_cas(workspace_id)?.1
+        } else {
+            ScmCasToken {
+                expected_revision: 0,
+                expected_raw_sha256: None,
+            }
+        };
+        let mut copy = meta.clone();
+        self.save_meta_cas(workspace_id, &mut copy, &cas)
+    }
+
+    fn save_meta_cas(
+        &self,
+        workspace_id: &str,
+        meta: &mut WorkspaceMeta,
+        cas: &ScmCasToken,
+    ) -> Result<(), WorkspaceScmError> {
         let ws_dir = self.workspace_dir(workspace_id);
         ensure_private_dir_confined(self.vault.root_dir(), &ws_dir)?;
+        let path = self.meta_path(workspace_id);
+        let live_sha = if confined_path_exists(self.vault.root_dir(), &path)? {
+            let live_raw = read_regular_file_confined(self.vault.root_dir(), &path)?;
+            let mut sha = [0u8; 32];
+            sha.copy_from_slice(&Sha256::digest(&live_raw));
+            Some(sha)
+        } else {
+            None
+        };
+        let cas_matches = match (&cas.expected_raw_sha256, &live_sha) {
+            (None, None) => true,
+            (Some(exp), Some(cur)) => ct_eq(exp, cur),
+            _ => false,
+        };
+        if !cas_matches {
+            return Err(WorkspaceScmError::CasConflict {
+                artifact: format!("workspaces/{workspace_id}/meta.enc"),
+                reason: "workspace metadata ciphertext digest changed between read and write"
+                    .to_string(),
+            });
+        }
+        meta.revision = cas.expected_revision.saturating_add(1);
         let plaintext = Zeroizing::new(serde_json::to_vec(meta)?);
         let ciphertext = self
             .vault
             .encrypt_scoped_bytes(&meta_aad(workspace_id), &plaintext)?;
-        atomic_write_file_confined(
-            self.vault.root_dir(),
-            &self.meta_path(workspace_id),
-            &ciphertext,
-        )?;
+        atomic_write_file_confined(self.vault.root_dir(), &path, &ciphertext)?;
         Ok(())
     }
 
@@ -3125,5 +3726,183 @@ mod tests {
             vault.restore_checkpoint_bundle_and_data(&env, &bc_data),
             Err(VaultError::TamperDetected { .. })
         ));
+    }
+
+    #[test]
+    fn pq_signer_pinning_rejects_unpinned_self_asserted_unsigned_and_tampered_commits() {
+        let tmp = WsTempDir::new("pq_pinning");
+        let key = EncryptedVault::generate_device_key();
+        let vault = EncryptedVault::open_with_zeroizing_key(&tmp.0, key).expect("open vault");
+        let scm = WorkspaceScm::new(&vault);
+        scm.create_workspace("ws_pinned", None).expect("create ws");
+        scm.write_utf8_file("ws_pinned", "src/lib.rs", "pub const V: u32 = 1;\n")
+            .expect("write v1");
+
+        // 1. Before vault PQ identity is enrolled, `verify_commit_chain` fails closed even if a
+        //    commit carries a valid self-asserted signature from an arbitrary ephemeral PQ key!
+        let attacker_pq = PqIdentityMaterial::generate_random().expect("attacker pq");
+        let attacker_c1 = scm
+            .commit_signed("ws_pinned", "attacker self-asserted commit", &attacker_pq)
+            .expect("commit with attacker key");
+        assert!(matches!(
+            scm.verify_commit_chain("ws_pinned"),
+            Err(WorkspaceScmError::PqAttestationFailed { .. })
+        ));
+        assert!(
+            !scm.log("ws_pinned").expect("log")[0].pq_signed,
+            "unpinned self-asserted commit must never be reported as pq_signed"
+        );
+
+        // 2. Enroll legitimate device PQ identity in vault: attacker-signed commit STILL fails
+        //    pinned `verify_commit_chain`, `rollback`, `rollback_verified`, and `switch_branch_verified`!
+        let (enrolled_pq, _) =
+            PqIdentityMaterial::load_or_create_in_vault(&vault).expect("enroll vault pq root");
+        let enrolled_vk =
+            hex::decode(&enrolled_pq.public().dsa_public_key_hex).expect("decode enrolled vk");
+        assert!(matches!(
+            scm.verify_commit_chain("ws_pinned"),
+            Err(WorkspaceScmError::PqAttestationFailed { .. })
+        ));
+        assert!(matches!(
+            scm.rollback("ws_pinned", &attacker_c1.commit_id),
+            Err(WorkspaceScmError::PqAttestationFailed { .. })
+        ));
+        assert!(matches!(
+            scm.rollback_verified("ws_pinned", &attacker_c1.commit_id, Some(&enrolled_vk)),
+            Err(WorkspaceScmError::PqAttestationFailed { .. })
+        ));
+
+        // 3. Clean workspace signed by the enrolled PQ identity verifies end-to-end, while
+        //    appending an unsigned commit or checking against a different pinned key fails closed!
+        scm.create_workspace("ws_enrolled", None)
+            .expect("create ws_enrolled");
+        scm.write_utf8_file("ws_enrolled", "main.rs", "fn main() {}\n")
+            .expect("write main");
+        let good_c1 = scm
+            .commit_signed("ws_enrolled", "signed baseline", &enrolled_pq)
+            .expect("signed c1");
+        scm.create_branch("ws_enrolled", "verified_rel")
+            .expect("create verified_rel");
+        let chain = scm
+            .verify_commit_chain("ws_enrolled")
+            .expect("enrolled chain verifies");
+        assert!(chain.valid);
+        assert_eq!(chain.commits_checked, 1);
+        assert_eq!(chain.pq_signed_commits, 1);
+        assert!(scm.log("ws_enrolled").expect("log")[0].pq_signed);
+
+        // Verified branch switch & verified rollback pass for enrolled signer and fail for wrong signer.
+        let attacker_vk =
+            hex::decode(&attacker_pq.public().dsa_public_key_hex).expect("decode attacker vk");
+        assert!(matches!(
+            scm.switch_branch_verified("ws_enrolled", "verified_rel", Some(&attacker_vk)),
+            Err(WorkspaceScmError::PqAttestationFailed { .. })
+        ));
+        scm.switch_branch_verified("ws_enrolled", "verified_rel", None)
+            .expect("verified switch with enrolled signer");
+        scm.rollback_verified("ws_enrolled", &good_c1.commit_id, None)
+            .expect("verified rollback with enrolled signer");
+
+        // Appending an unsigned commit causes `verify_commit_chain` & `rollback_verified` to fail closed!
+        scm.write_utf8_file("ws_enrolled", "main.rs", "fn main() { /* unsigned */ }\n")
+            .expect("edit");
+        let unsigned_c2 = scm
+            .commit("ws_enrolled", "unsigned commit")
+            .expect("unsigned c2");
+        assert!(matches!(
+            scm.verify_commit_chain("ws_enrolled"),
+            Err(WorkspaceScmError::PqAttestationFailed { .. })
+        ));
+        assert!(matches!(
+            scm.rollback_verified("ws_enrolled", &unsigned_c2.commit_id, None),
+            Err(WorkspaceScmError::PqAttestationFailed { .. })
+        ));
+    }
+
+    #[test]
+    fn multi_handle_concurrent_writes_branches_and_registry_converge_without_clobber() {
+        use std::sync::{Arc, Barrier};
+
+        let tmp = WsTempDir::new("concurrent_cas");
+        let key = *EncryptedVault::generate_device_key();
+        let init_vault = EncryptedVault::open(&tmp.0, key).expect("open init");
+        WorkspaceScm::new(&init_vault)
+            .create_workspace("shared_ws", Some("Shared concurrent workspace"))
+            .expect("create shared_ws");
+        drop(init_vault);
+
+        let workers = 8usize;
+        let files_per_worker = 4usize;
+        let root_arc = Arc::new(tmp.0.clone());
+        let barrier = Arc::new(Barrier::new(workers));
+        let mut handles = Vec::with_capacity(workers);
+
+        for worker_id in 0..workers {
+            let root_cl = Arc::clone(&root_arc);
+            let bar = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                // Each thread opens its own independent `EncryptedVault` + `WorkspaceScm` handle!
+                let vault_h = EncryptedVault::open(&*root_cl, key).expect("open worker vault");
+                let scm_h = WorkspaceScm::new(&vault_h);
+                bar.wait();
+
+                // Concurrently create a worker-owned workspace (exercising `index.enc` lock+CAS).
+                let own_ws = format!("worker_ws_{worker_id}");
+                scm_h
+                    .create_workspace(&own_ws, None)
+                    .expect("concurrent create_workspace");
+
+                // Concurrently create a branch and write distinct files into `shared_ws` (`meta.enc` lock+CAS).
+                let br_name = format!("feat/worker_{worker_id}");
+                scm_h
+                    .create_branch("shared_ws", &br_name)
+                    .expect("concurrent create_branch");
+                for f_idx in 0..files_per_worker {
+                    let path = format!("workers/w{worker_id}/file_{f_idx}.txt");
+                    let body = format!("worker={worker_id};file={f_idx}");
+                    scm_h
+                        .write_utf8_file("shared_ws", &path, &body)
+                        .expect("concurrent write_utf8_file");
+                }
+            }));
+        }
+
+        for h in handles {
+            h.join().expect("worker thread panicked");
+        }
+
+        let check_vault = EncryptedVault::open(&tmp.0, key).expect("open check");
+        let check_scm = WorkspaceScm::new(&check_vault);
+        let ws_list = check_scm.list_workspaces().expect("list_workspaces");
+        assert_eq!(
+            ws_list.workspaces.len(),
+            1 + workers,
+            "all concurrent create_workspace updates must converge in index.enc"
+        );
+
+        let files = check_scm.list_files("shared_ws").expect("list_files");
+        assert_eq!(
+            files.len(),
+            workers * files_per_worker,
+            "all concurrent file writes must converge without clobbering sibling updates"
+        );
+        for worker_id in 0..workers {
+            for f_idx in 0..files_per_worker {
+                let path = format!("workers/w{worker_id}/file_{f_idx}.txt");
+                let (_, content) = check_scm
+                    .read_utf8_file("shared_ws", &path)
+                    .expect("read converged file");
+                assert_eq!(content.as_str(), format!("worker={worker_id};file={f_idx}"));
+            }
+        }
+
+        let meta = check_scm.load_meta("shared_ws").expect("load_meta");
+        // 1 initial `main` branch + `workers` concurrent feature branches.
+        assert_eq!(meta.branches.len(), 1 + workers);
+        assert!(
+            meta.revision >= (1 + workers + workers * files_per_worker) as u64,
+            "CAS revision must advance monotonically across all concurrent mutations (got {})",
+            meta.revision
+        );
     }
 }

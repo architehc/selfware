@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -25,6 +26,55 @@ for _cand in _CANDIDATE_DIRS:
         sys.path.insert(0, str(_cand))
 
 import mobile_device_matrix as mdm  # noqa: E402
+
+_TEST_GIT_SHA40 = "1f803e144c128dbb56d71e79ee42579c617abcbb"
+_TEST_APK_CERT_DER = b"\x30\x82\x01\x0aselfware-device-matrix-v2-x509-der-certificate"
+
+
+def _u32_len_prefixed(payload: bytes) -> bytes:
+    return struct.pack("<I", len(payload)) + payload
+
+
+def _build_signed_v2_apk_bytes(
+    entries: Dict[str, bytes],
+    *,
+    cert_der: bytes = _TEST_APK_CERT_DER,
+) -> bytes:
+    """Build a valid ZIP archive embedding an APK Signature Scheme v2 block for `cert_der` (`MC-2`)."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr("AndroidManifest.xml", b"<manifest package='design.selfware.substrate'/>")
+        for name, data in entries.items():
+            zf.writestr(name, data)
+    raw_zip = buf.getvalue()
+    eocd_pos = raw_zip.rfind(b"PK\x05\x06")
+    cd_offset = struct.unpack_from("<I", raw_zip, eocd_pos + 16)[0]
+
+    digests = _u32_len_prefixed(_u32_len_prefixed(struct.pack("<I", 0x0103) + _u32_len_prefixed(b"\xbb" * 32)))
+    certs = _u32_len_prefixed(_u32_len_prefixed(cert_der))
+    attrs = _u32_len_prefixed(b"")
+    signed_data = _u32_len_prefixed(digests + certs + attrs)
+    sigs = _u32_len_prefixed(b"")
+    pub_key = _u32_len_prefixed(b"pubkey")
+    first_signer = _u32_len_prefixed(signed_data + sigs + pub_key)
+    v2_value = _u32_len_prefixed(first_signer)
+
+    pair_body = struct.pack("<I", 0x7109871A) + v2_value
+    pairs = struct.pack("<Q", len(pair_body)) + pair_body
+    size_of_block = len(pairs) + 24
+    sig_block = (
+        struct.pack("<Q", size_of_block)
+        + pairs
+        + struct.pack("<Q", size_of_block)
+        + b"APK Sig Block 42"
+    )
+    new_cd_offset = cd_offset + len(sig_block)
+    updated_eocd = (
+        raw_zip[eocd_pos : eocd_pos + 16]
+        + struct.pack("<I", new_cd_offset)
+        + raw_zip[eocd_pos + 20 :]
+    )
+    return raw_zip[:cd_offset] + sig_block + raw_zip[cd_offset:eocd_pos] + updated_eocd
 
 
 class MobileDeviceMatrixTests(unittest.TestCase):
@@ -1223,6 +1273,14 @@ class MobileDeviceMatrixTests(unittest.TestCase):
             root = Path(td)
             (root / "scripts").mkdir(parents=True)
             shutil.copy2(sim_script, root / "scripts" / "mobile_simulator_validation.sh")
+            shutil.copy2(
+                repo_root / "scripts" / "verify_mobile_artifact_bound_evidence.py",
+                root / "scripts" / "verify_mobile_artifact_bound_evidence.py",
+            )
+            shutil.copy2(
+                repo_root / "scripts" / "mobile_device_matrix.py",
+                root / "scripts" / "mobile_device_matrix.py",
+            )
             (root / "crates/selfware-mobile/include").mkdir(parents=True)
             (root / "crates/selfware-mobile/src").mkdir(parents=True)
             (root / "crates/selfware-mobile/Cargo.toml").write_text("[package]\nname='selfware-mobile'\n", encoding="utf-8")
@@ -1234,9 +1292,19 @@ class MobileDeviceMatrixTests(unittest.TestCase):
             (android_proj / "app/src/androidTest/SampleTest.kt").write_text("class SampleTest\n", encoding="utf-8")
 
             valid_apk = root / "app-debug.apk"
-            with zipfile.ZipFile(valid_apk, "w") as zf:
-                zf.writestr("lib/arm64-v8a/libselfware_mobile.so", b"ELF_CORE")
-                zf.writestr("lib/arm64-v8a/libselfware_mobile_jni.so", b"ELF_JNI")
+            valid_apk.write_bytes(
+                _build_signed_v2_apk_bytes(
+                    {
+                        "lib/arm64-v8a/libselfware_mobile.so": b"ELF_CORE",
+                        "lib/arm64-v8a/libselfware_mobile_jni.so": b"ELF_JNI",
+                    }
+                )
+            )
+            built_test_apk_seed = root / "seed-androidTest.apk"
+            built_test_apk_seed.write_bytes(
+                _build_signed_v2_apk_bytes({"classes.dex": b"DEX_ANDROID_TEST"})
+            )
+            device_installed_apk = root / "device_installed_base.apk"
 
             sdk_dir = root / "sdk"
             (sdk_dir / "platforms/android-35").mkdir(parents=True)
@@ -1246,7 +1314,7 @@ class MobileDeviceMatrixTests(unittest.TestCase):
             for tool in (
                 "bash", "sh", "env", "mktemp", "python3", "uname", "mkdir", "rm", "cp", "mv",
                 "cat", "dirname", "basename", "rmdir", "touch", "chmod", "date", "tr", "sed",
-                "awk", "grep", "find", "sort", "tail", "unzip",
+                "awk", "grep", "find", "sort", "tail", "unzip", "shasum",
             ):
                 found = shutil.which(tool)
                 if found and not (bin_dir / tool).exists():
@@ -1257,7 +1325,7 @@ class MobileDeviceMatrixTests(unittest.TestCase):
                 path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
             write_stub(bin_dir / "sleep", "#!/usr/bin/env bash\nexit 0\n")
-            write_stub(bin_dir / "git", "#!/usr/bin/env bash\necho deadbeefcafe\n")
+            write_stub(bin_dir / "git", f"#!/usr/bin/env bash\necho {_TEST_GIT_SHA40}\n")
             write_stub(
                 bin_dir / "gradle",
                 "#!/usr/bin/env bash\n"
@@ -1278,6 +1346,10 @@ class MobileDeviceMatrixTests(unittest.TestCase):
                 "      printf '<testsuite name=\"UiNodeParsingTest\" tests=\"4\" skipped=\"0\" failures=\"1\" errors=\"0\"/>\\n' > app/build/test-results/testDebugUnitTest/TEST-unit.xml\n"
                 "    fi\n"
                 "  fi\n"
+                "  if [[ \"$arg\" == \":app:assembleDebugAndroidTest\" ]]; then\n"
+                "    mkdir -p app/build/outputs/apk/androidTest/debug\n"
+                f"    cp \"{built_test_apk_seed}\" app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk\n"
+                "  fi\n"
                 "  if [[ \"$arg\" == \":app:connectedDebugAndroidTest\" ]]; then\n"
                 "    if [[ \"${INSTR_MODE:-}\" == \"xml_pass\" ]]; then\n"
                 "      mkdir -p app/build/outputs/androidTest-results/connected\n"
@@ -1294,7 +1366,6 @@ class MobileDeviceMatrixTests(unittest.TestCase):
                 "exit 0\n",
             )
             # Minimal valid 1x1 PNG (67 bytes; script verify_png_file requires >= 1024 B padded PNG).
-            import struct
             import zlib
 
             def minimal_png_1k() -> bytes:
@@ -1316,12 +1387,35 @@ class MobileDeviceMatrixTests(unittest.TestCase):
                 "if [[ \"${1:-}\" == \"devices\" ]]; then printf 'List of devices attached\\nemulator-5554\\tdevice\\n'; exit 0; fi\n"
                 "if [[ \"${1:-}\" == \"-s\" ]]; then shift 2; fi\n"
                 "if [[ \"${1:-}\" == \"get-state\" ]]; then echo 'device'; exit 0; fi\n"
-                "if [[ \"${1:-}\" == \"install\" ]]; then echo 'Success'; exit 0; fi\n"
+                "if [[ \"${1:-}\" == \"install\" ]]; then\n"
+                "  last_arg=\"${@: -1}\"\n"
+                "  if [[ \"$last_arg\" != *\"androidTest\"* && -f \"$last_arg\" ]]; then\n"
+                f"    cp \"$last_arg\" \"{device_installed_apk}\"\n"
+                "  fi\n"
+                "  echo 'Success'\n"
+                "  exit 0\n"
+                "fi\n"
+                "if [[ \"${1:-}\" == \"pull\" ]]; then\n"
+                f"  if [[ -f \"{device_installed_apk}\" ]]; then cp \"{device_installed_apk}\" \"$3\"; exit 0; fi\n"
+                "  exit 1\n"
+                "fi\n"
                 "if [[ \"${1:-}\" == \"logcat\" ]]; then exit 0; fi\n"
                 "if [[ \"${1:-}\" == \"exec-out\" && \"${2:-}\" == \"screencap\" ]]; then cat \"" + str(png_file) + "\"; exit 0; fi\n"
                 "if [[ \"${1:-}\" == \"shell\" ]]; then\n"
                 "  shift\n"
                 "  cmd=\"$*\"\n"
+                "  if [[ \"$cmd\" == \"pm path design.selfware.substrate\" ]]; then\n"
+                f"    if [[ -f \"{device_installed_apk}\" ]]; then echo 'package:/data/app/~~selfware==/design.selfware.substrate-1/base.apk'; exit 0; fi\n"
+                "    exit 1\n"
+                "  fi\n"
+                "  if [[ \"$cmd\" == *\"am instrument\"* ]]; then\n"
+                "    if [[ \"${INSTR_MODE:-}\" == \"xml_pass\" ]]; then\n"
+                "      printf 'OK (6 tests)\\n'\n"
+                "    elif [[ \"${INSTR_MODE:-}\" == \"xml_zero\" || \"${INSTR_MODE:-}\" == \"am_zero\" ]]; then\n"
+                "      printf 'OK (0 tests)\\n'\n"
+                "    fi\n"
+                "    exit 0\n"
+                "  fi\n"
                 "  if [[ \"$cmd\" == \"pidof design.selfware.substrate\" ]]; then echo '4242'; exit 0; fi\n"
                 "  if [[ \"$cmd\" == *\"am start\"* ]]; then echo 'Status: ok'; exit 0; fi\n"
                 "  if [[ \"$cmd\" == *\"ls no_backup\"* ]]; then echo 'vault'; exit 0; fi\n"
@@ -1427,15 +1521,17 @@ class MobileDeviceMatrixTests(unittest.TestCase):
                 self.assertEqual(s1_u["status"], "FAIL", f"unit_mode={unit_bad}: {s1_u}")
                 self.assertFalse((stale_dir / "TEST-stale-green.xml").exists())
 
-            # 6. `rust.core` skips the 2 release-only microbenches and fails closed on 0 passed, ignored > 0, or unparsed summary.
+            # 6. `rust.core` enforces MC-7 strict ignored-test accounting without `--skip` filters, and fails closed on 0 passed, unaccounted/unexpected ignored, filtered_out > 0, or unparsed summary.
             write_stub(
                 bin_dir / "cargo",
                 "#!/usr/bin/env bash\n"
                 "printf '%s\\n' \"$*\" > \"" + str(root / "last_cargo_args.txt") + "\"\n"
                 "case \"${RUST_MODE:-pass}\" in\n"
                 "  pass)\n"
-                "    echo 'running 42 tests'\n"
-                "    echo 'test result: ok. 42 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.05s'\n"
+                "    echo 'running 44 tests'\n"
+                "    echo 'test engine::k_quants::tests::bench_matvec_batch_q8_0_b8_vs_b1_speedup ... ignored'\n"
+                "    echo 'test engine::kv_cache::tests::bench_kv_compression_and_flash_attention_matrix ... ignored'\n"
+                "    echo 'test result: ok. 42 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 0.05s'\n"
                 "    exit 0 ;;\n"
                 "  zero)\n"
                 "    echo 'running 0 tests'\n"
@@ -1443,6 +1539,9 @@ class MobileDeviceMatrixTests(unittest.TestCase):
                 "    exit 0 ;;\n"
                 "  ignored)\n"
                 "    echo 'test result: ok. 10 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out'\n"
+                "    exit 0 ;;\n"
+                "  filtered)\n"
+                "    echo 'test result: ok. 42 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out'\n"
                 "    exit 0 ;;\n"
                 "  unparsed)\n"
                 "    echo 'Finished test profile'\n"
@@ -1475,7 +1574,7 @@ class MobileDeviceMatrixTests(unittest.TestCase):
                 rep_r = json.loads((art_r / "mobile_validation_report.json").read_text(encoding="utf-8"))
                 return proc_r.returncode, rep_r
 
-            for bad_rust in ("zero", "ignored", "unparsed"):
+            for bad_rust in ("zero", "ignored", "filtered", "unparsed"):
                 rc_r, rep_r = run_rust_stage(bad_rust)
                 self.assertNotEqual(rc_r, 0, f"rust_mode={bad_rust} must fail closed")
                 st_r = next(s for s in rep_r["stages"] if s["id"] == "rust.core")
@@ -1486,8 +1585,8 @@ class MobileDeviceMatrixTests(unittest.TestCase):
             st_r_ok = next(s for s in rep_r_ok["stages"] if s["id"] == "rust.core")
             self.assertEqual(st_r_ok["status"], "PASS")
             cargo_args_used = (root / "last_cargo_args.txt").read_text(encoding="utf-8")
-            self.assertIn("--skip bench_matvec_batch_q8_0_b8_vs_b1_speedup", cargo_args_used)
-            self.assertIn("--skip bench_kv_compression_and_flash_attention_matrix", cargo_args_used)
+            self.assertIn("-p selfware-mobile", cargo_args_used)
+            self.assertNotIn("--skip", cargo_args_used)
 
     def test_mobile_web_receipt_copies_only_present_probe_keys_and_resets_unread_catalog_fields(self) -> None:
         fleet = mdm.default_mobile_fleet()
@@ -1745,8 +1844,8 @@ class MobileDeviceMatrixTests(unittest.TestCase):
         self.assertIn("connectedDebugAndroidTest", ci_src)
         self.assertIn("hash-artifact", ci_src)
 
-        # Verify project.yml targets iOS 17.0 across all targets and aligns MARKETING_VERSION to 0.9.22.
-        self.assertIn('MARKETING_VERSION: "0.9.22"', proj_src)
+        # Verify project.yml targets iOS 17.0 across all targets and aligns MARKETING_VERSION to 0.9.23.
+        self.assertIn('MARKETING_VERSION: "0.9.23"', proj_src)
         self.assertIn('iOS: "17.0"', proj_src)
         self.assertGreaterEqual(proj_src.count('deploymentTarget: "17.0"'), 3)
 
@@ -1928,6 +2027,14 @@ class MobileDeviceMatrixTests(unittest.TestCase):
             root = Path(td)
             (root / "scripts").mkdir(parents=True)
             shutil.copy2(sim_script, root / "scripts" / "mobile_simulator_validation.sh")
+            shutil.copy2(
+                repo_root / "scripts" / "verify_mobile_artifact_bound_evidence.py",
+                root / "scripts" / "verify_mobile_artifact_bound_evidence.py",
+            )
+            shutil.copy2(
+                repo_root / "scripts" / "mobile_device_matrix.py",
+                root / "scripts" / "mobile_device_matrix.py",
+            )
 
             android_proj = root / "mobile/android/SelfwareSubstrate"
             (android_proj / "app/src/androidTest").mkdir(parents=True)
@@ -1939,15 +2046,22 @@ class MobileDeviceMatrixTests(unittest.TestCase):
             ndk_dir.mkdir(parents=True)
 
             explicit_apk = root / "pinned-ci.apk"
-            with zipfile.ZipFile(explicit_apk, "w") as zf:
-                zf.writestr("lib/arm64-v8a/libselfware_mobile.so", b"ELF_PINNED_CORE_V1")
-                zf.writestr("lib/arm64-v8a/libselfware_mobile_jni.so", b"ELF_PINNED_JNI_V1")
+            explicit_apk.write_bytes(
+                _build_signed_v2_apk_bytes(
+                    {
+                        "lib/arm64-v8a/libselfware_mobile.so": b"ELF_PINNED_CORE_V1",
+                        "lib/arm64-v8a/libselfware_mobile_jni.so": b"ELF_PINNED_JNI_V1",
+                    }
+                )
+            )
             pinned_sha = mdm.compute_artifact_sha256(explicit_apk)["sha256"]
 
             explicit_test_apk = root / "pinned-ci-androidTest.apk"
-            with zipfile.ZipFile(explicit_test_apk, "w") as zf:
-                zf.writestr("classes.dex", b"DEX_ANDROID_TEST_V1")
+            explicit_test_apk.write_bytes(
+                _build_signed_v2_apk_bytes({"classes.dex": b"DEX_ANDROID_TEST_V1"})
+            )
             pinned_test_sha = mdm.compute_artifact_sha256(explicit_test_apk)["sha256"]
+            device_installed_apk = root / "device_installed_pinned_base.apk"
 
             outside_dir = root / "outside_escape"
             outside_dir.mkdir()
@@ -1995,7 +2109,7 @@ class MobileDeviceMatrixTests(unittest.TestCase):
             cargo_invocations = root / "cargo_invocations.log"
 
             write_stub(bin_dir / "sleep", "#!/usr/bin/env bash\nexit 0\n")
-            write_stub(bin_dir / "git", "#!/usr/bin/env bash\necho cafe1234beef\n")
+            write_stub(bin_dir / "git", f"#!/usr/bin/env bash\necho {_TEST_GIT_SHA40}\n")
             write_stub(
                 bin_dir / "cargo",
                 "#!/usr/bin/env bash\n"
@@ -2035,13 +2149,34 @@ class MobileDeviceMatrixTests(unittest.TestCase):
                 "if [[ \"${1:-}\" == \"devices\" ]]; then printf 'List of devices attached\\nemulator-5554\\tdevice\\n'; exit 0; fi\n"
                 "if [[ \"${1:-}\" == \"-s\" ]]; then shift 2; fi\n"
                 "if [[ \"${1:-}\" == \"get-state\" ]]; then echo 'device'; exit 0; fi\n"
-                "if [[ \"${1:-}\" == \"install\" ]]; then echo 'Success'; exit 0; fi\n"
+                "if [[ \"${1:-}\" == \"install\" ]]; then\n"
+                "  last_arg=\"${@: -1}\"\n"
+                "  if [[ \"$last_arg\" != *\"androidTest\"* && -f \"$last_arg\" ]]; then\n"
+                f"    cp \"$last_arg\" \"{device_installed_apk}\"\n"
+                "  fi\n"
+                "  echo 'Success'\n"
+                "  exit 0\n"
+                "fi\n"
+                "if [[ \"${1:-}\" == \"pull\" ]]; then\n"
+                f"  if [[ -f \"{device_installed_apk}\" ]]; then cp \"{device_installed_apk}\" \"$3\"; exit 0; fi\n"
+                "  exit 1\n"
+                "fi\n"
                 "if [[ \"${1:-}\" == \"logcat\" ]]; then exit 0; fi\n"
                 f"if [[ \"${{1:-}}\" == \"exec-out\" && \"${{2:-}}\" == \"screencap\" ]]; then cat \"{png_file}\"; exit 0; fi\n"
                 "if [[ \"${1:-}\" == \"shell\" ]]; then\n"
                 "  shift\n"
                 "  cmd=\"$*\"\n"
-                "  if [[ \"$cmd\" == *\"am instrument\"* ]]; then printf 'OK (4 tests)\\n'; exit 0; fi\n"
+                "  if [[ \"$cmd\" == \"pm path design.selfware.substrate\" ]]; then\n"
+                f"    if [[ -f \"{device_installed_apk}\" ]]; then echo 'package:/data/app/~~selfware==/design.selfware.substrate-1/base.apk'; exit 0; fi\n"
+                "    exit 1\n"
+                "  fi\n"
+                "  if [[ \"$cmd\" == *\"am instrument\"* ]]; then\n"
+                "    if [[ -n \"${SWAP_DEVICE_APK_DURING_INSTR:-}\" ]]; then\n"
+                f"      cp \"${{SWAP_DEVICE_APK_DURING_INSTR}}\" \"{device_installed_apk}\"\n"
+                "    fi\n"
+                "    printf 'OK (4 tests)\\n'\n"
+                "    exit 0\n"
+                "  fi\n"
                 "  if [[ \"$cmd\" == \"pidof design.selfware.substrate\" ]]; then echo '7777'; exit 0; fi\n"
                 "  if [[ \"$cmd\" == *\"am start\"* ]]; then echo 'Status: ok'; exit 0; fi\n"
                 "  if [[ \"$cmd\" == *\"ls no_backup\"* ]]; then echo 'vault'; exit 0; fi\n"
@@ -2190,6 +2325,40 @@ class MobileDeviceMatrixTests(unittest.TestCase):
             rep_tamper = json.loads((art_tamper / "mobile_validation_report.json").read_text(encoding="utf-8"))
             self.assertFalse(rep_tamper["verified"])
             self.assertEqual(rep_tamper["overall_status"], "FAIL")
+
+            # 5. Device-side APK / signing-cert swap during instrumentation MUST fail closed via post_instrumentation pm path + adb pull!
+            rogue_device_apk = root / "rogue-device.apk"
+            rogue_device_apk.write_bytes(
+                _build_signed_v2_apk_bytes(
+                    {
+                        "lib/arm64-v8a/libselfware_mobile.so": b"ELF_ROGUE_REBUILT_BY_GRADLE",
+                        "lib/arm64-v8a/libselfware_mobile_jni.so": b"ELF_ROGUE_JNI",
+                    },
+                    cert_der=b"\x30\x82\x01\x0arogue-different-signing-cert",
+                )
+            )
+            art_swap = root / "art_device_swapped"
+            proc_swap = subprocess.run(
+                [
+                    "bash",
+                    str(root / "scripts" / "mobile_simulator_validation.sh"),
+                    "--android",
+                    "--apk",
+                    str(explicit_apk),
+                    "--test-apk",
+                    str(explicit_test_apk),
+                    "--artifacts-dir",
+                    str(art_swap),
+                ],
+                env=dict(base_env, SWAP_DEVICE_APK_DURING_INSTR=str(rogue_device_apk)),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(proc_swap.returncode, 0, "Device-installed APK drift during instrumentation must fail closed")
+            rep_swap = json.loads((art_swap / "mobile_validation_report.json").read_text(encoding="utf-8"))
+            self.assertFalse(rep_swap["verified"])
+            self.assertEqual(rep_swap["overall_status"], "FAIL")
 
     def test_honest_appium_and_live_receipt_derivation_and_nm_symbol_gate(self) -> None:
         import verify_mobile_artifact_bound_evidence as vma

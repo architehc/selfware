@@ -453,6 +453,12 @@ public final class AppleOfflineSpeechService: ObservableObject {
     @Published public private(set) var isListening: Bool = false
     @Published public private(set) var supportsOnDeviceRecognition: Bool = false
     @Published public private(set) var lastError: OfflineSpeechError? = nil
+    @Published public private(set) var captureGeneration: UInt64 = 0
+    @Published public private(set) var currentIntent: VoiceListeningIntent = .idle
+    @Published public private(set) var isSceneActiveForeground: Bool = true
+    @Published public private(set) var isAudioSessionActive: Bool = false
+    @Published public private(set) var audioSessionDeactivationCount: UInt64 = 0
+    @Published public private(set) var audioEngineStartCount: UInt64 = 0
 
     public let locale: Locale
     public let cloudEgressBytes: UInt64 = 0
@@ -462,20 +468,61 @@ public final class AppleOfflineSpeechService: ObservableObject {
     /// Invoked when a non-empty local transcript is finalized and ready for `handleUserInstruction`.
     public var onFinalTranscript: ((String) -> Void)?
 
+    private final class OfflineTaskCancelBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var task: Task<Void, Never>?
+
+        func set(_ next: Task<Void, Never>?) {
+            lock.lock()
+            task = next
+            lock.unlock()
+        }
+
+        func cancelAndClear() {
+            lock.lock()
+            let current = task
+            task = nil
+            lock.unlock()
+            current?.cancel()
+        }
+    }
+
     private let capabilityProbe: any OfflineSpeechCapabilityProbing
+    private let permissionProvider: (@Sendable () async -> Result<Void, OfflineSpeechError>)?
+    private let permissionCancelBox = OfflineTaskCancelBox()
+    private var pendingPermissionTask: Task<Void, Never>? {
+        didSet { permissionCancelBox.set(pendingPermissionTask) }
+    }
     private var speechRecognizer: SFSpeechRecognizer?
     private var audioEngine: AVAudioEngine?
     private var hasInstalledAudioTap: Bool = false
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
     private var recognitionTask: SFSpeechRecognitionTask?
 
+    public var hasPendingPermissionTask: Bool {
+        pendingPermissionTask != nil
+    }
+
+    public var isAudioEngineRunning: Bool {
+        audioEngine?.isRunning == true
+    }
+
     public init(
         locale: Locale = .current,
-        capabilityProbe: any OfflineSpeechCapabilityProbing = SystemOfflineSpeechCapabilityProbe()
+        capabilityProbe: any OfflineSpeechCapabilityProbing = SystemOfflineSpeechCapabilityProbe(),
+        permissionProvider: (@Sendable () async -> Result<Void, OfflineSpeechError>)? = nil
     ) {
         self.locale = locale
         self.capabilityProbe = capabilityProbe
+        self.permissionProvider = permissionProvider
         refreshOnDeviceCapability()
+    }
+
+    deinit {
+        permissionCancelBox.cancelAndClear()
+        #if os(iOS)
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        #endif
     }
 
     @discardableResult
@@ -507,53 +554,120 @@ public final class AppleOfflineSpeechService: ObservableObject {
         return request
     }
 
+    @discardableResult
+    private func advanceCaptureGeneration() -> UInt64 {
+        captureGeneration &+= 1
+        return captureGeneration
+    }
+
+    private func cancelAndClearPendingPermissionTask() {
+        pendingPermissionTask?.cancel()
+        pendingPermissionTask = nil
+        permissionCancelBox.cancelAndClear()
+    }
+
+    public func handleScenePhaseTransition(isActiveForeground: Bool) {
+        if isActiveForeground {
+            isSceneActiveForeground = true
+            return
+        }
+        isSceneActiveForeground = false
+        currentIntent = .idle
+        _ = advanceCaptureGeneration()
+        cancelAndClearPendingPermissionTask()
+        cancel()
+    }
+
     /// Starts strictly on-device speech recognition. Fails closed immediately with an honest error
     /// if the offline speech model is not installed for `locale`.
     @discardableResult
     public func startOfflineListening() -> Result<Void, OfflineSpeechError> {
+        cancelAndClearPendingPermissionTask()
+        let requestedGeneration = advanceCaptureGeneration()
+        guard isSceneActiveForeground else {
+            currentIntent = .idle
+            isListening = false
+            tearDownAudioCapture()
+            return .failure(.recognitionFailed("Cannot start microphone capture while scene is not active in foreground."))
+        }
+
         lastError = nil
         let supported = capabilityProbe.supportsOnDeviceRecognition(for: locale)
         supportsOnDeviceRecognition = supported
 
         guard supported else {
             let err = OfflineSpeechError.onDeviceModelUnavailable(localeIdentifier: locale.identifier)
+            currentIntent = .idle
             lastError = err
             isListening = false
+            tearDownAudioCapture()
             state = .unavailableOnDevice(reason: err.localizedDescription)
             return .failure(err)
         }
 
-        guard let recognizer = SFSpeechRecognizer(locale: locale),
-              recognizer.isAvailable,
-              recognizer.supportsOnDeviceRecognition
-        else {
+        let recognizer = SFSpeechRecognizer(locale: locale)
+        let recognizerReady = (recognizer?.isAvailable == true && recognizer?.supportsOnDeviceRecognition == true)
+            || permissionProvider != nil
+        guard recognizerReady else {
             let err = OfflineSpeechError.recognizerUnavailable(localeIdentifier: locale.identifier)
+            currentIntent = .idle
             lastError = err
             isListening = false
+            tearDownAudioCapture()
             state = .unavailableOnDevice(reason: err.localizedDescription)
             return .failure(err)
         }
 
         self.speechRecognizer = recognizer
+        self.currentIntent = .listeningRequested
         state = .requestingPermission
 
-        Task { [weak self] in
+        let task = Task { @MainActor [weak self] in
             guard let self else { return }
             let permissionResult = await self.requestSpeechAndMicrophonePermissions()
+            if self.captureGeneration == requestedGeneration {
+                self.pendingPermissionTask = nil
+            }
+            guard !Task.isCancelled,
+                  self.captureGeneration == requestedGeneration,
+                  self.currentIntent == .listeningRequested,
+                  self.isSceneActiveForeground == true
+            else {
+                self.deactivateAudioSession()
+                return
+            }
             switch permissionResult {
             case .success:
-                self.beginStrictOnDeviceCapture(recognizer: recognizer)
+                guard let recognizer else {
+                    self.currentIntent = .idle
+                    self.isListening = false
+                    self.tearDownAudioCapture()
+                    let err = OfflineSpeechError.recognizerUnavailable(localeIdentifier: self.locale.identifier)
+                    self.lastError = err
+                    self.state = .unavailableOnDevice(reason: err.localizedDescription)
+                    return
+                }
+                self.beginStrictOnDeviceCapture(
+                    recognizer: recognizer,
+                    expectedGeneration: requestedGeneration
+                )
             case .failure(let err):
+                self.currentIntent = .idle
+                self.tearDownAudioCapture()
                 self.lastError = err
                 self.isListening = false
                 self.state = .error(err.localizedDescription)
             }
         }
+        pendingPermissionTask = task
         return .success(())
     }
 
     /// Stops capture and commits any finalized local transcript to `onFinalTranscript`.
     public func stopAndCommit() {
+        _ = advanceCaptureGeneration()
+        currentIntent = .idle
+        cancelAndClearPendingPermissionTask()
         let committed = liveTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
         tearDownAudioCapture()
         isListening = false
@@ -567,6 +681,9 @@ public final class AppleOfflineSpeechService: ObservableObject {
 
     /// Immediately cancels active capture without dispatching any transcript.
     public func cancel() {
+        _ = advanceCaptureGeneration()
+        currentIntent = .idle
+        cancelAndClearPendingPermissionTask()
         tearDownAudioCapture()
         isListening = false
         if case .unavailableOnDevice = state {
@@ -594,11 +711,32 @@ public final class AppleOfflineSpeechService: ObservableObject {
         }
     }
 
-    private func beginStrictOnDeviceCapture(recognizer: SFSpeechRecognizer) {
+    private func deactivateAudioSession() {
+        #if os(iOS)
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        #endif
+        isAudioSessionActive = false
+        audioSessionDeactivationCount &+= 1
+    }
+
+    private func beginStrictOnDeviceCapture(
+        recognizer: SFSpeechRecognizer,
+        expectedGeneration: UInt64
+    ) {
+        guard !Task.isCancelled,
+              captureGeneration == expectedGeneration,
+              currentIntent == .listeningRequested,
+              isSceneActiveForeground
+        else {
+            deactivateAudioSession()
+            return
+        }
+
         tearDownAudioCapture()
 
         guard recognizer.supportsOnDeviceRecognition else {
             let err = OfflineSpeechError.onDeviceModelUnavailable(localeIdentifier: locale.identifier)
+            currentIntent = .idle
             lastError = err
             isListening = false
             state = .unavailableOnDevice(reason: err.localizedDescription)
@@ -609,12 +747,14 @@ public final class AppleOfflineSpeechService: ObservableObject {
         do {
             request = try makeStrictOnDeviceRecognitionRequest()
         } catch let err as OfflineSpeechError {
+            currentIntent = .idle
             lastError = err
             isListening = false
             state = .unavailableOnDevice(reason: err.localizedDescription)
             return
         } catch {
             let err = OfflineSpeechError.recognitionFailed(error.localizedDescription)
+            currentIntent = .idle
             lastError = err
             isListening = false
             state = .error(err.localizedDescription)
@@ -626,13 +766,18 @@ public final class AppleOfflineSpeechService: ObservableObject {
             let session = AVAudioSession.sharedInstance()
             try session.setCategory(.playAndRecord, mode: .measurement, options: [.duckOthers, .defaultToSpeaker])
             try session.setActive(true, options: .notifyOthersOnDeactivation)
+            isAudioSessionActive = true
         } catch {
             let err = OfflineSpeechError.audioSessionSetupFailed(error.localizedDescription)
+            currentIntent = .idle
+            deactivateAudioSession()
             lastError = err
             isListening = false
             state = .error(err.localizedDescription)
             return
         }
+        #else
+        isAudioSessionActive = true
         #endif
 
         let engine = audioEngine ?? AVAudioEngine()
@@ -641,6 +786,8 @@ public final class AppleOfflineSpeechService: ObservableObject {
         let format = inputNode.outputFormat(forBus: 0)
         guard format.channelCount > 0, format.sampleRate > 0 else {
             let err = OfflineSpeechError.audioInputUnavailable
+            currentIntent = .idle
+            tearDownAudioCapture()
             lastError = err
             isListening = false
             state = .error(err.localizedDescription)
@@ -661,7 +808,9 @@ public final class AppleOfflineSpeechService: ObservableObject {
         engine.prepare()
         do {
             try engine.start()
+            audioEngineStartCount &+= 1
         } catch {
+            currentIntent = .idle
             tearDownAudioCapture()
             let err = OfflineSpeechError.audioSessionSetupFailed(error.localizedDescription)
             lastError = err
@@ -672,7 +821,13 @@ public final class AppleOfflineSpeechService: ObservableObject {
 
         recognitionTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self,
+                      self.captureGeneration == expectedGeneration,
+                      self.currentIntent == .listeningRequested,
+                      self.isSceneActiveForeground
+                else {
+                    return
+                }
                 if let result {
                     let transcript = result.bestTranscription.formattedString
                     self.liveTranscript = transcript
@@ -683,6 +838,7 @@ public final class AppleOfflineSpeechService: ObservableObject {
                     }
                 } else if let error {
                     // Fail closed: NEVER retry with cloud speech recognition.
+                    self.currentIntent = .idle
                     self.tearDownAudioCapture()
                     self.isListening = false
                     if error.localizedDescription.lowercased().contains("on-device") {
@@ -701,6 +857,9 @@ public final class AppleOfflineSpeechService: ObservableObject {
     }
 
     private func requestSpeechAndMicrophonePermissions() async -> Result<Void, OfflineSpeechError> {
+        if let permissionProvider {
+            return await permissionProvider()
+        }
         let speechStatus = await withCheckedContinuation { continuation in
             SFSpeechRecognizer.requestAuthorization { status in
                 continuation.resume(returning: status)
@@ -746,5 +905,6 @@ public final class AppleOfflineSpeechService: ObservableObject {
         recognitionRequest = nil
         recognitionTask?.cancel()
         recognitionTask = nil
+        deactivateAudioSession()
     }
 }

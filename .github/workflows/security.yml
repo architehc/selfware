@@ -23,13 +23,40 @@ jobs:
       security-events: write  # Required for uploading SARIF results
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Build Docker image
-        run: docker build --build-arg "SELFWARE_GIT_SHA=${GITHUB_SHA::12}" -t selfware:scan .
+        run: |
+          set -euo pipefail
+          short_sha="$(git rev-parse --short=12 HEAD)"
+          ctx_dirty="0"
+          if [ -n "$(git status --porcelain --untracked-files=no)" ] || \
+             [ -n "$(git status --porcelain --untracked-files=normal -- Cargo.toml Cargo.lock build.rs src crates formal templates scripts/playwright-bridge.js)" ]; then
+            ctx_dirty="1"
+            short_sha="${short_sha}.dirty"
+          fi
+          ctx_sha256="$(
+            git ls-files --cached --others --exclude-standard -- \
+              Cargo.toml Cargo.lock build.rs src crates formal templates scripts/playwright-bridge.js | \
+            LC_ALL=C sort -u | \
+            while IFS= read -r rel; do
+              [ -f "$rel" ] && [ ! -L "$rel" ] || continue
+              printf '%s %s\n' "$(git hash-object -- "$rel")" "$rel"
+            done | sha256sum | awk '{print $1}'
+          )"
+          docker build \
+            --build-arg "SELFWARE_GIT_SHA=${short_sha}" \
+            --build-arg "SELFWARE_BUILD_CONTEXT_DIRTY=${ctx_dirty}" \
+            --build-arg "SELFWARE_BUILD_CONTEXT_SHA256=${ctx_sha256}" \
+            -t selfware:scan .
+          printf 'expected_short_sha=%s\nexpected_ctx_sha256=%s\n' "$short_sha" "$ctx_sha256" >> "$GITHUB_ENV"
 
       - name: Verify Docker build provenance
-        run: docker run --rm selfware:scan --version | grep -F "+g${GITHUB_SHA::12}"
+        run: |
+          set -euo pipefail
+          docker run --rm selfware:scan --version | grep -F "+g${expected_short_sha}"
+          label_ctx="$(docker inspect --format '{{index .Config.Labels "design.selfware.build.context.sha256"}}' selfware:scan)"
+          test "$label_ctx" = "$expected_ctx_sha256"
 
       - name: Run Trivy vulnerability scanner
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
@@ -43,7 +70,7 @@ jobs:
           exit-code: '1'
 
       - name: Upload Trivy scan results
-        uses: github/codeql-action/upload-sarif@v4
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
         if: always() && hashFiles('trivy-results.sarif') != ''
         with:
           sarif_file: 'trivy-results.sarif'
@@ -55,36 +82,20 @@ jobs:
       contents: read
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Install cargo-audit
-        uses: taiki-e/install-action@cargo-audit
+        uses: taiki-e/install-action@b00ea5b4d72ce7e657612f87c742b6e82b664733 # cargo-audit
 
       - name: Run cargo-audit
         # Shared ignore list with .github/workflows/ci.yml and deny.toml:
-        # - RUSTSEC-2024-0320: yaml-rust 0.4.5 unmaintained (transitive via syntect; awaiting upstream migration)
         # - RUSTSEC-2024-0436: paste 1.0.15 unmaintained (transitive proc-macro via tokenizers)
         # - RUSTSEC-2024-0449: unsafe-libyaml 0.2.11 unmaintained (transitive via serde_yaml 0.9; no drop-in replacement)
-        # - RUSTSEC-2025-0119: number_prefix 0.4.0 unmaintained (transitive via indicatif)
-        # - RUSTSEC-2025-0141: bincode 1.3.3 unmaintained (transitive via hnsw_rs/syntect; no drop-in replacement)
-        # - RUSTSEC-2025-0435: withdrawn RustSec advisory kept for older advisory-db snapshots
-        # - RUSTSEC-2026-0037: quinn-proto QUIC transport-param DoS (transitive; QUIC not reachable)
-        # - RUSTSEC-2026-0097: rand unsoundness only with custom logger calling rand::rng() (not reachable)
-        # - RUSTSEC-2026-0194: quick-xml 0.30 build-only dep of xcb on bundled XML (runtime copy is 0.41.0)
-        # - RUSTSEC-2026-0195: quick-xml 0.30 build-only dep of xcb on bundled XML (runtime copy is 0.41.0)
-        # - RUSTSEC-2026-0258: h2 0.3.27 low-severity empty-DATA DoS (transitive via opentelemetry-otlp 0.14 exporter; tracked upgrade)
+        # - RUSTSEC-2026-0258: h2 0.3.27 low-severity empty-DATA DoS (transitive via opentelemetry-otlp 0.14 / metrics-exporter-prometheus 0.12; tracked upgrade)
         # - RUSTSEC-2026-0543: chrono 0.4.x unmaintained notice (direct + via reedline 0.46; no drop-in upgrade)
         run: >-
-          cargo audit
-          --ignore RUSTSEC-2024-0320
+          cargo audit -D warnings
           --ignore RUSTSEC-2024-0436
           --ignore RUSTSEC-2024-0449
-          --ignore RUSTSEC-2025-0119
-          --ignore RUSTSEC-2025-0141
-          --ignore RUSTSEC-2025-0435
-          --ignore RUSTSEC-2026-0037
-          --ignore RUSTSEC-2026-0097
-          --ignore RUSTSEC-2026-0194
-          --ignore RUSTSEC-2026-0195
           --ignore RUSTSEC-2026-0258
           --ignore RUSTSEC-2026-0543

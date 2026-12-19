@@ -159,6 +159,19 @@ public final class SubstrateAppCoordinator: ObservableObject {
     /// Unified Hardened Pass A–C & `DeviceMeshHub` Control Plane store (`P0 #2`–`#4`).
     @Published public var controlPlaneStore: ControlPlaneStore
     public var controlPlane: ControlPlaneStore { controlPlaneStore }
+    /// Live FFI-backed Model Doctor report (`IO-1`); `nil` (`UNMEASURED · NOT RUN`) until an actual runtime probe executes.
+    @Published public var latestModelDoctorReport: SovereignModelDoctorReport? = nil
+    /// Runtime Warden Sandbox containment lock enforced by Model Doctor (`IO-1`).
+    @Published public var isWardenSandboxEnforced: Bool = false
+    /// Enforced recurrent transformer loop depth cap (`1...4`, `L<=2` when clamped via Model Doctor `IO-1`).
+    @Published public var enforcedMaxLoopDepth: Int = 4
+    /// True immediately after an explicit native synthesis/operation cancellation reaches terminal cancelled state.
+    @Published public private(set) var lastOperationCancelled: Bool = false
+    /// Monotonic privacy epoch incremented across every Air-Gap / privacy-mode / cryptographic-wipe transition
+    /// so in-flight async bridge completions started in epoch `E` are discarded if they finish in epoch `E+1`.
+    @Published public private(set) var privacyEpoch: UInt64 = 1
+    /// Most recent fenced `VoiceCommandResult` accepted on `@MainActor` (`operationId` + `privacyEpoch` stamped).
+    @Published public private(set) var lastCompletedVoiceCommandResult: VoiceCommandResult? = nil
     #if DEBUG
     /// Optional debug-only expression state override for deterministic iOS Simulator captures.
     @Published public var debugPreviewExpressionOverride: MascotExpressionState? = nil
@@ -186,6 +199,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
     private var peripheralRelaxTask: Task<Void, Never>?
     private var eurekaRelaxTask: Task<Void, Never>?
     private var nextNativeOperationId: UInt64 = 1
+    private var activeNativeOperationId: UInt64? = nil
     private var activeSynthesisCancelFlag: SynthesisCancelFlag?
     private var nextWidgetOpGeneration: UInt64 = 0
     private var committedWidgetOpGeneration: UInt64 = 0
@@ -221,7 +235,10 @@ public final class SubstrateAppCoordinator: ObservableObject {
 
         self.modelsDirectory = resolvedModels
         self.vaultDirectory = resolvedVault
-        Self.stageBundledModelsIfPresent(into: resolvedModels)
+        SovereignBackgroundScheduler.registerStartupTasksIfNeeded()
+        if client != nil || clientFactory != nil {
+            Self.stageBundledModelsIfPresent(into: resolvedModels)
+        }
         self.clientFactory = clientFactory
         self.voiceEngine = VoiceGuideEngine()
         self.localVisionEngine = AppleLocalVisionOcrEngine()
@@ -329,7 +346,17 @@ public final class SubstrateAppCoordinator: ObservableObject {
             self.activePersonaProfile = initial
         }
         refreshJepaSuggestions()
-        loadLocalModels()
+        if client == nil && clientFactory == nil {
+            let startupModelsDir = resolvedModels
+            Task.detached(priority: .utility) { [weak self] in
+                Self.stageBundledModelsIfPresent(into: startupModelsDir)
+                await MainActor.run { [weak self] in
+                    self?.loadLocalModels()
+                }
+            }
+        } else {
+            loadLocalModels()
+        }
     }
 
     private func wireSharedNetworkAndControlPlane() {
@@ -380,25 +407,114 @@ public final class SubstrateAppCoordinator: ObservableObject {
     /// Atomically engages Air-Gap Hard Lock across all downloads, mesh tasks, and native synthesis,
     /// awaiting full socket quiescence (`activeTaskCount == 0`).
     public func engageAirGapHardLock() async {
+        privacyEpoch &+= 1
         airGapHardLock = true
         sovereignLanPairingEnabled = false
+        airGapController.setLanControlAllowed(false)
         cancelActiveSynthesisImmediately()
         await airGapController.engageHardLock()
         refreshSocketTelemetry()
+        SelfwareVoiceOverAnnouncer.announce("Air-Gap Hard Lock engaged. All outbound network transfers cancelled.")
     }
 
+    public func advancePrivacyEpochForTesting() {
+        privacyEpoch &+= 1
+    }
+
+    /// Cancels active TTS voice output AND native Rust FFI synthesis/operation immediately,
+    /// transitioning coordinator state to terminal cancelled status.
     public func cancelActiveSynthesisImmediately() {
         activeSynthesisCancelFlag?.cancel()
+        voiceEngine.cancel()
+        if let activeOpId = activeNativeOperationId {
+            _ = client?.cancelOperation(activeOpId)
+            controlPlaneStore.endActiveOperation(id: activeOpId)
+            activeNativeOperationId = nil
+        }
         _ = client?.cancelOperation(0)
         _ = client?.cancelActiveOperation()
-        if isMorphing {
-            isMorphing = false
+        isMorphing = false
+        activeWaitingDetail = nil
+        morphStreamPreview = ""
+        lastOperationCancelled = true
+        statusMessage = "Operation cancelled."
+    }
+
+    /// Executes real runtime containment and FFI probe actions for Model Doctor (`IO-1`, `AGENTS.md` Rules 3 & 4).
+    public func executeModelDoctorAction(
+        _ action: ModelHealthAction,
+        current: SovereignModelDoctorReport
+    ) async -> SovereignModelDoctorReport {
+        switch action {
+        case .keepInWardenSandbox:
+            isWardenSandboxEnforced = true
+            await engageAirGapHardLock()
+            let updated = current.applying(.keepInWardenSandbox)
+            latestModelDoctorReport = updated
+            statusMessage = "Warden Sandbox containment & Air-Gap Hard Lock enforced."
+            return updated
+
+        case .clampLoopsL2:
+            enforcedMaxLoopDepth = 2
+            if let core = healthCoreClient {
+                _ = try? core.setKvPrecision(.q4_0)
+            }
+            let updated = current.applying(.clampLoopsL2)
+            latestModelDoctorReport = updated
+            statusMessage = "Loop depth clamped to L<=2 with 4-bit Q4_0 KV cache via FFI."
+            return updated
+
+        case .switchToVerifiedModel:
+            let core = healthCoreClient
+            let dir = modelsDirectory
+            let hardLock = airGapHardLock
+            let warden = isWardenSandboxEnforced
+            let maxLoops = enforcedMaxLoopDepth
+            let prior = latestModelDoctorReport
+            let probed = (try? await backgroundExecutor.run {
+                SovereignModelDoctorReport.probeFromLiveFfiRuntime(
+                    coreClient: core,
+                    modelsDirectory: dir,
+                    airGapHardLock: hardLock,
+                    isWardenSandboxEnforced: warden,
+                    enforcedMaxLoopDepth: maxLoops,
+                    priorReport: prior
+                )
+            }) ?? .unmeasuredLiveDefault()
+            loadLocalModels(explicitReload: true)
+            latestModelDoctorReport = probed
+            statusMessage = probed.derivedBadge.isGreenVerified
+                ? "Verified local Tier-0 model active."
+                : "Switched to local Tier-0 target (\(probed.probeStatusBadgeText) · \(probed.derivedBadge.displayName))."
+            return probed
+
+        case .run15sModelDoctor:
+            let core = healthCoreClient
+            let dir = modelsDirectory
+            let hardLock = airGapHardLock
+            let warden = isWardenSandboxEnforced
+            let maxLoops = enforcedMaxLoopDepth
+            let prior = latestModelDoctorReport
+            let probed = (try? await backgroundExecutor.run {
+                SovereignModelDoctorReport.probeFromLiveFfiRuntime(
+                    coreClient: core,
+                    modelsDirectory: dir,
+                    airGapHardLock: hardLock,
+                    isWardenSandboxEnforced: warden,
+                    enforcedMaxLoopDepth: maxLoops,
+                    priorReport: prior
+                )
+            }) ?? .unmeasuredLiveDefault()
+            refreshFromCore()
+            latestModelDoctorReport = probed
+            statusMessage = "Model Doctor FFI probe: \(probed.honestSummaryLine)"
+            return probed
         }
     }
 
     /// Copies/clones any pre-bundled on-device model payloads shipped inside
     /// `Bundle.main.resourceURL/Models/` into `modelsDir` on first launch using APFS clonefile copy.
-    public static func stageBundledModelsIfPresent(
+    public nonisolated static func stageBundledModelsIfPresent(
         into modelsDir: URL,
         bundle: Bundle = .main
     ) {
@@ -759,17 +875,33 @@ public final class SubstrateAppCoordinator: ObservableObject {
         }
     }
 
-    /// Probes live Apple hardware metrics and evaluates all 10 pinned 4 GB & MedGemma 2 E4B models.
+    /// Probes live Apple hardware metrics and evaluates all 10 pinned 4 GB & MedGemma 2 E4B models off `@MainActor`.
     public func evaluateModelCompatibility(verifySha256: Bool = true) {
-        guard let coreClient = client as? SelfwareCoreClient else { return }
-        let overrideJson = ApplePeripheralBridge.probeCompatibilityProbeOverrideJson(verifySha256: verifySha256)
-        if let report = try? coreClient.evaluateModelCompatibility(
-            probeOverrideJson: overrideJson,
-            modelsDir: modelsDirectory,
-            contextLen: coreClient.maxContext
-        ) {
+        Task { [weak self] in
+            await self?.evaluateModelCompatibilityAsync(verifySha256: verifySha256)
+        }
+    }
+
+    @discardableResult
+    public func evaluateModelCompatibilityAsync(verifySha256: Bool = true) async -> ModelCompatibilityReport? {
+        guard let coreClient = client as? SelfwareCoreClient else { return nil }
+        let capturedEpoch = privacyEpoch
+        let targetModelsDir = modelsDirectory
+        let maxCtx = coreClient.maxContext
+        let exec = backgroundExecutor
+        let report = try? await exec.run {
+            let overrideJson = ApplePeripheralBridge.probeCompatibilityProbeOverrideJson(verifySha256: verifySha256)
+            return try coreClient.evaluateModelCompatibility(
+                probeOverrideJson: overrideJson,
+                modelsDir: targetModelsDir,
+                contextLen: maxCtx
+            )
+        }
+        guard privacyEpoch == capturedEpoch else { return nil }
+        if let report {
             modelCompatibilityReport = report
         }
+        return report
     }
 
     /// Refreshes the 6 sovereign medical templates and routes the active clinical model tier.
@@ -929,6 +1061,62 @@ public final class SubstrateAppCoordinator: ObservableObject {
             || isAppBuildingOrMigrating
     }
 
+    /// True strictly when a live native ledger receipt is active, fail-closed clean, and measured at `0 B` cloud egress (`IO-7`).
+    public var isMeasuredZeroEgressActive: Bool {
+        Self.isMeasuredZeroCloudEgress(
+            airGapHardLock: airGapHardLock,
+            isNativeLedgerBacked: isNativeLedgerBacked,
+            ledger: ledger
+        )
+    }
+
+    nonisolated public static func isMeasuredZeroCloudEgress(
+        airGapHardLock: Bool,
+        isNativeLedgerBacked: Bool,
+        ledger: PrivacyLedger
+    ) -> Bool {
+        airGapHardLock
+            && isNativeLedgerBacked
+            && !ledger.isFailClosedBlocked
+            && ledger.cloudBytesMeasured
+            && ledger.cloudBytesSent == 0
+    }
+
+    nonisolated public static func resolvePrivacyFooterTelemetry(
+        airGapHardLock: Bool,
+        isNativeLedgerBacked: Bool,
+        ledger: PrivacyLedger,
+        activeTransferCount: Int
+    ) -> (badgeLabel: String, badgeLevel: HonestStatusBadge.Level, detailText: String) {
+        if ledger.isFailClosedBlocked {
+            return (
+                badgeLabel: "UNKNOWN / BLOCKED",
+                badgeLevel: .blocked,
+                detailText: "CORE: UNKNOWN / BLOCKED · active_transfers=\(activeTransferCount) · OS UID: UNMEASURED (No iOS UID API)"
+            )
+        }
+        if isNativeLedgerBacked && ledger.cloudBytesMeasured && ledger.cloudBytesSent > 0 {
+            let formatted = PrivacyLedgerView.formatByteCount(ledger.cloudBytesSent)
+            return (
+                badgeLabel: "EGRESS · \(formatted)",
+                badgeLevel: .blocked,
+                detailText: "CORE: Measured \(formatted) · active_transfers=\(activeTransferCount) · OS UID: UNMEASURED (No iOS UID API)"
+            )
+        }
+        if !isNativeLedgerBacked || !ledger.cloudBytesMeasured {
+            return (
+                badgeLabel: airGapHardLock ? "AIR-GAP · UNMEASURED" : "LAN · UNMEASURED",
+                badgeLevel: .partial,
+                detailText: "CORE: Unmeasured · active_transfers=\(activeTransferCount) · OS UID: UNMEASURED (No iOS UID API)"
+            )
+        }
+        return (
+            badgeLabel: airGapHardLock ? "AIR-GAP · MEASURED 0\u{00A0}B" : "LAN WINDOW · MEASURED 0\u{00A0}B",
+            badgeLevel: airGapHardLock ? .verified : .info,
+            detailText: "CORE: Measured 0 B · active_transfers=\(activeTransferCount) · OS UID: UNMEASURED (No iOS UID API)"
+        )
+    }
+
     /// Active artistic flowy waiting context routed via `SovereignLoadingRouter`, or `nil` when idle.
     public var activeWaitingContext: SovereignWaitingContext? {
         SovereignLoadingRouter.resolveActiveContext(
@@ -942,7 +1130,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
             detailSubtitle: activeWaitingDetail,
             loadedMiB: modelHydrationLoadedMiB,
             totalMiB: modelHydrationTotalMiB,
-            zeroEgressVerified: airGapHardLock && ledger.cloudBytesSent == 0,
+            zeroEgressVerified: isMeasuredZeroEgressActive,
             isCancellable: isVoiceCommandRunning
         )
     }
@@ -1200,6 +1388,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
             modelHydrationTotalMiB = nil
         }
         let exec = backgroundExecutor
+        let capturedPrivacyEpoch = privacyEpoch
 
         Task { [weak self] in
             do {
@@ -1212,6 +1401,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
                 self.isHydratingModels = false
                 self.modelHydrationLoadedMiB = nil
                 self.modelHydrationTotalMiB = nil
+                guard self.privacyEpoch == capturedPrivacyEpoch else { return }
                 self.modelsReport = report
                 self.inferenceMode = report.isNeuralLiveReady ? .neuralLive : .offlineDeterministic
                 if let updatedLedger {
@@ -1223,6 +1413,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
                 self.isHydratingModels = false
                 self.modelHydrationLoadedMiB = nil
                 self.modelHydrationTotalMiB = nil
+                guard self.privacyEpoch == capturedPrivacyEpoch else { return }
                 self.inferenceMode = .offlineDeterministic
                 self.statusMessage = error.localizedDescription
             }
@@ -1427,26 +1618,34 @@ public final class SubstrateAppCoordinator: ObservableObject {
         let activeClient = client
         switch phase {
         case .active:
+            voiceEngine.handleScenePhaseTransition(isActiveForeground: true)
+            offlineSpeechService.handleScenePhaseTransition(isActiveForeground: true)
             _ = notifyLifecycleUrgent(.active, thermalLevel: currentThermal)
             Task.detached(priority: .userInitiated) {
                 activeClient?.onLifecycleEvent(.foreground, thermalLevel: currentThermal)
             }
         case .inactive:
-            // Preempt native active work lock-free (`P1 #5`) and pause Metal GPU command submission.
+            // Preempt native active work lock-free (`P1 #5`), fence delayed mic grants (`§2.5`), and pause Metal GPU submission.
             _ = notifyLifecycleUrgent(.inactive, thermalLevel: currentThermal)
-            voiceEngine.cancel()
-            offlineSpeechService.cancel()
+            voiceEngine.handleScenePhaseTransition(isActiveForeground: false)
+            offlineSpeechService.handleScenePhaseTransition(isActiveForeground: false)
             activeSynthesisCancelFlag?.cancel()
+            if let activeOpId = activeNativeOperationId {
+                _ = activeClient?.cancelOperation(activeOpId)
+            }
             _ = activeClient?.cancelOperation(0)
             Task.detached(priority: .high) {
                 activeClient?.onLifecycleEvent(.background, thermalLevel: currentThermal)
             }
         case .background:
-            // Lock-free atomic preemption (`P1 #5`) + cryptographic burn of any active burnable confidant.
+            // Lock-free atomic preemption (`P1 #5`), delayed mic grant fence (`§2.5`), + burn of any active burnable confidant.
             _ = notifyLifecycleUrgent(.background, thermalLevel: currentThermal)
-            voiceEngine.cancel()
-            offlineSpeechService.cancel()
+            voiceEngine.handleScenePhaseTransition(isActiveForeground: false)
+            offlineSpeechService.handleScenePhaseTransition(isActiveForeground: false)
             activeSynthesisCancelFlag?.cancel()
+            if let activeOpId = activeNativeOperationId {
+                _ = activeClient?.cancelOperation(activeOpId)
+            }
             _ = activeClient?.cancelOperation(0)
             burnConfidantOnLifecycleEvent()
             morphPrompt = ""
@@ -1456,7 +1655,12 @@ public final class SubstrateAppCoordinator: ObservableObject {
             }
         @unknown default:
             _ = notifyLifecycleUrgent(.background, thermalLevel: currentThermal)
+            voiceEngine.handleScenePhaseTransition(isActiveForeground: false)
+            offlineSpeechService.handleScenePhaseTransition(isActiveForeground: false)
             activeSynthesisCancelFlag?.cancel()
+            if let activeOpId = activeNativeOperationId {
+                _ = activeClient?.cancelOperation(activeOpId)
+            }
             _ = activeClient?.cancelOperation(0)
             burnConfidantOnLifecycleEvent()
             morphPrompt = ""
@@ -1547,10 +1751,12 @@ public final class SubstrateAppCoordinator: ObservableObject {
 
         switch initResult {
         case .success(let native):
+            privacyEpoch &+= 1
             airGapHardLock = targetAirGap
             sovereignLanPairingEnabled = targetLanPairing
             if targetAirGap {
                 controlPlaneStore.clearPairedSession()
+                airGapController.setLanControlAllowed(false)
                 airGapController.setHardLocked(true)
                 _ = AirGapTransferPolicyController.shared.engageAirGapHardLockImmediate()
                 Task { @MainActor [weak self] in
@@ -1559,6 +1765,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
                 }
             } else {
                 airGapController.setHardLocked(false)
+                airGapController.setLanControlAllowed(targetLanPairing)
                 if targetLanPairing {
                     AirGapTransferPolicyController.shared.unlockLanControlWindow(alsoAllowPinnedDownloads: true)
                 } else {
@@ -1585,6 +1792,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
             airGapHardLock = previousHardLock
             sovereignLanPairingEnabled = previousLanPairing
             airGapController.setHardLocked(previousNetHardLock)
+            airGapController.setLanControlAllowed(previousLanPairing && !previousHardLock)
             AirGapTransferPolicyController.shared.restorePolicyWindowSnapshot(previousPolicySnapshot)
             vaultKeyBackedByKeychain = client?.vaultKeyBackedByKeychain
             measuredKeychainAccessibleClass = client?.measuredKeychainAccessibleClass
@@ -1602,6 +1810,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
     /// Keychain master key, and simulator/macOS development fallback key file.
     @discardableResult
     public func wipeAllHealthEvidence() -> HealthWipeResponse? {
+        privacyEpoch &+= 1
         lastOperationError = nil
         if let coreClient = healthCoreClient {
             do {
@@ -1618,10 +1827,12 @@ public final class SubstrateAppCoordinator: ObservableObject {
                     ledger = updatedLedger
                 }
                 statusMessage = "Cryptographic panic-wipe complete (\(receipt.filesWiped) file(s) wiped, 0 B cloud)."
+                SelfwareVoiceOverAnnouncer.announce("Cryptographic panic wipe complete. \(receipt.filesWiped) files wiped.")
                 return receipt
             } catch {
                 lastOperationError = error.localizedDescription
                 statusMessage = error.localizedDescription
+                SelfwareVoiceOverAnnouncer.announce("Cryptographic panic wipe failed.")
                 return nil
             }
         } else {
@@ -1746,13 +1957,20 @@ public final class SubstrateAppCoordinator: ObservableObject {
         }
 
         activeSynthesisCancelFlag?.cancel()
+        if let supersededOpId = activeNativeOperationId {
+            _ = client.cancelOperation(supersededOpId)
+            controlPlaneStore.endActiveOperation(id: supersededOpId)
+        }
         let cancelFlag = SynthesisCancelFlag()
         activeSynthesisCancelFlag = cancelFlag
         let opId = nextNativeOperationId
         nextNativeOperationId &+= 1
+        activeNativeOperationId = opId
+        let capturedPrivacyEpoch = privacyEpoch
         controlPlaneStore.beginActiveOperation(id: opId)
 
         statusMessage = nil
+        lastOperationCancelled = false
         lastOperationError = nil
         lastSafetyAbstentionReason = nil
         lastUserInstruction = trimmed
@@ -1784,7 +2002,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
         Task { [weak self] in
             do {
                 let tokenAccumulator = MorphTokenBuffer()
-                let (result, updatedList, updatedLedger) = try await exec.run {
+                let (rawResult, updatedList, updatedLedger) = try await exec.run {
                     let res = try client.voiceCommandWithContext(
                         transcript: trimmed,
                         activeAppId: currentAppId,
@@ -1793,12 +2011,20 @@ public final class SubstrateAppCoordinator: ObservableObject {
                         visionDigestJson: resolvedVisionDigestJson
                     ) { token in
                         if cancelFlag.isCancelled {
-                            _ = client.cancelOperation(0)
+                            if cancelFlag.markNativeCancelDispatchedOnce() {
+                                _ = client.cancelOperation(opId)
+                            }
                             return
                         }
                         let update = tokenAccumulator.append(token)
                         Task { @MainActor in
-                            guard let owner = weakCoordinator.value, !cancelFlag.isCancelled else { return }
+                            guard let owner = weakCoordinator.value,
+                                  !cancelFlag.isCancelled,
+                                  owner.activeNativeOperationId == opId,
+                                  owner.privacyEpoch == capturedPrivacyEpoch
+                            else {
+                                return
+                            }
                             owner.morphStreamPreview = update.snapshot
                             owner.streamedTokenCount = update.tokenCount
                             owner.voiceEngine.reportBuildingProgress(
@@ -1813,12 +2039,27 @@ public final class SubstrateAppCoordinator: ObservableObject {
                 }
 
                 guard let self else { return }
+                let result = rawResult.withOperationFence(
+                    operationId: opId,
+                    privacyEpoch: capturedPrivacyEpoch
+                )
                 self.controlPlaneStore.endActiveOperation(id: opId)
-                guard !cancelFlag.isCancelled else {
-                    self.isMorphing = false
-                    self.statusMessage = "Generation cancelled."
+                let isCurrentOperation = (self.activeNativeOperationId == opId)
+                if isCurrentOperation {
+                    self.activeNativeOperationId = nil
+                }
+                // Operation-ID & privacy-epoch fence (`§4.2`): discard stale completions from superseded operation `N`
+                // or from before a privacy-epoch transition so they NEVER overwrite/cancel operation `N+1`!
+                guard isCurrentOperation, self.privacyEpoch == capturedPrivacyEpoch else {
                     return
                 }
+                guard !cancelFlag.isCancelled else {
+                    self.isMorphing = false
+                    self.lastOperationCancelled = true
+                    self.statusMessage = "Operation cancelled."
+                    return
+                }
+                self.lastCompletedVoiceCommandResult = result
                 self.isMorphing = false
                 self.inferenceMode = result.inferenceMode
                 self.lastToolName = result.toolName
@@ -1978,12 +2219,27 @@ public final class SubstrateAppCoordinator: ObservableObject {
             } catch SelfwareCoreError.operationCancelled {
                 guard let self else { return }
                 self.controlPlaneStore.endActiveOperation(id: opId)
+                let isCurrentOperation = (self.activeNativeOperationId == opId)
+                if isCurrentOperation {
+                    self.activeNativeOperationId = nil
+                }
+                guard isCurrentOperation, self.privacyEpoch == capturedPrivacyEpoch else {
+                    return
+                }
                 self.isMorphing = false
+                self.lastOperationCancelled = true
                 self.statusMessage = "Native operation cancelled."
                 self.voiceEngine.cancel()
             } catch {
                 guard let self else { return }
                 self.controlPlaneStore.endActiveOperation(id: opId)
+                let isCurrentOperation = (self.activeNativeOperationId == opId)
+                if isCurrentOperation {
+                    self.activeNativeOperationId = nil
+                }
+                guard isCurrentOperation, self.privacyEpoch == capturedPrivacyEpoch else {
+                    return
+                }
                 self.isMorphing = false
                 self.lastOperationError = error.localizedDescription
                 self.statusMessage = error.localizedDescription
@@ -2015,6 +2271,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
             }
 
             if payload.confirmationNonce.hasPrefix("swbio_"), let coreClient = healthCoreClient {
+                let capturedPrivacyEpoch = privacyEpoch
                 isPqSigningOrExporting = true
                 activeWaitingDetail = "Sealing hardware biometric PQ proof for '\(selectedOption)'..."
                 Task.detached(priority: .userInitiated) { [weak self] in
@@ -2028,6 +2285,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
                             guard let self else { return }
                             self.isPqSigningOrExporting = false
                             self.activeWaitingDetail = nil
+                            guard self.privacyEpoch == capturedPrivacyEpoch else { return }
                             guard receipt.approved else {
                                 self.lastOperationError = "Hardware biometric intent was not approved."
                                 self.statusMessage = self.lastOperationError
@@ -2043,6 +2301,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
                             guard let self else { return }
                             self.isPqSigningOrExporting = false
                             self.activeWaitingDetail = nil
+                            guard self.privacyEpoch == capturedPrivacyEpoch else { return }
                             self.lastOperationError = error.localizedDescription
                             self.statusMessage = error.localizedDescription
                         }
@@ -2083,6 +2342,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
         let coreClient = healthCoreClient
         let snapshotId = chain.rollbackSnapshotId
         let targets = chain.rollbackTargets
+        let capturedPrivacyEpoch = privacyEpoch
 
         Task.detached(priority: .userInitiated) { [weak self] in
             do {
@@ -2117,6 +2377,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
                     guard let self else { return }
                     self.isAppBuildingOrMigrating = false
                     self.activeWaitingDetail = nil
+                    guard self.privacyEpoch == capturedPrivacyEpoch else { return }
                     self.apps = updatedList
                     self.controlPlaneStore.syncCheckpointsFromVaultApps(updatedList)
                     if let currentId = self.activeAppId,
@@ -2143,6 +2404,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
                     guard let self else { return }
                     self.isAppBuildingOrMigrating = false
                     self.activeWaitingDetail = nil
+                    guard self.privacyEpoch == capturedPrivacyEpoch else { return }
                     if var currentChain = self.activeChainExecution {
                         currentChain.rollbackState = .failed(error.localizedDescription)
                         self.activeChainExecution = currentChain
@@ -2374,12 +2636,13 @@ public final class SubstrateAppCoordinator: ObservableObject {
         nextWidgetOpGeneration &+= 1
         let fencedGen = nextWidgetOpGeneration
         let capturedEpoch = appSelectionEpoch
+        let capturedPrivacyEpoch = privacyEpoch
         let priorAppState = activeAppState
         let priorRenderedState = activeRenderedState
         let exec = backgroundExecutor
 
         do {
-            let result = try await exec.run {
+            let rawResult = try await exec.run {
                 try client.dispatchFencedWidgetAction(
                     appId: currentAppId,
                     expectedVersion: expectedVersion,
@@ -2390,6 +2653,10 @@ public final class SubstrateAppCoordinator: ObservableObject {
                     activeTab: activeTab
                 )
             }
+            let result = rawResult.withOperationFence(
+                operationId: fencedGen,
+                privacyEpoch: capturedPrivacyEpoch
+            )
 
             // P1 #8: Require `result.ok == true` and valid matching `appId` BEFORE mutating coordinator state!
             let renderedIdMatches = result.renderedState.appId.isEmpty
@@ -2403,9 +2670,10 @@ public final class SubstrateAppCoordinator: ObservableObject {
                 throw SelfwareCoreError.backendError(reason)
             }
 
-            // `(opGeneration, appId, expectedVersion)` completion fence: discard stale out-of-order completions!
+            // `(opGeneration, privacyEpoch, appId, expectedVersion)` completion fence: discard stale out-of-order completions!
             let currentVersionNow = max(1, activeRenderedState?.version ?? activeApp?.version ?? expectedVersion)
-            guard activeAppId == currentAppId,
+            guard privacyEpoch == capturedPrivacyEpoch,
+                  activeAppId == currentAppId,
                   appSelectionEpoch == capturedEpoch,
                   currentVersionNow == expectedVersion,
                   fencedGen > committedWidgetOpGeneration
@@ -2428,6 +2696,9 @@ public final class SubstrateAppCoordinator: ObservableObject {
             }
             return true
         } catch {
+            guard privacyEpoch == capturedPrivacyEpoch else {
+                return false
+            }
             // Roll back optimistic widget state to the prior verified snapshot (`P1 #7`).
             if activeAppId == currentAppId && appSelectionEpoch == capturedEpoch {
                 let currentVersionNow = max(1, activeRenderedState?.version ?? activeApp?.version ?? expectedVersion)
@@ -2890,6 +3161,7 @@ private final class WeakCoordinatorRef: @unchecked Sendable {
 private final class SynthesisCancelFlag: @unchecked Sendable {
     private let lock = NSLock()
     private var cancelled = false
+    private var nativeCancelDispatched = false
 
     var isCancelled: Bool {
         lock.lock()
@@ -2901,6 +3173,16 @@ private final class SynthesisCancelFlag: @unchecked Sendable {
         lock.lock()
         cancelled = true
         lock.unlock()
+    }
+
+    func markNativeCancelDispatchedOnce() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if nativeCancelDispatched {
+            return false
+        }
+        nativeCancelDispatched = true
+        return true
     }
 }
 
@@ -3746,7 +4028,7 @@ public struct SubstrateRootView: View {
                         compact: true,
                         scrollable: false,
                         onCancel: waitingContext.isCancellable ? {
-                            coordinator.voiceEngine.cancel()
+                            coordinator.cancelActiveSynthesisImmediately()
                         } : nil
                     )
                     .padding(.horizontal, 12)
@@ -4177,14 +4459,18 @@ public struct SubstrateRootView: View {
 
                 Divider().background(SelfwarePalette.hairline)
 
+                let footerTelemetry = SubstrateAppCoordinator.resolvePrivacyFooterTelemetry(
+                    airGapHardLock: coordinator.airGapHardLock,
+                    isNativeLedgerBacked: coordinator.isNativeLedgerBacked,
+                    ledger: coordinator.ledger,
+                    activeTransferCount: AirGapTransferPolicyController.shared.activeTransferCount
+                )
                 HStack(spacing: 8) {
                     HonestStatusBadge(
-                        coordinator.airGapHardLock ? "AIR-GAP 0\u{00A0}B OK" : "LAN WINDOW",
-                        level: coordinator.airGapHardLock ? .verified : .info
+                        footerTelemetry.badgeLabel,
+                        level: footerTelemetry.badgeLevel
                     )
-                    Text(
-                        "CORE \(coordinator.ledger.cloudBytesSent) B · active_transfers=\(AirGapTransferPolicyController.shared.activeTransferCount) · OS UID: UNMEASURED (No iOS UID API)"
-                    )
+                    Text(footerTelemetry.detailText)
                     .font(.caption2.monospaced())
                     .foregroundStyle(SelfwarePalette.textSecondary)
                     .lineLimit(2)
@@ -4292,7 +4578,7 @@ public struct SubstrateRootView: View {
         case .loadingGallery:
             SovereignFlowyLoadingGalleryView(
                 initialSelectedStyle: coordinator.previewLoadingCanvasStyle,
-                zeroEgressVerified: coordinator.airGapHardLock && coordinator.ledger.cloudBytesSent == 0,
+                zeroEgressVerified: coordinator.isMeasuredZeroEgressActive,
                 measuredLoadedMiB: coordinator.modelHydrationLoadedMiB,
                 measuredTotalMiB: coordinator.modelHydrationTotalMiB,
                 onClose: {
@@ -4307,11 +4593,35 @@ public struct SubstrateRootView: View {
                 onClose: { activeSheet = nil }
             )
         case .singularityJourney:
+            let liveClient = coordinator.healthCoreClient
+            let liveHardLock = coordinator.airGapHardLock
+            let liveNativeBacked = coordinator.isNativeLedgerBacked
+            let liveDoctorReport = coordinator.latestModelDoctorReport
             SovereignSingularityJourneySheet(
+                initialPreset: .freshAwakenedGuest,
+                availablePresets: [.freshAwakenedGuest],
+                client: liveClient,
+                airGapHardLock: liveHardLock,
+                isNativeLedgerBacked: liveNativeBacked,
+                questEvidenceVerifier: { kind in
+                    FirstBreathEvidenceEvaluator.verifyLiveQuestEvidence(
+                        for: kind,
+                        client: liveClient,
+                        airGapHardLock: liveHardLock,
+                        isNativeLedgerBacked: liveNativeBacked,
+                        latestModelDoctorReport: liveDoctorReport
+                    )
+                },
                 onClose: { activeSheet = nil }
             )
         case .modelHealth:
+            let liveReport = coordinator.latestModelDoctorReport ?? .unmeasuredLiveDefault()
             SovereignModelHealthSheet(
+                initialReport: liveReport,
+                availableProfiles: [liveReport],
+                liveActionExecutor: { action, current in
+                    await coordinator.executeModelDoctorAction(action, current: current)
+                },
                 onClose: { activeSheet = nil }
             )
         case .endpointEnablement:
@@ -4616,7 +4926,16 @@ public struct SubstrateRootView: View {
                                     .foregroundStyle(SelfwarePalette.textSecondary)
                             }
                             Spacer(minLength: 4)
-                            HonestStatusBadge(extraSheet.studioBadgeLabel, level: .verified)
+                            if extraSheet == .modelHealth {
+                                let hasVerifiedReceipt = coordinator.latestModelDoctorReport?.hasLiveProbeReceipt == true
+                                    && coordinator.latestModelDoctorReport?.derivedBadge == .verifiedFullAuto
+                                HonestStatusBadge(
+                                    hasVerifiedReceipt ? extraSheet.studioBadgeLabel : "NOT RUN",
+                                    level: hasVerifiedReceipt ? .verified : .info
+                                )
+                            } else {
+                                HonestStatusBadge(extraSheet.studioBadgeLabel, level: .verified)
+                            }
                         }
                         .padding(12)
                         .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
@@ -5028,13 +5347,13 @@ public struct SubstrateRootView: View {
                     context: coordinator.activeWaitingContext ?? SovereignLoadingRouter.context(
                         for: .voiceThinkingMorph,
                         subtitle: coordinator.morphPrompt.isEmpty ? nil : "Morphing \"\(coordinator.morphPrompt)\" strictly on-device (FunctionGemma + LFM3).",
-                        zeroEgressVerified: coordinator.airGapHardLock && coordinator.ledger.cloudBytesSent == 0,
+                        zeroEgressVerified: coordinator.isMeasuredZeroEgressActive,
                         isCancellable: true
                     ),
                     compact: true,
                     scrollable: false,
                     onCancel: {
-                        coordinator.voiceEngine.cancel()
+                        coordinator.cancelActiveSynthesisImmediately()
                     }
                 )
             }

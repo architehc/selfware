@@ -39,41 +39,64 @@ pub fn normalize_endpoint_base(endpoint: &str) -> String {
     trimmed.strip_suffix("/v1").unwrap_or(trimmed).to_string()
 }
 
+pub(crate) fn validate_endpoint_url_and_warn(field_label: &str, endpoint: &str) -> Result<bool> {
+    if endpoint.is_empty() {
+        bail!("Config error: {field_label} must not be empty");
+    }
+    if !endpoint.starts_with("http://") && !endpoint.starts_with("https://") {
+        bail!(
+            "Config error: {field_label} must start with http:// or https://, got: {}",
+            redact_endpoint(endpoint)
+        );
+    }
+    let after_scheme = endpoint
+        .strip_prefix("https://")
+        .or_else(|| endpoint.strip_prefix("http://"))
+        .unwrap_or("");
+    if after_scheme.is_empty() || after_scheme.starts_with('/') {
+        bail!(
+            "Config error: {field_label} URL has no host: {}",
+            redact_endpoint(endpoint)
+        );
+    }
+    let parsed = url::Url::parse(endpoint).map_err(|_| {
+        anyhow::anyhow!(
+            "Config error: {field_label} URL is malformed or has no host: {}",
+            redact_endpoint(endpoint)
+        )
+    })?;
+    if parsed.host_str().is_none_or(|h| h.trim().is_empty()) {
+        bail!(
+            "Config error: {field_label} URL has no host: {}",
+            redact_endpoint(endpoint)
+        );
+    }
+    let remote_plaintext_http = endpoint.starts_with("http://") && !is_local_endpoint(endpoint);
+    if remote_plaintext_http {
+        eprintln!(
+            "WARNING: {field_label} '{}' uses plain HTTP to a remote host. API keys and data \
+             will be transmitted unencrypted. Consider using https:// instead.",
+            redact_endpoint(endpoint)
+        );
+    }
+    Ok(remote_plaintext_http)
+}
+
 impl Config {
     /// Validate configuration values, returning an error for truly invalid
     /// settings and logging warnings for suspicious-but-non-fatal ones.
     pub fn validate(&self) -> Result<()> {
-        // --- Endpoint URL validation ---
-        // Must start with http:// or https:// and contain a host component.
-        if self.endpoint.is_empty() {
-            bail!("Config error: endpoint must not be empty");
-        }
-        if !self.endpoint.starts_with("http://") && !self.endpoint.starts_with("https://") {
-            bail!(
-                "Config error: endpoint must start with http:// or https://, got: {}",
-                redact_endpoint(&self.endpoint)
-            );
-        }
-        // Quick structural check: after the scheme there should be a host
-        let after_scheme = if self.endpoint.starts_with("https://") {
-            &self.endpoint[8..]
-        } else {
-            &self.endpoint[7..]
-        };
-        if after_scheme.is_empty() || after_scheme.starts_with('/') {
-            bail!(
-                "Config error: endpoint URL has no host: {}",
-                redact_endpoint(&self.endpoint)
-            );
-        }
-        // Warn if the endpoint uses plain HTTP to a remote host (unencrypted).
-        // Local HTTP is fine — most local LLMs (ollama, vllm, sglang, llama.cpp) serve HTTP.
-        if self.endpoint.starts_with("http://") && !is_local_endpoint(&self.endpoint) {
-            eprintln!(
-                "WARNING: endpoint '{}' uses plain HTTP to a remote host. API keys and data \
-                 will be transmitted unencrypted. Consider using https:// instead.",
-                redact_endpoint(&self.endpoint)
-            );
+        // --- Endpoint URL validation (top-level + all `[models.*]` profiles) ---
+        validate_endpoint_url_and_warn("endpoint", &self.endpoint)?;
+
+        let mut profile_names: Vec<&String> = self.models.keys().collect();
+        profile_names.sort();
+        for name in profile_names {
+            let profile = &self.models[name];
+            validate_endpoint_url_and_warn(&format!("models.{name}.endpoint"), &profile.endpoint)?;
+            if profile.model.trim().is_empty() {
+                bail!("Config error: models.{name}.model name must not be empty");
+            }
         }
 
         // --- Model name ---
@@ -81,26 +104,15 @@ impl Config {
             bail!("Config error: model name must not be empty");
         }
 
-        // --- Token limits ---
-        if self.max_tokens == 0 {
-            return Err(anyhow::Error::new(super::BudgetValidationError::new(
-                "max_tokens",
-                "max_tokens must be greater than 0",
-            )));
-        }
-        if self.context_length == 0 {
-            return Err(anyhow::Error::new(super::BudgetValidationError::new(
-                "context_length",
-                "context_length must be greater than 0",
-            )));
-        }
-        const MAX_TOKEN_LIMIT: usize = 10_000_000;
-        if self.max_tokens > MAX_TOKEN_LIMIT {
-            bail!(
-                "Config error: max_tokens ({}) exceeds maximum allowed ({})",
-                self.max_tokens,
-                MAX_TOKEN_LIMIT
-            );
+        // --- Token limits & unified budget invariants (`P2 #7c`) ---
+        // Check `max_tokens` and `context_length` first so error ordering matches
+        // historical top-to-bottom validation.
+        if self.max_tokens == 0
+            || self.max_tokens > super::MAX_TOKEN_LIMIT
+            || self.context_length == 0
+        {
+            self.validate_budget_invariants()
+                .map_err(anyhow::Error::new)?;
         }
 
         // --- Temperature ---
@@ -117,38 +129,9 @@ impl Config {
             );
         }
 
-        // --- Agent config ---
-        if self.agent.max_iterations == 0 {
-            return Err(anyhow::Error::new(super::BudgetValidationError::new(
-                "agent.max_iterations",
-                "agent.max_iterations must be greater than 0",
-            )));
-        }
-        if self.agent.step_timeout_secs == 0 {
-            return Err(anyhow::Error::new(super::BudgetValidationError::new(
-                "agent.step_timeout_secs",
-                "agent.step_timeout_secs must be greater than 0",
-            )));
-        }
-        if self.agent.token_budget == 0 {
-            return Err(anyhow::Error::new(super::BudgetValidationError::new(
-                "agent.token_budget",
-                "agent.token_budget must be greater than 0",
-            )));
-        }
-        if self.agent.max_budget_tokens == Some(0) {
-            return Err(anyhow::Error::new(super::BudgetValidationError::new(
-                "agent.max_budget_tokens",
-                "agent.max_budget_tokens must be greater than 0 when set",
-            )));
-        }
-        if self.agent.token_budget > MAX_TOKEN_LIMIT {
-            bail!(
-                "Config error: agent.token_budget ({}) exceeds maximum allowed ({})",
-                self.agent.token_budget,
-                MAX_TOKEN_LIMIT
-            );
-        }
+        // --- Agent config & optional caps (`None` = uncapped; explicit `0` / `0.0` rejected fail-closed per `CT-3`) ---
+        self.validate_budget_invariants()
+            .map_err(anyhow::Error::new)?;
         // Validate token_safety_margin doesn't exceed token_budget
         if self.agent.token_safety_margin >= self.agent.token_budget {
             bail!(
@@ -156,23 +139,6 @@ impl Config {
                 self.agent.token_safety_margin,
                 self.agent.token_budget
             );
-        }
-        // A run-level USD cost cap, when set, must be a positive finite amount —
-        // a NaN/infinite/zero/negative cap would silently disable enforcement or
-        // abort immediately.
-        if let Some(max_cost) = self.agent.max_cost_usd {
-            if !max_cost.is_finite() {
-                return Err(anyhow::Error::new(super::BudgetValidationError::new(
-                    "agent.max_cost_usd",
-                    format!("agent.max_cost_usd must be a finite number, got: {max_cost}"),
-                )));
-            }
-            if max_cost <= 0.0 {
-                return Err(anyhow::Error::new(super::BudgetValidationError::new(
-                    "agent.max_cost_usd",
-                    format!("agent.max_cost_usd must be greater than 0 when set, got: {max_cost}"),
-                )));
-            }
         }
 
         // --- Retry settings: base_delay_ms should not exceed max_delay_ms ---
@@ -182,37 +148,6 @@ impl Config {
                 self.retry.base_delay_ms,
                 self.retry.max_delay_ms
             );
-        }
-
-        // --- Sentinel values that crash or disable the API client ---
-        // u64::MAX panics on `Instant + Duration` at the first billable
-        // request; anything past 30 days is a misconfiguration, not a budget.
-        const MAX_WALL_SECS_LIMIT: u64 = 30 * 24 * 60 * 60;
-        if let Some(max_wall) = self.agent.max_wall_secs {
-            if max_wall == 0 {
-                return Err(anyhow::Error::new(super::BudgetValidationError::new(
-                    "agent.max_wall_secs",
-                    "agent.max_wall_secs must be greater than 0 when set",
-                )));
-            }
-            if max_wall > MAX_WALL_SECS_LIMIT {
-                bail!(
-                    "Config error: agent.max_wall_secs ({}) exceeds maximum allowed ({} = 30 days)",
-                    max_wall,
-                    MAX_WALL_SECS_LIMIT
-                );
-            }
-        }
-        // A zero stall timeout times out every stream on the first chunk
-        // wait — every streamed request fails and the retry loop re-bills it.
-        if let Some(stall) = self.agent.stream_stall_timeout_secs {
-            if stall == 0 {
-                return Err(anyhow::Error::new(super::BudgetValidationError::new(
-                    "agent.stream_stall_timeout_secs",
-                    "agent.stream_stall_timeout_secs must be greater than 0 when set \
-                     (0 would time out every stream immediately)",
-                )));
-            }
         }
         // u32::MAX overflows `max_retries + 1` (debug panic; release wraps to
         // zero attempts). Past 100 the exponential backoff is meaningless.
@@ -789,36 +724,148 @@ mod security_hardening_tests {
     }
 
     #[test]
-    fn zero_valued_budgets_fail_with_typed_budget_validation_error() {
+    fn zero_valued_budgets_and_optional_caps_agree_across_config_validate_and_api_client() {
         type BudgetMutator = fn(&mut Config);
-        let cases: &[(&str, BudgetMutator)] = &[
+        // 1. Required fields AND explicit zero/negative/non-finite/overflow optional caps
+        //    fail closed identically across BOTH `Config::validate()` and `ApiClient::new()` (`CT-3`).
+        let invalid_cases: &[(&str, BudgetMutator)] = &[
             ("max_tokens", |c| c.max_tokens = 0),
+            ("max_tokens", |c| {
+                c.max_tokens = crate::config::MAX_TOKEN_LIMIT + 1
+            }),
             ("context_length", |c| c.context_length = 0),
             ("agent.max_iterations", |c| c.agent.max_iterations = 0),
             ("agent.step_timeout_secs", |c| c.agent.step_timeout_secs = 0),
             ("agent.token_budget", |c| c.agent.token_budget = 0),
+            ("agent.token_budget", |c| {
+                c.agent.token_budget = crate::config::MAX_TOKEN_LIMIT + 1
+            }),
             ("agent.max_budget_tokens", |c| {
                 c.agent.max_budget_tokens = Some(0)
             }),
-            ("agent.max_wall_secs", |c| c.agent.max_wall_secs = Some(0)),
             ("agent.max_cost_usd", |c| c.agent.max_cost_usd = Some(0.0)),
+            ("agent.max_cost_usd", |c| c.agent.max_cost_usd = Some(-0.0)),
             ("agent.max_cost_usd", |c| c.agent.max_cost_usd = Some(-0.25)),
+            ("agent.max_cost_usd", |c| {
+                c.agent.max_cost_usd = Some(f64::NAN)
+            }),
+            ("agent.max_cost_usd", |c| {
+                c.agent.max_cost_usd = Some(f64::INFINITY)
+            }),
+            ("agent.max_wall_secs", |c| c.agent.max_wall_secs = Some(0)),
+            ("agent.max_wall_secs", |c| {
+                c.agent.max_wall_secs = Some(u64::MAX)
+            }),
+            ("agent.max_call_secs", |c| c.agent.max_call_secs = Some(0)),
+            ("agent.max_call_secs", |c| {
+                c.agent.max_call_secs = Some(u64::MAX)
+            }),
             ("agent.stream_stall_timeout_secs", |c| {
                 c.agent.stream_stall_timeout_secs = Some(0)
             }),
         ];
 
-        for &(expected_field, mutate) in cases {
-            let mut cfg = Config::default();
+        for &(expected_field, mutate) in invalid_cases {
+            let mut cfg = Config {
+                endpoint: "http://127.0.0.1:9/v1".to_string(),
+                ..Config::default()
+            };
             mutate(&mut cfg);
+
+            let val_err = cfg.validate().expect_err(&format!(
+                "expected `{expected_field}` to fail Config::validate"
+            ));
+            let typed_val = val_err
+                .downcast_ref::<crate::config::BudgetValidationError>()
+                .expect("Config::validate must return typed BudgetValidationError");
+            assert_eq!(typed_val.field, expected_field);
+            assert!(val_err.to_string().contains("Config error:"));
+            assert_eq!(
+                crate::errors::get_exit_code(&val_err),
+                crate::errors::EXIT_CONFIG_ERROR
+            );
+
+            let cli_err = match crate::api::ApiClient::new(&cfg) {
+                Ok(_) => panic!("expected `{expected_field}` to fail ApiClient::new"),
+                Err(e) => e,
+            };
+            let typed_cli = cli_err
+                .downcast_ref::<crate::config::BudgetValidationError>()
+                .expect("ApiClient::new must return typed BudgetValidationError");
+            assert_eq!(typed_cli.field, expected_field);
+            assert_eq!(typed_val, typed_cli);
+        }
+
+        // 2. Omitted (`None`) optional caps mean uncapped across BOTH `Config::validate()` and `ApiClient::new()`.
+        let uncapped = Config {
+            endpoint: "http://127.0.0.1:9/v1".to_string(),
+            ..Config::default()
+        };
+        uncapped
+            .validate()
+            .expect("omitted optional caps (None) mean uncapped and must pass Config::validate");
+        let client = crate::api::ApiClient::new(&uncapped)
+            .expect("omitted optional caps (None) mean uncapped and must pass ApiClient::new");
+        assert_eq!(client.config().agent.max_budget_tokens, None);
+        assert_eq!(client.config().agent.max_wall_secs, None);
+        assert_eq!(client.config().agent.max_cost_usd, None);
+        assert_eq!(client.config().agent.max_call_secs, None);
+    }
+
+    #[test]
+    fn model_profile_endpoints_are_validated_and_flagged_for_remote_plaintext_http() {
+        use crate::config::ModelProfile;
+
+        for bad_ep in [
+            "",
+            "vision.example.com/v1",
+            "ftp://vision.example.com/v1",
+            "https://",
+            "https:///v1",
+            "http://:8080/v1",
+            "http://bad host.example/v1",
+        ] {
+            let mut cfg = Config {
+                endpoint: "http://127.0.0.1:8000/v1".to_string(),
+                api_key: None,
+                ..Config::default()
+            };
+            cfg.models.insert(
+                "vision".to_string(),
+                ModelProfile {
+                    endpoint: bad_ep.to_string(),
+                    model: "qwen-vl".to_string(),
+                    ..ModelProfile::default()
+                },
+            );
             let err = cfg
                 .validate()
-                .expect_err(&format!("expected `{expected_field}` zero budget to fail"));
-            let typed = err
-                .downcast_ref::<crate::config::BudgetValidationError>()
-                .expect("zero budget validation must return typed BudgetValidationError");
-            assert_eq!(typed.field, expected_field);
-            assert!(err.to_string().contains("Config error:"));
+                .expect_err(&format!(
+                    "malformed [models.vision] endpoint `{bad_ep}` must fail Config::validate"
+                ))
+                .to_string();
+            assert!(
+                err.contains("models.vision.endpoint"),
+                "error must name `models.vision.endpoint`, got: {err}"
+            );
         }
+
+        // Keyless remote `http://` on `[models.vision]` triggers the plaintext-HTTP warning
+        // predicate (`Ok(true)`), whereas `https://` and local `http://127.0.0.1` return `Ok(false)`.
+        assert!(validate_endpoint_url_and_warn(
+            "models.vision.endpoint",
+            "http://vision-remote.example.com/v1"
+        )
+        .unwrap());
+        assert!(!validate_endpoint_url_and_warn(
+            "models.vision.endpoint",
+            "https://vision-remote.example.com/v1"
+        )
+        .unwrap());
+        assert!(!validate_endpoint_url_and_warn(
+            "models.vision.endpoint",
+            "http://127.0.0.1:8080/v1"
+        )
+        .unwrap());
     }
 }

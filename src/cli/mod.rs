@@ -46,6 +46,10 @@ use tracing::warn;
 use crate::agent::Agent;
 use crate::checkpoint;
 use crate::cli::args::HeadlessOutputFormat;
+pub use crate::config::{
+    requires_explicit_unattended_provider_decision,
+    requires_explicit_unattended_provider_decision_with_boot_env,
+};
 use crate::config::{Config, ExecutionMode};
 use crate::multiagent;
 use crate::output;
@@ -178,6 +182,1374 @@ pub(crate) fn retarget_config_to_boot_assistant(config: &mut Config, endpoint: S
         config.context_length = crate::boot::model::FUNCTIONGEMMA_CTX_32K;
     }
     config.sync_default_model_profile();
+}
+
+/// Format deterministic, ASCII-safe, `NO_COLOR`-safe offline setup & diagnostic help (`P0.1`).
+///
+/// Never references or invokes `EngineKind::StubHarness`.
+pub fn format_deterministic_offline_setup_help(config: &Config) -> String {
+    let boot_cache = crate::boot::model::boot_dir();
+    format!(
+        "Selfware Local / Offline Setup Help (no non-neural stub backend started):\n\
+         - Active config target: endpoint={} | model={}\n\
+         - Local GGUF cache directory: {}\n\
+         - Next-step commands:\n\
+           1. selfware guide --models   (inspect hardware-ranked local GGUF models & 4,096 MiB disk reserve)\n\
+           2. selfware boot             (verified recipe-card setup wizard for local or hosted backends)\n\
+           3. selfware doctor           (diagnose local server health, ports, and disk/RAM readiness)\n\
+           4. selfware tour             (run the interactive local workshop walkthrough)",
+        crate::config::redact_endpoint(&config.endpoint),
+        config.model,
+        boot_cache.display()
+    )
+}
+
+/// Fail-closed local-backend startup error builder (`P0.1`):
+/// Preserves `config`'s local endpoint/model intent without EVER reverting to
+/// [`crate::config::default_endpoint`] (`https://llm.selfware.design/v1`) or starting `StubHarness`.
+pub fn resolve_failed_local_startup(config: &Config, err: &anyhow::Error) -> anyhow::Error {
+    anyhow::anyhow!(
+        "Local backend startup failed for `{}` (`{}`): {err:#}\n\
+         Refusing to fall back silently to hosted cloud endpoint `{}`.\n\n{}",
+        crate::config::redact_endpoint(&config.endpoint),
+        config.model,
+        crate::config::default_endpoint(),
+        format_deterministic_offline_setup_help(config)
+    )
+}
+
+/// User's explicit 5-option informed first-run provisioning decision (`P0.1`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProvisioningChoice {
+    /// `[1] Use existing local server` (`127.0.0.1:11434`, `8000`, `8080`, `8787`, or custom local URL).
+    UseExistingLocalServer {
+        endpoint: String,
+        model: String,
+        context_length: usize,
+        save_config: bool,
+    },
+    /// `[2] Prepare local model` (verify/download into `boot_dir()`, enforce 4,096 MiB reserve, start neural engine).
+    PrepareLocalModel { model_id: String },
+    /// `[3] Import/cache only` (stage/import & SHA-256-verify weights in `boot_dir()`; 0 servers, 0 prompts, exit `Ok(())`).
+    ImportOrCacheOnly {
+        model_id: String,
+        local_gguf_source: Option<std::path::PathBuf>,
+    },
+    /// `[4] Use hosted endpoint` (`https://llm.selfware.design/v1` or `https://openrouter.ai/api/v1`).
+    UseHostedEndpoint { endpoint: String, model: String },
+    /// `[5] Cancel` (0 downloads, 0 config writes, 0 server spawns; print deterministic offline help & exit `Ok(())`).
+    Cancel,
+}
+
+/// Outcome after executing a [`ProvisioningChoice`] (`P0.1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProvisioningExecutionOutcome {
+    /// Session configuration is ready; continue launching the interactive session.
+    ContinueSession { boot_server_started: bool },
+    /// User chose `[3] Import/cache only` or `[5] Cancel`; exit `Ok(())` cleanly.
+    ExitCleanly,
+}
+
+/// Pre-probed measured host, cache, loopback-server, and credential context presented up front
+/// by [`prompt_informed_provisioning_choice_io`] before taking any provisioning action (`P0.1`).
+#[derive(Debug, Clone)]
+pub struct ProvisioningPromptContext {
+    pub boot_cache_dir: std::path::PathBuf,
+    pub local_servers: Vec<crate::config::DiscoveredEndpoint>,
+    pub recommended_spec: &'static crate::boot::model::BootModelSpec,
+    pub model_cached_verified: bool,
+    pub readiness: crate::boot::model::ModelResourceReadiness,
+    pub vram_summary: String,
+    pub projected_fit: bool,
+    pub authorized_fit: bool,
+    pub credential_status: String,
+}
+
+impl ProvisioningPromptContext {
+    /// Probe loopback servers (`127.0.0.1:11434`, `8000`, `8080`, `8787`, rejecting `StubHarness`),
+    /// local GGUF cache SHA-256 verification, measured RAM/VRAM + 4,096 MiB disk reserve, and
+    /// API key presence without downloading weights, spawning servers, or writing config files.
+    pub async fn probe_live(config: &Config) -> Self {
+        let boot_cache_dir = crate::boot::model::boot_dir();
+        let local_servers = crate::config::unpack::probe_existing_local_loopback_servers().await;
+        let hw = crate::engine::probe_hardware();
+        let vram_summary = match hw.primary_gpu() {
+            Some(g) if g.unified_memory => {
+                format!("{} ({} MiB unified)", g.name, g.vram_total_mb)
+            }
+            Some(g) if g.vram_free_measured => {
+                format!(
+                    "{} ({}/{} MiB free VRAM)",
+                    g.name, g.vram_free_mb, g.vram_total_mb
+                )
+            }
+            Some(g) => format!("{} ({} MiB VRAM)", g.name, g.vram_total_mb),
+            None => format!("CPU SIMD ({}, 0 MiB dedicated VRAM)", hw.cpu_isa.label()),
+        };
+
+        let base_readiness =
+            crate::boot::model::check_model_resource_readiness(None, None, &boot_cache_dir);
+        let recommended_spec =
+            crate::boot::model::find_boot_model_spec(base_readiness.recommended_model_id)
+                .unwrap_or_else(crate::boot::model::shipped_boot_model_spec);
+        let rec_readiness = crate::boot::model::check_model_resource_readiness(
+            Some(recommended_spec.id),
+            None,
+            &boot_cache_dir,
+        );
+        let (recommended_spec, readiness) = if rec_readiness.ram_ok
+            && (rec_readiness.model_already_downloaded || rec_readiness.disk_ok)
+        {
+            (recommended_spec, rec_readiness)
+        } else {
+            (
+                crate::boot::model::shipped_boot_model_spec(),
+                base_readiness,
+            )
+        };
+
+        let dest_file = boot_cache_dir.join(recommended_spec.file_name);
+        let model_cached_verified =
+            crate::boot::model::verify_model_file_spec(&dest_file, recommended_spec)
+                .unwrap_or(false);
+        let projected_fit = readiness.ram_ok && (model_cached_verified || readiness.disk_ok);
+        let authorized_fit = readiness.ram_measured && readiness.disk_measured && projected_fit;
+
+        let credential_status = if std::env::var("SELFWARE_API_KEY")
+            .ok()
+            .is_some_and(|k| !k.trim().is_empty())
+        {
+            "present (SELFWARE_API_KEY)".to_string()
+        } else if std::env::var("OPENROUTER_API_KEY")
+            .ok()
+            .is_some_and(|k| !k.trim().is_empty())
+        {
+            "present (OPENROUTER_API_KEY)".to_string()
+        } else if config
+            .api_key
+            .as_ref()
+            .is_some_and(|k| !k.expose().trim().is_empty())
+        {
+            "present (configured api_key)".to_string()
+        } else {
+            "not detected (set SELFWARE_API_KEY or `selfware config set-key` if required)"
+                .to_string()
+        };
+
+        Self {
+            boot_cache_dir,
+            local_servers,
+            recommended_spec,
+            model_cached_verified,
+            readiness,
+            vram_summary,
+            projected_fit,
+            authorized_fit,
+            credential_status,
+        }
+    }
+}
+
+/// Present the 5-option informed first-run provisioning choice (`P0.1`) over [`crate::boot::wizard::BootIo`]
+/// (ASCII-safe, `NO_COLOR`-safe, narrow-terminal-friendly, testable via `ScriptedIo`).
+///
+/// Displays destination, host, exact bytes, measured resource fit (RAM/VRAM + 4,096 MiB disk reserve,
+/// `projected_fit`, `authorized_fit`), and privacy implications up front before acting.
+pub fn prompt_informed_provisioning_choice_io(
+    io: &mut dyn crate::boot::wizard::BootIo,
+    ctx: &ProvisioningPromptContext,
+) -> Result<ProvisioningChoice> {
+    let spec = ctx.recommended_spec;
+    let dest_model_path = ctx.boot_cache_dir.join(spec.file_name);
+    let ram_measure_tag = if ctx.readiness.ram_measured {
+        "measured"
+    } else {
+        "unmeasured"
+    };
+    let disk_measure_tag = if ctx.readiness.disk_measured {
+        "measured"
+    } else {
+        "unmeasured"
+    };
+    let (dl_host_label, dl_bytes_label) = if ctx.model_cached_verified {
+        (
+            "local cache (0 network requests)".to_string(),
+            format!(
+                "0 bytes download (cached & SHA-256 verified; {} bytes on disk)",
+                spec.size_bytes
+            ),
+        )
+    } else {
+        (
+            "huggingface.co".to_string(),
+            format!(
+                "{} bytes ({:.1} MiB)",
+                spec.size_bytes,
+                spec.size_bytes as f64 / (1024.0 * 1024.0)
+            ),
+        )
+    };
+    let fit_line = format!(
+        "RAM {}/{} MiB ({ram_measure_tag}) | VRAM: {} | Disk {}/{} MiB ({disk_measure_tag}, incl. {} MiB reserve) | projected_fit={} | authorized_fit={}",
+        ctx.readiness.available_ram_mb,
+        ctx.readiness.required_ram_mb,
+        ctx.vram_summary,
+        ctx.readiness.available_disk_mb,
+        ctx.readiness.required_disk_mb,
+        crate::boot::model::GUIDE_MIN_FREE_DISK_RESERVE_MB,
+        ctx.projected_fit,
+        ctx.authorized_fit,
+    );
+    let detected_local_note = if ctx.local_servers.is_empty() {
+        "none detected on 127.0.0.1:11434, 8000, 8080, 8787 (custom local URL accepted)".to_string()
+    } else {
+        let items: Vec<String> = ctx
+            .local_servers
+            .iter()
+            .map(|s| format!("{} -> {} ({})", s.provider, s.endpoint, s.model))
+            .collect();
+        format!("detected: {}", items.join("; "))
+    };
+
+    io.say("==========================================================================");
+    io.say("Selfware First-Run Setup -- Informed Provisioning Choice");
+    io.say("No downloads, server spawns, or config writes have occurred yet.");
+    io.say(&format!("Measured Fit: {fit_line}"));
+    io.say("--------------------------------------------------------------------------");
+    io.say("[1] Use existing local server");
+    io.say("    Destination : in-memory session (or optional save to global config)");
+    io.say(&format!(
+        "    Host        : 127.0.0.1 ({detected_local_note})"
+    ));
+    io.say("    Bytes       : 0 bytes download");
+    io.say(&format!(
+        "    Resource Fit: host RAM {} MiB ({ram_measure_tag}); 0 MiB new disk ({} MiB reserve intact)",
+        ctx.readiness.available_ram_mb,
+        crate::boot::model::GUIDE_MIN_FREE_DISK_RESERVE_MB
+    ));
+    io.say("    Privacy     : Local loopback -- 0 prompt/code bytes sent off-device");
+    io.say("");
+    io.say(&format!("[2] Prepare local model (`{}`)", spec.id));
+    io.say(&format!("    Destination : {}", dest_model_path.display()));
+    io.say(&format!("    Host        : {dl_host_label}"));
+    io.say(&format!("    Bytes       : {dl_bytes_label}"));
+    io.say(&format!("    Resource Fit: {fit_line}"));
+    io.say("    Privacy     : One-time HTTPS weight download from huggingface.co; all prompts and code stay 100% on-device");
+    io.say("");
+    io.say("[3] Import/cache only");
+    io.say(&format!(
+        "    Destination : {} ({})",
+        ctx.boot_cache_dir.display(),
+        dest_model_path.display()
+    ));
+    io.say("    Host        : local .gguf file path (0 network bytes) or huggingface.co");
+    io.say(&format!(
+        "    Bytes       : {} (or 0 download bytes when importing local .gguf)",
+        dl_bytes_label
+    ));
+    io.say(&format!("    Resource Fit: {fit_line}"));
+    io.say("    Privacy     : Stages & SHA-256-verifies weights in local cache only; starts 0 servers and sends 0 prompts");
+    io.say("");
+    io.say("[4] Use hosted endpoint");
+    io.say("    Destination : in-memory session");
+    io.say("    Host        : https://llm.selfware.design/v1 or https://openrouter.ai/api/v1");
+    io.say("    Bytes       : 0 bytes local weights");
+    io.say(&format!("    Credentials : {}", ctx.credential_status));
+    io.say("    Privacy     : Prompts and selected workspace context are transmitted over HTTPS to the remote provider");
+    io.say("");
+    io.say("[5] Cancel");
+    io.say("    Destination : none (0 downloads, 0 config writes, 0 server spawns)");
+    io.say("    Next Steps  : selfware guide --models | selfware boot | selfware doctor | selfware tour");
+    io.say("==========================================================================");
+
+    let answer = io.ask("Choose provisioning option [1-5] (default 5 = Cancel): ")?;
+    let trimmed = answer.trim();
+    let lower = trimmed.to_ascii_lowercase();
+
+    match lower.as_str() {
+        "" | "5" | "c" | "cancel" | "q" | "quit" | "n" | "no" => Ok(ProvisioningChoice::Cancel),
+        "1" => {
+            let (endpoint, model, context_length) = if !ctx.local_servers.is_empty() {
+                for (idx, srv) in ctx.local_servers.iter().enumerate() {
+                    io.say(&format!(
+                        "  [{}] {} | {} | model `{}` | ctx {}",
+                        idx + 1,
+                        srv.provider,
+                        srv.endpoint,
+                        srv.model,
+                        srv.context_length
+                    ));
+                }
+                let pick = io.ask(
+                    "Select detected local server [Enter=1] or type custom local loopback URL: ",
+                )?;
+                let pick_trim = pick.trim();
+                if pick_trim.is_empty() {
+                    let s = &ctx.local_servers[0];
+                    (s.endpoint.clone(), s.model.clone(), s.context_length)
+                } else if let Ok(idx) = pick_trim.parse::<usize>() {
+                    if idx == 0 || idx > ctx.local_servers.len() {
+                        anyhow::bail!(
+                            "Local server selection `{idx}` out of range (1..={})",
+                            ctx.local_servers.len()
+                        );
+                    }
+                    let s = &ctx.local_servers[idx - 1];
+                    (s.endpoint.clone(), s.model.clone(), s.context_length)
+                } else {
+                    if !crate::config::is_local_endpoint(pick_trim)
+                        && !crate::boot::offline_fallback::is_offline_loopback_url(pick_trim)
+                    {
+                        anyhow::bail!(
+                            "Option [1] accepts local loopback URLs only (`127.0.0.1`, `localhost`, `[::1]`); got `{}`. Use option [4] for remote hosted endpoints.",
+                            crate::config::redact_endpoint(pick_trim)
+                        );
+                    }
+                    let custom_model =
+                        io.ask("Enter model ID served by local endpoint [default: local-model]: ")?;
+                    let model_id = if custom_model.trim().is_empty() {
+                        "local-model".to_string()
+                    } else {
+                        custom_model.trim().to_string()
+                    };
+                    (
+                        pick_trim.to_string(),
+                        model_id,
+                        crate::config::UNKNOWN_MODEL_CONTEXT_LENGTH,
+                    )
+                }
+            } else {
+                let raw_url = io.ask(
+                    "Enter local loopback server URL (e.g. http://127.0.0.1:11434/v1, or 'c' to cancel): ",
+                )?;
+                let url_trim = raw_url.trim();
+                if url_trim.is_empty()
+                    || matches!(url_trim.to_ascii_lowercase().as_str(), "c" | "cancel" | "q")
+                {
+                    return Ok(ProvisioningChoice::Cancel);
+                }
+                if !crate::config::is_local_endpoint(url_trim)
+                    && !crate::boot::offline_fallback::is_offline_loopback_url(url_trim)
+                {
+                    anyhow::bail!(
+                        "Option [1] accepts local loopback URLs only (`127.0.0.1`, `localhost`, `[::1]`); got `{}`. Use option [4] for remote hosted endpoints.",
+                        crate::config::redact_endpoint(url_trim)
+                    );
+                }
+                let custom_model =
+                    io.ask("Enter model ID served by local endpoint [default: local-model]: ")?;
+                let model_id = if custom_model.trim().is_empty() {
+                    "local-model".to_string()
+                } else {
+                    custom_model.trim().to_string()
+                };
+                (
+                    url_trim.to_string(),
+                    model_id,
+                    crate::config::UNKNOWN_MODEL_CONTEXT_LENGTH,
+                )
+            };
+            let save_ans = io.ask(
+                "Save this local server to global config (~/.config/selfware/config.toml)? [y/N]: ",
+            )?;
+            let save_config = matches!(save_ans.trim().to_ascii_lowercase().as_str(), "y" | "yes");
+            Ok(ProvisioningChoice::UseExistingLocalServer {
+                endpoint,
+                model,
+                context_length,
+                save_config,
+            })
+        }
+        "2" => {
+            let slug_ans = io.ask(&format!(
+                "Model slug to prepare [Enter for `{}`]: ",
+                spec.id
+            ))?;
+            let chosen_spec = if slug_ans.trim().is_empty() {
+                spec
+            } else {
+                crate::boot::model::find_boot_model_spec(slug_ans.trim()).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Unknown local GGUF model slug `{}` (run `selfware guide --models` for catalog slugs)",
+                        slug_ans.trim()
+                    )
+                })?
+            };
+            Ok(ProvisioningChoice::PrepareLocalModel {
+                model_id: chosen_spec.id.to_string(),
+            })
+        }
+        "3" => {
+            let src_ans = io.ask(&format!(
+                "Enter local .gguf file path to import, or press Enter to stage `{}` in cache: ",
+                spec.id
+            ))?;
+            let src_trim = src_ans.trim();
+            if src_trim.is_empty() {
+                Ok(ProvisioningChoice::ImportOrCacheOnly {
+                    model_id: spec.id.to_string(),
+                    local_gguf_source: None,
+                })
+            } else if src_trim.ends_with(".gguf")
+                || src_trim.contains('/')
+                || src_trim.contains('\\')
+            {
+                Ok(ProvisioningChoice::ImportOrCacheOnly {
+                    model_id: spec.id.to_string(),
+                    local_gguf_source: Some(std::path::PathBuf::from(src_trim)),
+                })
+            } else {
+                let chosen_spec =
+                    crate::boot::model::find_boot_model_spec(src_trim).ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "Input `{src_trim}` is neither a `.gguf` path nor a known catalog model slug"
+                        )
+                    })?;
+                Ok(ProvisioningChoice::ImportOrCacheOnly {
+                    model_id: chosen_spec.id.to_string(),
+                    local_gguf_source: None,
+                })
+            }
+        }
+        "4" => {
+            let host_ans = io.ask(
+                "Select hosted provider [1 = https://llm.selfware.design/v1, 2 = https://openrouter.ai/api/v1] (default 1): ",
+            )?;
+            let host_trim = host_ans.trim();
+            let (endpoint, model) = if host_trim == "2"
+                || host_trim.eq_ignore_ascii_case("openrouter")
+            {
+                (
+                    "https://openrouter.ai/api/v1".to_string(),
+                    "qwen/qwen3-coder:free".to_string(),
+                )
+            } else if host_trim.is_empty() || host_trim == "1" {
+                (
+                    crate::config::default_endpoint(),
+                    crate::config::default_model(),
+                )
+            } else if host_trim.starts_with("https://") {
+                if crate::config::endpoint_has_userinfo(host_trim) {
+                    anyhow::bail!("Refusing hosted endpoint URL containing embedded credentials");
+                }
+                let custom_m = io.ask(&format!(
+                    "Enter remote model ID [default: {}]: ",
+                    crate::config::default_model()
+                ))?;
+                let model_id = if custom_m.trim().is_empty() {
+                    crate::config::default_model()
+                } else {
+                    custom_m.trim().to_string()
+                };
+                (host_trim.to_string(), model_id)
+            } else {
+                anyhow::bail!(
+                    "Invalid hosted provider choice `{host_trim}` (enter 1, 2, or an https:// URL)"
+                );
+            };
+            Ok(ProvisioningChoice::UseHostedEndpoint { endpoint, model })
+        }
+        other => {
+            anyhow::bail!("Unrecognized provisioning choice `{other}` (expected 1, 2, 3, 4, or 5)")
+        }
+    }
+}
+
+pub(crate) fn gguf_prev_backup_path(dest: &std::path::Path) -> std::path::PathBuf {
+    let mut os = dest.as_os_str().to_os_string();
+    os.push(".prev.bak");
+    std::path::PathBuf::from(os)
+}
+
+fn open_regular_read_nofollow_cli(path: &std::path::Path) -> Result<std::fs::File> {
+    use anyhow::Context;
+
+    let meta = std::fs::symlink_metadata(path)
+        .with_context(|| format!("inspect file `{}`", path.display()))?;
+    if crate::boot::model::metadata_is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
+        anyhow::bail!(
+            "Refusing symlinked or non-regular file `{}`",
+            path.display()
+        );
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    let file = opts
+        .open(path)
+        .with_context(|| format!("open `{}`", path.display()))?;
+    let handle_meta = file
+        .metadata()
+        .with_context(|| format!("read handle metadata `{}`", path.display()))?;
+    if crate::boot::model::metadata_is_symlink_or_reparse(&handle_meta)
+        || !handle_meta.file_type().is_file()
+    {
+        anyhow::bail!("Refusing non-regular file handle for `{}`", path.display());
+    }
+    Ok(file)
+}
+
+fn copy_regular_file_atomically_nofollow(
+    src: &std::path::Path,
+    dst: &std::path::Path,
+    unix_mode: u32,
+) -> Result<()> {
+    use anyhow::Context;
+
+    if let Ok(dst_meta) = std::fs::symlink_metadata(dst) {
+        if crate::boot::model::metadata_is_symlink_or_reparse(&dst_meta)
+            || !dst_meta.file_type().is_file()
+        {
+            anyhow::bail!(
+                "Refusing symlinked or non-regular destination `{}`",
+                dst.display()
+            );
+        }
+    }
+    let mut reader = open_regular_read_nofollow_cli(src)?;
+    let (tmp_path, mut tmp_file) =
+        crate::session::checkpoint::create_atomic_temp_file(dst, unix_mode)
+            .with_context(|| format!("create atomic temp file beside `{}`", dst.display()))?;
+    let copy_res = (|| -> Result<()> {
+        std::io::copy(&mut reader, &mut tmp_file)?;
+        tmp_file.sync_all()?;
+        drop(tmp_file);
+        crate::session::checkpoint::replace_atomically(&tmp_path, dst)?;
+        Ok(())
+    })();
+    if copy_res.is_err() {
+        let _ = crate::session::checkpoint::unlink_regular_file_nofollow(&tmp_path);
+    }
+    copy_res.with_context(|| format!("atomic copy `{}` -> `{}`", src.display(), dst.display()))
+}
+
+pub(crate) fn import_local_gguf_into_boot_cache(
+    src_path: &std::path::Path,
+    boot_cache_dir: &std::path::Path,
+) -> Result<(std::path::PathBuf, String, u64, Option<std::path::PathBuf>)> {
+    import_local_gguf_into_boot_cache_with_verifier(
+        src_path,
+        boot_cache_dir,
+        |dest, matched_spec, expected_sha256| {
+            if let Some(spec) = matched_spec {
+                if !crate::boot::model::verify_model_file_spec(dest, spec)? {
+                    anyhow::bail!(
+                        "Staged GGUF `{}` failed post-copy SHA-256 verification",
+                        dest.display()
+                    );
+                }
+            }
+            let dest_sha256 = crate::boot::model::sha256_file(dest)?;
+            if dest_sha256 != expected_sha256 {
+                anyhow::bail!(
+                    "Imported GGUF `{}` failed post-copy SHA-256 check",
+                    dest.display()
+                );
+            }
+            Ok(dest_sha256)
+        },
+    )
+}
+
+pub(crate) fn import_local_gguf_into_boot_cache_with_verifier<V>(
+    src_path: &std::path::Path,
+    boot_cache_dir: &std::path::Path,
+    verify_post_copy: V,
+) -> Result<(std::path::PathBuf, String, u64, Option<std::path::PathBuf>)>
+where
+    V: FnOnce(
+        &std::path::Path,
+        Option<&'static crate::boot::model::BootModelSpec>,
+        &str,
+    ) -> Result<String>,
+{
+    use anyhow::Context;
+
+    let meta = std::fs::symlink_metadata(src_path)
+        .with_context(|| format!("inspect local GGUF `{}`", src_path.display()))?;
+    if crate::boot::model::metadata_is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
+        anyhow::bail!(
+            "Refusing symlinked or non-regular GGUF import source `{}`",
+            src_path.display()
+        );
+    }
+    let header = crate::engine::inspect_gguf_file(src_path)
+        .with_context(|| format!("parse GGUF header `{}`", src_path.display()))?;
+    if header.tensor_count == 0 {
+        anyhow::bail!("Refusing GGUF `{}` with zero tensors", src_path.display());
+    }
+    let size_bytes = meta.len();
+    let src_sha256 = crate::boot::model::sha256_file(src_path)?;
+    let matched_spec = crate::boot::model::verify_any_boot_model_file(src_path)?;
+    let target_filename = if let Some(spec) = matched_spec {
+        spec.file_name
+    } else {
+        src_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| n.ends_with(".gguf"))
+            .ok_or_else(|| anyhow::anyhow!("GGUF import file must have a `.gguf` filename"))?
+    };
+
+    crate::boot::model::validate_safe_host_target_path(boot_cache_dir)?;
+    std::fs::create_dir_all(boot_cache_dir)?;
+    let cache_meta = std::fs::symlink_metadata(boot_cache_dir).with_context(|| {
+        format!(
+            "inspect boot cache directory `{}`",
+            boot_cache_dir.display()
+        )
+    })?;
+    if crate::boot::model::metadata_is_symlink_or_reparse(&cache_meta) || !cache_meta.is_dir() {
+        anyhow::bail!(
+            "Refusing symlinked or non-directory GGUF boot cache `{}`",
+            boot_cache_dir.display()
+        );
+    }
+
+    let dest = crate::boot::hf_hub::join_safe_model_dest(boot_cache_dir, target_filename)?;
+    let tmp_dest = dest.with_extension("gguf.import.part");
+    let bak_dest = gguf_prev_backup_path(&dest);
+
+    for (label, candidate) in [
+        ("destination", &dest),
+        ("staging temp", &tmp_dest),
+        ("rollback backup", &bak_dest),
+    ] {
+        match std::fs::symlink_metadata(candidate) {
+            Ok(cmeta) => {
+                if crate::boot::model::metadata_is_symlink_or_reparse(&cmeta)
+                    || !cmeta.file_type().is_file()
+                {
+                    anyhow::bail!(
+                        "Refusing symlinked or non-regular GGUF import {label} `{}`",
+                        candidate.display()
+                    );
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("inspect GGUF import {label} `{}`", candidate.display())
+                });
+            }
+        }
+    }
+
+    let same_physical_path = src_path == dest
+        || (std::fs::canonicalize(src_path).ok() == std::fs::canonicalize(&dest).ok()
+            && dest.exists());
+    let mut backup_created: Option<std::path::PathBuf> = None;
+
+    if !same_physical_path {
+        if std::fs::symlink_metadata(&dest).is_ok() {
+            let existing_sha256 = crate::boot::model::sha256_file(&dest)?;
+            if existing_sha256 != src_sha256 {
+                copy_regular_file_atomically_nofollow(&dest, &bak_dest, 0o600)?;
+                backup_created = Some(bak_dest.clone());
+            }
+        }
+        copy_regular_file_atomically_nofollow(src_path, &dest, 0o600)?;
+    }
+
+    match verify_post_copy(&dest, matched_spec, &src_sha256) {
+        Ok(verified_sha256) => Ok((dest, verified_sha256, size_bytes, backup_created)),
+        Err(verify_err) => {
+            if !same_physical_path {
+                if let Some(ref bak) = backup_created {
+                    let _ = copy_regular_file_atomically_nofollow(bak, &dest, 0o600);
+                } else {
+                    let _ = crate::session::checkpoint::unlink_regular_file_nofollow(&dest);
+                }
+            }
+            Err(verify_err)
+        }
+    }
+}
+
+fn resolve_provisioning_api_key_for_endpoint(
+    config: &Config,
+    endpoint: &str,
+    check_keyring: bool,
+) -> Option<crate::config::RedactedString> {
+    if crate::config::endpoints_share_origin(endpoint, &config.endpoint) {
+        if let Some(existing) = config
+            .api_key
+            .as_ref()
+            .map(|k| k.expose().trim().to_string())
+            .filter(|k| !k.is_empty())
+        {
+            return Some(crate::config::RedactedString::new(existing));
+        }
+    }
+    if let Some((host_key, _)) = crate::config::host_scoped_env_api_key(endpoint) {
+        return Some(crate::config::RedactedString::new(host_key));
+    }
+    if !crate::config::is_keyless_endpoint(endpoint)
+        && !crate::boot::model::is_boot_server_endpoint(endpoint)
+    {
+        if let Some(env_key) = std::env::var("SELFWARE_API_KEY")
+            .ok()
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty())
+        {
+            return Some(crate::config::RedactedString::new(env_key));
+        }
+    }
+    if let Some(fb) = crate::boot::endpoint_scout::fallback_env_api_key_for_endpoint(endpoint) {
+        let trimmed = fb.trim();
+        if !trimmed.is_empty() {
+            return Some(crate::config::RedactedString::new(trimmed));
+        }
+    }
+    if check_keyring {
+        if let Ok(Some(kr)) = crate::config::load_api_key_from_keyring(endpoint) {
+            let trimmed = kr.trim();
+            if !trimmed.is_empty() {
+                return Some(crate::config::RedactedString::new(trimmed));
+            }
+        }
+    }
+    None
+}
+
+fn build_readiness_failure_api_error(
+    target_label: &str,
+    endpoint: &str,
+    model: &str,
+    outcome: &crate::boot::wizard::ReadinessVerificationOutcome,
+) -> anyhow::Error {
+    let notes_suffix = if outcome.stage_notes.is_empty() {
+        String::new()
+    } else {
+        format!(" [notes: {}]", outcome.stage_notes.join(" | "))
+    };
+    let msg = format!(
+        "{target_label} `{}` (model `{model}`) failed live coding readiness verification at ReadinessEvidenceLevel::{:?} ({}) — required ReadinessEvidenceLevel::FirstTaskVerified (first_task_verified): {}{notes_suffix}. Run `selfware llm-doctor` to diagnose endpoint, authentication, and tool-calling support.",
+        crate::config::redact_endpoint(endpoint),
+        outcome.level,
+        outcome.level.as_str(),
+        outcome.detail,
+    );
+    let lower = outcome.detail.to_ascii_lowercase();
+    if lower.contains("401") || lower.contains("403") || lower.contains("unauthorized") {
+        anyhow::Error::new(crate::errors::ApiError::Authentication(msg))
+    } else {
+        anyhow::Error::new(crate::errors::ApiError::Network(msg))
+    }
+}
+
+/// Execute an informed [`ProvisioningChoice`] with injectable async hooks (synthesizing
+/// `FirstTaskVerified` readiness once probe/start hooks succeed while enforcing synchronous
+/// credential and local-safety invariants). Call [`execute_informed_provisioning_choice_with_readiness_hook`]
+/// to inject explicit multi-stage [`crate::boot::wizard::ReadinessVerificationOutcome`] probes (`P0.1`).
+pub async fn execute_informed_provisioning_choice_with_hooks<
+    ProbeFn,
+    ProbeFut,
+    StageFn,
+    StageFut,
+    StartFn,
+    StartFut,
+>(
+    io: &mut dyn crate::boot::wizard::BootIo,
+    choice: ProvisioningChoice,
+    config: &mut Config,
+    boot_cache_dir: &std::path::Path,
+    global_config_save_path: Option<&std::path::Path>,
+    probe_local_fn: ProbeFn,
+    stage_model_fn: StageFn,
+    start_local_fn: StartFn,
+) -> Result<ProvisioningExecutionOutcome>
+where
+    ProbeFn: FnOnce(String, String) -> ProbeFut,
+    ProbeFut: std::future::Future<Output = Result<crate::boot::endpoint_scout::ScoutedEndpoint>>,
+    StageFn: FnOnce(std::path::PathBuf, &'static crate::boot::model::BootModelSpec) -> StageFut,
+    StageFut: std::future::Future<Output = Result<std::path::PathBuf>>,
+    StartFn: FnOnce(String, usize, bool) -> StartFut,
+    StartFut: std::future::Future<
+        Output = Result<(String, Option<crate::engine::EngineKind>, Option<usize>)>,
+    >,
+{
+    execute_informed_provisioning_choice_with_readiness_hook(
+        io,
+        choice,
+        config,
+        boot_cache_dir,
+        global_config_save_path,
+        probe_local_fn,
+        stage_model_fn,
+        start_local_fn,
+        |_ep, model, _api_key| async move {
+            crate::boot::wizard::ReadinessVerificationOutcome {
+                level: crate::boot::ReadinessEvidenceLevel::FirstTaskVerified,
+                served_model: Some(model),
+                context_length: None,
+                endpoint_verified: true,
+                tool_use_verified: true,
+                first_task_verified: true,
+                stub_rejected: false,
+                latency_ms: 0,
+                detail: "synthetic hook readiness verified".to_string(),
+                stage_notes: Vec::new(),
+            }
+        },
+    )
+    .await
+}
+
+/// Execute an informed [`ProvisioningChoice`] enforcing `ReadinessEvidenceLevel::FirstTaskVerified`
+/// across `UseExistingLocalServer`, `PrepareLocalModel`, and `UseHostedEndpoint` (`P0.1`, `P1.1`).
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_informed_provisioning_choice_with_readiness_hook<
+    ProbeFn,
+    ProbeFut,
+    StageFn,
+    StageFut,
+    StartFn,
+    StartFut,
+    VerifyFn,
+    VerifyFut,
+>(
+    io: &mut dyn crate::boot::wizard::BootIo,
+    choice: ProvisioningChoice,
+    config: &mut Config,
+    boot_cache_dir: &std::path::Path,
+    global_config_save_path: Option<&std::path::Path>,
+    probe_local_fn: ProbeFn,
+    stage_model_fn: StageFn,
+    start_local_fn: StartFn,
+    verify_readiness_fn: VerifyFn,
+) -> Result<ProvisioningExecutionOutcome>
+where
+    ProbeFn: FnOnce(String, String) -> ProbeFut,
+    ProbeFut: std::future::Future<Output = Result<crate::boot::endpoint_scout::ScoutedEndpoint>>,
+    StageFn: FnOnce(std::path::PathBuf, &'static crate::boot::model::BootModelSpec) -> StageFut,
+    StageFut: std::future::Future<Output = Result<std::path::PathBuf>>,
+    StartFn: FnOnce(String, usize, bool) -> StartFut,
+    StartFut: std::future::Future<
+        Output = Result<(String, Option<crate::engine::EngineKind>, Option<usize>)>,
+    >,
+    VerifyFn: FnOnce(String, String, Option<String>) -> VerifyFut,
+    VerifyFut: std::future::Future<Output = crate::boot::wizard::ReadinessVerificationOutcome>,
+{
+    execute_informed_provisioning_choice_inner(
+        io,
+        choice,
+        config,
+        boot_cache_dir,
+        global_config_save_path,
+        false,
+        probe_local_fn,
+        stage_model_fn,
+        start_local_fn,
+        verify_readiness_fn,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_informed_provisioning_choice_inner<
+    ProbeFn,
+    ProbeFut,
+    StageFn,
+    StageFut,
+    StartFn,
+    StartFut,
+    VerifyFn,
+    VerifyFut,
+>(
+    io: &mut dyn crate::boot::wizard::BootIo,
+    choice: ProvisioningChoice,
+    config: &mut Config,
+    boot_cache_dir: &std::path::Path,
+    global_config_save_path: Option<&std::path::Path>,
+    check_keyring: bool,
+    probe_local_fn: ProbeFn,
+    stage_model_fn: StageFn,
+    start_local_fn: StartFn,
+    verify_readiness_fn: VerifyFn,
+) -> Result<ProvisioningExecutionOutcome>
+where
+    ProbeFn: FnOnce(String, String) -> ProbeFut,
+    ProbeFut: std::future::Future<Output = Result<crate::boot::endpoint_scout::ScoutedEndpoint>>,
+    StageFn: FnOnce(std::path::PathBuf, &'static crate::boot::model::BootModelSpec) -> StageFut,
+    StageFut: std::future::Future<Output = Result<std::path::PathBuf>>,
+    StartFn: FnOnce(String, usize, bool) -> StartFut,
+    StartFut: std::future::Future<
+        Output = Result<(String, Option<crate::engine::EngineKind>, Option<usize>)>,
+    >,
+    VerifyFn: FnOnce(String, String, Option<String>) -> VerifyFut,
+    VerifyFut: std::future::Future<Output = crate::boot::wizard::ReadinessVerificationOutcome>,
+{
+    use crate::boot::ReadinessEvidenceLevel;
+
+    match choice {
+        ProvisioningChoice::UseExistingLocalServer {
+            endpoint,
+            model,
+            context_length,
+            save_config,
+        } => {
+            if !crate::config::is_local_endpoint(&endpoint)
+                && !crate::boot::offline_fallback::is_offline_loopback_url(&endpoint)
+            {
+                anyhow::bail!(
+                    "Refusing non-local URL `{}` in UseExistingLocalServer",
+                    crate::config::redact_endpoint(&endpoint)
+                );
+            }
+            let user_explicit_ctx =
+                crate::config::unpack::provenance_is_user_set(config, "context_length");
+            let user_explicit_max_tok =
+                crate::config::unpack::provenance_is_user_set(config, "max_tokens");
+            config.endpoint = endpoint.clone();
+            config.model = model.clone();
+            if !user_explicit_ctx {
+                config.context_length = context_length;
+            }
+            if !user_explicit_max_tok && config.max_tokens > config.context_length / 2 {
+                config.max_tokens = (config.context_length / 4).max(1024);
+                config
+                    .sources
+                    .set("max_tokens", crate::config::ConfigSource::AutoConfig);
+            }
+            config
+                .sources
+                .set("endpoint", crate::config::ConfigSource::AutoConfig);
+            config
+                .sources
+                .set("model", crate::config::ConfigSource::AutoConfig);
+            config.sync_default_model_profile();
+
+            let scouted = match probe_local_fn(endpoint.clone(), model.clone()).await {
+                Ok(s) => s,
+                Err(err) => return Err(resolve_failed_local_startup(config, &err)),
+            };
+            config.endpoint = scouted.endpoint;
+            config.model = scouted.model;
+            if !user_explicit_ctx {
+                if let Some(live_ctx) = scouted.context_length.filter(|&c| c > 0) {
+                    config.context_length = live_ctx;
+                }
+            }
+
+            config.resolve_credentials_for_switched_endpoint_with_keyring(check_keyring);
+            let local_key = config.api_key.clone();
+            let readiness = verify_readiness_fn(
+                config.endpoint.clone(),
+                config.model.clone(),
+                local_key.as_ref().map(|k| k.expose().to_string()),
+            )
+            .await;
+            if readiness.level != ReadinessEvidenceLevel::FirstTaskVerified
+                || !readiness.first_task_verified
+            {
+                let api_err = build_readiness_failure_api_error(
+                    "Local server",
+                    &config.endpoint,
+                    &config.model,
+                    &readiness,
+                );
+                let full_msg = resolve_failed_local_startup(config, &api_err).to_string();
+                return Err(api_err.context(full_msg));
+            }
+            if let Some(served) = readiness.served_model.filter(|s| !s.trim().is_empty()) {
+                config.model = served;
+            }
+            if !user_explicit_ctx {
+                if let Some(verified_ctx) = readiness.context_length.filter(|&c| c > 0) {
+                    config.context_length = verified_ctx;
+                }
+            }
+            if !user_explicit_max_tok && config.max_tokens > config.context_length / 2 {
+                config.max_tokens = (config.context_length / 4).max(1024);
+                config
+                    .sources
+                    .set("max_tokens", crate::config::ConfigSource::AutoConfig);
+            }
+            config.sync_default_model_profile();
+
+            if save_config {
+                let target_cfg_path = global_config_save_path
+                    .map(std::path::Path::to_path_buf)
+                    .unwrap_or_else(crate::boot::wizard::default_config_path);
+                let had_prior_config = std::fs::symlink_metadata(&target_cfg_path).is_ok();
+                let preserve_existing_trust =
+                    crate::config::trust::is_config_trusted(&target_cfg_path);
+                let body = format!(
+                    "# Saved by Selfware first-run local server selection\nendpoint = {}\nmodel = {}\ncontext_length = {}\nmax_tokens = {}\n",
+                    init_wizard::toml_quote(&config.endpoint),
+                    init_wizard::toml_quote(&config.model),
+                    config.context_length,
+                    config.max_tokens,
+                );
+                crate::boot::wizard::write_validated_config_atomically_with_trust(
+                    &target_cfg_path,
+                    &body,
+                    true,
+                    preserve_existing_trust,
+                )?;
+                io.say(&format!(
+                    "Saved local server configuration to {}",
+                    target_cfg_path.display()
+                ));
+                if had_prior_config {
+                    let bak_path =
+                        crate::boot::wizard::previous_config_backup_path(&target_cfg_path);
+                    io.say(&format!("Rollback backup: {}", bak_path.display()));
+                }
+                let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+                let shadow = Config::inspect_config_shadowing(&target_cfg_path, None, &cwd);
+                if shadow.shadowed {
+                    let detail = format!(
+                        "Saved local server config `{}` is shadowed in this directory by [{}] ({}). Re-run with `--config ./selfware.toml` or clear the shadowing override.",
+                        target_cfg_path.display(),
+                        shadow.shadowed_by.join(", "),
+                        shadow.remediation_commands.join(" | "),
+                    );
+                    io.say(&format!("Warning: {detail}"));
+                    return Err(anyhow::Error::new(crate::errors::SetupReadinessError {
+                        readiness_level: ReadinessEvidenceLevel::ConfigWrittenUnverified
+                            .as_str()
+                            .to_string(),
+                        shadowed: true,
+                        live_endpoint_failure: false,
+                        detail,
+                    }));
+                }
+            }
+            io.say(&format!(
+                "Using FirstTaskVerified local server `{}` (model `{}`, 0 bytes off-device).",
+                crate::config::redact_endpoint(&config.endpoint),
+                config.model
+            ));
+            Ok(ProvisioningExecutionOutcome::ContinueSession {
+                boot_server_started: false,
+            })
+        }
+        ProvisioningChoice::PrepareLocalModel { model_id } => {
+            let spec = crate::boot::model::find_boot_model_spec(&model_id)
+                .ok_or_else(|| anyhow::anyhow!("Unknown local model slug `{model_id}`"))?;
+            let user_explicit_ctx =
+                crate::config::unpack::provenance_is_user_set(config, "context_length");
+            let user_explicit_max_tok =
+                crate::config::unpack::provenance_is_user_set(config, "max_tokens");
+            let target_ctx = if user_explicit_ctx {
+                config.context_length
+            } else {
+                crate::boot::model::resolve_boot_model_context(Some(spec.id), None)
+            };
+            config.endpoint = format!("http://127.0.0.1:{}/v1", crate::boot::model::SERVER_PORT);
+            config.model = spec.id.to_string();
+            if !user_explicit_ctx {
+                config.context_length = target_ctx;
+            }
+            if !user_explicit_max_tok && config.max_tokens > config.context_length / 2 {
+                config.max_tokens = (config.context_length / 4).max(1024);
+                config
+                    .sources
+                    .set("max_tokens", crate::config::ConfigSource::AutoConfig);
+            }
+            config
+                .sources
+                .set("endpoint", crate::config::ConfigSource::AutoConfig);
+            config
+                .sources
+                .set("model", crate::config::ConfigSource::AutoConfig);
+            config.sync_default_model_profile();
+
+            let readiness = crate::boot::model::check_model_resource_readiness(
+                Some(spec.id),
+                Some(config.context_length),
+                boot_cache_dir,
+            );
+            if !readiness.model_already_downloaded && readiness.disk_measured && !readiness.disk_ok
+            {
+                let disk_err = anyhow::anyhow!(
+                    "Insufficient free disk space to prepare `{}`: {} MiB free, {} MiB required (includes {} MiB protected reserve)",
+                    spec.file_name,
+                    readiness.available_disk_mb,
+                    readiness.required_disk_mb,
+                    crate::boot::model::GUIDE_MIN_FREE_DISK_RESERVE_MB,
+                );
+                return Err(resolve_failed_local_startup(config, &disk_err));
+            }
+
+            match start_local_fn(
+                spec.id.to_string(),
+                config.context_length,
+                user_explicit_ctx,
+            )
+            .await
+            {
+                Ok((_url, Some(crate::engine::EngineKind::StubHarness), _)) => {
+                    let stub_err = anyhow::anyhow!(
+                        "Refusing non-neural EngineKind::StubHarness as a coding backend"
+                    );
+                    Err(resolve_failed_local_startup(config, &stub_err))
+                }
+                Ok((base_url, _kind, actual_ctx_opt)) => {
+                    config.endpoint = base_url;
+                    if !user_explicit_ctx {
+                        if let Some(actual_ctx) = actual_ctx_opt.filter(|&c| c > 0) {
+                            config.context_length = actual_ctx;
+                        }
+                    }
+                    config.resolve_credentials_for_switched_endpoint_with_keyring(check_keyring);
+                    let local_key = config.api_key.clone();
+                    let coding_readiness = verify_readiness_fn(
+                        config.endpoint.clone(),
+                        config.model.clone(),
+                        local_key.as_ref().map(|k| k.expose().to_string()),
+                    )
+                    .await;
+                    if coding_readiness.level != ReadinessEvidenceLevel::FirstTaskVerified
+                        || !coding_readiness.first_task_verified
+                    {
+                        let api_err = build_readiness_failure_api_error(
+                            "Prepared local neural model",
+                            &config.endpoint,
+                            &config.model,
+                            &coding_readiness,
+                        );
+                        let full_msg = resolve_failed_local_startup(config, &api_err).to_string();
+                        return Err(api_err.context(full_msg));
+                    }
+                    if !user_explicit_ctx {
+                        if let Some(v_ctx) = coding_readiness.context_length.filter(|&c| c > 0) {
+                            config.context_length = v_ctx;
+                        }
+                    }
+                    config.sync_default_model_profile();
+                    io.say(&format!(
+                        "Prepared, started & FirstTaskVerified local neural model `{}` at `{}` (ctx {}).",
+                        config.model,
+                        crate::config::redact_endpoint(&config.endpoint),
+                        config.context_length
+                    ));
+                    Ok(ProvisioningExecutionOutcome::ContinueSession {
+                        boot_server_started: true,
+                    })
+                }
+                Err(err) => Err(resolve_failed_local_startup(config, &err)),
+            }
+        }
+        ProvisioningChoice::ImportOrCacheOnly {
+            model_id,
+            local_gguf_source,
+        } => {
+            let (staged_path, sha256, size_bytes, backup_path) = if let Some(src_path) =
+                local_gguf_source
+            {
+                import_local_gguf_into_boot_cache(&src_path, boot_cache_dir)?
+            } else {
+                let spec = crate::boot::model::find_boot_model_spec(&model_id)
+                    .ok_or_else(|| anyhow::anyhow!("Unknown catalog model slug `{model_id}`"))?;
+                let readiness = crate::boot::model::check_model_resource_readiness(
+                    Some(spec.id),
+                    None,
+                    boot_cache_dir,
+                );
+                if !readiness.model_already_downloaded
+                    && readiness.disk_measured
+                    && !readiness.disk_ok
+                {
+                    anyhow::bail!(
+                            "Insufficient free disk space to stage `{}` in `{}`: {} MiB free, {} MiB required (includes {} MiB reserve)",
+                            spec.file_name,
+                            boot_cache_dir.display(),
+                            readiness.available_disk_mb,
+                            readiness.required_disk_mb,
+                            crate::boot::model::GUIDE_MIN_FREE_DISK_RESERVE_MB
+                        );
+                }
+                let path = stage_model_fn(boot_cache_dir.to_path_buf(), spec).await?;
+                let digest = crate::boot::model::sha256_file(&path)?;
+                let len = std::fs::metadata(&path)?.len();
+                (path, digest, len, None)
+            };
+            let rollback_line = backup_path
+                .as_ref()
+                .map(|bp| format!("  Rollback backup: {}\n", bp.display()))
+                .unwrap_or_default();
+            io.say(&format!(
+                "Staged & SHA-256-verified local GGUF weights (0 servers started, 0 prompts sent):\n  Path   : {}\n  Size   : {} bytes\n  SHA-256: {}\n{}Next steps:\n  selfware --offline\n  selfware --model {}\n  selfware guide --models",
+                staged_path.display(),
+                size_bytes,
+                sha256,
+                rollback_line,
+                model_id
+            ));
+            Ok(ProvisioningExecutionOutcome::ExitCleanly)
+        }
+        ProvisioningChoice::UseHostedEndpoint { endpoint, model } => {
+            crate::boot::offline_fallback::ensure_endpoint_allowed_for_offline_state(
+                &endpoint,
+                config.agent.offline_mode,
+            )?;
+            if crate::config::endpoint_has_userinfo(&endpoint) {
+                return Err(anyhow::Error::new(crate::errors::SelfwareError::Config(
+                    "Refusing hosted endpoint URL containing embedded credentials".to_string(),
+                )));
+            }
+            let candidate_key =
+                resolve_provisioning_api_key_for_endpoint(config, &endpoint, check_keyring);
+            if let Err(transport_err) =
+                crate::config::assert_credential_endpoint_safe(&endpoint, candidate_key.is_some())
+            {
+                return Err(anyhow::Error::new(crate::errors::SelfwareError::Config(
+                    transport_err.to_string(),
+                )));
+            }
+            config.endpoint = endpoint;
+            config.model = model;
+            config
+                .sources
+                .set("endpoint", crate::config::ConfigSource::AutoConfig);
+            config
+                .sources
+                .set("model", crate::config::ConfigSource::AutoConfig);
+            config.resolve_credentials_for_switched_endpoint_with_keyring(check_keyring);
+            let effective_key = config.api_key.clone();
+
+            if effective_key.is_none()
+                && !crate::config::is_local_endpoint(&config.endpoint)
+                && !crate::config::is_keyless_endpoint(&config.endpoint)
+            {
+                let env_hint = if crate::config::is_openrouter_endpoint(&config.endpoint) {
+                    "export SELFWARE_API_KEY=<your-key> (or export OPENROUTER_API_KEY=<your-key>)"
+                } else {
+                    "export SELFWARE_API_KEY=<your-key>"
+                };
+                return Err(anyhow::Error::new(crate::errors::SelfwareError::Config(
+                    format!(
+                        "Hosted provider `{}` (model `{}`) requires an API key, but none is configured (ReadinessEvidenceLevel::Unconfigured / config_written_unverified). Configure credentials first (`{env_hint}` or `selfware config set-key`), then run `selfware llm-doctor`.",
+                        crate::config::redact_endpoint(&config.endpoint),
+                        config.model,
+                    ),
+                )));
+            }
+
+            let readiness = verify_readiness_fn(
+                config.endpoint.clone(),
+                config.model.clone(),
+                effective_key.as_ref().map(|k| k.expose().to_string()),
+            )
+            .await;
+            if readiness.level != ReadinessEvidenceLevel::FirstTaskVerified
+                || !readiness.first_task_verified
+            {
+                return Err(build_readiness_failure_api_error(
+                    "Hosted endpoint",
+                    &config.endpoint,
+                    &config.model,
+                    &readiness,
+                ));
+            }
+            if let Some(served) = readiness.served_model.filter(|s| !s.trim().is_empty()) {
+                config.model = served;
+            }
+            let user_explicit_ctx =
+                crate::config::unpack::provenance_is_user_set(config, "context_length");
+            let user_explicit_max_tok =
+                crate::config::unpack::provenance_is_user_set(config, "max_tokens");
+            if !user_explicit_ctx {
+                if let Some(v_ctx) = readiness.context_length.filter(|&c| c > 0) {
+                    config.context_length = v_ctx;
+                    config
+                        .sources
+                        .set("context_length", crate::config::ConfigSource::AutoConfig);
+                    if !user_explicit_max_tok && config.max_tokens > config.context_length / 2 {
+                        config.max_tokens = (config.context_length / 2).max(1024);
+                        config
+                            .sources
+                            .set("max_tokens", crate::config::ConfigSource::AutoConfig);
+                    }
+                }
+            }
+            config.sync_default_model_profile();
+
+            io.say(&format!(
+                "Verified hosted endpoint `{}` (model `{}`, ReadinessEvidenceLevel::FirstTaskVerified). Privacy: prompts and selected workspace context are transmitted over HTTPS to this provider.",
+                crate::config::redact_endpoint(&config.endpoint),
+                config.model
+            ));
+            Ok(ProvisioningExecutionOutcome::ContinueSession {
+                boot_server_started: false,
+            })
+        }
+        ProvisioningChoice::Cancel => {
+            io.say(&format_deterministic_offline_setup_help(config));
+            Ok(ProvisioningExecutionOutcome::ExitCleanly)
+        }
+    }
+}
+
+async fn run_live_informed_provisioning_choice(
+    config: &mut Config,
+) -> Result<ProvisioningExecutionOutcome> {
+    let ctx = ProvisioningPromptContext::probe_live(config).await;
+    let boot_cache_dir = ctx.boot_cache_dir.clone();
+    let mut io = crate::boot::wizard::StdinIo;
+    let choice = prompt_informed_provisioning_choice_io(&mut io, &ctx)?;
+    execute_informed_provisioning_choice_inner(
+        &mut io,
+        choice,
+        config,
+        &boot_cache_dir,
+        None,
+        true,
+        |endpoint, model| async move {
+            crate::boot::endpoint_scout::probe_openai_endpoint(
+                &endpoint,
+                "Existing Local Server",
+                crate::boot::endpoint_scout::fallback_env_api_key_for_endpoint(&endpoint)
+                    .as_deref()
+                    .map(String::as_str),
+                Some(&model),
+                None,
+                None,
+                std::time::Duration::from_secs(3),
+            )
+            .await
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Local server `{}` did not respond to `/v1/models` with a verified non-stub chat model",
+                    crate::config::redact_endpoint(&endpoint)
+                )
+            })
+        },
+        |cache_dir, spec| async move {
+            crate::boot::model::ensure_model_spec(&cache_dir, spec).await
+        },
+        |model_id, ctx_len, user_explicit_ctx| async move {
+            let url =
+                crate::boot::model::ensure_background_boot_server_for_model_with_context_provenance(
+                    Some(&model_id),
+                    Some(ctx_len),
+                    user_explicit_ctx,
+                )
+                .await?;
+            Ok((
+                url,
+                crate::boot::model::active_boot_server_kind(),
+                crate::boot::model::active_native_boot_server_context(),
+            ))
+        },
+        |endpoint, model, api_key| async move {
+            crate::boot::verify_coding_readiness_evidence(
+                &endpoint,
+                &model,
+                api_key.as_deref(),
+                std::time::Duration::from_secs(20),
+            )
+            .await
+        },
+    )
+    .await
 }
 
 /// Returns `true` (skip calibration) when:
@@ -453,6 +1825,28 @@ fn tui_launch_block_reason(stdin_is_tty: bool, stdout_is_tty: bool) -> Option<&'
 }
 
 fn apply_session_model_overrides(cli: &Cli, config: &mut Config) -> Result<()> {
+    // ── Global --endpoint override ──
+    if let Some(ref endpoint) = cli.endpoint {
+        let endpoint = endpoint.trim();
+        anyhow::ensure!(
+            !endpoint.is_empty(),
+            "--endpoint must not be empty — it overrides the `endpoint` key in the configuration"
+        );
+        if crate::safety::functiongemma_guardrail::check_ssrf_metadata_url(endpoint).is_some() {
+            anyhow::bail!(
+                "Refused link-local, metadata, zone-ID, or nonstandard-loopback SSRF endpoint URL: {}",
+                crate::config::redact_endpoint(endpoint)
+            );
+        }
+        config.endpoint = endpoint.to_string();
+        config.sources.set(
+            "endpoint",
+            crate::config::ConfigSource::CliArg("--endpoint".into()),
+        );
+        crate::config::normalize_legacy_model_override(&config.endpoint, &mut config.model);
+        config.resolve_credentials_for_switched_endpoint();
+    }
+
     // ── Global --model override (Claude Code / Codex / Gemini parity) ──
     // Overrides the config `model` key for this session. Long-only on
     // purpose: `-m` stays --mode for existing scripts. Applied before
@@ -493,7 +1887,7 @@ fn apply_session_model_overrides(cli: &Cli, config: &mut Config) -> Result<()> {
         }
     }
 
-    if cli.profile.is_some() || cli.model.is_some() {
+    if cli.endpoint.is_some() || cli.profile.is_some() || cli.model.is_some() {
         config.validate()?;
     }
 
@@ -571,14 +1965,35 @@ fn answer_event_emitter(
 }
 
 pub(crate) fn write_headless_line_to<W: std::io::Write>(mut writer: W, line: &str) -> Result<()> {
-    writeln!(writer, "{line}")?;
-    writer.flush()?;
+    writeln!(writer, "{line}").map_err(crate::errors::map_output_io_error)?;
+    writer.flush().map_err(crate::errors::map_output_io_error)?;
     Ok(())
 }
 
 pub(crate) fn write_headless_stdout_line(line: &str) -> Result<()> {
     let stdout = std::io::stdout();
     write_headless_line_to(stdout.lock(), line)
+}
+
+pub(crate) fn session_result_json_with_verification(
+    result: &headless::SessionResult,
+    grounding: Option<&crate::agent::citation_check::GroundingStatus>,
+    verification: Option<&crate::agent::VerificationSummary>,
+) -> Option<String> {
+    let base = headless::session_result_json(result, grounding)?;
+    let line = if let Some(ver) = verification {
+        let ver_json = serde_json::to_string(ver).ok()?;
+        let head = base.strip_suffix('}')?;
+        let sep = if head.ends_with('{') { "" } else { "," };
+        format!("{head}{sep}\"verification\":{ver_json}}}")
+    } else {
+        base
+    };
+    if line.contains('\n') || line.contains('\r') {
+        return None;
+    }
+    serde_json::from_str::<serde_json::Value>(&line).ok()?;
+    Some(line)
 }
 
 pub(crate) fn emit_structured_result_to<W: std::io::Write>(
@@ -591,7 +2006,14 @@ pub(crate) fn emit_structured_result_to<W: std::io::Write>(
 ) -> Result<Option<String>> {
     let _ = headless::emit_result;
     let result = build_session_result(agent, run_result, duration_ms, answer, baseline);
-    let line = headless::try_emit_result_to(writer, &result, agent.grounding_status().as_ref())?;
+    let ver_summary = agent.verification_summary();
+    let line = session_result_json_with_verification(
+        &result,
+        agent.grounding_status().as_ref(),
+        ver_summary.as_ref(),
+    )
+    .ok_or_else(|| anyhow::anyhow!("failed to serialize headless structured session result"))?;
+    write_headless_line_to(writer, &line)?;
     if run_result.is_err() {
         crate::mark_failure_reported();
     }
@@ -806,8 +2228,9 @@ async fn emit_preflight_endpoint_failure(config: &Config, err: anyhow::Error) ->
         println!("{payload}");
         crate::mark_failure_reported();
     }
-    Err(anyhow::anyhow!(format_preflight_endpoint_error(
-        &err, &diag
+    let formatted_msg = format_preflight_endpoint_error(&err, &diag);
+    Err(anyhow::Error::new(crate::errors::SelfwareError::Api(
+        crate::errors::ApiError::Network(formatted_msg),
     )))
 }
 
@@ -845,6 +2268,7 @@ pub(crate) async fn preflight_llm_endpoint(config: &Config) -> Result<()> {
     Ok(())
 }
 
+#[allow(dead_code)]
 fn env_flag_truthy(name: &str) -> bool {
     std::env::var(name).ok().is_some_and(|v| {
         matches!(
@@ -854,10 +2278,12 @@ fn env_flag_truthy(name: &str) -> bool {
     })
 }
 
+#[allow(dead_code)]
 pub(crate) fn endpoint_scout_opted_in() -> bool {
     env_flag_truthy("SELFWARE_FUNCTIONGEMMA_SCOUT") || env_flag_truthy("SELFWARE_ENDPOINT_FALLBACK")
 }
 
+#[allow(dead_code)]
 pub(crate) fn apply_scouted_endpoint_to_config(
     config: &mut Config,
     scouted: &crate::boot::endpoint_scout::ScoutedEndpoint,
@@ -937,7 +2363,12 @@ pub(crate) fn apply_scouted_endpoint_to_config(
 
     config.endpoint = profile.endpoint.clone();
     config.model = profile.model.clone();
-    config.api_key = profile.api_key.clone();
+    if profile.api_key.is_some() {
+        config.api_key = profile.api_key.clone();
+    } else {
+        config.resolve_credentials_for_switched_endpoint();
+        profile.api_key = config.api_key.clone();
+    }
     config.max_tokens = profile.max_tokens;
     config.temperature = profile.temperature;
     config.context_length = profile.context_length;
@@ -968,14 +2399,20 @@ pub(crate) fn apply_scouted_endpoint_to_config(
     crate::token_count::set_configured_model(&config.model);
 }
 
-/// Day-0 headless preflight with endpoint rescue: when the primary endpoint is
-/// unreachable and `SELFWARE_FUNCTIONGEMMA_SCOUT` or `SELFWARE_ENDPOINT_FALLBACK`
-/// is enabled, scout for a live fallback endpoint before `Agent::new(config)`.
-/// All rescue diagnostics go strictly to `stderr` so JSON stdout stays pure.
-pub(crate) async fn preflight_or_rescue_llm_endpoint(
+/// Day-0 headless preflight (`P1.1`):
+/// - When `--offline` / `SELFWARE_OFFLINE=1` (`is_offline_forced`) is active, enforces
+///   zero non-loopback egress (letting `Agent::new` activate `OfflineFallbackController`
+///   when a cached local GGUF exists).
+/// - When `--allow-offline-fallback` (`is_explicit_offline_fallback_opt_in`) is explicitly
+///   active and the primary endpoint fails preflight with a connectivity error, returns
+///   `Ok(true)` if a verified local offline GGUF is cached so the caller immediately
+///   activates `OfflineFallbackController` on `Agent` and records a structured
+///   [`crate::boot::offline_fallback::BackendChangeEvent`].
+/// - Otherwise NEVER silently switches backends in headless runs! Fails closed honestly.
+pub(crate) async fn preflight_or_rescue_llm_endpoint_with_fallback_intent(
     config: &mut Config,
     quiet: bool,
-) -> Result<()> {
+) -> Result<bool> {
     if crate::boot::offline_fallback::is_offline_forced(config) {
         if let Err(offline_err) =
             crate::boot::offline_fallback::ensure_endpoint_allowed_for_offline_state(
@@ -986,39 +2423,76 @@ pub(crate) async fn preflight_or_rescue_llm_endpoint(
             if config.source_of("endpoint") == crate::config::ConfigSource::Default
                 && crate::boot::offline_fallback::has_cached_offline_gguf_for_host()
             {
-                return Ok(());
+                return Ok(false);
             }
             return Err(offline_err);
         }
+        return Ok(false);
     }
     let primary_err = match crate::llm_doctor::preflight_endpoint(config).await {
         Ok(preflight) => {
             if let Some(advisory) = preflight.advisory(config) {
                 eprintln!("{advisory}");
             }
-            return Ok(());
+            return Ok(false);
         }
         Err(err) => err,
     };
 
-    if endpoint_scout_opted_in() {
+    let err_text = format!("{primary_err:#}");
+    if crate::boot::offline_fallback::is_explicit_offline_fallback_opt_in(config)
+        && crate::boot::offline_fallback::is_offline_connectivity_error(&err_text)
+        && crate::boot::offline_fallback::has_cached_offline_gguf_for_host()
+    {
+        if !quiet {
+            eprintln!(
+                "Primary endpoint `{}` unreachable ({primary_err}); `--allow-offline-fallback` active -- switching to local zero-egress FunctionGemma 270M neural fallback.",
+                crate::config::redact_endpoint(&config.endpoint),
+            );
+        }
+        return Ok(true);
+    }
+
+    if env_flag_truthy("SELFWARE_ENDPOINT_FALLBACK")
+        && ["SELFWARE_FALLBACK_ENDPOINT", "SELFWARE_LOCAL_ENDPOINT"]
+            .iter()
+            .any(|k| std::env::var(k).ok().is_some_and(|v| !v.trim().is_empty()))
+    {
         let report = crate::boot::endpoint_scout::scout_and_select_endpoint(config, true).await;
-        if let Some(chosen) = report.selected().cloned() {
+        if let Some(chosen) = report
+            .selected()
+            .filter(|c| c.provider.starts_with("Env ("))
+            .cloned()
+        {
             apply_scouted_endpoint_to_config(config, &chosen);
             if !quiet {
                 eprintln!(
-                    "Day-0 endpoint rescue: `{}` unreachable ({}); switched to `{}` (`{}`)",
+                    "Day-0 endpoint rescue: `{}` unreachable ({primary_err}); switched to explicit fallback `{}` (`{}`)",
                     crate::config::redact_endpoint(&report.failed_endpoint),
-                    primary_err,
                     crate::config::redact_endpoint(&config.endpoint),
-                    config.model
+                    config.model,
                 );
             }
-            return preflight_llm_endpoint(config).await;
+            if let Ok(preflight) = crate::llm_doctor::preflight_endpoint(config).await {
+                if let Some(advisory) = preflight.advisory(config) {
+                    eprintln!("{advisory}");
+                }
+                return Ok(false);
+            }
         }
     }
 
-    emit_preflight_endpoint_failure(config, primary_err).await
+    emit_preflight_endpoint_failure(config, primary_err).await?;
+    Ok(false)
+}
+
+#[allow(dead_code)]
+pub(crate) async fn preflight_or_rescue_llm_endpoint(
+    config: &mut Config,
+    quiet: bool,
+) -> Result<()> {
+    let _ = preflight_or_rescue_llm_endpoint_with_fallback_intent(config, quiet).await?;
+    Ok(())
 }
 
 /// Print the end-of-run summary for a resumed run — the same block a fresh
@@ -1114,7 +2588,7 @@ fn resume_named_session_or_bail(
     }
 }
 
-pub(crate) fn raw_args_request_json<I, S>(args: I) -> bool
+fn raw_args_detect_subcommand<I, S>(args: I) -> Option<String>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<std::ffi::OsStr>,
@@ -1125,32 +2599,148 @@ where
         if s == "--" {
             break;
         }
-        if s == "--json"
-            || s == "--schemas-json"
-            || s.eq_ignore_ascii_case("--format=json")
-            || s.eq_ignore_ascii_case("--format=stream-json")
-            || s == "--output-format=json"
-            || s == "--output-format=stream-json"
-        {
-            return true;
+        if matches!(
+            s.as_ref(),
+            "-p" | "--prompt"
+                | "-c"
+                | "--config"
+                | "-C"
+                | "--workdir"
+                | "-m"
+                | "--mode"
+                | "--endpoint"
+                | "--model"
+                | "--sandbox-image"
+                | "--theme"
+                | "--max-turns"
+                | "--max-iterations"
+                | "--max-budget-tokens"
+                | "--max-wall-secs"
+                | "--max-cost-usd"
+                | "--resume-session"
+                | "--output-format"
+                | "--profile"
+                | "--format"
+        ) {
+            let _ = iter.next();
+            continue;
+        }
+        if s.starts_with('-') {
+            continue;
+        }
+        return Some(s.into_owned());
+    }
+    None
+}
+
+fn raw_args_scan_json_flags<I, S>(args: I) -> (bool, Option<HeadlessOutputFormat>)
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let collected: Vec<std::ffi::OsString> = args
+        .into_iter()
+        .map(|a| a.as_ref().to_os_string())
+        .collect();
+    let is_graph_subcmd = raw_args_detect_subcommand(&collected).as_deref() == Some("graph");
+
+    let mut wants_json = false;
+    let mut headless_fmt: Option<HeadlessOutputFormat> = None;
+    let mut iter = collected.iter().skip(1);
+    while let Some(arg) = iter.next() {
+        let s = arg.to_string_lossy();
+        if s == "--" {
+            break;
+        }
+        if s == "--schemas-json" {
+            wants_json = true;
+            continue;
+        }
+        if s == "--json" || s == "--output-format=json" {
+            wants_json = true;
+            if headless_fmt != Some(HeadlessOutputFormat::StreamJson) {
+                headless_fmt = Some(HeadlessOutputFormat::Json);
+            }
+            continue;
+        }
+        if s == "--output-format=stream-json" {
+            wants_json = true;
+            headless_fmt = Some(HeadlessOutputFormat::StreamJson);
+            continue;
+        }
+        if !is_graph_subcmd {
+            if s.eq_ignore_ascii_case("--format=json") {
+                wants_json = true;
+                if headless_fmt != Some(HeadlessOutputFormat::StreamJson) {
+                    headless_fmt = Some(HeadlessOutputFormat::Json);
+                }
+                continue;
+            }
+            if s.eq_ignore_ascii_case("--format=stream-json") {
+                wants_json = true;
+                headless_fmt = Some(HeadlessOutputFormat::StreamJson);
+                continue;
+            }
         }
         if s == "--output-format" {
             if let Some(next_val) = iter.next() {
-                let v = next_val.as_ref().to_string_lossy();
-                if v == "json" || v == "stream-json" {
-                    return true;
+                let v = next_val.to_string_lossy();
+                if v == "stream-json" {
+                    wants_json = true;
+                    headless_fmt = Some(HeadlessOutputFormat::StreamJson);
+                } else if v == "json" {
+                    wants_json = true;
+                    if headless_fmt != Some(HeadlessOutputFormat::StreamJson) {
+                        headless_fmt = Some(HeadlessOutputFormat::Json);
+                    }
                 }
             }
         } else if s == "--format" {
             if let Some(next_val) = iter.next() {
-                let v = next_val.as_ref().to_string_lossy();
-                if v.eq_ignore_ascii_case("json") || v.eq_ignore_ascii_case("stream-json") {
-                    return true;
+                if !is_graph_subcmd {
+                    let v = next_val.to_string_lossy();
+                    if v.eq_ignore_ascii_case("stream-json") {
+                        wants_json = true;
+                        headless_fmt = Some(HeadlessOutputFormat::StreamJson);
+                    } else if v.eq_ignore_ascii_case("json") {
+                        wants_json = true;
+                        if headless_fmt != Some(HeadlessOutputFormat::StreamJson) {
+                            headless_fmt = Some(HeadlessOutputFormat::Json);
+                        }
+                    }
                 }
             }
         }
     }
-    false
+    (wants_json, headless_fmt)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn raw_args_request_json<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    raw_args_scan_json_flags(args).0
+}
+
+pub(crate) fn raw_args_request_stream_json<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    raw_args_scan_json_flags(args).1 == Some(HeadlessOutputFormat::StreamJson)
+}
+
+pub(crate) fn format_cli_json_payload<T: serde::Serialize + ?Sized>(
+    payload: &T,
+    stream_json_compact: bool,
+) -> serde_json::Result<String> {
+    if stream_json_compact {
+        serde_json::to_string(payload)
+    } else {
+        serde_json::to_string_pretty(payload)
+    }
 }
 
 pub(crate) fn build_version_json_payload() -> serde_json::Value {
@@ -1231,6 +2821,12 @@ pub(crate) fn actionable_cli_error_guidance(raw_message: &str) -> Option<CliErro
         return Some(CliErrorGuidance {
             why: "The configured `model` identifier is not served by the target endpoint.",
             fix: "Run `selfware llm-doctor` to list served models, or override for one command with `selfware --model <MODEL_ID> ...`.",
+        });
+    }
+    if lower.contains("provider_selection") || lower.contains("explicit host/provider choice") {
+        return Some(CliErrorGuidance {
+            why: "Unconfigured unattended/headless execution refuses to send workspace prompts to the compiled hosted default without an explicit provider choice.",
+            fix: "Pass `--offline` (local neural engine), `--endpoint <url> --model <id>`, `--config <path>`, or run `selfware guide --use <slug> --yes` first.",
         });
     }
     if lower.contains("requires confirmation")
@@ -1352,18 +2948,66 @@ pub(crate) enum EarlyCliParseOutcome {
     },
 }
 
+static DOCTOR_REPORT_ONLY_REQUESTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn set_doctor_report_only_requested(enabled: bool) {
+    DOCTOR_REPORT_ONLY_REQUESTED.store(enabled, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub(crate) fn is_doctor_report_only_requested() -> bool {
+    DOCTOR_REPORT_ONLY_REQUESTED.load(std::sync::atomic::Ordering::Acquire)
+        || env_flag_truthy("SELFWARE_DOCTOR_REPORT_ONLY")
+}
+
+fn strip_doctor_report_only_arg(
+    raw_args: &[std::ffi::OsString],
+) -> (Vec<std::ffi::OsString>, bool) {
+    let mut has_doctor_cmd = false;
+    let mut has_report_only = false;
+    for arg in raw_args.iter().skip(1).take_while(|a| *a != "--") {
+        let s = arg.to_string_lossy();
+        if s == "doctor" || s == "llm-doctor" {
+            has_doctor_cmd = true;
+        } else if s == "--report-only" {
+            has_report_only = true;
+        }
+    }
+    if !has_doctor_cmd || !has_report_only {
+        return (raw_args.to_vec(), false);
+    }
+    let mut stripped = Vec::with_capacity(raw_args.len());
+    let mut after_double_dash = false;
+    for (idx, arg) in raw_args.iter().enumerate() {
+        if idx > 0 && !after_double_dash {
+            let s = arg.to_string_lossy();
+            if s == "--" {
+                after_double_dash = true;
+            } else if s == "--report-only" {
+                continue;
+            }
+        }
+        stripped.push(arg.clone());
+    }
+    (stripped, true)
+}
+
 pub(crate) fn parse_cli_with_early_json_args<I, T>(itr: I) -> EarlyCliParseOutcome
 where
     I: IntoIterator<Item = T>,
     T: Into<std::ffi::OsString> + Clone,
 {
-    let os_args: Vec<std::ffi::OsString> = itr.into_iter().map(Into::into).collect();
-    let raw_wants_json = raw_args_request_json(&os_args);
+    let raw_os_args: Vec<std::ffi::OsString> = itr.into_iter().map(Into::into).collect();
+    let (os_args, report_only_flag) = strip_doctor_report_only_arg(&raw_os_args);
+    set_doctor_report_only_requested(report_only_flag);
+    let (raw_wants_json, raw_headless_format) = raw_args_scan_json_flags(&os_args);
 
     match Cli::try_parse_from(&os_args) {
         Ok(mut cli) => {
-            if raw_wants_json && !is_structured_format(cli.output_format) {
-                cli.output_format = HeadlessOutputFormat::Json;
+            if let Some(fmt) = raw_headless_format {
+                if !is_structured_format(cli.output_format) {
+                    cli.output_format = fmt;
+                }
             }
             let json_requested = raw_wants_json || is_structured_format(cli.output_format);
             EarlyCliParseOutcome::Parsed {
@@ -1455,8 +3099,10 @@ where
                 if rewritten != os_args {
                     match Cli::try_parse_from(&rewritten) {
                         Ok(mut cli) => {
-                            if raw_wants_json && !is_structured_format(cli.output_format) {
-                                cli.output_format = HeadlessOutputFormat::Json;
+                            if let Some(fmt) = raw_headless_format {
+                                if !is_structured_format(cli.output_format) {
+                                    cli.output_format = fmt;
+                                }
                             }
                             let json_requested =
                                 raw_wants_json || is_structured_format(cli.output_format);
@@ -1537,6 +3183,8 @@ fn cli_command_name(cli: &Cli) -> &'static str {
         Some(Commands::Access { .. }) => "access",
         Some(Commands::Schedule { .. }) => "schedule",
         Some(Commands::Mobile { .. }) => "mobile",
+        Some(Commands::AutoConfig(_)) => "auto-config",
+        Some(Commands::Unpack { .. }) => "unpack",
         Some(Commands::Run { .. }) => "run",
         Some(_) => "subcommand",
         None if cli.prompt.is_some() => "prompt",
@@ -1545,41 +3193,158 @@ fn cli_command_name(cli: &Cli) -> &'static str {
 }
 
 pub async fn run() -> Result<()> {
-    let (cli, json_requested) = match parse_cli_with_early_json_args(std::env::args_os()) {
+    let raw_os_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let stream_json_requested = raw_args_request_stream_json(&raw_os_args);
+    let (cli, json_requested) = match parse_cli_with_early_json_args(raw_os_args) {
         EarlyCliParseOutcome::Parsed {
             cli,
             json_requested,
         } => (*cli, json_requested),
         EarlyCliParseOutcome::VersionJson(payload) => {
-            write_headless_stdout_line(&serde_json::to_string_pretty(&payload)?)?;
+            write_headless_stdout_line(&format_cli_json_payload(&payload, stream_json_requested)?)?;
             return Ok(());
         }
         EarlyCliParseOutcome::DisplayExit(err) => err.exit(),
         EarlyCliParseOutcome::ParseErrorJson { err, payload } => {
-            write_headless_stdout_line(&serde_json::to_string_pretty(&payload)?)?;
+            write_headless_stdout_line(&format_cli_json_payload(&payload, stream_json_requested)?)?;
             eprintln!("{err}");
             std::process::exit(err.exit_code());
         }
     };
 
+    if cli.quiet {
+        output::set_quiet(true);
+    }
     if json_requested {
         output::set_json_mode(true);
     }
+    let stream_compact =
+        stream_json_requested || matches!(cli.output_format, HeadlessOutputFormat::StreamJson);
     let cmd_label = cli_command_name(&cli);
     let mut json_stdout_emitted = false;
     let res = run_cli_dispatched_boxed(cli, &mut json_stdout_emitted).await;
     if let Err(ref err) = res {
-        if json_requested && !json_stdout_emitted && !crate::failure_reported() {
+        if json_requested
+            && !json_stdout_emitted
+            && !crate::failure_reported()
+            && !crate::errors::is_broken_output_pipe_error(err)
+        {
             let kind = if format!("{err:#}").contains("offline_egress_blocked") {
                 "offline_egress_blocked"
             } else {
                 "command_error"
             };
             let payload = build_cli_error_json(kind, Some(cmd_label), &format!("{err:#}"));
-            let _ = write_headless_stdout_line(&serde_json::to_string_pretty(&payload)?);
+            let _ = write_headless_stdout_line(&format_cli_json_payload(&payload, stream_compact)?);
         }
     }
     res
+}
+
+/// Fail closed with [`crate::errors::AgentError::ConfirmationRequired`] (`exit 6`)
+/// whenever a destructive or secret-prompting CLI command lacks explicit confirmation
+/// and cannot safely prompt an interactive human operator (`unattended || !stdin_is_tty || !stderr_is_tty`).
+pub(crate) fn require_interactive_cli_confirmation(
+    action_label: &str,
+    remediation: &str,
+    unattended: bool,
+    stdin_is_tty: bool,
+    stderr_is_tty: bool,
+) -> Result<()> {
+    if unattended || !stdin_is_tty || !stderr_is_tty {
+        return Err(
+            anyhow::Error::new(crate::errors::AgentError::ConfirmationRequired {
+                tool_name: action_label.to_string(),
+            })
+            .context(remediation.to_string()),
+        );
+    }
+    Ok(())
+}
+
+/// Peek whether the active `selfware.toml` / `--config` file configures
+/// `agent.offline_mode = true` so early-dispatch subcommands (`models`, `boot`,
+/// `engine`, `guide`) latch process-wide zero-egress enforcement before running.
+pub(crate) fn peek_config_offline_mode(
+    explicit_cli_config: Option<&str>,
+    resolved_config_path: Option<&str>,
+    original_cwd: Option<&std::path::Path>,
+) -> bool {
+    fn toml_file_sets_offline(path: &std::path::Path) -> Option<bool> {
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        if !meta.file_type().is_file() || meta.len() > 1024 * 1024 {
+            return None;
+        }
+        let raw = std::fs::read_to_string(path).ok()?;
+        let parsed: toml::Value = toml::from_str(&raw).ok()?;
+        parsed
+            .get("agent")
+            .and_then(|a| a.get("offline_mode"))
+            .and_then(toml::Value::as_bool)
+    }
+
+    if explicit_cli_config.is_some() {
+        return resolved_config_path
+            .map(std::path::Path::new)
+            .and_then(toml_file_sets_offline)
+            .unwrap_or(false);
+    }
+    if let Ok(env_cfg) = std::env::var("SELFWARE_CONFIG") {
+        let trimmed = env_cfg.trim();
+        if !trimmed.is_empty() {
+            let p = std::path::PathBuf::from(trimmed);
+            let full = if p.is_relative() {
+                original_cwd.map(|c| c.join(&p)).unwrap_or(p)
+            } else {
+                p
+            };
+            return toml_file_sets_offline(&full).unwrap_or(false);
+        }
+    }
+    if let Some(p) = resolved_config_path {
+        if let Some(flag) = toml_file_sets_offline(std::path::Path::new(p)) {
+            if flag {
+                return true;
+            }
+            if crate::config::trust::is_config_trusted(std::path::Path::new(p)) {
+                return false;
+            }
+        }
+    }
+    let local = std::path::Path::new("selfware.toml");
+    if let Some(flag) = toml_file_sets_offline(local) {
+        if flag {
+            return true;
+        }
+        if crate::config::trust::is_config_trusted(local) {
+            return false;
+        }
+    }
+    dirs::home_dir()
+        .map(|h| h.join(".config/selfware/config.toml"))
+        .and_then(|p| toml_file_sets_offline(&p))
+        .unwrap_or(false)
+}
+
+/// Select a chat-capable model ID for `selfware auto-config`, failing closed
+/// when the endpoint serves only embedding or reranker models.
+pub(crate) fn select_autoconfig_chat_model_id(
+    explicit_model: Option<String>,
+    served_model_ids: &[String],
+) -> Result<String> {
+    if let Some(explicit) = explicit_model {
+        return Ok(explicit);
+    }
+    if let Some(found) = served_model_ids
+        .iter()
+        .find(|id| !crate::config::unpack::is_non_chat_model_id(id))
+    {
+        return Ok(found.clone());
+    }
+    anyhow::bail!(
+        "No chat-capable models found at endpoint (served models do not support chat: {})",
+        served_model_ids.join(", ")
+    )
 }
 
 #[inline(never)]
@@ -1597,6 +3362,11 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
         crate::boot::offline_fallback::set_process_offline_mode(true);
         std::env::set_var("SELFWARE_OFFLINE", "1");
     }
+    if cli.allow_offline_fallback
+        || crate::boot::offline_fallback::is_process_allow_offline_fallback()
+    {
+        crate::boot::offline_fallback::set_process_allow_offline_fallback(true);
+    }
 
     // Initialize telemetry after latching offline mode so non-loopback OTLP export fails closed.
     init_tracing();
@@ -1605,15 +3375,18 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
         anyhow::bail!(reason);
     }
 
-    // Apply --no-color early to disable all color output
-    if cli.no_color || std::env::var("NO_COLOR").is_ok() {
-        colored::control::set_override(false);
+    if cli.quiet {
+        output::set_quiet(true);
     }
 
-    // Apply --ascii mode (or SELFWARE_ASCII env var) for terminals without emoji support
-    if cli.ascii || std::env::var("SELFWARE_ASCII").is_ok() {
-        crate::ui::style::set_ascii_mode(true);
-    }
+    let theme_explicitly_set = std::env::args_os().any(|arg| {
+        arg.to_str()
+            .map(|s| s == "--theme" || s.starts_with("--theme="))
+            .unwrap_or(false)
+    });
+
+    // Apply CLI and environment accessibility settings immediately before early subcommands run.
+    apply_production_ui_accessibility(&cli, None, theme_explicitly_set);
 
     // Capture the original working directory BEFORE -C changes it.
     // This is needed so that config file paths (both explicit and default
@@ -1627,6 +3400,21 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
         cli.config.as_deref(),
         cli.workdir.is_some(),
         original_cwd.as_deref(),
+    );
+
+    // Load & apply saved `[ui]` accessibility settings (`ascii_only`, `no_color`,
+    // `reduced_motion`, `keyboard_only`) BEFORE `-C` banners and early-return
+    // subcommands (`trust`, `engine`, `models`, `guide`, `tour`, `boot`, `doctor`, `§3.5`).
+    let early_ui_accessibility = peek_config_ui_accessibility(
+        cli.config.as_deref(),
+        config_path.as_deref(),
+        original_cwd.as_deref(),
+    );
+    apply_production_ui_accessibility_with_peeked(
+        &cli,
+        early_ui_accessibility.ui.as_ref(),
+        Some(&early_ui_accessibility),
+        theme_explicitly_set,
     );
 
     // Change to working directory (skip for `Commands::Schedule`, which treats
@@ -1695,7 +3483,10 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
                         "target_path": canon.display().to_string(),
                         "currently_trusted": currently_trusted,
                     });
-                    println!("{}", serde_json::to_string_pretty(&payload)?);
+                    write_headless_stdout_line(&format_cli_json_payload(
+                        &payload,
+                        matches!(cli.output_format, HeadlessOutputFormat::StreamJson),
+                    )?)?;
                     *json_stdout_emitted = true;
                 } else if !cli.quiet {
                     println!(
@@ -1708,25 +3499,25 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
             }
             let confirmed = *yes || cli.yolo;
             if !confirmed {
-                if cli.unattended {
-                    anyhow::bail!(
-                        "Refusing to revoke trust for '{}' in --no-input / --unattended mode without `--yes` or `--force`. Re-run with `selfware trust {} --revoke --yes`.",
+                require_interactive_cli_confirmation(
+                    "trust --revoke",
+                    &format!(
+                        "Refusing to revoke trust for '{}' without interactive confirmation. Re-run with `selfware trust {} --revoke --yes`.",
                         canon.display(),
                         path
-                    );
-                }
-                if std::io::IsTerminal::is_terminal(&std::io::stdin())
-                    && std::io::IsTerminal::is_terminal(&std::io::stderr())
-                {
-                    use std::io::Write;
-                    eprint!("Revoke trust for {}? [y/N]: ", canon.display());
-                    std::io::stderr().flush()?;
-                    let mut answer = String::new();
-                    std::io::stdin().read_line(&mut answer)?;
-                    if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
-                        eprintln!("Aborted (trust unchanged).");
-                        return Ok(());
-                    }
+                    ),
+                    cli.unattended,
+                    std::io::IsTerminal::is_terminal(&std::io::stdin()),
+                    std::io::IsTerminal::is_terminal(&std::io::stderr()),
+                )?;
+                use std::io::Write;
+                eprint!("Revoke trust for {}? [y/N]: ", canon.display());
+                std::io::stderr().flush()?;
+                let mut answer = String::new();
+                std::io::stdin().read_line(&mut answer)?;
+                if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+                    eprintln!("Aborted (trust unchanged).");
+                    return Ok(());
                 }
             }
             let removed = crate::config::trust::remove_trusted_config(&cfg_path)?;
@@ -1736,7 +3527,10 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
                     "status": if removed { "revoked" } else { "was_not_trusted" },
                     "target_path": canon.display().to_string(),
                 });
-                println!("{}", serde_json::to_string_pretty(&payload)?);
+                write_headless_stdout_line(&format_cli_json_payload(
+                    &payload,
+                    matches!(cli.output_format, HeadlessOutputFormat::StreamJson),
+                )?)?;
                 *json_stdout_emitted = true;
             } else if !cli.quiet {
                 if removed {
@@ -1765,7 +3559,10 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
                     "sha256": sha256_hex,
                     "already_trusted": currently_trusted,
                 });
-                println!("{}", serde_json::to_string_pretty(&payload)?);
+                write_headless_stdout_line(&format_cli_json_payload(
+                    &payload,
+                    matches!(cli.output_format, HeadlessOutputFormat::StreamJson),
+                )?)?;
                 *json_stdout_emitted = true;
             } else if !cli.quiet {
                 println!(
@@ -1786,7 +3583,10 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
                 "status": "trusted",
                 "trusted_path": canon.display().to_string(),
             });
-            println!("{}", serde_json::to_string_pretty(&payload)?);
+            write_headless_stdout_line(&format_cli_json_payload(
+                &payload,
+                matches!(cli.output_format, HeadlessOutputFormat::StreamJson),
+            )?)?;
             *json_stdout_emitted = true;
         } else if !cli.quiet {
             println!("Trusted {}", canon.display());
@@ -1820,7 +3620,13 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
                             "tree": tree,
                             "output": out.trim_end(),
                         });
-                        println!("{}", serde_json::to_string_pretty(&payload)?);
+                        println!(
+                            "{}",
+                            format_cli_json_payload(
+                                &payload,
+                                matches!(cli.output_format, HeadlessOutputFormat::StreamJson),
+                            )?
+                        );
                         *json_stdout_emitted = true;
                     } else {
                         print!("{out}");
@@ -1857,7 +3663,13 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
                             "limit": limit,
                             "output": out.trim_end(),
                         });
-                        println!("{}", serde_json::to_string_pretty(&payload)?);
+                        println!(
+                            "{}",
+                            format_cli_json_payload(
+                                &payload,
+                                matches!(cli.output_format, HeadlessOutputFormat::StreamJson),
+                            )?
+                        );
                         *json_stdout_emitted = true;
                     } else {
                         print!("{out}");
@@ -1871,6 +3683,7 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
             let log = crate::lifecycle::EventLog::default_location();
             let alive = |pid: u32| crate::supervision::run_registry::owner_pid_alive(pid, None);
             let json_mode = is_structured_format(cli.output_format);
+            let stream_json = matches!(cli.output_format, HeadlessOutputFormat::StreamJson);
             let verb = match command {
                 args::TaskCommands::Show { id } => {
                     let description_of = |task_id: &str| {
@@ -1887,12 +3700,15 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
                             if json_mode {
                                 println!(
                                     "{}",
-                                    serde_json::to_string_pretty(&serde_json::json!({
-                                        "ok": true,
-                                        "command": "task.show",
-                                        "id": id,
-                                        "output": out.trim_end(),
-                                    }))?
+                                    format_cli_json_payload(
+                                        &serde_json::json!({
+                                            "ok": true,
+                                            "command": "task.show",
+                                            "id": id,
+                                            "output": out.trim_end(),
+                                        }),
+                                        stream_json,
+                                    )?
                                 );
                                 *json_stdout_emitted = true;
                             } else {
@@ -1922,13 +3738,16 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
                     if json_mode {
                         println!(
                             "{}",
-                            serde_json::to_string_pretty(&serde_json::json!({
-                                "ok": true,
-                                "command": "task.edit",
-                                "id": id,
-                                "new_description": new_description,
-                                "output": instructions.trim_end(),
-                            }))?
+                            format_cli_json_payload(
+                                &serde_json::json!({
+                                    "ok": true,
+                                    "command": "task.edit",
+                                    "id": id,
+                                    "new_description": new_description,
+                                    "output": instructions.trim_end(),
+                                }),
+                                stream_json,
+                            )?
                         );
                         *json_stdout_emitted = true;
                     } else {
@@ -1946,12 +3765,15 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
                     if json_mode {
                         println!(
                             "{}",
-                            serde_json::to_string_pretty(&serde_json::json!({
-                                "ok": true,
-                                "command": "task.control",
-                                "id": verb.0,
-                                "output": out.trim_end(),
-                            }))?
+                            format_cli_json_payload(
+                                &serde_json::json!({
+                                    "ok": true,
+                                    "command": "task.control",
+                                    "id": verb.0,
+                                    "output": out.trim_end(),
+                                }),
+                                stream_json,
+                            )?
                         );
                         *json_stdout_emitted = true;
                     } else {
@@ -1970,6 +3792,7 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
     if let Some(Commands::Killswitch { command }) = &cli.command {
         use args::KillswitchCommands;
         let json_mode = is_structured_format(cli.output_format);
+        let stream_json = matches!(cli.output_format, HeadlessOutputFormat::StreamJson);
         match command {
             KillswitchCommands::Status => {
                 let status = crate::safety::killswitch::get_killswitch_status(None);
@@ -1980,7 +3803,7 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
                         "active": status.is_active,
                         "error": status.error.as_ref().map(ToString::to_string),
                     });
-                    println!("{}", serde_json::to_string_pretty(&payload)?);
+                    println!("{}", format_cli_json_payload(&payload, stream_json)?);
                     *json_stdout_emitted = true;
                 } else if status.is_active {
                     if let Some(err) = status.error {
@@ -2012,7 +3835,7 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
                                 "path": path.display().to_string(),
                                 "reason": reason,
                             });
-                            println!("{}", serde_json::to_string_pretty(&payload)?);
+                            println!("{}", format_cli_json_payload(&payload, stream_json)?);
                             *json_stdout_emitted = true;
                         } else {
                             println!("🛑 Killswitch TRIPPED at {}: {reason}", path.display());
@@ -2032,7 +3855,7 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
                                 "existing_description": description,
                                 "reason": reason,
                             });
-                            println!("{}", serde_json::to_string_pretty(&payload)?);
+                            println!("{}", format_cli_json_payload(&payload, stream_json)?);
                             *json_stdout_emitted = true;
                         } else {
                             println!(
@@ -2072,7 +3895,7 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
                         "active": still_active_err.is_some(),
                         "remaining_halt_reason": still_active_err,
                     });
-                    println!("{}", serde_json::to_string_pretty(&payload)?);
+                    println!("{}", format_cli_json_payload(&payload, stream_json)?);
                     *json_stdout_emitted = true;
                 } else {
                     if removed {
@@ -2110,12 +3933,29 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
                 command,
                 Some(args::ResourcesCommand::Reap { json: true, .. })
             );
-        let res = run_resources_command(command.as_ref(), *zombies, json_mode, *all).await;
+        let stream_json = matches!(cli.output_format, HeadlessOutputFormat::StreamJson);
+        let res =
+            run_resources_command(command.as_ref(), *zombies, json_mode, stream_json, *all).await;
         if res.is_ok() && json_mode {
             *json_stdout_emitted = true;
         }
         return res;
     }
+
+    // Check active `selfware.toml` / `--config` for `agent.offline_mode = true`
+    // BEFORE early-dispatch subcommands (`engine`, `models`, `guide`, `boot`).
+    if !crate::boot::offline_fallback::is_process_offline_mode()
+        && peek_config_offline_mode(
+            cli.config.as_deref(),
+            config_path.as_deref(),
+            original_cwd.as_deref(),
+        )
+    {
+        crate::boot::offline_fallback::set_process_offline_mode(true);
+        std::env::set_var("SELFWARE_OFFLINE", "1");
+    }
+    let effective_early_offline =
+        cli.offline || crate::boot::offline_fallback::is_process_offline_mode();
 
     // `selfware engine` and `selfware models` inspect hardware, GGUF headers,
     // and cohort fit deterministically without requiring a valid config file.
@@ -2124,7 +3964,7 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
         return engine_cmd::run_engine_command_with_options_tracked(
             command,
             json_global,
-            cli.offline,
+            effective_early_offline,
             json_stdout_emitted,
         );
     }
@@ -2155,7 +3995,7 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
             command,
             models_cfg.as_deref(),
             json_global,
-            cli.offline,
+            effective_early_offline,
             json_stdout_emitted,
         )
         .await;
@@ -2248,7 +4088,30 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
         json,
     }) = &cli.command
     {
-        let active_model = guide_cmd::peek_configured_model_id(cli.config.as_deref());
+        let env_config = std::env::var("SELFWARE_CONFIG")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                let p = std::path::PathBuf::from(&s);
+                if p.is_relative() {
+                    original_cwd.as_deref().map(|c| c.join(&p)).unwrap_or(p)
+                } else {
+                    p
+                }
+            });
+        let guide_resolved_cfg = if cli.config.is_some() {
+            config_path.as_deref().map(std::path::PathBuf::from)
+        } else {
+            env_config
+        };
+        let active_model = guide_cmd::peek_configured_model_id(
+            guide_resolved_cfg
+                .as_ref()
+                .and_then(|p| p.to_str())
+                .or(config_path.as_deref()),
+        );
+        let stream_json_mode = matches!(cli.output_format, HeadlessOutputFormat::StreamJson);
         let json_global = matches!(
             cli.output_format,
             HeadlessOutputFormat::Json | HeadlessOutputFormat::StreamJson
@@ -2267,7 +4130,6 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
         };
         if resolved_json {
             output::set_json_mode(true);
-            *json_stdout_emitted = true;
         }
         let opts = guide_cmd::GuideCliOptions {
             models_only: *models,
@@ -2278,15 +4140,33 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
             yes: resolved_yes,
             launch_chat: *launch_chat,
             json: resolved_json,
-            config_path: cli.config.as_ref().map(std::path::PathBuf::from),
+            stream_json: stream_json_mode,
+            config_path: guide_resolved_cfg,
         };
         let report = guide_cmd::run_guide_cli_with_report(opts, active_model.as_deref()).await?;
-        if !*launch_chat || !report.setup_ready || resolved_json {
+        if resolved_json {
+            *json_stdout_emitted = true;
+        }
+        let ready_res = guide_cmd::ensure_guide_report_ready(&report);
+        if ready_res.is_err() || !*launch_chat || !report.setup_ready || resolved_json {
+            crate::boot::model::shutdown_all_boot_servers_async().await;
+            ready_res?;
             return Ok(());
         }
         guide_keep_warm_handoff = Some(report);
     }
     if let Some(Commands::Tour { step, json }) = &cli.command {
+        let peeked_ui = peek_config_ui_accessibility(
+            cli.config.as_deref(),
+            config_path.as_deref(),
+            original_cwd.as_deref(),
+        );
+        apply_production_ui_accessibility_with_peeked(
+            &cli,
+            peeked_ui.ui.as_ref(),
+            Some(&peeked_ui),
+            theme_explicitly_set,
+        );
         let json_mode = *json
             || matches!(
                 cli.output_format,
@@ -2295,7 +4175,11 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
         let ws_root = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
         if json_mode {
             let payload = tour_cmd::format_walkthrough_json(*step, &ws_root);
-            println!("{}", serde_json::to_string_pretty(&payload)?);
+            write_headless_stdout_line(&format_cli_json_payload(
+                &payload,
+                matches!(cli.output_format, HeadlessOutputFormat::StreamJson),
+            )?)?;
+            *json_stdout_emitted = true;
         } else if step.is_none() && std::io::IsTerminal::is_terminal(&std::io::stdin()) {
             let mut io = crate::boot::wizard::StdinIo;
             tour_cmd::run_interactive_walkthrough_io(&mut io, &ws_root)?;
@@ -2322,8 +4206,11 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
         return res;
     }
     if let Some(Commands::Probe(probe_args)) = &cli.command {
-        *json_stdout_emitted = true;
-        return tools_cmd::run_probe_command(probe_args, cli.output_format);
+        return tools_cmd::run_probe_command_tracked(
+            probe_args,
+            cli.output_format,
+            json_stdout_emitted,
+        );
     }
 
     // Recovery must remain reachable even when the selected configuration
@@ -2384,7 +4271,10 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
             }
             let report = crate::boot::bench::run_bootstrap_benchmark(bench_cfg).await;
             if *json || is_structured_format(cli.output_format) {
-                println!("{}", serde_json::to_string_pretty(&report)?);
+                write_headless_stdout_line(&format_cli_json_payload(
+                    &report,
+                    matches!(cli.output_format, HeadlessOutputFormat::StreamJson),
+                )?)?;
                 *json_stdout_emitted = true;
             } else {
                 println!(
@@ -2414,13 +4304,13 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
                         })
                     })
                     .collect();
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
+                write_headless_stdout_line(&format_cli_json_payload(
+                    &serde_json::json!({
                         "ok": true,
                         "cards": cards_json,
-                    }))?
-                );
+                    }),
+                    matches!(cli.output_format, HeadlessOutputFormat::StreamJson),
+                )?)?;
                 *json_stdout_emitted = true;
             } else {
                 for card in crate::boot::cards::CARDS {
@@ -2455,7 +4345,8 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
                     use_model: None,
                     yes: false,
                     launch_chat: false,
-                    json: *json,
+                    json: *json || is_structured_format(cli.output_format),
+                    stream_json: matches!(cli.output_format, HeadlessOutputFormat::StreamJson),
                     config_path: config_path.as_ref().map(std::path::PathBuf::from),
                 };
                 guide_cmd::run_guide_cli(opts, active_model.as_deref()).await?;
@@ -2479,7 +4370,10 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
                     "status": if ok { "ok" } else { "failed" },
                     "checks": items,
                 });
-                println!("{}", serde_json::to_string_pretty(&payload)?);
+                write_headless_stdout_line(&format_cli_json_payload(
+                    &payload,
+                    matches!(cli.output_format, HeadlessOutputFormat::StreamJson),
+                )?)?;
                 *json_stdout_emitted = true;
                 if !ok {
                     crate::mark_failure_reported();
@@ -2511,7 +4405,8 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
                     use_model: None,
                     yes: false,
                     launch_chat: false,
-                    json: *json,
+                    json: *json || is_structured_format(cli.output_format),
+                    stream_json: matches!(cli.output_format, HeadlessOutputFormat::StreamJson),
                     config_path: config_path.as_ref().map(std::path::PathBuf::from),
                 };
                 guide_cmd::run_guide_cli(opts, active_model.as_deref()).await?;
@@ -2565,49 +4460,68 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
             }
         }
 
+        let report_only = is_doctor_report_only_requested();
+        let doctor_offline =
+            cli.offline || crate::boot::offline_fallback::is_process_offline_mode();
         if json_mode {
             let mut llm_ok = true;
             let llm_section = if report.exit_code() == 0 {
                 if let Some(ref cfg) = loaded_cfg {
-                    match crate::boot::offline_fallback::ensure_endpoint_allowed_for_offline_state(
-                        &cfg.endpoint,
-                        cfg.agent.offline_mode,
-                    ) {
-                        Err(off_err) => {
-                            llm_ok = false;
-                            Some(serde_json::json!({
-                                "healthy": false,
-                                "endpoint": crate::config::redact_endpoint(&cfg.endpoint),
-                                "model": cfg.model,
-                                "failure_class": "offline_egress_blocked",
-                                "detail": crate::observability::telemetry::redact_secrets(&off_err.to_string()),
-                            }))
-                        }
-                        Ok(()) => {
-                            let diag = crate::boot::env_doctor::diagnose_endpoint_live(
-                                &cfg.endpoint,
-                                Some(&cfg.model),
-                                cfg.api_key.as_ref().map(|k| k.expose()),
-                                false,
-                                std::time::Duration::from_secs(10),
-                            )
-                            .await;
-                            let healthy = diag.reachable
-                                && diag.failure_class
-                                    == crate::boot::env_doctor::EndpointFailureClass::Healthy;
-                            llm_ok = healthy;
-                            Some(serde_json::json!({
-                                "healthy": healthy,
-                                "endpoint": diag.endpoint,
-                                "model": cfg.model,
-                                "reachable": diag.reachable,
-                                "failure_class": diag.failure_class,
-                                "http_status": diag.http_status,
-                                "latency_ms": diag.latency_ms,
-                                "served_models": diag.served_models,
-                                "detail": diag.detail,
-                                "remediation": diag.remediation,
-                            }))
+                    if requires_explicit_unattended_provider_decision(cfg, doctor_offline) {
+                        // Never contact the compiled hosted default on an unconfigured fresh install (`A-P2-23`).
+                        llm_ok = false;
+                        Some(serde_json::json!({
+                            "healthy": false,
+                            "status": "unconfigured",
+                            "endpoint": crate::config::redact_endpoint(&cfg.endpoint),
+                            "model": cfg.model,
+                            "reachable": false,
+                            "coding_ready": false,
+                            "readiness_level": crate::boot::ReadinessEvidenceLevel::Unconfigured,
+                            "failure_class": "unconfigured",
+                            "detail": "No config file or explicit `--endpoint` configured; skipped contacting compiled hosted default.",
+                            "remediation": "Run `selfware guide --use lfm3 --yes` or `selfware boot` to configure an explicit local or hosted provider.",
+                        }))
+                    } else {
+                        match crate::boot::offline_fallback::ensure_endpoint_allowed_for_offline_state(
+                            &cfg.endpoint,
+                            cfg.agent.offline_mode,
+                        ) {
+                            Err(off_err) => {
+                                llm_ok = false;
+                                Some(serde_json::json!({
+                                    "healthy": false,
+                                    "endpoint": crate::config::redact_endpoint(&cfg.endpoint),
+                                    "model": cfg.model,
+                                    "failure_class": "offline_egress_blocked",
+                                    "detail": crate::observability::telemetry::redact_secrets(&off_err.to_string()),
+                                }))
+                            }
+                            Ok(()) => {
+                                let (healthy, status_label, diag, llm_rep) =
+                                    probe_llm_doctor_json_verdict(
+                                        cfg,
+                                        std::time::Duration::from_secs(10),
+                                    )
+                                    .await;
+                                llm_ok = healthy;
+                                Some(serde_json::json!({
+                                    "healthy": healthy,
+                                    "status": status_label,
+                                    "endpoint": diag.endpoint,
+                                    "model": cfg.model,
+                                    "reachable": diag.reachable,
+                                    "coding_ready": llm_rep.as_ref().is_some_and(|r| r.coding_ready),
+                                    "readiness_level": llm_rep.as_ref().map(|r| r.readiness_level),
+                                    "failure_class": diag.failure_class,
+                                    "http_status": diag.http_status,
+                                    "latency_ms": llm_rep.as_ref().and_then(|r| r.latency_ms).or(diag.latency_ms),
+                                    "served_models": diag.served_models,
+                                    "connection_test": llm_rep.as_ref().and_then(|r| r.connection_test.as_ref()),
+                                    "detail": diag.detail,
+                                    "remediation": diag.remediation,
+                                }))
+                            }
                         }
                     }
                 } else {
@@ -2618,8 +4532,14 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
             };
 
             let payload = report.to_json_value(llm_section);
-            println!("{}", serde_json::to_string_pretty(&payload)?);
+            write_headless_stdout_line(&format_cli_json_payload(
+                &payload,
+                matches!(cli.output_format, HeadlessOutputFormat::StreamJson),
+            )?)?;
             *json_stdout_emitted = true;
+            if report_only {
+                return Ok(());
+            }
             if report.exit_code() != 0 || !llm_ok {
                 crate::mark_failure_reported();
                 return Err(anyhow::anyhow!(
@@ -2632,17 +4552,49 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
         report.print();
         let code = report.exit_code();
         if code != 0 {
+            if report_only {
+                return Ok(());
+            }
             return Err(anyhow::anyhow!(
                 "doctor: one or more checks failed (exit code {})",
                 code
             ));
         }
         let cfg = loaded_cfg.expect("loaded_cfg is Some when doctor exit_code == 0");
-        crate::boot::offline_fallback::ensure_endpoint_allowed_for_offline_state(
-            &cfg.endpoint,
-            cfg.agent.offline_mode,
-        )?;
-        crate::llm_doctor::run_llm_doctor(&cfg).await?;
+        if requires_explicit_unattended_provider_decision(&cfg, doctor_offline) {
+            println!();
+            println!(
+                "  LLM Endpoint: unconfigured (skipped contacting compiled hosted default `{}` without explicit provider configuration).",
+                crate::config::redact_endpoint(&cfg.endpoint)
+            );
+            println!(
+                "  Next step: run `selfware guide --use lfm3 --yes` or `selfware boot` to configure a local or hosted backend."
+            );
+            if report_only {
+                return Ok(());
+            }
+            return Err(anyhow::Error::new(crate::errors::SetupReadinessError {
+                readiness_level: crate::boot::ReadinessEvidenceLevel::Unconfigured
+                    .as_str()
+                    .to_string(),
+                shadowed: false,
+                live_endpoint_failure: false,
+                detail: "doctor: no explicit LLM provider configured (run `selfware guide --use lfm3 --yes` or `selfware boot`)".to_string(),
+            }));
+        }
+        if let Err(off_err) =
+            crate::boot::offline_fallback::ensure_endpoint_allowed_for_offline_state(
+                &cfg.endpoint,
+                cfg.agent.offline_mode,
+            )
+        {
+            if report_only {
+                println!("\n  LLM Endpoint: {off_err}");
+                return Ok(());
+            }
+            return Err(off_err);
+        }
+        crate::llm_doctor::run_llm_doctor_with_options(&cfg, report_only).await?;
         return Ok(());
     }
 
@@ -2685,7 +4637,10 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
                         "model": cfg.model,
                         "offline": cfg.agent.offline_mode || crate::boot::offline_fallback::is_process_offline_mode(),
                     });
-                    println!("{}", serde_json::to_string_pretty(&payload)?);
+                    write_headless_stdout_line(&format_cli_json_payload(
+                        &payload,
+                        matches!(cli.output_format, HeadlessOutputFormat::StreamJson),
+                    )?)?;
                     *json_stdout_emitted = true;
                 } else {
                     println!("{} Configuration is valid.", Glyphs::bloom());
@@ -2702,7 +4657,10 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
                         "config_path": effective_config_path,
                         "error": redacted,
                     });
-                    println!("{}", serde_json::to_string_pretty(&payload)?);
+                    write_headless_stdout_line(&format_cli_json_payload(
+                        &payload,
+                        matches!(cli.output_format, HeadlessOutputFormat::StreamJson),
+                    )?)?;
                     *json_stdout_emitted = true;
                     crate::mark_failure_reported();
                 } else {
@@ -2719,6 +4677,20 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
     }
 
     let mut config = load_async_config_with_provenance(&cli, &effective_config_path).await?;
+    // `P1.4` / `§3.5`: Apply `[ui]` accessibility settings from config file immediately in production,
+    // strictly honoring `CLI flags > Environment variables > Config file [ui] > Defaults`.
+    let post_load_ui_accessibility = peek_config_ui_accessibility(
+        cli.config.as_deref(),
+        effective_config_path.as_deref(),
+        original_cwd.as_deref(),
+    );
+    apply_production_ui_accessibility_with_peeked(
+        &cli,
+        Some(&config.ui),
+        Some(&post_load_ui_accessibility),
+        theme_explicitly_set,
+    );
+
     crate::resources::teardown::configure_session_deadline(std::time::Duration::from_secs(
         config.resources.teardown_deadline_secs,
     ));
@@ -2773,9 +4745,20 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
         && std::io::IsTerminal::is_terminal(&std::io::stdout());
     let is_headless_prompt_or_run = !is_interactive_tui
         && (cli.prompt.is_some() || matches!(cli.command, Some(Commands::Run { .. })));
+    let offline_forced_startup =
+        cli.offline || crate::boot::offline_fallback::is_offline_forced(&config);
+    if cli.allow_offline_fallback {
+        config.agent.auto_offline_fallback = true;
+        config.sources.set(
+            "agent.auto_offline_fallback",
+            crate::config::ConfigSource::CliArg("--allow-offline-fallback".into()),
+        );
+    }
+    let mut boot_server_started = guide_keep_warm_handoff
+        .as_ref()
+        .is_some_and(|r| r.warm_endpoint.is_some());
+    let mut provisioning_choice_completed = false;
     let mut retargeted_bare_defaults = false;
-    let prev_config = config.clone();
-    let prev_default_endpoint = prev_config.endpoint.clone();
     if !skip_boot_autostart {
         if crate::boot::model::find_boot_model_spec(&config.model).is_some()
             && config.source_of("endpoint") == crate::config::ConfigSource::Default
@@ -2790,23 +4773,39 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
                 crate::boot::model::resolve_boot_model_context(Some(&config.model), None)
             };
             config.endpoint = format!("http://127.0.0.1:{}/v1", crate::boot::model::SERVER_PORT);
+            config
+                .sources
+                .set("endpoint", crate::config::ConfigSource::AutoConfig);
             if !user_explicit_ctx {
                 config.context_length = target_ctx;
             }
             config.sync_default_model_profile();
-        } else if config.loaded_config_path().is_none()
+        } else if is_interactive_tui
+            && config.loaded_config_path().is_none()
+            && config.source_of("endpoint") == crate::config::ConfigSource::Default
+            && !should_skip_calibration(&cli, &config)
+            && !offline_forced_startup
+            && !cli.unattended
+        {
+            // `P0.1`: Present ONE informed 5-option choice BEFORE any retargeting,
+            // model download/preparation, server spawn, or `auto_calibrate`.
+            match run_live_informed_provisioning_choice(&mut config).await? {
+                ProvisioningExecutionOutcome::ExitCleanly => return Ok(()),
+                ProvisioningExecutionOutcome::ContinueSession {
+                    boot_server_started: started,
+                } => {
+                    boot_server_started = boot_server_started || started;
+                    provisioning_choice_completed = true;
+                }
+            }
+        } else if is_headless_prompt_or_run
+            && config.loaded_config_path().is_none()
             && config.source_of("endpoint") == crate::config::ConfigSource::Default
             && config.source_of("model") == crate::config::ConfigSource::Default
             && !should_skip_calibration(&cli, &config)
-            && (is_interactive_tui
-                || (is_headless_prompt_or_run
-                    && (crate::config::unpack::has_verified_local_boot_model()
-                        || std::env::var("SELFWARE_BOOT_MODEL")
-                            .ok()
-                            .is_some_and(|v| !v.trim().is_empty())
-                        || crate::boot::model::find_healthy_boot_server_port(None)
-                            .await
-                            .is_some())))
+            && std::env::var("SELFWARE_BOOT_MODEL")
+                .ok()
+                .is_some_and(|v| !v.trim().is_empty())
         {
             retarget_config_to_boot_assistant(
                 &mut config,
@@ -2832,13 +4831,8 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
             );
         }
     }
-    let mut boot_server_started = guide_keep_warm_handoff
-        .as_ref()
-        .is_some_and(|r| r.warm_endpoint.is_some());
-    let mut calibrated_during_boot_fallback = false;
-    let offline_forced_startup =
-        cli.offline || crate::boot::offline_fallback::is_offline_forced(&config);
     if !skip_boot_autostart
+        && !boot_server_started
         && !offline_forced_startup
         && crate::boot::model::is_boot_server_endpoint(&config.endpoint)
     {
@@ -2851,6 +4845,16 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
         )
         .await
         {
+            Ok(_url)
+                if crate::boot::model::active_boot_server_kind()
+                    == Some(crate::engine::EngineKind::StubHarness) =>
+            {
+                // `P0.1`: Never present `StubHarness` as a coding backend.
+                let stub_err = anyhow::anyhow!(
+                    "Refusing non-neural EngineKind::StubHarness as a coding backend"
+                );
+                return Err(resolve_failed_local_startup(&config, &stub_err));
+            }
             Ok(base_url) => {
                 config.endpoint = base_url;
                 if !user_explicit_ctx {
@@ -2864,47 +4868,13 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
                 boot_server_started = true;
             }
             Err(e) => {
+                // `P0.1`: Never silently reset a local backend back to the hosted default
+                // (`https://llm.selfware.design/v1`) and never spawn `StubHarness`.
                 tracing::warn!(
-                    "Failed to start bundled local boot server for '{}': {e:#}",
+                    "Failed to start local neural boot server for '{}': {e:#}",
                     config.model
                 );
-                if retargeted_bare_defaults {
-                    config = prev_config.clone();
-                    if !is_structured_output && !should_skip_calibration(&cli, &config) {
-                        calibrated_during_boot_fallback = true;
-                        if let Err(cal_err) =
-                            crate::config::unpack::auto_calibrate(&mut config).await
-                        {
-                            tracing::warn!("Auto-calibration failed: {cal_err}");
-                        }
-                    }
-                }
-                let discovered_live_local =
-                    calibrated_during_boot_fallback && config.endpoint != prev_default_endpoint;
-                if is_interactive_tui
-                    && !discovered_live_local
-                    && !cli.offline
-                    && !crate::boot::offline_fallback::is_offline_forced(&config)
-                {
-                    match crate::boot::model::ensure_embedded_functiongemma_server().await {
-                        Ok(stub_url) => {
-                            tracing::warn!(
-                                "Falling back to non-neural offline StubHarness at {stub_url} \
-                                 (EngineKind::StubHarness; run `selfware boot` to configure a neural model)"
-                            );
-                            retarget_config_to_boot_assistant(&mut config, stub_url);
-                            boot_server_started = true;
-                        }
-                        Err(stub_err) => {
-                            tracing::warn!(
-                                "Failed to start fallback offline StubHarness: {stub_err:#}"
-                            );
-                        }
-                    }
-                }
-                if !boot_server_started && !discovered_live_local && retargeted_bare_defaults {
-                    config = prev_config;
-                }
+                return Err(resolve_failed_local_startup(&config, &e));
             }
         }
         if retargeted_bare_defaults && boot_server_started && !cli.quiet {
@@ -2922,7 +4892,9 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
     if config.agent.offline_mode {
         crate::boot::offline_fallback::set_process_offline_mode(true);
     }
-    if !crate::boot::offline_fallback::is_offline_forced(&config) {
+    if !crate::boot::offline_fallback::is_offline_forced(&config)
+        && !requires_explicit_unattended_provider_decision(&config, offline_forced_startup)
+    {
         let _ = tokio::time::timeout(
             std::time::Duration::from_millis(800),
             config.discover_sglang_capabilities(),
@@ -2956,26 +4928,10 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
         config.validate()?;
     }
 
-    // ── Auto-calibration: opt-in only ──
-    // Calibration scans local ports, may auto-start backends, pull models, and
-    // (re)write `selfware.toml`.  Those side effects are surprising for any
-    // command that already has a working configuration, an explicit endpoint,
-    // an explicit config path, or that is purely diagnostic (e.g. `bench`,
-    // `config show`).  We therefore skip calibration unless the user has
-    // *explicitly* opted in via `selfware autoconfig` / `selfware unpack`,
-    // OR the loaded config is still on the bare defaults and the user did not
-    // point at a specific config / endpoint via CLI or env.
-    if !boot_server_started
-        && !calibrated_during_boot_fallback
-        && !is_structured_output
-        && !cli.offline
-        && !crate::boot::offline_fallback::is_offline_forced(&config)
-        && !should_skip_calibration(&cli, &config)
-    {
-        if let Err(e) = crate::config::unpack::auto_calibrate(&mut config).await {
-            tracing::warn!("Auto-calibration failed: {}", e);
-        }
-    }
+    // ── Auto-calibration: strictly opt-in via `selfware autoconfig` / `selfware unpack` (`P0.1` / `P1.1`) ──
+    // Bare interactive launches go through `prompt_informed_provisioning_choice_io` above,
+    // and headless launches never silently port-scan, spawn daemons, pull models, or mutate `selfware.toml`.
+    let _ = provisioning_choice_completed;
 
     // Resolve execution mode: explicit CLI flags > --mode > env var (from Config::load)
     let exec_mode = if cli.daemon {
@@ -3084,25 +5040,10 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
         }
     };
 
-    // Apply UI settings from config file first
+    // Apply UI settings from config file first, then enforce strict
+    // `CLI flags > Environment variables > Config file [ui] > Defaults` accessibility precedence.
     config.apply_ui_settings();
-
-    // CLI flags override config file settings
-    // For theme, check if --theme was explicitly provided (not default)
-    let theme_explicitly_set = std::env::args_os().any(|arg| {
-        arg.to_str()
-            .map(|s| s == "--theme" || s.starts_with("--theme="))
-            .unwrap_or(false)
-    });
-    if theme_explicitly_set {
-        let theme_id = match cli.theme {
-            Theme::Amber => ThemeId::Amber,
-            Theme::Ocean => ThemeId::Ocean,
-            Theme::Minimal => ThemeId::Minimal,
-            Theme::HighContrast => ThemeId::HighContrast,
-        };
-        theme::set_theme(theme_id);
-    }
+    apply_production_ui_accessibility(&cli, Some(&config.ui), theme_explicitly_set);
 
     // CLI flags override config for compact/verbose/show_tokens
     let compact = cli.compact || config.ui.compact_mode;
@@ -3238,6 +5179,12 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
         if is_structured {
             output::set_json_mode(true);
         }
+        enforce_unattended_provider_decision_with_session_result(
+            &config,
+            offline_forced_startup,
+            cli.output_format,
+            json_stdout_emitted,
+        )?;
         if !cli.quiet && !is_structured {
             println!(
                 "{} Resuming latest session: {}{}",
@@ -3284,6 +5231,12 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
                     if is_structured {
                         output::set_json_mode(true);
                     }
+                    enforce_unattended_provider_decision_with_session_result(
+                        &config,
+                        offline_forced_startup,
+                        cli.output_format,
+                        json_stdout_emitted,
+                    )?;
                     if !cli.quiet && !is_structured {
                         println!(
                             "{} Auto-resuming task {} from checkpoint — {}{}",
@@ -3349,6 +5302,7 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
                     positional
                 );
             }
+            enforce_unattended_provider_decision(&config, offline_forced_startup)?;
             return run_multi_chat_one_shot(
                 &config,
                 &ctx,
@@ -3375,6 +5329,7 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
                     positional
                 );
             }
+            enforce_unattended_provider_decision(&config, offline_forced_startup)?;
             return orchestrate_cmd::run_orchestrate_one_shot(
                 config,
                 &ctx,
@@ -3391,6 +5346,23 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
             .await;
         }
 
+        let is_json = cli.output_format == HeadlessOutputFormat::Json;
+        let is_stream_json = cli.output_format == HeadlessOutputFormat::StreamJson;
+        let is_structured = is_json || is_stream_json;
+
+        // In JSON/stream-JSON modes, suppress all human-oriented stdout so
+        // only valid machine-readable JSON is emitted.
+        if is_structured {
+            output::set_json_mode(true);
+        }
+
+        enforce_unattended_provider_decision_with_session_result(
+            &config,
+            offline_forced_startup,
+            cli.output_format,
+            json_stdout_emitted,
+        )?;
+
         // Headless Normal mode runs read-only tools; the first call that
         // needs a confirmation nobody can give stops the run with the typed
         // ConfirmationRequired error before it executes (see
@@ -3403,16 +5375,6 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
             }
         }
 
-        let is_json = cli.output_format == HeadlessOutputFormat::Json;
-        let is_stream_json = cli.output_format == HeadlessOutputFormat::StreamJson;
-        let is_structured = is_json || is_stream_json;
-
-        // In JSON/stream-JSON modes, suppress all human-oriented stdout so
-        // only valid machine-readable JSON is emitted.
-        if is_structured {
-            output::set_json_mode(true);
-        }
-
         if !cli.quiet && !is_structured {
             write_headless_stdout_line(&render_header(&ctx))?;
             write_headless_stdout_line(&format!(
@@ -3422,11 +5384,25 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
             ))?;
         }
 
-        preflight_or_rescue_llm_endpoint(&mut config, cli.quiet).await?;
+        let activate_initial_offline_fallback =
+            preflight_or_rescue_llm_endpoint_with_fallback_intent(&mut config, cli.quiet).await?;
         let start = std::time::Instant::now();
         let mut agent = Agent::new(config)
             .await?
             .with_confirmation_timeout(ONE_SHOT_CONFIRM_TIMEOUT);
+        if activate_initial_offline_fallback {
+            let banner = agent
+                .activate_offline_fallback_live_with_reason(
+                    None,
+                    false,
+                    "initial_startup_primary_unreachable",
+                    Some(&actual_prompt),
+                )
+                .await?;
+            if !cli.quiet {
+                eprintln!("{banner}");
+            }
+        }
         // Resume named session if --resume-session was provided (headless path)
         if let Some(ref session_name) = cli.resume_session {
             resume_named_session_or_bail(
@@ -3501,15 +5477,19 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
         }
 
         if is_structured {
-            *json_stdout_emitted = true;
-            if let Err(err) = emit_structured_result(
+            match emit_structured_result(
                 &agent,
                 &run_result,
                 duration_ms,
                 answer_capture.take(),
                 &baseline,
             ) {
-                stdout_write_err = Some(err);
+                Ok(_) => {
+                    *json_stdout_emitted = true;
+                }
+                Err(err) => {
+                    stdout_write_err = Some(err);
+                }
             }
         } else if !cli.quiet
             && stdout_write_err.is_none()
@@ -3529,7 +5509,7 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
             }
         }
         if let Some(write_err) = stdout_write_err {
-            if run_result.is_ok() {
+            if run_result.is_ok() || crate::errors::is_broken_output_pipe_error(&write_err) {
                 return Err(write_err);
             }
         }
@@ -3555,6 +5535,9 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
                     ) {
                         anyhow::bail!("{}", reason);
                     }
+                    if cli.unattended {
+                        enforce_unattended_provider_decision(&config, offline_forced_startup)?;
+                    }
                     return run_multi_chat_tui(config, *concurrency, task.clone()).await;
                 }
             }
@@ -3577,6 +5560,9 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
                 std::io::stdout().is_terminal(),
             ) {
                 anyhow::bail!("{}", reason);
+            }
+            if cli.unattended {
+                enforce_unattended_provider_decision(&config, offline_forced_startup)?;
             }
             return run_live_agent_tui(config).await;
         }
@@ -3608,8 +5594,404 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
         cli.resume_session,
         cli.output_format,
         config_path,
+        json_stdout_emitted,
     )
     .await
+}
+
+/// Construct the fail-closed `EXIT_CONFIRMATION_REQUIRED` (`exit 6`) error for unconfigured
+/// unattended/headless execution against the compiled hosted default (`P0.2`).
+pub fn build_unattended_provider_decision_error() -> anyhow::Error {
+    anyhow::Error::new(crate::errors::AgentError::ConfirmationRequired {
+        tool_name: "provider_selection".to_string(),
+    })
+    .context(
+        "Refusing unattended execution against the compiled hosted default without an explicit host/provider choice. Pass `--offline` (local neural engine), `--endpoint <url> --model <id>`, `--config <path>`, or run `selfware guide --use <slug> --yes` first.",
+    )
+}
+
+/// Build a structured [`headless::SessionResult`] when a headless run fails closed
+/// before an [`Agent`] is constructed (e.g. `P0.2` explicit provider decision gate),
+/// ensuring JSON / NDJSON `SessionResult` emits `exit_status: 6` cleanly.
+pub(crate) fn build_pre_agent_failed_session_result(
+    config: &Config,
+    err: &anyhow::Error,
+) -> headless::SessionResult {
+    let exit_status = i32::from(crate::errors::get_exit_code(err));
+    let redacted_err = crate::observability::telemetry::redact_secrets(&format!("{err:#}"));
+    let outcome = crate::errors::RunEnd::classify_error(err)
+        .as_str()
+        .to_string();
+    let failure_tag = if crate::errors::is_confirmation_error(err) {
+        "PERMISSION_REQUIRED"
+    } else {
+        "PREFLIGHT_FAILED"
+    };
+    headless::SessionResult {
+        session_id: String::new(),
+        exit_status,
+        stop_reason: format!("error: {redacted_err}"),
+        num_turns: 0,
+        patch_bytes: 0,
+        patch_lines: 0,
+        usage: crate::observability::dashboard::TokenUsage::default(),
+        model: config.model.clone(),
+        duration_ms: 0,
+        failure_mode: Some(format!("{failure_tag}: {redacted_err}")),
+        artifact_dir: std::env::var("SELFWARE_RESULT_DIR")
+            .ok()
+            .map(std::path::PathBuf::from),
+        outcome,
+        files_changed: 0,
+        patch_baseline: headless::PATCH_BASELINE_HEAD.to_string(),
+        token_accounting_complete: true,
+        answer: None,
+        requirements_audit: None,
+        partial: None,
+        resources: None,
+        task_edited: None,
+        review_coverage: None,
+        done_check: None,
+        backend_changes: Vec::new(),
+        queued_work_pending: Vec::new(),
+        queued_work_restored: Vec::new(),
+    }
+}
+
+pub(crate) fn enforce_unattended_provider_decision(
+    config: &Config,
+    offline_forced: bool,
+) -> Result<()> {
+    if requires_explicit_unattended_provider_decision(config, offline_forced) {
+        return Err(build_unattended_provider_decision_error());
+    }
+    Ok(())
+}
+
+pub(crate) fn enforce_unattended_provider_decision_with_session_result(
+    config: &Config,
+    offline_forced: bool,
+    output_format: HeadlessOutputFormat,
+    json_stdout_emitted: &mut bool,
+) -> Result<()> {
+    if !requires_explicit_unattended_provider_decision(config, offline_forced) {
+        return Ok(());
+    }
+    let err = build_unattended_provider_decision_error();
+    if is_structured_format(output_format) {
+        if output_format == HeadlessOutputFormat::StreamJson {
+            let redacted = crate::observability::telemetry::redact_secrets(&format!("{err:#}"));
+            headless::emit_event(&headless::HeadlessEvent::task_failed(redacted));
+        }
+        let sr = build_pre_agent_failed_session_result(config, &err);
+        headless::try_emit_result(&sr, None)?;
+        *json_stdout_emitted = true;
+        crate::mark_failure_reported();
+    }
+    Err(err)
+}
+
+fn parse_accessibility_env_bool(name: &str) -> Option<bool> {
+    let val = std::env::var(name).ok()?;
+    match val.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" | "" => Some(false),
+        _ => None,
+    }
+}
+
+async fn probe_llm_doctor_json_verdict(
+    cfg: &Config,
+    models_timeout: std::time::Duration,
+) -> (
+    bool,
+    &'static str,
+    crate::boot::env_doctor::EndpointDiagnostic,
+    Option<crate::llm_doctor::DoctorReport>,
+) {
+    output::set_json_mode(true);
+    if let Err(off_err) = crate::boot::offline_fallback::ensure_endpoint_allowed_for_offline_state(
+        &cfg.endpoint,
+        cfg.agent.offline_mode,
+    ) {
+        let diag = crate::boot::env_doctor::EndpointDiagnostic {
+            endpoint: crate::config::redact_endpoint(&cfg.endpoint),
+            reachable: false,
+            http_status: None,
+            latency_ms: None,
+            served_models: Vec::new(),
+            failure_class: crate::boot::env_doctor::EndpointFailureClass::DnsOrNetworkUnreachable,
+            detail: off_err.to_string(),
+            remediation: Some(
+                "Pass a loopback endpoint (`127.0.0.1` / `localhost` / `[::1]`) or omit `--offline`."
+                    .to_string(),
+            ),
+        };
+        return (false, "offline_egress_blocked", diag, None);
+    }
+    let diag = crate::boot::env_doctor::diagnose_endpoint_live(
+        &cfg.endpoint,
+        Some(&cfg.model),
+        cfg.api_key.as_ref().map(|k| k.expose()),
+        false,
+        models_timeout,
+    )
+    .await;
+
+    let models_ok = diag.reachable
+        && diag.failure_class == crate::boot::env_doctor::EndpointFailureClass::Healthy;
+    if !models_ok {
+        return (false, "failed", diag, None);
+    }
+
+    match crate::llm_doctor::run_llm_doctor_report(cfg).await {
+        Ok(rep) => {
+            let healthy = !rep.had_failures && rep.coding_ready;
+            let status = if healthy {
+                "healthy"
+            } else if !rep.had_failures {
+                "degraded"
+            } else {
+                "failed"
+            };
+            (healthy, status, diag, Some(rep))
+        }
+        Err(_) => (false, "failed", diag, None),
+    }
+}
+
+fn format_status_journal_line(
+    tasks_len: usize,
+    completed: usize,
+    completed_with_caveat: usize,
+    in_progress: usize,
+    journal_err: Option<&str>,
+) -> String {
+    if let Some(err_msg) = journal_err {
+        format!(
+            "   {} Journal: {}",
+            Glyphs::journal(),
+            format!("corrupt/unreadable ({err_msg})").garden_wilting()
+        )
+    } else if completed_with_caveat > 0 {
+        format!(
+            "   {} Journal: {} entries ({} complete, {} with caveat, {} in progress)",
+            Glyphs::journal(),
+            tasks_len.to_string().emphasis(),
+            completed.to_string().garden_healthy(),
+            completed_with_caveat.to_string().garden_wilting(),
+            in_progress.to_string().muted()
+        )
+    } else {
+        format!(
+            "   {} Journal: {} entries ({} complete, {} in progress)",
+            Glyphs::journal(),
+            tasks_len.to_string().emphasis(),
+            completed.to_string().garden_healthy(),
+            in_progress.to_string().muted()
+        )
+    }
+}
+
+fn emit_cli_secret_argv_warning(preferred_hint: &str) {
+    eprintln!(
+        "Security notice: passing secrets directly on the CLI command line exposes them in process listings and shell history. Prefer {preferred_hint}."
+    );
+}
+
+fn read_secret_from_stdin(command_label: &str) -> Result<String> {
+    use std::io::Read;
+    let mut raw = String::new();
+    std::io::stdin().read_to_string(&mut raw)?;
+    let trimmed = raw.trim().to_string();
+    if trimmed.is_empty() {
+        anyhow::bail!(
+            "No API key received on stdin for `{command_label}`; refusing to use an empty secret."
+        );
+    }
+    Ok(trimmed)
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PeekedUiAccessibility {
+    pub ui: Option<crate::config::UiConfig>,
+    pub ascii_only: Option<bool>,
+    pub no_color: Option<bool>,
+    pub reduced_motion: Option<bool>,
+    pub keyboard_only: Option<bool>,
+}
+
+/// Quietly read `[ui]` settings (including explicit `[ui]` accessibility keys
+/// `ascii_only` / `ascii`, `no_color`, `reduced_motion`, `keyboard_only`) from the
+/// active config file for early-dispatched commands (`engine`, `models`, `guide`, `tour`,
+/// `boot`, `doctor`) without aborting if no config exists (`§3.5`).
+pub(crate) fn peek_config_ui_accessibility(
+    explicit_cli_config: Option<&str>,
+    resolved_config_path: Option<&str>,
+    original_cwd: Option<&std::path::Path>,
+) -> PeekedUiAccessibility {
+    fn toml_file_ui_accessibility(path: &std::path::Path) -> Option<PeekedUiAccessibility> {
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        if !meta.file_type().is_file() || meta.len() > 1024 * 1024 {
+            return None;
+        }
+        let raw = std::fs::read_to_string(path).ok()?;
+        let parsed: toml::Value = toml::from_str(&raw).ok()?;
+        let ui_val = parsed.get("ui")?;
+        let ui: Option<crate::config::UiConfig> = ui_val.clone().try_into().ok();
+        let ascii_only = ui_val
+            .get("ascii_only")
+            .and_then(toml::Value::as_bool)
+            .or_else(|| ui_val.get("ascii").and_then(toml::Value::as_bool));
+        let no_color = ui_val.get("no_color").and_then(toml::Value::as_bool);
+        let reduced_motion = ui_val.get("reduced_motion").and_then(toml::Value::as_bool);
+        let keyboard_only = ui_val.get("keyboard_only").and_then(toml::Value::as_bool);
+        Some(PeekedUiAccessibility {
+            ui,
+            ascii_only,
+            no_color,
+            reduced_motion,
+            keyboard_only,
+        })
+    }
+
+    if explicit_cli_config.is_some() {
+        return resolved_config_path
+            .map(std::path::Path::new)
+            .and_then(toml_file_ui_accessibility)
+            .unwrap_or_default();
+    }
+    if let Ok(env_cfg) = std::env::var("SELFWARE_CONFIG") {
+        let trimmed = env_cfg.trim();
+        if !trimmed.is_empty() {
+            let p = std::path::PathBuf::from(trimmed);
+            let full = if p.is_relative() {
+                original_cwd.map(|c| c.join(&p)).unwrap_or(p)
+            } else {
+                p
+            };
+            return toml_file_ui_accessibility(&full).unwrap_or_default();
+        }
+    }
+    if let Some(p) = resolved_config_path {
+        if let Some(ui_acc) = toml_file_ui_accessibility(std::path::Path::new(p)) {
+            return ui_acc;
+        }
+    }
+    let local = std::path::Path::new("selfware.toml");
+    if let Some(ui_acc) = toml_file_ui_accessibility(local) {
+        return ui_acc;
+    }
+    dirs::home_dir()
+        .map(|h| h.join(".config/selfware/config.toml"))
+        .and_then(|p| toml_file_ui_accessibility(&p))
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn peek_config_ui_settings(
+    explicit_cli_config: Option<&str>,
+    resolved_config_path: Option<&str>,
+    original_cwd: Option<&std::path::Path>,
+) -> Option<crate::config::UiConfig> {
+    peek_config_ui_accessibility(explicit_cli_config, resolved_config_path, original_cwd).ui
+}
+
+/// Apply UI accessibility settings in production honoring strict precedence:
+/// `CLI flags > Environment variables > Config file [ui] > Defaults` (`P1.4`, `§3.5`).
+pub(crate) fn apply_production_ui_accessibility(
+    cli: &Cli,
+    ui_config: Option<&crate::config::UiConfig>,
+    theme_explicitly_set: bool,
+) {
+    apply_production_ui_accessibility_with_peeked(cli, ui_config, None, theme_explicitly_set);
+}
+
+pub(crate) fn apply_production_ui_accessibility_with_peeked(
+    cli: &Cli,
+    ui_config: Option<&crate::config::UiConfig>,
+    peeked: Option<&PeekedUiAccessibility>,
+    theme_explicitly_set: bool,
+) {
+    // 1. Defaults baseline
+    crate::ui::set_no_color_enabled(false);
+    crate::ui::set_ascii_only_enabled(false);
+    crate::ui::style::set_ascii_mode(false);
+    crate::ui::set_reduced_motion_enabled(false);
+    crate::ui::set_keyboard_only_enabled(false);
+
+    // 2. Config file `[ui]` layer
+    if let Some(ui) = ui_config {
+        crate::ui::apply_ui_accessibility_config(ui);
+        if crate::ui::is_no_color_enabled() {
+            colored::control::set_override(false);
+        }
+    }
+    if let Some(extra) = peeked {
+        if let Some(ascii) = extra.ascii_only {
+            crate::ui::set_ascii_only_enabled(ascii);
+            crate::ui::style::set_ascii_mode(ascii);
+        }
+        if let Some(nc) = extra.no_color {
+            crate::ui::set_no_color_enabled(nc);
+            if nc {
+                colored::control::set_override(false);
+            }
+        }
+        if let Some(rm) = extra.reduced_motion {
+            crate::ui::set_reduced_motion_enabled(rm);
+        }
+        if let Some(kb) = extra.keyboard_only {
+            crate::ui::set_keyboard_only_enabled(kb);
+        }
+    }
+
+    // 3. Environment variable overrides (`Environment variables > Config file [ui]`)
+    let term_is_dumb = std::env::var("TERM")
+        .ok()
+        .is_some_and(|t| t.trim().eq_ignore_ascii_case("dumb"));
+    if term_is_dumb {
+        crate::ui::set_no_color_enabled(true);
+        colored::control::set_override(false);
+        crate::ui::set_ascii_only_enabled(true);
+        crate::ui::style::set_ascii_mode(true);
+        crate::ui::set_reduced_motion_enabled(true);
+        crate::ui::set_keyboard_only_enabled(true);
+    }
+    if let Some(rm) = parse_accessibility_env_bool("SELFWARE_REDUCED_MOTION")
+        .or_else(|| parse_accessibility_env_bool("REDUCE_MOTION"))
+    {
+        crate::ui::set_reduced_motion_enabled(rm || term_is_dumb);
+    } else if parse_accessibility_env_bool("CI") == Some(true) {
+        crate::ui::set_reduced_motion_enabled(true);
+    }
+    if let Some(ascii_env) = parse_accessibility_env_bool("SELFWARE_ASCII") {
+        crate::ui::set_ascii_only_enabled(ascii_env || term_is_dumb);
+        crate::ui::style::set_ascii_mode(ascii_env || term_is_dumb);
+    }
+    if let Some(kb_env) = parse_accessibility_env_bool("SELFWARE_KEYBOARD_ONLY") {
+        crate::ui::set_keyboard_only_enabled(kb_env || term_is_dumb);
+    }
+
+    // 4. Explicit CLI flags + `NO_COLOR` (`CLI flags > Environment variables > Config file [ui] > Defaults`)
+    if theme_explicitly_set {
+        let theme_id = match cli.theme {
+            Theme::Amber => ThemeId::Amber,
+            Theme::Ocean => ThemeId::Ocean,
+            Theme::Minimal => ThemeId::Minimal,
+            Theme::HighContrast => ThemeId::HighContrast,
+        };
+        theme::set_theme(theme_id);
+    }
+    if cli.no_color || std::env::var_os("NO_COLOR").is_some() {
+        crate::ui::set_no_color_enabled(true);
+        colored::control::set_override(false);
+    }
+    if cli.ascii {
+        crate::ui::set_ascii_only_enabled(true);
+        crate::ui::style::set_ascii_mode(true);
+    }
 }
 
 fn build_session_result(
@@ -3653,8 +6035,12 @@ fn build_session_result(
     let (patch, patch_capture_error) = match headless::capture_patch_since(baseline.tree()) {
         Ok(p) => (p, None),
         Err(e) => {
-            eprintln!("warning: patch capture failed: {e}");
-            (String::new(), Some(format!("patch_capture_failed: {e}")))
+            let scrubbed = crate::observability::telemetry::redact_secrets(&e.to_string());
+            eprintln!("warning: patch capture failed: {scrubbed}");
+            (
+                String::new(),
+                Some(format!("patch_capture_failed: {scrubbed}")),
+            )
         }
     };
     let patch_bytes = patch.len();
@@ -3667,12 +6053,19 @@ fn build_session_result(
     }
     .to_string();
     let usage = agent.cumulative_token_usage().clone();
+    let token_accounting_complete = agent.current_task_usage().token_accounting_complete;
     let model = agent.model().to_string();
     // Prefer the agent's own failure mode; otherwise report a patch-capture
     // failure so a git error is visible in the structured result.
     let failure_mode = agent
         .last_run_failure_mode()
-        .map(|fm| format!("{}: {}", fm.kind.tag(), fm.evidence))
+        .map(|fm| {
+            crate::observability::telemetry::redact_secrets(&format!(
+                "{}: {}",
+                fm.kind.tag(),
+                fm.evidence
+            ))
+        })
         .or(patch_capture_error);
     let artifact_dir = std::env::var("SELFWARE_RESULT_DIR")
         .ok()
@@ -3706,6 +6099,7 @@ fn build_session_result(
         outcome,
         files_changed,
         patch_baseline,
+        token_accounting_complete,
         answer,
         requirements_audit: agent.requirements_audit_status().map(|a| a.label()),
         partial: agent.partial_progress(run_result),
@@ -3713,6 +6107,9 @@ fn build_session_result(
         task_edited: agent.edited_task_description(),
         review_coverage: agent.review_coverage(),
         done_check: agent.done_check_report(),
+        backend_changes: agent.backend_changes(),
+        queued_work_pending: agent.queued_work_pending(),
+        queued_work_restored: agent.queued_work_restored(),
     }
 }
 
@@ -3985,10 +6382,35 @@ async fn run_live_agent_tui(mut config: Config) -> Result<()> {
     // command" messages to the TUI log panel instead of dropping them.
     let bridge_event_tx = event_tx.clone();
 
+    let initial_tui_offline_fallback_due =
+        !crate::boot::offline_fallback::is_offline_forced(&config)
+            && crate::boot::offline_fallback::is_explicit_offline_fallback_opt_in(&config)
+            && crate::llm_doctor::preflight_endpoint(&config)
+                .await
+                .err()
+                .is_some_and(|e| {
+                    crate::boot::offline_fallback::is_offline_connectivity_error(&format!("{e:#}"))
+                });
+
     let mut agent = Agent::new(config.clone())
         .await?
         .with_event_sender(event_tx)
         .with_permission_channel(permission_rx);
+
+    if initial_tui_offline_fallback_due {
+        if let Ok(banner) = agent
+            .activate_offline_fallback_live_with_reason(
+                None,
+                false,
+                "initial_startup_primary_unreachable",
+                None,
+            )
+            .await
+        {
+            config = agent.config().clone();
+            send_tui_log_line(&bridge_event_tx, banner);
+        }
+    }
 
     // Shared cancellation token: the TUI latches it on Esc to abort the
     // running task; the bridge resets it before each new task below.
@@ -4067,14 +6489,26 @@ async fn run_live_agent_tui(mut config: Config) -> Result<()> {
     // by tokio::select! before run_task's epilogue could run), complete the
     // interrupted lifecycle and drain task-owned resources cleanly.
     let _ = tui_exited_early;
+    finalize_tui_session_exit(&mut agent, &mut last_tui_run_outcome).await
+}
+
+#[cfg(any(feature = "tui", test))]
+pub(crate) async fn finalize_tui_session_exit(
+    agent: &mut Agent,
+    last_tui_run_outcome: &mut Option<TuiLastRunOutcome>,
+) -> Result<()> {
+    let mut persistence_err: Option<anyhow::Error> = None;
     if agent
         .task_lifecycle_state()
         .is_some_and(|state| !state.is_terminal())
     {
         let cancel_result: Result<()> =
             Err(crate::errors::AgentError::for_current_shutdown().into());
-        last_tui_run_outcome = Some(TuiLastRunOutcome::from_run_result(&cancel_result));
-        agent.finish_forced_cancel(&cancel_result).await;
+        *last_tui_run_outcome = Some(TuiLastRunOutcome::from_run_result(&cancel_result));
+        persistence_err = agent.finish_forced_cancel(&cancel_result).await;
+    }
+    if persistence_err.is_none() {
+        persistence_err = agent.event_log_persistence_error();
     }
 
     // Session end: drain what the session still owns, printed after the TUI
@@ -4111,7 +6545,7 @@ async fn run_live_agent_tui(mut config: Config) -> Result<()> {
     // Skipped when no run executed in the session; uses actual classified
     // `RunEnd`, failure reason, and caveat otherwise.
     if let Some(exit_summary) =
-        render_tui_session_exit_summary(&agent, last_tui_run_outcome.as_ref())
+        render_tui_session_exit_summary(agent, last_tui_run_outcome.as_ref())
     {
         println!(
             "{}",
@@ -4128,6 +6562,12 @@ async fn run_live_agent_tui(mut config: Config) -> Result<()> {
         }
     }
 
+    if persistence_err.is_none() {
+        persistence_err = agent.event_log_persistence_error();
+    }
+    if let Some(err) = persistence_err {
+        return Err(err);
+    }
     Ok(())
 }
 
@@ -4335,30 +6775,97 @@ async fn dispatch_tui_endpoint_and_model_slash(
             }
             "scout" | "gemma" | "find" | "auto" | "recover" => {
                 let _ = bridge_event_tx.send(crate::ui::tui::TuiEvent::StatusUpdate {
-                    message: "🦊 Loading FunctionGemma 270M & scouting live endpoints…".to_string(),
+                    message:
+                        "🦊 Scouting live recovery candidates (approval required before switching)…"
+                            .to_string(),
                 });
-                match agent
-                    .recover_unreachable_endpoint_with_functiongemma(true)
-                    .await
-                {
-                    Ok(Some(report)) => {
-                        if let Ok(mut state) = bridge_shared_state.lock() {
-                            state.model = agent.config().model.clone();
-                            state.connected = true;
+                match agent.scout_recovery_candidates(true).await {
+                    Ok(report) => {
+                        let offer = agent.stage_recovery_offer(report, None);
+                        if offer.ordered_candidates.is_empty() && !offer.offline_available {
+                            agent.clear_pending_recovery_offer();
+                            log_line(
+                                "⚠️ Endpoint Scout: no live fallback endpoints or cached offline GGUF responded."
+                                    .to_string(),
+                            );
+                        } else {
+                            for line in agent.format_recovery_candidates_table(&offer).lines() {
+                                log_line(line.to_string());
+                            }
+                            log_line(format!(
+                                "Approve explicitly with `/endpoint use <1..={}>`, `/endpoint offline`, or `/endpoint cancel`.",
+                                offer.ordered_candidates.len()
+                            ));
                         }
-                        let summary = report.summary_line();
-                        let _ =
-                            bridge_event_tx.send(crate::ui::tui::TuiEvent::RunOutcome { summary });
-                    }
-                    Ok(None) => {
-                        log_line(
-                            "⚠️ Endpoint Scout: no live fallback endpoints responded.".to_string(),
-                        );
                     }
                     Err(e) => {
                         log_line(format!("⚠️ Endpoint Scout failed: {e}"));
                     }
                 }
+            }
+            "use" | "select" | "approve" => {
+                log_line(
+                    "Usage: `/endpoint use <rank>` (after `/endpoint recover`), `/endpoint offline`, or `/endpoint cancel`."
+                        .to_string(),
+                );
+            }
+            _ if sub_lower.starts_with("use ")
+                || sub_lower.starts_with("select ")
+                || sub_lower.starts_with("approve ") =>
+            {
+                let choice = sub
+                    .split_once(char::is_whitespace)
+                    .map(|(_, rest)| rest.trim())
+                    .unwrap_or("");
+                apply_tui_staged_recovery_selection(
+                    agent,
+                    choice,
+                    "tui_endpoint_use_approved",
+                    bridge_event_tx,
+                    bridge_shared_state,
+                )
+                .await;
+            }
+            "offline" => {
+                let interrupted_task = agent
+                    .pending_recovery_offer()
+                    .and_then(|o| o.interrupted_task.clone());
+                agent.clear_pending_recovery_offer();
+                match agent
+                    .activate_offline_fallback_live_with_reason(
+                        None,
+                        false,
+                        "tui_operator_approved_offline_fallback",
+                        interrupted_task.as_deref(),
+                    )
+                    .await
+                {
+                    Ok(banner) => {
+                        if let Ok(mut state) = bridge_shared_state.lock() {
+                            state.model = agent.config().model.clone();
+                            state.connected = true;
+                        }
+                        let _ = bridge_event_tx
+                            .send(crate::ui::tui::TuiEvent::RunOutcome { summary: banner });
+                        if let Some(task) = interrupted_task {
+                            let resume_res = agent
+                                .resume_or_continue_interrupted_task_after_provider_switch(&task)
+                                .await
+                                .map(|_| ());
+                            let _ = bridge_event_tx.send(crate::ui::tui::TuiEvent::RunOutcome {
+                                summary: tui_run_outcome_text(agent, &resume_res),
+                            });
+                        }
+                    }
+                    Err(e) => log_line(format!("⚠️ Offline neural fallback unavailable: {e}")),
+                }
+            }
+            "cancel" => {
+                agent.clear_pending_recovery_offer();
+                log_line(
+                    "Cleared staged provider recovery candidates; active configuration unchanged."
+                        .to_string(),
+                );
             }
             "guide" => {
                 let active = agent.config().model.clone();
@@ -4613,17 +7120,27 @@ async fn dispatch_tui_endpoint_and_model_slash(
         log_line(tour_cmd::format_walkthrough_text(step, &ws_root));
         return true;
     }
-    if input == "/restore-primary" {
-        match agent.restore_primary_endpoint().await {
-            Ok(msg) => {
-                if let Ok(mut state) = bridge_shared_state.lock() {
-                    state.model = agent.config().model.clone();
-                    state.connected = true;
+    if input == "/restore-primary" || input.starts_with("/restore-primary ") {
+        match Agent::parse_restore_primary_slash_args(input) {
+            Ok(discard_queued) => {
+                match agent
+                    .restore_primary_endpoint_with_options(discard_queued)
+                    .await
+                {
+                    Ok(msg) => {
+                        if let Ok(mut state) = bridge_shared_state.lock() {
+                            state.model = agent.config().model.clone();
+                            state.connected = true;
+                        }
+                        log_line(msg);
+                    }
+                    Err(err) => {
+                        log_line(format!("Restore primary failed: {err:#}"));
+                    }
                 }
-                log_line(msg);
             }
-            Err(err) => {
-                log_line(format!("Restore primary failed: {err:#}"));
+            Err(usage_err) => {
+                log_line(format!("Restore primary error: {usage_err}"));
             }
         }
         return true;
@@ -5116,6 +7633,27 @@ fn dispatch_tui_single_line_input_boxed<'a>(
     Box::pin(async move {
         let log_line = |msg: String| send_tui_log_line(bridge_event_tx, msg);
 
+        if agent.pending_recovery_offer().is_some() {
+            let trimmed_ans = input.trim();
+            let lower_ans = trimmed_ans.to_ascii_lowercase();
+            let is_direct_recovery_reply =
+                matches!(lower_ans.as_str(), "o" | "offline" | "c" | "cancel")
+                    || trimmed_ans
+                        .parse::<usize>()
+                        .is_ok_and(|n| (1..=32).contains(&n));
+            if is_direct_recovery_reply {
+                apply_tui_staged_recovery_selection(
+                    agent,
+                    trimmed_ans,
+                    "tui_mid_run_recovery_approved",
+                    bridge_event_tx,
+                    bridge_shared_state,
+                )
+                .await;
+                return TuiSingleLineDispatch::Handled;
+            }
+        }
+
         if input.starts_with('!') {
             if let Some(outcome) = dispatch_tui_edit_and_ops_slash_boxed(
                 &input,
@@ -5298,6 +7836,70 @@ fn recover_tui_failed_task_run_boxed<'a>(
 }
 
 #[cfg(feature = "tui")]
+async fn apply_tui_staged_recovery_selection(
+    agent: &mut Agent,
+    choice: &str,
+    reason: &str,
+    bridge_event_tx: &std::sync::mpsc::Sender<crate::ui::tui::TuiEvent>,
+    bridge_shared_state: &crate::ui::tui::SharedDashboardState,
+) {
+    let log_line = |msg: String| send_tui_log_line(bridge_event_tx, msg);
+    match agent.apply_staged_recovery_choice(choice, reason).await {
+        Ok((
+            crate::agent::ApprovedRecoveryDecision::SwitchedToCandidate { backend_change, .. },
+            interrupted_task,
+        )) => {
+            if let Ok(mut state) = bridge_shared_state.lock() {
+                state.model = agent.config().model.clone();
+                state.connected = true;
+            }
+            let summary = backend_change.banner_line();
+            let _ = bridge_event_tx.send(crate::ui::tui::TuiEvent::RunOutcome { summary });
+            if let Some(task) = interrupted_task {
+                let resume_res = agent
+                    .resume_or_continue_interrupted_task_after_provider_switch(&task)
+                    .await
+                    .map(|_| ());
+                let _ = bridge_event_tx.send(crate::ui::tui::TuiEvent::RunOutcome {
+                    summary: tui_run_outcome_text(agent, &resume_res),
+                });
+            }
+        }
+        Ok((
+            crate::agent::ApprovedRecoveryDecision::ActivatedOfflineFallback { banner, .. },
+            interrupted_task,
+        )) => {
+            if let Ok(mut state) = bridge_shared_state.lock() {
+                state.model = agent.config().model.clone();
+                state.connected = true;
+            }
+            let _ = bridge_event_tx.send(crate::ui::tui::TuiEvent::RunOutcome { summary: banner });
+            if let Some(task) = interrupted_task {
+                let resume_res = agent
+                    .resume_or_continue_interrupted_task_after_provider_switch(&task)
+                    .await
+                    .map(|_| ());
+                let _ = bridge_event_tx.send(crate::ui::tui::TuiEvent::RunOutcome {
+                    summary: tui_run_outcome_text(agent, &resume_res),
+                });
+            }
+        }
+        Ok((crate::agent::ApprovedRecoveryDecision::VerificationFailed { detail, .. }, _)) => {
+            log_line(format!("⚠️ {detail}"));
+        }
+        Ok((crate::agent::ApprovedRecoveryDecision::Cancelled, _)) => {
+            log_line(
+                "Provider recovery cancelled; active provider configuration left unchanged."
+                    .to_string(),
+            );
+        }
+        Err(e) => {
+            log_line(format!("⚠️ {e}"));
+        }
+    }
+}
+
+#[cfg(feature = "tui")]
 async fn recover_tui_failed_task_run(
     agent: &mut Agent,
     task: &str,
@@ -5307,10 +7909,13 @@ async fn recover_tui_failed_task_run(
 ) -> Result<()> {
     let log_line = |msg: String| send_tui_log_line(bridge_event_tx, msg);
 
-    // If the configured endpoint is down / unreachable, load local
-    // FunctionGemma 270M IT (`functiongemma-270m-it` on 127.0.0.1:8787),
-    // scout candidate LAN/local/cloud endpoints, switch to the best
-    // verified live endpoint, and retry the task automatically.
+    // `P0.4` + `P1.1`:
+    // - Never auto-switch to a different provider without explicit operator approval.
+    // - Automatic switch to local zero-egress `OfflineFallbackController` (`FunctionGemma 270M`
+    //   loopback) happens ONLY when `--offline` / `--allow-offline-fallback` was explicitly opted into;
+    //   and when it does, resumes from checkpoint rather than replaying `task` from turn 0.
+    // - Otherwise, scout and stage ranked local/LAN/cloud candidates (`StagedRecoveryOffer`)
+    //   and prompt the operator to select a candidate (`1..N`), `O` (offline fallback), or `C` (cancel).
     if let Err(ref err) = run_result {
         let err_text = format!("{err:#}");
         if !agent.is_cancelled()
@@ -5319,43 +7924,23 @@ async fn recover_tui_failed_task_run(
             let offline_already_active = agent.offline_fallback_status().state
                 != crate::boot::offline_fallback::OfflineFallbackState::OnlinePrimary;
             let offline_forced = crate::boot::offline_fallback::is_offline_forced(agent.config());
-            if !offline_already_active && !offline_forced {
+            if !offline_already_active {
                 if let Ok(mut state) = bridge_shared_state.lock() {
                     state.connected = false;
                 }
-                log_line(format!(
-                    "⚠️ Endpoint `{}` is down — loading FunctionGemma 270M to scout a live endpoint…",
-                    crate::config::redact_endpoint(&agent.config().endpoint)
-                ));
-                let _ = bridge_event_tx.send(crate::ui::tui::TuiEvent::StatusUpdate {
-                    message:
-                        "🦊 Endpoint down — loading FunctionGemma 270M to find a live endpoint…"
-                            .to_string(),
-                });
-                if let Ok(Some(report)) = agent
-                    .recover_unreachable_endpoint_with_functiongemma(true)
-                    .await
-                {
-                    if let Ok(mut state) = bridge_shared_state.lock() {
-                        state.model = agent.config().model.clone();
-                        state.connected = true;
-                    }
-                    let summary = report.summary_line();
-                    let _ = bridge_event_tx.send(crate::ui::tui::TuiEvent::RunOutcome { summary });
-                    agent.reset_cancellation();
-                    run_result = run_tui_agent_task_boxed(agent, task).await;
-                    if let Err(e) = &run_result {
-                        warn!("Agent failed after FunctionGemma endpoint failover: {}", e);
-                    }
-                }
             }
-            if run_result.is_err()
-                && agent.offline_fallback_status().state
-                    == crate::boot::offline_fallback::OfflineFallbackState::OnlinePrimary
-                && crate::boot::offline_fallback::should_auto_offline_fallback(agent.config())
+            if !offline_already_active
+                && crate::boot::offline_fallback::is_explicit_offline_fallback_opt_in(
+                    agent.config(),
+                )
             {
                 if let Ok(banner) = agent
-                    .activate_offline_fallback_live(None, offline_forced)
+                    .activate_offline_fallback_live_with_reason(
+                        None,
+                        offline_forced,
+                        "tui_mid_run_connectivity_loss",
+                        Some(task),
+                    )
                     .await
                 {
                     if let Ok(mut state) = bridge_shared_state.lock() {
@@ -5365,8 +7950,30 @@ async fn recover_tui_failed_task_run(
                     log_line(banner.clone());
                     let _ = bridge_event_tx
                         .send(crate::ui::tui::TuiEvent::RunOutcome { summary: banner });
-                    agent.reset_cancellation();
-                    run_result = run_tui_agent_task_boxed(agent, task).await;
+                    run_result = agent
+                        .resume_or_continue_interrupted_task_after_provider_switch(task)
+                        .await
+                        .map(|_| ());
+                }
+            } else if !offline_already_active && !offline_forced {
+                let _ = bridge_event_tx.send(crate::ui::tui::TuiEvent::StatusUpdate {
+                    message:
+                        "🦊 Endpoint unreachable — scouting recovery candidates (approval required)…"
+                            .to_string(),
+                });
+                if let Ok(report) = agent.scout_recovery_candidates(true).await {
+                    let offer = agent.stage_recovery_offer(report, Some(task.to_string()));
+                    if !offer.ordered_candidates.is_empty() || offer.offline_available {
+                        for line in agent.format_recovery_candidates_table(&offer).lines() {
+                            log_line(line.to_string());
+                        }
+                        log_line(format!(
+                            "Reply with `1..={}` (or `/endpoint use <rank>`), `O` (`/endpoint offline`), or `C` (`/endpoint cancel`) to approve.",
+                            offer.ordered_candidates.len()
+                        ));
+                    } else {
+                        agent.clear_pending_recovery_offer();
+                    }
                 }
             }
         }
@@ -5918,6 +8525,7 @@ async fn handle_command(
     resume_session: Option<String>,
     output_format: HeadlessOutputFormat,
     config_path: Option<String>,
+    json_stdout_emitted: &mut bool,
 ) -> Result<()> {
     handle_command_boxed(
         command,
@@ -5929,23 +8537,25 @@ async fn handle_command(
         resume_session,
         output_format,
         config_path,
+        json_stdout_emitted,
     )
     .await
 }
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn handle_command_boxed(
+fn handle_command_boxed<'a>(
     command: Commands,
     quiet: bool,
     coordinator: bool,
     config: Config,
-    ctx: &WorkshopContext,
+    ctx: &'a WorkshopContext,
     exec_mode: ExecutionMode,
     resume_session: Option<String>,
     output_format: HeadlessOutputFormat,
     config_path: Option<String>,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + '_>> {
+    json_stdout_emitted: &'a mut bool,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + 'a>> {
     Box::pin(handle_command_inner(
         command,
         quiet,
@@ -5956,6 +8566,7 @@ fn handle_command_boxed(
         resume_session,
         output_format,
         config_path,
+        json_stdout_emitted,
     ))
 }
 
@@ -5970,10 +8581,20 @@ async fn handle_command_inner(
     resume_session: Option<String>,
     output_format: HeadlessOutputFormat,
     config_path: Option<String>,
+    json_stdout_emitted: &mut bool,
 ) -> Result<()> {
     match command {
         Commands::Chat => {
             crate::safety::killswitch::check_killswitch(None)?;
+            let is_interactive_chat = !config.yolo.unattended
+                && std::io::IsTerminal::is_terminal(&std::io::stdin())
+                && std::io::IsTerminal::is_terminal(&std::io::stdout());
+            if !is_interactive_chat {
+                enforce_unattended_provider_decision(
+                    &config,
+                    crate::boot::offline_fallback::is_offline_forced(&config),
+                )?;
+            }
             let mut config = config;
             ensure_interactive_execution_mode_honors_contract(&mut config);
             let offline_preflight_err = if crate::boot::offline_fallback::is_offline_forced(&config)
@@ -5982,10 +8603,37 @@ async fn handle_command_inner(
             } else {
                 crate::llm_doctor::preflight_endpoint(&config).await.err()
             };
+            let should_activate_initial_offline = offline_preflight_err.as_ref().is_some_and(|e| {
+                crate::boot::offline_fallback::is_explicit_offline_fallback_opt_in(&config)
+                    && crate::boot::offline_fallback::is_offline_connectivity_error(&format!(
+                        "{e:#}"
+                    ))
+            });
             // The REPL prints the one (compact) welcome itself; the workshop
             // banner + greeting here made two greetings back to back.
             let mut agent = Agent::new(config).await?;
-            if let Some(preflight_err) = offline_preflight_err {
+            if should_activate_initial_offline {
+                match agent
+                    .activate_offline_fallback_live_with_reason(
+                        None,
+                        false,
+                        "initial_startup_primary_unreachable",
+                        None,
+                    )
+                    .await
+                {
+                    Ok(banner) => {
+                        if !quiet {
+                            eprintln!("{banner}");
+                        }
+                    }
+                    Err(fb_err) => {
+                        if !quiet {
+                            eprintln!("⚠️ Initial offline neural fallback unavailable: {fb_err:#}");
+                        }
+                    }
+                }
+            } else if let Some(preflight_err) = offline_preflight_err {
                 if !quiet {
                     eprintln!(
                         "⚠️ Offline endpoint ({preflight_err}). Run `selfware guide --use lfm3 --yes` or `selfware boot --auto` to provision a local inference model, or type `/endpoint recover` inside chat."
@@ -6004,11 +8652,13 @@ async fn handle_command_inner(
         }
 
         Commands::MultiChat { task, concurrency } => {
+            let offline_now = crate::boot::offline_fallback::is_offline_forced(&config);
             // Headless one-shot: a positional task runs a single fan-out and
             // exits instead of entering the interactive REPL (P1-4).
             // (`-p <task> multi-chat` is routed to the same function from the
             // headless entry path.)
             if let Some(task) = task {
+                enforce_unattended_provider_decision(&config, offline_now)?;
                 return run_multi_chat_one_shot(
                     &config,
                     ctx,
@@ -6019,6 +8669,12 @@ async fn handle_command_inner(
                     quiet,
                 )
                 .await;
+            }
+            if config.yolo.unattended
+                || !std::io::IsTerminal::is_terminal(&std::io::stdin())
+                || !std::io::IsTerminal::is_terminal(&std::io::stdout())
+            {
+                enforce_unattended_provider_decision(&config, offline_now)?;
             }
 
             // The --coordinator flag selects the swarm coordinator path.
@@ -6063,6 +8719,7 @@ async fn handle_command_inner(
             timeout,
         }) => {
             crate::safety::killswitch::check_killswitch(None)?;
+            let offline_now = crate::boot::offline_fallback::is_offline_forced(&config);
             let opts = orchestrate_cmd::OrchestrateOptions {
                 roles,
                 concurrency,
@@ -6070,6 +8727,7 @@ async fn handle_command_inner(
                 timeout_secs: timeout,
             };
             if let Some(task) = task {
+                enforce_unattended_provider_decision(&config, offline_now)?;
                 orchestrate_cmd::run_orchestrate_one_shot(
                     config,
                     ctx,
@@ -6080,6 +8738,12 @@ async fn handle_command_inner(
                 )
                 .await?;
             } else {
+                if config.yolo.unattended
+                    || !std::io::IsTerminal::is_terminal(&std::io::stdin())
+                    || !std::io::IsTerminal::is_terminal(&std::io::stdout())
+                {
+                    enforce_unattended_provider_decision(&config, offline_now)?;
+                }
                 orchestrate_cmd::run_orchestrate_repl(config, ctx, opts, quiet).await?;
             }
         }
@@ -6091,6 +8755,10 @@ async fn handle_command_inner(
             max_artifacts,
             allow_remote_source_egress,
         }) => {
+            enforce_unattended_provider_decision(
+                &config,
+                crate::boot::offline_fallback::is_offline_forced(&config),
+            )?;
             let report = crate::orchestration::primitives::run_artifact_harness(
                 &config,
                 &task,
@@ -6157,6 +8825,23 @@ async fn handle_command_inner(
             // invariants; otherwise the positional task is required (clap
             // enforces this via required_unless_present).
             let task = resolve_preset_task(preset, task)?;
+            let is_json = output_format == HeadlessOutputFormat::Json;
+            let is_stream_json = output_format == HeadlessOutputFormat::StreamJson;
+            let is_structured = is_json || is_stream_json;
+
+            // In JSON/stream-JSON modes, suppress all human-oriented stdout so
+            // only valid machine-readable JSON is emitted.
+            if is_structured {
+                output::set_json_mode(true);
+            }
+
+            enforce_unattended_provider_decision_with_session_result(
+                &config,
+                crate::boot::offline_fallback::is_offline_forced(&config),
+                output_format,
+                json_stdout_emitted,
+            )?;
+
             // Headless Normal mode: read-only tools run; the first call that
             // needs confirmation stops the run (see the -p entry path).
             {
@@ -6168,15 +8853,6 @@ async fn handle_command_inner(
                         eprintln!("{notice}");
                     }
                 }
-            }
-            let is_json = output_format == HeadlessOutputFormat::Json;
-            let is_stream_json = output_format == HeadlessOutputFormat::StreamJson;
-            let is_structured = is_json || is_stream_json;
-
-            // In JSON/stream-JSON modes, suppress all human-oriented stdout so
-            // only valid machine-readable JSON is emitted.
-            if is_structured {
-                output::set_json_mode(true);
             }
 
             if !quiet && !is_structured {
@@ -6221,11 +8897,25 @@ async fn handle_command_inner(
             };
 
             let mut config = config;
-            preflight_or_rescue_llm_endpoint(&mut config, quiet).await?;
+            let activate_initial_offline_fallback =
+                preflight_or_rescue_llm_endpoint_with_fallback_intent(&mut config, quiet).await?;
             let start = std::time::Instant::now();
             let mut agent = Agent::new(config)
                 .await?
                 .with_confirmation_timeout(ONE_SHOT_CONFIRM_TIMEOUT);
+            if activate_initial_offline_fallback {
+                let banner = agent
+                    .activate_offline_fallback_live_with_reason(
+                        None,
+                        false,
+                        "initial_startup_primary_unreachable",
+                        Some(&task),
+                    )
+                    .await?;
+                if !quiet {
+                    eprintln!("{banner}");
+                }
+            }
             // Resume named session if --resume-session was provided
             if let Some(ref session_name) = resume_session {
                 resume_named_session_or_bail(
@@ -6305,14 +8995,19 @@ async fn handle_command_inner(
             }
 
             if is_structured {
-                if let Err(err) = emit_structured_result(
+                match emit_structured_result(
                     &agent,
                     &run_result,
                     duration_ms,
                     answer_capture.take(),
                     &baseline,
                 ) {
-                    stdout_write_err = Some(err);
+                    Ok(_) => {
+                        *json_stdout_emitted = true;
+                    }
+                    Err(err) => {
+                        stdout_write_err = Some(err);
+                    }
                 }
             } else if !quiet
                 && stdout_write_err.is_none()
@@ -6332,14 +9027,27 @@ async fn handle_command_inner(
                     report_text_run_error(&agent, e);
                 }
             }
-            run_result?;
             if let Some(write_err) = stdout_write_err {
-                return Err(write_err);
+                if run_result.is_ok() || crate::errors::is_broken_output_pipe_error(&write_err) {
+                    return Err(write_err);
+                }
             }
+            run_result?;
         }
 
         Commands::Analyze { path } => {
-            if !quiet {
+            let is_structured =
+                is_structured_format(output_format) || crate::output::is_json_mode();
+            if is_structured {
+                output::set_json_mode(true);
+            }
+            enforce_unattended_provider_decision_with_session_result(
+                &config,
+                crate::boot::offline_fallback::is_offline_forced(&config),
+                output_format,
+                json_stdout_emitted,
+            )?;
+            if !quiet && !is_structured {
                 println!("{}", render_header(ctx));
                 println!(
                     "{} {} your garden at {}...\n",
@@ -6351,8 +9059,34 @@ async fn handle_command_inner(
 
             preflight_llm_endpoint(&config).await?;
             let mut agent = Agent::new(config).await?;
+            let start = std::time::Instant::now();
+            let baseline = patch_baseline_for(output_format);
+            let answer_capture = headless::AnswerCapture::new();
+            let jsonl = matches!(output_format, HeadlessOutputFormat::StreamJson)
+                .then(|| std::sync::Arc::new(headless::JsonlProgressEmitter::new()));
+            if let Some(ref j) = jsonl {
+                agent = agent.with_progress_emitter(std::sync::Arc::clone(j)
+                    as std::sync::Arc<dyn crate::agent::progress::ProgressEmitter>);
+            }
+            if is_structured {
+                agent = agent
+                    .with_event_emitter(answer_event_emitter(&answer_capture, jsonl.as_deref()));
+            }
             let run_result = agent.analyze(&path).await;
-            if !quiet {
+            let duration_ms = start.elapsed().as_millis() as u64;
+            if let Some(ref j) = jsonl {
+                j.flush_text();
+            }
+            if is_structured {
+                emit_structured_result(
+                    &agent,
+                    &run_result,
+                    duration_ms,
+                    answer_capture.take(),
+                    &baseline,
+                )?;
+                *json_stdout_emitted = true;
+            } else if !quiet {
                 println!(
                     "{}",
                     render_text_run_summary_for_agent(&agent, &agent.run_summary(), &run_result)
@@ -6377,7 +9111,13 @@ async fn handle_command_inner(
                     "inventory": inventory,
                     "review": plan,
                 });
-                println!("{}", serde_json::to_string_pretty(&value)?);
+                println!(
+                    "{}",
+                    format_cli_json_payload(
+                        &value,
+                        matches!(output_format, HeadlessOutputFormat::StreamJson),
+                    )?
+                );
             } else {
                 println!("{}", inventory.render_text(Some(&plan)));
             }
@@ -6432,7 +9172,13 @@ async fn handle_command_inner(
                     &summary,
                     focus.as_deref(),
                 )?;
-                println!("{}", serde_json::to_string_pretty(&export)?);
+                println!(
+                    "{}",
+                    format_cli_json_payload(
+                        &export,
+                        matches!(output_format, HeadlessOutputFormat::StreamJson),
+                    )?
+                );
             } else {
                 let rendered = if matches!(graph_format, GraphFormat::Json) {
                     let export = crate::evolve::graph::export_workspace_codegraph_json(
@@ -6472,6 +9218,15 @@ async fn handle_command_inner(
 
         #[cfg(feature = "tui")]
         Commands::Dashboard => {
+            if config.yolo.unattended
+                || !std::io::IsTerminal::is_terminal(&std::io::stdin())
+                || !std::io::IsTerminal::is_terminal(&std::io::stdout())
+            {
+                enforce_unattended_provider_decision(
+                    &config,
+                    crate::boot::offline_fallback::is_offline_forced(&config),
+                )?;
+            }
             // Dashboard launches the same live agent-driven TUI as the
             // default no-subcommand path — no canned agent-less loop.
             return run_live_agent_tui(config).await;
@@ -6483,6 +9238,12 @@ async fn handle_command_inner(
             if is_structured {
                 output::set_json_mode(true);
             }
+            enforce_unattended_provider_decision_with_session_result(
+                &config,
+                crate::boot::offline_fallback::is_offline_forced(&config),
+                output_format,
+                json_stdout_emitted,
+            )?;
             if !quiet && !is_structured {
                 println!("{}", render_header(ctx));
                 println!(
@@ -6563,12 +9324,18 @@ async fn handle_command_inner(
         }
 
         Commands::Status => {
-            // Count journal entries
-            let tasks = match Agent::list_tasks() {
-                Ok(tasks) => tasks,
+            // Inspect journal entries honestly (`CT-8`: never mask load/parse corruption as "0 entries")
+            let journal_outcome = Agent::list_tasks();
+            let (journal_err, tasks) = match journal_outcome {
+                Ok(tasks) => (None, tasks),
                 Err(err) => {
                     warn!("Failed to list journal entries for status: {}", err);
-                    Vec::new()
+                    (
+                        Some(crate::observability::telemetry::redact_secrets(
+                            &err.to_string(),
+                        )),
+                        Vec::new(),
+                    )
                 }
             };
             let (completed, completed_with_caveat, in_progress) = summarize_journal_tasks(&tasks);
@@ -6584,6 +9351,23 @@ async fn handle_command_inner(
             // variants emit a single machine-readable object here.
             match output_format {
                 HeadlessOutputFormat::Json | HeadlessOutputFormat::StreamJson => {
+                    let journal_json = match journal_err {
+                        Some(ref err_msg) => serde_json::json!({
+                            "corrupt": true,
+                            "error": err_msg,
+                            "total": serde_json::Value::Null,
+                            "completed": 0,
+                            "completed_with_caveat": 0,
+                            "in_progress": 0
+                        }),
+                        None => serde_json::json!({
+                            "corrupt": false,
+                            "total": tasks.len(),
+                            "completed": completed,
+                            "completed_with_caveat": completed_with_caveat,
+                            "in_progress": in_progress
+                        }),
+                    };
                     let status = serde_json::json!({
                         "model": ctx.model_name,
                         "endpoint": redacted_endpoint,
@@ -6595,14 +9379,15 @@ async fn handle_command_inner(
                         "active_config_path": precedence.active_path,
                         "local_shadows_global": precedence.local_shadows_global,
                         "execution_mode": format!("{:?}", exec_mode),
-                        "journal": {
-                            "total": tasks.len(),
-                            "completed": completed,
-                            "completed_with_caveat": completed_with_caveat,
-                            "in_progress": in_progress
-                        }
+                        "journal": journal_json
                     });
-                    println!("{}", serde_json::to_string_pretty(&status)?);
+                    println!(
+                        "{}",
+                        format_cli_json_payload(
+                            &status,
+                            matches!(output_format, HeadlessOutputFormat::StreamJson),
+                        )?
+                    );
                 }
                 HeadlessOutputFormat::Text => {
                     if !quiet {
@@ -6669,24 +9454,16 @@ async fn handle_command_inner(
                         );
                     }
 
-                    if completed_with_caveat > 0 {
-                        println!(
-                            "\n   {} Journal: {} entries ({} complete, {} with caveat, {} in progress)",
-                            Glyphs::journal(),
-                            tasks.len().to_string().emphasis(),
-                            completed.to_string().garden_healthy(),
-                            completed_with_caveat.to_string().garden_wilting(),
-                            in_progress.to_string().muted()
-                        );
-                    } else {
-                        println!(
-                            "\n   {} Journal: {} entries ({} complete, {} in progress)",
-                            Glyphs::journal(),
-                            tasks.len().to_string().emphasis(),
-                            completed.to_string().garden_healthy(),
-                            in_progress.to_string().muted()
-                        );
-                    }
+                    println!(
+                        "\n{}",
+                        format_status_journal_line(
+                            tasks.len(),
+                            completed,
+                            completed_with_caveat,
+                            in_progress,
+                            journal_err.as_deref(),
+                        )
+                    );
 
                     if !endpoint_reachable {
                         println!(
@@ -6708,6 +9485,12 @@ async fn handle_command_inner(
             continuous,
             max_cycles,
         } => {
+            if !dry_run {
+                enforce_unattended_provider_decision(
+                    &config,
+                    crate::boot::offline_fallback::is_offline_forced(&config),
+                )?;
+            }
             improve_cmd::handle_improve_command(
                 config, ctx, quiet, dry_run, continuous, max_cycles,
             )
@@ -6728,6 +9511,12 @@ async fn handle_command_inner(
             arm_sandbox,
             keep_arms,
         }) => {
+            if !dry_run {
+                enforce_unattended_provider_decision(
+                    &config,
+                    crate::boot::offline_fallback::is_offline_forced(&config),
+                )?;
+            }
             improve_cmd::handle_evolve_command(
                 &config,
                 ctx,
@@ -6756,6 +9545,10 @@ async fn handle_command_inner(
             output,
             aggregate,
         }) => {
+            enforce_unattended_provider_decision(
+                &config,
+                crate::boot::offline_fallback::is_offline_forced(&config),
+            )?;
             subcommands::handle_batch_command(
                 &config, ctx, quiet, file, workers, timeout, output, aggregate,
             )
@@ -6763,6 +9556,12 @@ async fn handle_command_inner(
         }
 
         Commands::Workflow { command } => {
+            if matches!(command, args::WorkflowCommands::Run { dry_run: false, .. }) {
+                enforce_unattended_provider_decision(
+                    &config,
+                    crate::boot::offline_fallback::is_offline_forced(&config),
+                )?;
+            }
             workflow_cmd::handle_workflow_command(command, &config, ctx, quiet).await?;
         }
 
@@ -6773,7 +9572,11 @@ async fn handle_command_inner(
         Commands::Config { command } => match command {
             ConfigCommands::Show { json } => {
                 let want_json = json || is_structured_format(output_format);
-                config_show(&config, want_json)?;
+                config_show_formatted(
+                    &config,
+                    want_json,
+                    matches!(output_format, HeadlessOutputFormat::StreamJson),
+                )?;
                 if !want_json && !quiet {
                     let precedence = inspect_config_precedence(&config);
                     println!();
@@ -6799,15 +9602,18 @@ async fn handle_command_inner(
                 if want_json {
                     println!(
                         "{}",
-                        serde_json::to_string_pretty(&serde_json::json!({
-                            "ok": true,
-                            "valid": true,
-                            "active_config_path": precedence.active_path,
-                            "local_shadows_global": precedence.local_shadows_global,
-                            "non_chat_model_warning": is_non_chat,
-                            "model": config.model,
-                            "endpoint": crate::config::redact_endpoint(&config.endpoint),
-                        }))?
+                        format_cli_json_payload(
+                            &serde_json::json!({
+                                "ok": true,
+                                "valid": true,
+                                "active_config_path": precedence.active_path,
+                                "local_shadows_global": precedence.local_shadows_global,
+                                "non_chat_model_warning": is_non_chat,
+                                "model": config.model,
+                                "endpoint": crate::config::redact_endpoint(&config.endpoint),
+                            }),
+                            matches!(output_format, HeadlessOutputFormat::StreamJson),
+                        )?
                     );
                 } else if !quiet {
                     println!(
@@ -6841,22 +9647,25 @@ async fn handle_command_inner(
                 if want_json {
                     println!(
                         "{}",
-                        serde_json::to_string_pretty(&serde_json::json!({
-                            "ok": true,
-                            "precedence": [
-                                "cli_flags",
-                                "environment_variables",
-                                "local_selfware_toml",
-                                "global_user_config_toml",
-                                "builtin_defaults"
-                            ],
-                            "active_config_path": precedence.active_path,
-                            "local_config_path": precedence.local_path,
-                            "local_exists": precedence.local_exists,
-                            "global_config_path": precedence.global_path,
-                            "global_exists": precedence.global_exists,
-                            "local_shadows_global": precedence.local_shadows_global,
-                        }))?
+                        format_cli_json_payload(
+                            &serde_json::json!({
+                                "ok": true,
+                                "precedence": [
+                                    "cli_flags",
+                                    "environment_variables",
+                                    "local_selfware_toml",
+                                    "global_user_config_toml",
+                                    "builtin_defaults"
+                                ],
+                                "active_config_path": precedence.active_path,
+                                "local_config_path": precedence.local_path,
+                                "local_exists": precedence.local_exists,
+                                "global_config_path": precedence.global_path,
+                                "global_exists": precedence.global_exists,
+                                "local_shadows_global": precedence.local_shadows_global,
+                            }),
+                            matches!(output_format, HeadlessOutputFormat::StreamJson),
+                        )?
                     );
                 } else {
                     println!("Configuration Precedence (highest to lowest):");
@@ -6898,15 +9707,43 @@ async fn handle_command_inner(
                     }
                 }
             }
-            ConfigCommands::SetKey { key } => {
-                let key = match key {
-                    Some(k) => k,
-                    None => {
-                        if config.yolo.unattended {
+            ConfigCommands::SetKey {
+                key,
+                from_env,
+                api_key_stdin,
+            } => {
+                let key = match (key, from_env, api_key_stdin) {
+                    (Some(k), _, _) => {
+                        emit_cli_secret_argv_warning(
+                            "`selfware config set-key --api-key-stdin`, `--from-env`, or the interactive prompt",
+                        );
+                        k
+                    }
+                    (None, _, true) => read_secret_from_stdin("selfware config set-key")?,
+                    (None, Some(env_var), false) => {
+                        let raw = std::env::var(&env_var).map_err(|_| {
+                            anyhow::anyhow!(
+                                "Environment variable '{}' is not set for `selfware config set-key --from-env`.",
+                                env_var
+                            )
+                        })?;
+                        let trimmed = raw.trim().to_string();
+                        if trimmed.is_empty() {
                             anyhow::bail!(
-                                "Cannot prompt for API key in --no-input / --unattended mode. Pass `selfware config set-key <KEY>` or set `SELFWARE_API_KEY`."
+                                "Environment variable '{}' is empty; refusing to store an empty API key.",
+                                env_var
                             );
                         }
+                        trimmed
+                    }
+                    (None, None, false) => {
+                        require_interactive_cli_confirmation(
+                            "config set-key",
+                            "Cannot prompt for API key in non-interactive or --no-input mode. Pass `selfware config set-key --api-key-stdin`, `--from-env` (reads SELFWARE_API_KEY), or run interactively.",
+                            config.yolo.unattended,
+                            std::io::IsTerminal::is_terminal(&std::io::stdin()),
+                            std::io::IsTerminal::is_terminal(&std::io::stderr()),
+                        )?;
                         eprintln!("Enter API key (input echoed; prefer your OS keyring prompt in the future):");
                         let mut buf = String::new();
                         std::io::stdin().read_line(&mut buf)?;
@@ -6914,17 +9751,20 @@ async fn handle_command_inner(
                     }
                 };
                 let endpoint = crate::config::set_api_key_for_endpoint(&config, &key)?;
-                if is_structured_format(output_format) {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&serde_json::json!({
-                            "ok": true,
-                            "status": "stored",
-                            "endpoint": crate::config::redact_endpoint(&endpoint),
-                        }))?
-                    );
+                let redacted_ep = crate::config::redact_endpoint(&endpoint);
+                if is_structured_format(output_format) || crate::output::is_json_mode() {
+                    let payload = serde_json::json!({
+                        "ok": true,
+                        "status": "stored",
+                        "endpoint": redacted_ep,
+                    });
+                    write_headless_stdout_line(&format_cli_json_payload(
+                        &payload,
+                        matches!(output_format, HeadlessOutputFormat::StreamJson),
+                    )?)?;
+                    *json_stdout_emitted = true;
                 } else {
-                    println!("API key stored in the OS keyring for {}", endpoint);
+                    println!("API key stored in the OS keyring for {}", redacted_ep);
                     if !quiet {
                         println!(
                             "  Next step: run `selfware llm-doctor` to verify authentication."
@@ -7013,6 +9853,15 @@ async fn handle_command_inner(
         }
 
         Commands::SelfEvolve { port } => {
+            if config.yolo.unattended
+                || !std::io::IsTerminal::is_terminal(&std::io::stdin())
+                || !std::io::IsTerminal::is_terminal(&std::io::stdout())
+            {
+                enforce_unattended_provider_decision(
+                    &config,
+                    crate::boot::offline_fallback::is_offline_forced(&config),
+                )?;
+            }
             crate::evolve::run_self_evolve_with_config(port, &config).await?;
         }
 
@@ -7207,6 +10056,7 @@ async fn handle_command_inner(
         Commands::LlmDoctor => {
             // No workshop banner: a diagnostic report, not a session.
             if is_structured_format(output_format) {
+                output::set_json_mode(true);
                 let cfg_checks = crate::doctor::config_checks(&config);
                 let cfg_ok = cfg_checks
                     .iter()
@@ -7219,57 +10069,121 @@ async fn handle_command_inner(
                 {
                     let payload = serde_json::json!({
                         "ok": false,
+                        "healthy": false,
                         "status": "offline_egress_blocked",
                         "endpoint": crate::config::redact_endpoint(&config.endpoint),
                         "model": config.model,
                         "error": crate::observability::telemetry::redact_secrets(&off_err.to_string()),
                         "config_checks": cfg_checks,
                     });
-                    println!("{}", serde_json::to_string_pretty(&payload)?);
+                    write_headless_stdout_line(&format_cli_json_payload(
+                        &payload,
+                        matches!(output_format, HeadlessOutputFormat::StreamJson),
+                    )?)?;
+                    *json_stdout_emitted = true;
+                    if is_doctor_report_only_requested() {
+                        return Ok(());
+                    }
                     crate::mark_failure_reported();
                     return Err(off_err);
                 }
-                let diag = crate::boot::env_doctor::diagnose_endpoint_live(
-                    &config.endpoint,
-                    Some(&config.model),
-                    config.api_key.as_ref().map(|k| k.expose()),
-                    false,
-                    std::time::Duration::from_secs(15),
-                )
-                .await;
-                let healthy = cfg_ok
-                    && diag.reachable
-                    && diag.failure_class == crate::boot::env_doctor::EndpointFailureClass::Healthy;
+                let (probe_healthy, probe_status, diag, llm_rep) =
+                    probe_llm_doctor_json_verdict(&config, std::time::Duration::from_secs(15))
+                        .await;
+                let healthy = cfg_ok && probe_healthy;
+                let status = if healthy {
+                    "healthy"
+                } else if !cfg_ok {
+                    "failed"
+                } else {
+                    probe_status
+                };
+                let readiness_level = llm_rep
+                    .as_ref()
+                    .map(|r| r.readiness_level)
+                    .unwrap_or(crate::boot::ReadinessEvidenceLevel::ConfigWrittenUnverified);
+                let coding_ready = llm_rep.as_ref().is_some_and(|r| r.coding_ready);
                 let payload = serde_json::json!({
                     "ok": healthy,
-                    "status": if healthy { "healthy" } else { "failed" },
+                    "healthy": healthy,
+                    "status": status,
                     "endpoint": diag.endpoint,
                     "model": config.model,
+                    "coding_ready": coding_ready,
+                    "readiness_level": readiness_level,
                     "config_checks": cfg_checks,
                     "endpoint_diagnostic": diag,
+                    "report": llm_rep,
                 });
-                println!("{}", serde_json::to_string_pretty(&payload)?);
+                write_headless_stdout_line(&format_cli_json_payload(
+                    &payload,
+                    matches!(output_format, HeadlessOutputFormat::StreamJson),
+                )?)?;
+                *json_stdout_emitted = true;
+                if is_doctor_report_only_requested() {
+                    return Ok(());
+                }
                 if !healthy {
                     crate::mark_failure_reported();
-                    anyhow::bail!("llm-doctor failed: {}", diag.detail);
+                    let detail = llm_rep
+                        .as_ref()
+                        .and_then(|r| {
+                            r.connection_test
+                                .as_ref()
+                                .filter(|c| c.status == crate::llm_doctor::CheckOutcome::Fail)
+                                .map(|c| c.detail.clone())
+                        })
+                        .unwrap_or_else(|| diag.detail.clone());
+                    return Err(anyhow::Error::new(crate::errors::SetupReadinessError {
+                        readiness_level: readiness_level.as_str().to_string(),
+                        shadowed: false,
+                        live_endpoint_failure: cfg_ok,
+                        detail: format!(
+                            "llm-doctor failed (status={status}, readiness={}): {detail}",
+                            readiness_level.as_str()
+                        ),
+                    }));
                 }
             } else {
-                crate::boot::offline_fallback::ensure_endpoint_allowed_for_offline_state(
-                    &config.endpoint,
-                    config.agent.offline_mode,
-                )?;
-                crate::llm_doctor::run_llm_doctor(&config).await?;
+                let report_only = is_doctor_report_only_requested();
+                if let Err(off_err) =
+                    crate::boot::offline_fallback::ensure_endpoint_allowed_for_offline_state(
+                        &config.endpoint,
+                        config.agent.offline_mode,
+                    )
+                {
+                    if report_only {
+                        println!("  LLM Endpoint: {off_err}");
+                        return Ok(());
+                    }
+                    return Err(off_err);
+                }
+                crate::llm_doctor::run_llm_doctor_with_options(&config, report_only).await?;
             }
         }
 
         Commands::Test { pattern, format } => {
-            if !quiet {
+            let structured_out =
+                is_structured_format(output_format) || crate::output::is_json_mode();
+            let effective_format = if format == "text" && structured_out {
+                "json"
+            } else {
+                format.as_str()
+            };
+            let is_json = effective_format == "json" || structured_out;
+            if !quiet && !is_json {
                 println!("{}", render_header(ctx));
+                println!("\n{} Running Tests\n", "🧪".emphasis());
+                println!("   Pattern: {}", pattern.clone().emphasis());
+                println!("   Format: {}\n", effective_format);
             }
-            println!("\n{} Running Tests\n", "🧪".emphasis());
-            println!("   Pattern: {}", pattern.clone().emphasis());
-            println!("   Format: {}\n", format);
-            run_local_tests(&pattern, &format).await?;
+            run_local_tests(
+                &pattern,
+                effective_format,
+                matches!(output_format, HeadlessOutputFormat::StreamJson),
+                json_stdout_emitted,
+            )
+            .await?;
         }
 
         Commands::SWEBench { command } => {
@@ -7324,22 +10238,42 @@ async fn handle_command_inner(
             endpoint,
             model,
             api_key,
+            api_key_stdin,
             toml,
             save,
             dry_run,
         }) => {
-            use crate::config::auto_config::AutoConfigurator;
+            use crate::config::auto_config::{
+                resolve_autoconfig_api_key_for_target, AutoConfigurator, FunctionCallingSupport,
+            };
             use colored::Colorize;
 
-            let endpoint = match endpoint {
-                Some(explicit) => explicit,
+            if api_key.is_some() {
+                emit_cli_secret_argv_warning(
+                    "`--api-key-stdin`, `SELFWARE_API_KEY`, or `selfware config set-key`",
+                );
+            }
+            let explicit_api_key = if api_key_stdin {
+                Some(read_secret_from_stdin("selfware auto-config")?)
+            } else {
+                api_key
+            };
+
+            let (endpoint, auto_discovered) = match endpoint {
+                Some(explicit) => (explicit, false),
                 None if crate::config::unpack::provenance_is_user_set(&config, "endpoint") => {
-                    config.endpoint.clone()
+                    (config.endpoint.clone(), false)
                 }
-                None => match crate::config::auto_config::discover_or_start_local_endpoint_for_autoconfig().await? {
-                    Some(discovered) => discovered,
-                    None => config.endpoint.clone(),
-                },
+                None => {
+                    match crate::config::auto_config::discover_local_endpoint_for_autoconfig(
+                        !dry_run,
+                    )
+                    .await?
+                    {
+                        Some(discovered) => (discovered, true),
+                        None => (config.endpoint.clone(), false),
+                    }
+                }
             };
             if crate::safety::functiongemma_guardrail::check_ssrf_metadata_url(&endpoint).is_some()
             {
@@ -7352,220 +10286,261 @@ async fn handle_command_inner(
                 &endpoint,
                 config.agent.offline_mode,
             )?;
-            let api_key = api_key
-                .as_deref()
-                .or(config.api_key.as_ref().map(|k| k.expose()));
 
-            println!("{}", render_header(ctx));
-            println!("\n{} Auto-Configuration Detection\n", "⚙️".emphasis());
-            println!(
-                "   Endpoint: {}",
-                crate::config::redact_endpoint(&endpoint).emphasis()
+            let resolved_api_key = resolve_autoconfig_api_key_for_target(
+                explicit_api_key.as_deref(),
+                &endpoint,
+                &config,
+                auto_discovered,
+                true,
             );
 
-            // Show the model-defaults profile that was matched (if any) at
-            // config-load time. This is purely static (driven by config.model)
-            // and never makes network calls, so it is safe to print before
-            // we even talk to the backend.
-            match (&config.matched_profile, &config.matched_profile_applied) {
-                (Some(name), applied) if !applied.is_empty() => {
-                    println!(
-                        "   Profile: {} (applied: {})",
-                        name.clone().emphasis(),
-                        applied.join(", ")
-                    );
-                }
-                (Some(name), _) => {
-                    println!(
-                        "   Profile: {} (no fields applied — user config covers all)",
-                        name.clone().emphasis()
-                    );
-                }
-                (None, _) => {
-                    println!(
-                        "   Profile: {} (no built-in defaults for model '{}')",
-                        "none".dimmed(),
-                        config.model
-                    );
+            let structured_out =
+                is_structured_format(output_format) || crate::output::is_json_mode();
+            if structured_out {
+                output::set_json_mode(true);
+            }
+            let human_stdout = !structured_out && !quiet;
+            if human_stdout {
+                println!("{}", render_header(ctx));
+                println!("\n{} Auto-Configuration Detection\n", "⚙️".emphasis());
+                println!(
+                    "   Endpoint: {}",
+                    crate::config::redact_endpoint(&endpoint).emphasis()
+                );
+
+                // Show the model-defaults profile that was matched (if any) at
+                // config-load time. This is purely static (driven by config.model)
+                // and never makes network calls, so it is safe to print before
+                // we even talk to the backend.
+                match (&config.matched_profile, &config.matched_profile_applied) {
+                    (Some(name), applied) if !applied.is_empty() => {
+                        println!(
+                            "   Profile: {} (applied: {})",
+                            name.clone().emphasis(),
+                            applied.join(", ")
+                        );
+                    }
+                    (Some(name), _) => {
+                        println!(
+                            "   Profile: {} (no fields applied — user config covers all)",
+                            name.clone().emphasis()
+                        );
+                    }
+                    (None, _) => {
+                        println!(
+                            "   Profile: {} (no built-in defaults for model '{}')",
+                            "none".dimmed(),
+                            config.model
+                        );
+                    }
                 }
             }
 
-            let configurator = AutoConfigurator::new(&endpoint, api_key);
+            let configurator = AutoConfigurator::try_new(&endpoint, resolved_api_key.as_deref())?;
 
-            let models = match configurator.fetch_models().await {
-                Ok(m) => m,
-                Err(e) => {
-                    eprintln!("\n{} Failed to fetch models: {}", "✗".red().bold(), e);
-                    anyhow::bail!("Failed to fetch models from endpoint: {e}");
-                }
-            };
+            let models = configurator
+                .fetch_models()
+                .await
+                .map_err(|e| anyhow::anyhow!("Failed to fetch models from endpoint: {e}"))?;
 
             if models.is_empty() {
-                eprintln!("\n{} No models found at endpoint", "✗".red().bold());
                 anyhow::bail!("No models found at endpoint");
             }
 
-            println!("   Found {} model(s)", models.len());
+            if human_stdout {
+                println!("   Found {} model(s)", models.len());
+            }
 
-            let model_to_test = match model {
-                Some(explicit) => explicit,
-                None => models
-                    .iter()
-                    .find(|m| !crate::config::unpack::is_non_chat_model_id(&m.id))
-                    .unwrap_or(&models[0])
-                    .id
-                    .clone(),
-            };
-            println!("   Testing model: {}\n", model_to_test.clone().emphasis());
+            let served_ids: Vec<String> = models.iter().map(|m| m.id.clone()).collect();
+            let model_to_test = select_autoconfig_chat_model_id(model, &served_ids)?;
+            if human_stdout {
+                println!("   Testing model: {}\n", model_to_test.clone().emphasis());
+            }
 
-            let results = match configurator.run_tests(&model_to_test).await {
-                Ok(r) => r,
-                Err(e) => {
-                    eprintln!("\n{} Tests failed: {}", "✗".red().bold(), e);
-                    anyhow::bail!("Auto-configuration tests failed: {e}");
-                }
-            };
+            let results = configurator
+                .run_tests(&model_to_test)
+                .await
+                .map_err(|e| anyhow::anyhow!("Auto-configuration tests failed: {e}"))?;
 
-            let detected_config = match configurator
+            let detected_config = configurator
                 .generate_config_with_results(&model_to_test, &results)
                 .await
-            {
-                Ok(c) => c,
-                Err(e) => {
-                    eprintln!("\n{} Config generation failed: {}", "✗".red().bold(), e);
-                    anyhow::bail!("Config generation failed: {e}");
-                }
-            };
+                .map_err(|e| anyhow::anyhow!("Config generation failed: {e}"))?;
 
-            println!("\n{} Detection Results:\n", "📊".emphasis());
-            println!(
-                "   Backend: {}",
-                results
-                    .backend_type
-                    .map(|b| b.name())
-                    .unwrap_or("Unknown")
-                    .emphasis()
-            );
-            println!(
-                "   Function Calling: {}",
-                if results.function_calling {
-                    "✓ Supported".green().to_string()
-                } else {
-                    "✗ Not detected".yellow().to_string()
-                }
-            );
-            println!(
-                "   Streaming: {}",
-                if results.streaming {
-                    "✓ Supported".green().to_string()
-                } else {
-                    "✗ Not detected".yellow().to_string()
-                }
-            );
-            println!(
-                "   Chat API: {}",
-                if results.chat_works {
-                    "✓ Working".green().to_string()
-                } else {
-                    "✗ Failed".red().to_string()
-                }
-            );
+            if human_stdout {
+                println!("\n{} Detection Results:\n", "📊".emphasis());
+                println!(
+                    "   Backend: {}",
+                    results
+                        .backend_type
+                        .map(|b| b.name())
+                        .unwrap_or("Unknown")
+                        .emphasis()
+                );
+                let fc_display = match &results.function_calling_support {
+                    FunctionCallingSupport::NativeToolCalls => {
+                        "✓ Supported (native tool_calls)".green().to_string()
+                    }
+                    FunctionCallingSupport::TextBasedFallback => {
+                        "~ Text-based fallback (tools in system prompt)"
+                            .yellow()
+                            .to_string()
+                    }
+                    FunctionCallingSupport::ProbeFailed(reason) => {
+                        format!("✗ Probe failed ({reason})").red().to_string()
+                    }
+                };
+                println!("   Function Calling: {fc_display}");
+                println!(
+                    "   Streaming: {}",
+                    if results.streaming {
+                        "✓ Supported".green().to_string()
+                    } else {
+                        "✗ Not detected".yellow().to_string()
+                    }
+                );
+                println!(
+                    "   Chat API: {}",
+                    if results.chat_works {
+                        "✓ Working".green().to_string()
+                    } else {
+                        "✗ Failed".red().to_string()
+                    }
+                );
+            }
 
-            if toml || save || dry_run {
+            if !structured_out && (toml || ((save || dry_run) && !quiet)) {
                 configurator.print_config_toml(&detected_config);
             }
 
+            let mut saved_to_disk = false;
+            let mut api_key_storage = "not_provided";
+            let mut keyring_warning: Option<String> = None;
             if dry_run {
-                println!(
-                    "{} [dry-run] Validated configuration preview complete (no files modified).",
-                    "ℹ".cyan()
-                );
-                println!("  Next step: re-run with `--save` (without `--dry-run`) to write selfware.toml.");
-            } else if save {
-                if !results.chat_works {
+                if human_stdout && results.chat_works {
+                    println!(
+                        "{} [dry-run] Validated configuration preview complete (no files modified).",
+                        "ℹ".cyan()
+                    );
+                    println!("  Next step: re-run with `--save` (without `--dry-run`) to write selfware.toml.");
+                }
+            } else if save && results.chat_works {
+                // `CT-10`: Use the single shared TOML renderer so `--toml`, `--dry-run`, and `--save`
+                // produce byte-for-byte identical TOML.
+                let toml_str = configurator.render_config_toml(&detected_config);
+
+                let save_path = std::path::Path::new("selfware.toml");
+                if let Err(err) = crate::boot::wizard::write_validated_config_atomically_with_trust(
+                    save_path, &toml_str, true, true,
+                ) {
                     anyhow::bail!(
-                        "Refusing to save configuration to selfware.toml: basic chat completion probe failed"
+                        "Failed to save validated configuration to {}: {err:#}",
+                        save_path.display()
                     );
                 }
-                let redacted_endpoint = crate::config::redact_endpoint(&detected_config.endpoint);
-                let mut toml_str = format!(
-                    r#"# Auto-configured by selfware auto-config
-endpoint = {}
-model = {}
-max_tokens = {}
-context_length = {}
-temperature = {}
+                saved_to_disk = true;
 
-[safety]
-allowed_paths = ["./**", "/tmp/**"]
-denied_paths = {}
-protected_branches = ["main", "master"]
-
-[agent]
-native_function_calling = {}
-streaming = {}
-token_budget = {}
-step_timeout_secs = {}
-
-[continuous_work]
-enabled = true
-checkpoint_interval_tools = 10
-checkpoint_interval_secs = 300
-auto_recovery = true
-max_recovery_attempts = 3
-"#,
-                    crate::cli::init_wizard::toml_quote(&redacted_endpoint),
-                    crate::cli::init_wizard::toml_quote(&detected_config.model),
-                    detected_config.max_tokens,
-                    detected_config.context_length,
-                    detected_config.temperature,
-                    crate::config::default_denied_paths_toml(),
-                    detected_config.agent.native_function_calling,
-                    detected_config.agent.streaming,
-                    detected_config.agent.token_budget,
-                    detected_config.agent.step_timeout_secs
-                );
-
-                // Include extra_body if present (e.g., thinking mode config)
-                if let Some(ref extra) = detected_config.extra_body {
-                    toml_str.push_str("\n[extra_body]\n");
-                    for (k, v) in extra {
-                        if let Some(obj) = v.as_object() {
-                            let inner: Vec<String> =
-                                obj.iter().map(|(ik, iv)| format!("{ik} = {iv}")).collect();
-                            toml_str.push_str(&format!("{k} = {{ {} }}\n", inner.join(", ")));
-                        } else {
-                            toml_str.push_str(&format!("{k} = {v}\n"));
+                // `MD #16`: When an explicit API key was supplied alongside `--save`, store it in
+                // the OS keyring for the target endpoint (never writing plaintext secrets to TOML)
+                // and report storage honestly so users are never surprised by a 401 on next launch.
+                let redacted_ep = crate::config::redact_endpoint(&detected_config.endpoint);
+                if let Some(explicit_secret) = explicit_api_key
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    match crate::config::save_api_key_to_keyring(
+                        &detected_config.endpoint,
+                        explicit_secret,
+                    ) {
+                        Ok(()) => {
+                            api_key_storage = "os_keyring";
+                            if human_stdout {
+                                println!(
+                                    "{} API key stored in OS keyring for {}",
+                                    "✓".green(),
+                                    redacted_ep
+                                );
+                            }
+                        }
+                        Err(kr_err) => {
+                            api_key_storage = "keyring_failed";
+                            let safe_kr_err = crate::observability::telemetry::redact_secrets(
+                                &kr_err.to_string(),
+                            );
+                            let warn_msg = format!(
+                                "Warning: `selfware.toml` intentionally omits plaintext API keys, and storing the key in the OS keyring for {} failed ({}). Export `SELFWARE_API_KEY` before your next launch so requests do not fail with HTTP 401.",
+                                redacted_ep, safe_kr_err
+                            );
+                            eprintln!("{warn_msg}");
+                            keyring_warning = Some(warn_msg);
                         }
                     }
                 }
 
-                toml_str.push_str(
-                    "\n[retry]\nmax_retries = 5\nbase_delay_ms = 1000\nmax_delay_ms = 60000\n",
-                );
-
-                crate::config::Config::validate_generated_toml(&toml_str)?;
-                let save_path = std::path::Path::new("selfware.toml");
-                if std::fs::symlink_metadata(save_path).is_ok_and(|m| m.file_type().is_symlink()) {
-                    anyhow::bail!("Refusing to overwrite symlink at {}", save_path.display());
+                if human_stdout {
+                    println!("{} Configuration saved to selfware.toml", "✓".green());
+                    println!("  Next steps: `selfware status` (verify readiness) or `selfware chat` (start session).");
                 }
-                crate::session::checkpoint::write_bytes_atomically(
-                    save_path,
-                    toml_str.as_bytes(),
-                    0o600,
-                )?;
-                if let Err(err) = crate::config::trust::add_trusted_config(save_path) {
-                    tracing::warn!(
-                        "Wrote {}, but failed to record repo trust automatically: {}. Run `selfware trust` before using this config.",
-                        save_path.display(),
-                        err
-                    );
-                }
-                println!("{} Configuration saved to selfware.toml", "✓".green());
-                println!("  Next steps: `selfware status` (verify readiness) or `selfware chat` (start session).");
             }
 
-            println!();
+            if structured_out {
+                let fc_status = match &results.function_calling_support {
+                    FunctionCallingSupport::NativeToolCalls => "native",
+                    FunctionCallingSupport::TextBasedFallback => "text_based_fallback",
+                    FunctionCallingSupport::ProbeFailed(_) => "probe_failed",
+                };
+                let fc_error = match &results.function_calling_support {
+                    FunctionCallingSupport::ProbeFailed(reason) => Some(reason.as_str()),
+                    _ => None,
+                };
+                let payload = serde_json::json!({
+                    "ok": results.chat_works,
+                    "endpoint": crate::config::redact_endpoint(&detected_config.endpoint),
+                    "model": detected_config.model,
+                    "backend": results.backend_type.map(|b| b.name()).unwrap_or("Unknown"),
+                    "function_calling": results.function_calling,
+                    "function_calling_status": fc_status,
+                    "function_calling_error": fc_error,
+                    "streaming": results.streaming,
+                    "chat_works": results.chat_works,
+                    "dry_run": dry_run,
+                    "saved": saved_to_disk,
+                    "api_key_storage": api_key_storage,
+                    "keyring_warning": keyring_warning,
+                    "toml": toml.then(|| configurator.render_config_toml(&detected_config)),
+                });
+                write_headless_stdout_line(&format_cli_json_payload(
+                    &payload,
+                    matches!(output_format, HeadlessOutputFormat::StreamJson),
+                )?)?;
+                *json_stdout_emitted = true;
+                if !results.chat_works {
+                    crate::mark_failure_reported();
+                }
+            } else if human_stdout {
+                println!();
+            }
+
+            if !results.chat_works {
+                let err_msg = if save {
+                    format!(
+                        "Refusing to save configuration to selfware.toml: basic chat completion probe failed for model `{}` at `{}`",
+                        detected_config.model,
+                        crate::config::redact_endpoint(&detected_config.endpoint)
+                    )
+                } else {
+                    format!(
+                        "Auto-configuration basic chat completion probe failed for model `{}` at `{}`",
+                        detected_config.model,
+                        crate::config::redact_endpoint(&detected_config.endpoint)
+                    )
+                };
+                return Err(anyhow::Error::new(crate::errors::SelfwareError::Api(
+                    crate::errors::ApiError::Network(err_msg),
+                )));
+            }
         }
 
         Commands::Unpack {
@@ -7576,43 +10551,55 @@ max_recovery_attempts = 3
             use crate::config::unpack;
             use colored::Colorize;
 
-            println!("{}", render_header(ctx));
+            let structured_out =
+                is_structured_format(output_format) || crate::output::is_json_mode();
+            if structured_out {
+                output::set_json_mode(true);
+            }
+            let human_stdout = !structured_out && !quiet;
+            if human_stdout {
+                println!("{}", render_header(ctx));
+            }
 
-            match unpack::unpack_with_options(scan || dry_run).await {
-                Ok(Some(detected_config)) => {
+            let detected_opt = unpack::unpack_with_options(scan || dry_run)
+                .await
+                .map_err(|e| anyhow::anyhow!("Unpack failed: {e}"))?;
+
+            match detected_opt {
+                Some(detected_config) => {
+                    let mut saved_path: Option<std::path::PathBuf> = None;
                     if dry_run {
-                        println!(
-                            "  {} [dry-run] Would configure endpoint `{}` with model `{}` (context: {} tokens; no files written).",
-                            "ℹ".cyan(),
-                            crate::config::redact_endpoint(&detected_config.endpoint),
-                            detected_config.model,
-                            detected_config.context_length
-                        );
-                        println!(
-                            "  {} Next step: run {} to persist this configuration.",
-                            "→".dimmed(),
-                            "selfware unpack --save".bright_white()
-                        );
+                        if human_stdout {
+                            println!(
+                                "  {} [dry-run] Would configure endpoint `{}` with model `{}` (context: {} tokens; no files written).",
+                                "ℹ".cyan(),
+                                crate::config::redact_endpoint(&detected_config.endpoint),
+                                detected_config.model,
+                                detected_config.context_length
+                            );
+                            println!(
+                                "  {} Next step: run {} to persist this configuration.",
+                                "→".dimmed(),
+                                "selfware unpack --save".bright_white()
+                            );
+                        }
                     } else if !scan {
                         if save {
-                            match unpack::save_unpack_config(&detected_config) {
-                                Ok(path) => {
-                                    println!(
-                                        "  {} Saved configuration to {}",
-                                        "✓".bright_green(),
-                                        path.display().to_string().bright_white()
-                                    );
-                                    println!(
-                                        "  {} Next steps: `selfware status` or `selfware chat`.",
-                                        "→".dimmed()
-                                    );
-                                }
-                                Err(e) => {
-                                    eprintln!("  {} Failed to save config: {}", "✗".red(), e);
-                                    anyhow::bail!("Failed to save config: {}", e);
-                                }
+                            let path = unpack::save_unpack_config(&detected_config)
+                                .map_err(|e| anyhow::anyhow!("Failed to save config: {e}"))?;
+                            if human_stdout {
+                                println!(
+                                    "  {} Saved configuration to {}",
+                                    "✓".bright_green(),
+                                    path.display().to_string().bright_white()
+                                );
+                                println!(
+                                    "  {} Next steps: `selfware status` or `selfware chat`.",
+                                    "→".dimmed()
+                                );
                             }
-                        } else {
+                            saved_path = Some(path);
+                        } else if human_stdout {
                             println!(
                                 "  {} Run {} to persist this configuration (or {} to preview).",
                                 "→".dimmed(),
@@ -7621,19 +10608,54 @@ max_recovery_attempts = 3
                             );
                         }
                     }
+
+                    if structured_out {
+                        let payload = serde_json::json!({
+                            "ok": true,
+                            "configured": true,
+                            "endpoint": crate::config::redact_endpoint(&detected_config.endpoint),
+                            "model": detected_config.model,
+                            "context_length": detected_config.context_length,
+                            "max_tokens": detected_config.max_tokens,
+                            "native_function_calling": detected_config.agent.native_function_calling,
+                            "streaming": detected_config.agent.streaming,
+                            "scan_only": scan,
+                            "dry_run": dry_run,
+                            "saved": saved_path.is_some(),
+                            "saved_path": saved_path.map(|p| p.display().to_string()),
+                        });
+                        write_headless_stdout_line(&format_cli_json_payload(
+                            &payload,
+                            matches!(output_format, HeadlessOutputFormat::StreamJson),
+                        )?)?;
+                        *json_stdout_emitted = true;
+                    } else if human_stdout {
+                        println!();
+                    }
                 }
-                Ok(None) => {
-                    println!(
-                        "\n  {} Could not auto-configure. Please set up a local LLM backend first.",
-                        "⚠️".yellow()
-                    );
-                }
-                Err(e) => {
-                    eprintln!("\n  {} Unpack failed: {}", "✗".red(), e);
-                    anyhow::bail!("Unpack failed: {}", e);
+                None => {
+                    if structured_out {
+                        let payload = serde_json::json!({
+                            "ok": false,
+                            "configured": false,
+                            "scan_only": scan,
+                            "dry_run": dry_run,
+                            "saved": false,
+                            "detail": "Could not auto-configure. No local LLM backend detected.",
+                        });
+                        write_headless_stdout_line(&format_cli_json_payload(
+                            &payload,
+                            matches!(output_format, HeadlessOutputFormat::StreamJson),
+                        )?)?;
+                        *json_stdout_emitted = true;
+                    } else if human_stdout {
+                        println!(
+                            "\n  {} Could not auto-configure. Please set up a local LLM backend first.\n",
+                            "⚠️".yellow()
+                        );
+                    }
                 }
             }
-            println!();
         }
 
         Commands::Init(InitArgs {
@@ -7696,6 +10718,11 @@ max_recovery_attempts = 3
             match command {
                 RunsCommand::Start { task } => {
                     use std::io::IsTerminal;
+
+                    enforce_unattended_provider_decision(
+                        &config,
+                        crate::boot::offline_fallback::is_offline_forced(&config),
+                    )?;
 
                     // Same as the headless `-p` path: a supervised run in
                     // Normal mode runs read-only tools and stops at the first
@@ -8885,11 +11912,14 @@ fn render_journal_list_output(
             .collect();
         println!(
             "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "ok": true,
-                "count": items.len(),
-                "entries": items,
-            }))?
+            format_cli_json_payload(
+                &serde_json::json!({
+                    "ok": true,
+                    "count": items.len(),
+                    "entries": items,
+                }),
+                matches!(output_format, HeadlessOutputFormat::StreamJson),
+            )?
         );
         return Ok(());
     }
@@ -8943,16 +11973,19 @@ fn render_journal_entry_output(
     if is_structured_format(output_format) {
         println!(
             "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "ok": true,
-                "task_id": checkpoint.task_id,
-                "status": format!("{:?}", checkpoint.status),
-                "step": checkpoint.current_step,
-                "description": checkpoint.task_description,
-                "messages": checkpoint.messages.len(),
-                "tool_calls": checkpoint.tool_calls.len(),
-                "errors": checkpoint.errors.len(),
-            }))?
+            format_cli_json_payload(
+                &serde_json::json!({
+                    "ok": true,
+                    "task_id": checkpoint.task_id,
+                    "status": format!("{:?}", checkpoint.status),
+                    "step": checkpoint.current_step,
+                    "description": checkpoint.task_description,
+                    "messages": checkpoint.messages.len(),
+                    "tool_calls": checkpoint.tool_calls.len(),
+                    "errors": checkpoint.errors.len(),
+                }),
+                matches!(output_format, HeadlessOutputFormat::StreamJson),
+            )?
         );
         return Ok(());
     }
@@ -9060,13 +12093,16 @@ fn execute_journal_delete_command(
         if is_structured_format(output_format) {
             println!(
                 "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "ok": true,
-                    "status": "dry_run",
-                    "action": "journal_delete",
-                    "task_id": checkpoint.task_id,
-                    "description": checkpoint.task_description,
-                }))?
+                format_cli_json_payload(
+                    &serde_json::json!({
+                        "ok": true,
+                        "status": "dry_run",
+                        "action": "journal_delete",
+                        "task_id": checkpoint.task_id,
+                        "description": checkpoint.task_description,
+                    }),
+                    matches!(output_format, HeadlessOutputFormat::StreamJson),
+                )?
             );
         } else if !quiet {
             println!(
@@ -9082,25 +12118,24 @@ fn execute_journal_delete_command(
     }
 
     if !confirmed {
-        if config.yolo.unattended {
-            anyhow::bail!(
-                "Refusing to delete journal entry '{}' in --no-input / --unattended mode without `--yes` or `--force`. Re-run with `selfware journal delete {} --yes`.",
-                task_id,
-                task_id
-            );
-        }
-        if std::io::IsTerminal::is_terminal(&std::io::stdin())
-            && std::io::IsTerminal::is_terminal(&std::io::stderr())
-        {
-            use std::io::Write;
-            eprint!("Delete journal entry '{}'? [y/N]: ", task_id);
-            std::io::stderr().flush()?;
-            let mut answer = String::new();
-            std::io::stdin().read_line(&mut answer)?;
-            if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
-                eprintln!("Aborted (journal entry preserved).");
-                return Ok(());
-            }
+        require_interactive_cli_confirmation(
+            "journal delete",
+            &format!(
+                "Refusing to delete journal entry '{}' without interactive confirmation. Re-run with `selfware journal delete {} --yes`.",
+                task_id, task_id
+            ),
+            config.yolo.unattended,
+            std::io::IsTerminal::is_terminal(&std::io::stdin()),
+            std::io::IsTerminal::is_terminal(&std::io::stderr()),
+        )?;
+        use std::io::Write;
+        eprint!("Delete journal entry '{}'? [y/N]: ", task_id);
+        std::io::stderr().flush()?;
+        let mut answer = String::new();
+        std::io::stdin().read_line(&mut answer)?;
+        if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+            eprintln!("Aborted (journal entry preserved).");
+            return Ok(());
         }
     }
 
@@ -9108,11 +12143,14 @@ fn execute_journal_delete_command(
     if is_structured_format(output_format) {
         println!(
             "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "ok": true,
-                "status": "deleted",
-                "task_id": task_id,
-            }))?
+            format_cli_json_payload(
+                &serde_json::json!({
+                    "ok": true,
+                    "status": "deleted",
+                    "task_id": task_id,
+                }),
+                matches!(output_format, HeadlessOutputFormat::StreamJson),
+            )?
         );
     } else if !quiet {
         println!(
@@ -9130,7 +12168,7 @@ fn execute_journal_delete_command(
 /// `Interrupted: …`, not `Error: …`. Scrubbed of credentials either way.
 pub fn process_exit_message(e: &anyhow::Error, already_reported: bool) -> Option<String> {
     use crate::errors::RunEnd;
-    if already_reported {
+    if already_reported || crate::errors::is_broken_output_pipe_error(e) {
         return None;
     }
     let redact = crate::observability::telemetry::redact_secrets;
@@ -9160,6 +12198,7 @@ async fn run_resources_command(
     command: Option<&args::ResourcesCommand>,
     zombies: bool,
     json_mode: bool,
+    stream_json: bool,
     all: bool,
 ) -> Result<()> {
     use crate::resources::reaper;
@@ -9176,11 +12215,14 @@ async fn run_resources_command(
                     .collect();
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "entries": entries,
-                        "container_check": listing.container_check,
-                        "registry": registry.path(),
-                    }))?
+                    format_cli_json_payload(
+                        &serde_json::json!({
+                            "entries": entries,
+                            "container_check": listing.container_check,
+                            "registry": registry.path(),
+                        }),
+                        stream_json,
+                    )?
                 );
             } else {
                 println!("{}", reaper::render_listing(&listing, zombies));
@@ -9204,10 +12246,13 @@ async fn run_resources_command(
                     .map(|d| serde_json::json!({ "released": d.released, "leaked": d.leaked }));
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "report": report,
-                        "drained": drained,
-                    }))?
+                    format_cli_json_payload(
+                        &serde_json::json!({
+                            "report": report,
+                            "drained": drained,
+                        }),
+                        stream_json,
+                    )?
                 );
             } else {
                 println!("{}", reaper::render_reap(&report));
@@ -9341,7 +12386,32 @@ pub(crate) fn render_text_run_summary_for_agent(
         .err()
         .map(|e| crate::observability::telemetry::redact_secrets(&e.to_string()));
     let caveat = agent_nonfailure_caveat(agent);
-    render_run_summary_for_with_caveat(summary, end, reason.as_deref(), caveat.as_deref())
+    let mut rendered =
+        render_run_summary_for_with_caveat(summary, end, reason.as_deref(), caveat.as_deref());
+    let changes = agent.backend_changes();
+    if !changes.is_empty() {
+        for change in &changes {
+            rendered.push('\n');
+            rendered.push_str(&change.banner_line());
+        }
+    }
+    let pending = agent.queued_work_pending();
+    if !pending.is_empty() {
+        rendered.push_str(&format!(
+            "\nqueued_work_pending ({}): {}",
+            pending.len(),
+            pending.join(" | ")
+        ));
+    }
+    let restored = agent.queued_work_restored();
+    if !restored.is_empty() {
+        rendered.push_str(&format!(
+            "\nqueued_work_restored ({}): {}",
+            restored.len(),
+            restored.join(" | ")
+        ));
+    }
+    rendered
 }
 
 /// Print the text-mode end of a run that returned an error (see
@@ -9639,29 +12709,25 @@ fn render_run_summary_for_with_caveat(
         };
         format!("{checks} checks: {}{suffix}", shown.join(", "))
     };
-    let verification = match summary.verification {
+    let verification = match summary.verification_summary() {
         // Never "passed" over a check that still fails, however old its
-        // errors are (AGENTS.md rule 3).
-        Some((true, checks))
-            if summary.verification_informational && !summary.preexisting_failures.is_empty() =>
-        {
-            format!(
-                "informational — no edits to verify; failing on the unchanged tree ({}): {}",
-                named(checks),
-                summary.preexisting_failures.join("; ")
-            )
-        }
-        Some((true, checks)) if !summary.preexisting_failures.is_empty() => format!(
-            "⚠️ failing before the task too — not caused by this change ({}): {}",
-            named(checks),
+        // errors are (AGENTS.md rule 3, AG-5).
+        Some(ver) if ver.pre_existing_only && summary.verification_informational => format!(
+            "informational — no edits to verify; failing on the unchanged tree ({}): {}",
+            named(ver.checks),
             summary.preexisting_failures.join("; ")
         ),
-        Some((true, checks)) => format!("passed ({})", named(checks)),
-        Some((false, checks)) if summary.verification_informational => format!(
-            "informational — no edits to verify; checks run during the task did not pass ({})",
-            named(checks)
+        Some(ver) if ver.pre_existing_only => format!(
+            "⚠️ failing before the task too — not caused by this change ({}): {}",
+            named(ver.checks),
+            summary.preexisting_failures.join("; ")
         ),
-        Some((false, checks)) => format!("failed ({})", named(checks)),
+        Some(ver) if ver.passed => format!("passed ({})", named(ver.checks)),
+        Some(ver) if summary.verification_informational => format!(
+            "informational — no edits to verify; checks run during the task did not pass ({})",
+            named(ver.checks)
+        ),
+        Some(ver) => format!("failed ({})", named(ver.checks)),
         None => "not performed".to_string(),
     };
     lines.push(format!("verification: {verification}"));
@@ -9741,7 +12807,15 @@ fn render_run_summary_for_with_caveat(
             }
         })
         .unwrap_or_default();
-    lines.push(format!("tokens: {} total{cost}", summary.total_tokens));
+    let token_note = if summary.token_accounting_complete {
+        ""
+    } else {
+        " (partial provider token accounting — total_tokens unreported or estimated)"
+    };
+    lines.push(format!(
+        "tokens: {} total{cost}{token_note}",
+        summary.total_tokens
+    ));
     if summary.cost_usd.is_none() {
         // The endpoint never reported a cost (self-hosted / free): say that
         // once, instead of "billing incomplete", which implied some billing
@@ -9868,7 +12942,12 @@ fn local_test_command(pattern: &str) -> Result<Vec<String>> {
     Ok(args)
 }
 
-async fn run_local_tests(pattern: &str, format: &str) -> Result<()> {
+async fn run_local_tests(
+    pattern: &str,
+    format: &str,
+    stream_json_compact: bool,
+    json_stdout_emitted: &mut bool,
+) -> Result<()> {
     if !matches!(format, "json" | "text" | "pretty") {
         anyhow::bail!("Unsupported test output format: {}", format);
     }
@@ -9896,7 +12975,8 @@ async fn run_local_tests(pattern: &str, format: &str) -> Result<()> {
                 "stdout": stdout,
                 "stderr": stderr,
             });
-            println!("{}", serde_json::to_string_pretty(&payload)?);
+            write_headless_stdout_line(&format_cli_json_payload(&payload, stream_json_compact)?)?;
+            *json_stdout_emitted = true;
         }
         "text" | "pretty" => {
             if !stdout.trim().is_empty() {
@@ -10047,7 +13127,12 @@ pub(crate) fn config_show_rows(
 ///
 /// Mirrors `selfware config show`. Each row is `key = value [source]`,
 /// formatted into aligned columns for readability.
+#[cfg(test)]
 pub(crate) fn config_show(config: &Config, json: bool) -> Result<()> {
+    config_show_formatted(config, json, false)
+}
+
+pub(crate) fn config_show_formatted(config: &Config, json: bool, stream_json: bool) -> Result<()> {
     let rows = config_show_rows(config);
 
     if json {
@@ -10064,7 +13149,7 @@ pub(crate) fn config_show(config: &Config, json: bool) -> Result<()> {
         let payload = serde_json::json!({ "config": entries });
         println!(
             "{}",
-            serde_json::to_string_pretty(&payload)
+            format_cli_json_payload(&payload, stream_json)
                 .map_err(|e| anyhow::anyhow!("failed to serialize config: {}", e))?
         );
         return Ok(());
@@ -10488,6 +13573,7 @@ mod rollback_and_probe_tests {
             preexisting_failures: Vec::new(),
             vision_calls: None,
             total_tokens: 1_024,
+            token_accounting_complete: true,
             cost_usd: None,
             cost_complete: true,
             unmetered_attempts: 0,
@@ -10868,12 +13954,19 @@ mod rollback_and_probe_tests {
         assert!(super::raw_args_request_json([
             "selfware", "-C", ".", "test", "--format", "json"
         ]));
-        assert!(super::raw_args_request_json([
+        assert!(!super::raw_args_request_json([
             "selfware",
             "-C",
             ".",
             "graph",
             "--format=json"
+        ]));
+        assert!(super::raw_args_request_json([
+            "selfware",
+            "-C",
+            ".",
+            "graph",
+            "--output-format=json"
         ]));
         assert!(!super::raw_args_request_json([
             "selfware", "-C", ".", "test", "--format", "text"

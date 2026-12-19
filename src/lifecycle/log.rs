@@ -275,6 +275,23 @@ impl EventLog {
         let _ = self.try_append(record, durable);
     }
 
+    /// Durably sync the underlying lifecycle event log file via `sync_fn`,
+    /// validating non-symlink parent directories and regular-file descriptors,
+    /// and latching [`Self::is_persistence_degraded`] on any failure.
+    pub(crate) fn try_sync_data_with<FSync>(&self, sync_fn: FSync) -> std::io::Result<()>
+    where
+        FSync: FnOnce(&std::fs::File) -> std::io::Result<()>,
+    {
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        if let Err(err) = sync_event_log_file_with(path, sync_fn) {
+            self.latch_write_failure(path, &err);
+            return Err(err);
+        }
+        Ok(())
+    }
+
     /// Every readable record, oldest first (the rotated generation, then the
     /// current file), the number of lines that did not parse, and any file
     /// open/read errors other than a missing generation (`ErrorKind::NotFound`).
@@ -557,6 +574,71 @@ fn append_line(path: &Path, record: &TransitionRecord, durable: bool) -> std::io
         file.sync_data()?;
     }
     Ok(())
+}
+
+fn sync_event_log_file_with<FSync>(path: &Path, sync_fn: FSync) -> std::io::Result<()>
+where
+    FSync: FnOnce(&std::fs::File) -> std::io::Result<()>,
+{
+    if !validate_log_parent_dirs(path, false)? {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!(
+                "lifecycle event log parent directory does not exist for {}",
+                path.display()
+            ),
+        ));
+    }
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "refusing to sync symlink or non-regular lifecycle event log {}",
+                path.display()
+            ),
+        ));
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = opts.open(path)?;
+    let file_meta = file.metadata()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if file_meta.file_attributes()
+            & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+            != 0
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing to sync reparse-point lifecycle event log {}",
+                    path.display()
+                ),
+            ));
+        }
+    }
+    if !file_meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "refusing to sync non-regular lifecycle event log {}",
+                path.display()
+            ),
+        ));
+    }
+    sync_fn(&file)
 }
 
 #[cfg(test)]

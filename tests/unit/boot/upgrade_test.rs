@@ -16,26 +16,33 @@ fn scoped_env(pairs: &[(&'static str, Option<&str>)]) -> crate::test_support::En
     guard
 }
 
+fn toml_str_literal(s: impl Into<String>) -> String {
+    toml::Value::String(s.into()).to_string()
+}
+
 fn make_gguf_payload(name: &str, ctx: u32) -> Vec<u8> {
-    let mut buf = Vec::new();
-    buf.extend_from_slice(b"GGUF");
-    buf.extend_from_slice(&3u32.to_le_bytes());
-    buf.extend_from_slice(&0u64.to_le_bytes());
-    buf.extend_from_slice(&3u64.to_le_bytes());
-    let write_str = |b: &mut Vec<u8>, s: &str| {
-        b.extend_from_slice(&(s.len() as u64).to_le_bytes());
-        b.extend_from_slice(s.as_bytes());
-    };
-    write_str(&mut buf, "general.architecture");
-    buf.extend_from_slice(&8u32.to_le_bytes());
-    write_str(&mut buf, "gemma3");
-    write_str(&mut buf, "general.name");
-    buf.extend_from_slice(&8u32.to_le_bytes());
-    write_str(&mut buf, name);
-    write_str(&mut buf, "gemma3.context_length");
-    buf.extend_from_slice(&4u32.to_le_bytes());
-    buf.extend_from_slice(&ctx.to_le_bytes());
-    buf
+    crate::engine::encode_synthetic_gguf_v3(&crate::engine::SyntheticGgufSpec {
+        architecture: "gemma3".to_string(),
+        name: name.to_string(),
+        u32_kvs: vec![
+            ("gemma3.context_length".to_string(), ctx),
+            ("gemma3.block_count".to_string(), 2),
+            ("gemma3.embedding_length".to_string(), 64),
+            ("gemma3.feed_forward_length".to_string(), 128),
+            ("gemma3.attention.head_count".to_string(), 2),
+            ("gemma3.attention.head_count_kv".to_string(), 1),
+            ("gemma3.attention.key_length".to_string(), 32),
+            ("gemma3.attention.value_length".to_string(), 32),
+        ],
+        bool_kvs: Vec::new(),
+        u32_array_kvs: Vec::new(),
+        string_array_kvs: Vec::new(),
+        tensors: vec![(
+            "output_norm.weight".to_string(),
+            vec![64],
+            crate::engine::GgmlType::F32,
+        )],
+    })
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -449,9 +456,10 @@ async fn upgrade_happy_path_verifies_canary_preserves_safety_and_cleans_only_reg
     std::fs::write(
         &cfg_path,
         format!(
-            "endpoint = \"{canary_ep}\"\nmodel = \"unsloth/functiongemma-270m-it-GGUF\"\nmodel_path = \"{}\"\nmax_tokens = 2048\ncontext_length = 8192\n\n[safety]\nallowed_paths = [\"{}\"]\n",
-            old_gguf.display(),
-            tmp.path().display()
+            "endpoint = {}\nmodel = \"unsloth/functiongemma-270m-it-GGUF\"\nmodel_path = {}\nmax_tokens = 2048\ncontext_length = 8192\n\n[safety]\nallowed_paths = [{}]\n",
+            toml_str_literal(&canary_ep),
+            toml_str_literal(old_gguf.display().to_string()),
+            toml_str_literal(tmp.path().display().to_string()),
         ),
     )
     .unwrap();
@@ -485,7 +493,11 @@ async fn upgrade_happy_path_verifies_canary_preserves_safety_and_cleans_only_reg
 
     let cfg_after = std::fs::read_to_string(&cfg_path).unwrap();
     assert!(cfg_after.contains("[safety]"));
-    assert!(cfg_after.contains(&tmp.path().display().to_string()));
+    let parsed_after: toml::Value = toml::from_str(&cfg_after).unwrap();
+    assert_eq!(
+        parsed_after["safety"]["allowed_paths"][0].as_str(),
+        Some(tmp.path().display().to_string().as_str())
+    );
     assert!(canary_paths
         .lock()
         .await
@@ -528,8 +540,9 @@ async fn upgrade_canary_failures_automatically_roll_back_same_filename_and_confi
 
         let cfg_path = tmp.path().join("selfware.toml");
         let cfg_before = format!(
-            "endpoint = \"{canary_ep}\"\nmodel = \"unsloth/functiongemma-270m-it-GGUF\"\nmodel_path = \"{}\"\nmax_tokens = 2048\ncontext_length = 8192\n",
-            same_path.display()
+            "endpoint = {}\nmodel = \"unsloth/functiongemma-270m-it-GGUF\"\nmodel_path = {}\nmax_tokens = 2048\ncontext_length = 8192\n",
+            toml_str_literal(&canary_ep),
+            toml_str_literal(same_path.display().to_string()),
         );
         std::fs::write(&cfg_path, &cfg_before).unwrap();
 
@@ -1325,8 +1338,8 @@ async fn upgrade_existing_minimal_toml_without_max_tokens_clamps_and_persists_va
     std::fs::write(
         &cfg_path,
         format!(
-            "endpoint = \"http://127.0.0.1:9999/v1\"\nmodel = \"old\"\n\n[safety]\nallowed_paths = [\"{}\"]\n",
-            tmp.path().display()
+            "endpoint = \"http://127.0.0.1:9999/v1\"\nmodel = \"old\"\n\n[safety]\nallowed_paths = [{}]\n",
+            toml_str_literal(tmp.path().display().to_string())
         ),
     )
     .unwrap();
@@ -1362,7 +1375,10 @@ async fn upgrade_existing_minimal_toml_without_max_tokens_clamps_and_persists_va
         Some(8192)
     );
     assert!(cfg_after.contains("[safety]"));
-    assert!(cfg_after.contains(&tmp.path().display().to_string()));
+    assert_eq!(
+        parsed["safety"]["allowed_paths"][0].as_str(),
+        Some(tmp.path().display().to_string().as_str())
+    );
 
     // Verify oversized existing max_tokens (e.g. 65536 from 128K/256K) is also clamped for 8K,
     // while smaller valid max_tokens (4096 for 32K) is preserved.
@@ -1443,8 +1459,9 @@ async fn upgrade_hostile_behavior_canary_triggers_fail_closed_atomic_rollback() 
 
     let cfg_path = tmp.path().join("selfware.toml");
     let cfg_before = format!(
-        "endpoint = \"{hostile_ep}\"\nmodel = \"unsloth/functiongemma-270m-it-GGUF\"\nmodel_path = \"{}\"\nmax_tokens = 2048\ncontext_length = 8192\n",
-        same_path.display()
+        "endpoint = {}\nmodel = \"unsloth/functiongemma-270m-it-GGUF\"\nmodel_path = {}\nmax_tokens = 2048\ncontext_length = 8192\n",
+        toml_str_literal(&hostile_ep),
+        toml_str_literal(same_path.display().to_string()),
     );
     std::fs::write(&cfg_path, &cfg_before).unwrap();
 
@@ -1929,8 +1946,8 @@ async fn rollback_verifies_pre_upgrade_snapshot_and_success_rehashes_dest_after_
     std::fs::write(
         &cfg_path,
         format!(
-            "endpoint = \"http://{proxy_addr}/v1\"\nmodel = \"unsloth/functiongemma-270m-it-GGUF\"\nmodel_path = \"{}\"\nmax_tokens = 2048\ncontext_length = 8192\n",
-            dest_path.display()
+            "endpoint = \"http://{proxy_addr}/v1\"\nmodel = \"unsloth/functiongemma-270m-it-GGUF\"\nmodel_path = {}\nmax_tokens = 2048\ncontext_length = 8192\n",
+            toml_str_literal(dest_path.display().to_string())
         ),
     )
     .unwrap();

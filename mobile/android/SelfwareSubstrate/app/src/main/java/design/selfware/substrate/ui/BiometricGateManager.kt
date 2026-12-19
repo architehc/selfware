@@ -109,27 +109,19 @@ class AndroidBiometricGateManager(
     }
 
     override fun hardwarePostureLabel(): String {
+        val key = runCatching { loadExistingPrivateKey() }.getOrNull()
+        if (key != null) {
+            val probed = probePrivateKeyHardwarePostureOrNull(key, strongBoxDeclaredHint = isStrongBoxSupportedByDevice)
+            if (probed != null) return probed
+            return "unknown"
+        }
         val fromWrapping = runCatching {
             strongBoxManager?.wrappingKeySecurityLevelName()
         }.getOrNull()
         if (!fromWrapping.isNullOrBlank() && fromWrapping != "UNKNOWN") {
-            return fromWrapping.lowercase(Locale.US)
+            return "unprobed_biometric_key (vault_wrap=${fromWrapping.lowercase(Locale.US)})"
         }
-        val key = runCatching { loadExistingPrivateKey() }.getOrNull()
-        if (key != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            val level = runCatching {
-                val kf = KeyFactory.getInstance(key.algorithm, ANDROID_KEYSTORE)
-                val info = kf.getKeySpec(key, KeyInfo::class.java)
-                when (info.securityLevel) {
-                    KeyProperties.SECURITY_LEVEL_STRONGBOX -> "strongbox"
-                    KeyProperties.SECURITY_LEVEL_TRUSTED_ENVIRONMENT -> "trusted_environment"
-                    KeyProperties.SECURITY_LEVEL_SOFTWARE -> "software"
-                    else -> "unknown"
-                }
-            }.getOrNull()
-            if (level != null) return level
-        }
-        return if (isStrongBoxSupportedByDevice) "strongbox_declared" else "trusted_environment"
+        return "unprobed"
     }
 
     override suspend fun authenticate(
@@ -306,21 +298,33 @@ class AndroidBiometricGateManager(
         return kpg.generateKeyPair().private
     }
 
-    private fun resolveKeyPosture(key: PrivateKey, strongBoxFallback: Boolean): String {
+    private fun probePrivateKeyHardwarePostureOrNull(
+        key: PrivateKey,
+        strongBoxDeclaredHint: Boolean
+    ): String? = runCatching {
+        val kf = KeyFactory.getInstance(key.algorithm, ANDROID_KEYSTORE)
+        val info = kf.getKeySpec(key, KeyInfo::class.java)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            return runCatching {
-                val kf = KeyFactory.getInstance(key.algorithm, ANDROID_KEYSTORE)
-                val info = kf.getKeySpec(key, KeyInfo::class.java)
-                when (info.securityLevel) {
-                    KeyProperties.SECURITY_LEVEL_STRONGBOX -> "strongbox"
-                    KeyProperties.SECURITY_LEVEL_TRUSTED_ENVIRONMENT -> "trusted_environment"
-                    KeyProperties.SECURITY_LEVEL_SOFTWARE -> "software"
-                    else -> "unknown"
-                }
-            }.getOrDefault(if (strongBoxFallback) "strongbox" else "trusted_environment")
+            when (info.securityLevel) {
+                KeyProperties.SECURITY_LEVEL_STRONGBOX -> "strongbox"
+                KeyProperties.SECURITY_LEVEL_TRUSTED_ENVIRONMENT -> "trusted_environment"
+                KeyProperties.SECURITY_LEVEL_SOFTWARE -> "software"
+                else -> "unknown"
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            val insideHw = info.isInsideSecureHardware
+            when {
+                !insideHw -> "software"
+                strongBoxDeclaredHint -> "strongbox_declared"
+                else -> "trusted_environment"
+            }
         }
-        return if (strongBoxFallback) "strongbox_declared" else "trusted_environment"
-    }
+    }.getOrNull()
+
+    private fun resolveKeyPosture(key: PrivateKey, strongBoxFallback: Boolean): String =
+        // Never claim "strongbox" when hardware KeyInfo probing fails (AGENTS.md Rule 3).
+        probePrivateKeyHardwarePostureOrNull(key, strongBoxDeclaredHint = strongBoxFallback) ?: "unknown"
 
     private fun sha256Hex(input: String): String {
         val bytes = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))

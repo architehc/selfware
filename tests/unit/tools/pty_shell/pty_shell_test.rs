@@ -1363,46 +1363,50 @@ async fn pty_git_in_an_untrusted_repository_runs_nothing_it_configured() {
         return;
     };
     std::fs::write(tmp.path().join("g.sh"), "git diff\n").unwrap();
-    let root = crate::tools::workspace_root::WorkspaceRoot::fixed(tmp.path().to_path_buf());
+    let canon_repo = tmp.path().canonicalize().unwrap();
+    let root = crate::tools::workspace_root::WorkspaceRoot::fixed(canon_repo.clone());
     let tool = PtyShellTool::with_safety_config(SafetyConfig {
         allowed_paths: vec![
             tmp.path().display().to_string(),
             format!("{}/**", tmp.path().display()),
+            canon_repo.display().to_string(),
+            format!("{}/**", canon_repo.display()),
         ],
         ..SafetyConfig::default()
     });
-    let started = crate::tools::workspace_root::scope(
-        root.clone(),
-        tool.execute(serde_json::json!({ "action": "start", "shell": "/bin/sh" })),
-    )
-    .await
-    .unwrap();
-    let session_id = started["session_id"].as_str().unwrap().to_string();
-    for cmd in ["git status", "git diff", "git log -p -1", "sh g.sh"] {
-        let out = tool
-            .execute(serde_json::json!({
-                "action": "send",
-                "session_id": &session_id,
-                "command": cmd,
-                "timeout_secs": 20
-            }))
+    crate::tools::workspace_root::scope(root, async {
+        let started = tool
+            .execute(serde_json::json!({ "action": "start", "shell": "/bin/sh" }))
             .await
             .unwrap();
-        assert!(
-            !marker.exists(),
-            "pty `{cmd}` ran a repository-configured program: {}",
-            std::fs::read_to_string(&marker).unwrap_or_default()
-        );
-        if cmd == "git diff" {
+        let session_id = started["session_id"].as_str().unwrap().to_string();
+        for cmd in ["git status", "git diff", "git log -p -1", "sh g.sh"] {
+            let out = tool
+                .execute(serde_json::json!({
+                    "action": "send",
+                    "session_id": &session_id,
+                    "command": cmd,
+                    "timeout_secs": 20
+                }))
+                .await
+                .unwrap();
             assert!(
-                out["stdout"].as_str().unwrap_or_default().contains("+b"),
-                "{out}"
+                !marker.exists(),
+                "pty `{cmd}` ran a repository-configured program: {}",
+                std::fs::read_to_string(&marker).unwrap_or_default()
             );
+            if cmd == "git diff" {
+                assert!(
+                    out["stdout"].as_str().unwrap_or_default().contains("+b"),
+                    "{out}"
+                );
+            }
         }
-    }
-    let _ = tool
-        .execute(serde_json::json!({ "action": "close", "session_id": &session_id }))
-        .await;
+        let _ = tool
+            .execute(serde_json::json!({ "action": "close", "session_id": &session_id }))
+            .await;
+    })
+    .await;
 }
 
 #[cfg(not(target_os = "windows"))]

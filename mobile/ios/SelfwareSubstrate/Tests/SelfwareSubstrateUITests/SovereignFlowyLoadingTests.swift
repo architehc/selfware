@@ -1,5 +1,6 @@
 import SwiftUI
 import XCTest
+@testable import SelfwareCoreBridge
 @testable import SelfwareSubstrateUI
 
 final class SovereignFlowyLoadingTests: XCTestCase {
@@ -76,7 +77,13 @@ final class SovereignFlowyLoadingTests: XCTestCase {
         XCTAssertFalse(indeterminate.hasMeasuredByteProgress)
         XCTAssertNil(indeterminate.clampedProgressFraction)
         XCTAssertTrue(indeterminate.honestProgressSummary.contains("indeterminate"))
-        XCTAssertTrue(indeterminate.egressBadgeText.contains("0 B"))
+        XCTAssertFalse(indeterminate.zeroEgressVerified, "Unprobed loading preset must default to unmeasured")
+        XCTAssertTrue(indeterminate.egressBadgeText.contains("Unmeasured"))
+        XCTAssertFalse(indeterminate.egressBadgeText.contains("0 B"))
+
+        let measuredZero = SovereignWaitingContext.preset(for: .inkSumiBloom, zeroEgressVerified: true)
+        XCTAssertTrue(measuredZero.zeroEgressVerified)
+        XCTAssertEqual(measuredZero.egressBadgeText, "Measured 0 B · Local")
 
         let withElapsed = SovereignWaitingContext.preset(for: .celestialOrrery, elapsedSeconds: 2.3)
         XCTAssertFalse(withElapsed.hasMeasuredByteProgress)
@@ -192,10 +199,18 @@ final class SovereignFlowyLoadingTests: XCTestCase {
         XCTAssertFalse(voiceCtx?.hasMeasuredByteProgress ?? true)
         XCTAssertTrue(voiceCtx?.isCancellable ?? false)
 
-        // 3. PQ ML-DSA-65 signing / vault export sealing -> .moltenWaxPour
-        let pqCtx = SovereignLoadingRouter.resolveActiveContext(isPqSigningOrExporting: true)
-        XCTAssertEqual(pqCtx?.style, .moltenWaxPour)
-        XCTAssertTrue(pqCtx?.zeroEgressVerified ?? false)
+        // 3. PQ ML-DSA-65 signing / vault export sealing -> .moltenWaxPour (unmeasured until active ledger receipt supplied)
+        let pqUnprobedCtx = SovereignLoadingRouter.resolveActiveContext(isPqSigningOrExporting: true)
+        XCTAssertEqual(pqUnprobedCtx?.style, .moltenWaxPour)
+        XCTAssertFalse(pqUnprobedCtx?.zeroEgressVerified ?? true)
+        XCTAssertEqual(pqUnprobedCtx?.egressBadgeText, "Unmeasured · Unverified")
+
+        let pqMeasuredCtx = SovereignLoadingRouter.resolveActiveContext(
+            isPqSigningOrExporting: true,
+            zeroEgressVerified: true
+        )
+        XCTAssertTrue(pqMeasuredCtx?.zeroEgressVerified ?? false)
+        XCTAssertEqual(pqMeasuredCtx?.egressBadgeText, "Measured 0 B · Local")
 
         // 4. Lean 4 formal / privacy airlock check -> .celestialOrrery
         let airlockCtx = SovereignLoadingRouter.resolveActiveContext(
@@ -228,7 +243,12 @@ final class SovereignFlowyLoadingTests: XCTestCase {
         XCTAssertEqual(Set(gallery.map(\.style)), Set(SovereignLoadingCanvasStyle.allCases))
         for item in gallery {
             XCTAssertFalse(item.hasMeasuredByteProgress, "Gallery defaults must remain honestly indeterminate")
-            XCTAssertTrue(item.zeroEgressVerified)
+            XCTAssertFalse(item.zeroEgressVerified, "Unprobed gallery defaults must remain Unmeasured")
+            XCTAssertEqual(item.egressBadgeText, "Unmeasured · Unverified")
+        }
+        let measuredGallery = SovereignLoadingRouter.galleryContexts(zeroEgressVerified: true)
+        for item in measuredGallery {
+            XCTAssertEqual(item.egressBadgeText, "Measured 0 B · Local")
         }
     }
 
@@ -344,5 +364,76 @@ final class SovereignFlowyLoadingTests: XCTestCase {
                 XCTAssertGreaterThan(renderedHeightPt, 300.0)
             }
         }
+    }
+
+    @MainActor
+    func testLoadingCancelAndMeasuredZeroVsUnmeasuredPrivacyBadges() throws {
+        let tempBase = FileManager.default.temporaryDirectory
+            .appendingPathComponent("selfware-cancel-privacy-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempBase) }
+        let modelsDir = tempBase.appendingPathComponent("models", isDirectory: true)
+        let vaultDir = tempBase.appendingPathComponent("vault", isDirectory: true)
+        try FileManager.default.createDirectory(at: modelsDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: vaultDir, withIntermediateDirectories: true)
+
+        let coordinator = SubstrateAppCoordinator(
+            modelsDirectory: modelsDir,
+            vaultDirectory: vaultDir,
+            clientFactory: { _ in
+                .failure(NSError(domain: "test", code: 1, userInfo: [NSLocalizedDescriptionKey: "unprobed"]))
+            }
+        )
+        // Unprobed coordinator (isNativeLedgerBacked == false) must report Unmeasured, never Measured 0 B
+        XCTAssertFalse(coordinator.isNativeLedgerBacked)
+        XCTAssertFalse(coordinator.isMeasuredZeroEgressActive)
+        let unprobedFooter = SubstrateAppCoordinator.resolvePrivacyFooterTelemetry(
+            airGapHardLock: true,
+            isNativeLedgerBacked: false,
+            ledger: coordinator.ledger,
+            activeTransferCount: 0
+        )
+        XCTAssertEqual(unprobedFooter.badgeLabel, "AIR-GAP · UNMEASURED")
+        XCTAssertEqual(unprobedFooter.badgeLevel, .partial)
+        XCTAssertTrue(unprobedFooter.detailText.contains("CORE: Unmeasured"))
+
+        XCTAssertEqual(
+            PrivacyLedgerView.formatMeasuredLedgerBytes(
+                0,
+                measured: true,
+                securityStatus: .measured,
+                isNativeLedgerBacked: false
+            ),
+            "Unmeasured"
+        )
+        XCTAssertEqual(
+            PrivacyLedgerView.formatMeasuredLedgerBytes(
+                0,
+                measured: true,
+                securityStatus: .measured,
+                isNativeLedgerBacked: true
+            ),
+            "Measured: 0 B"
+        )
+
+        let measuredFooter = SubstrateAppCoordinator.resolvePrivacyFooterTelemetry(
+            airGapHardLock: true,
+            isNativeLedgerBacked: true,
+            ledger: coordinator.ledger,
+            activeTransferCount: 0
+        )
+        XCTAssertEqual(measuredFooter.badgeLabel, "AIR-GAP · MEASURED 0\u{00A0}B")
+        XCTAssertEqual(measuredFooter.badgeLevel, .verified)
+        XCTAssertTrue(measuredFooter.detailText.contains("CORE: Measured 0 B"))
+
+        // Loading-screen cancel transitions coordinator immediately to terminal cancelled state
+        coordinator.isMorphing = true
+        coordinator.morphStreamPreview = "partial stream"
+        coordinator.activeWaitingDetail = "Synthesizing..."
+        coordinator.cancelActiveSynthesisImmediately()
+        XCTAssertFalse(coordinator.isMorphing)
+        XCTAssertNil(coordinator.activeWaitingDetail)
+        XCTAssertEqual(coordinator.morphStreamPreview, "")
+        XCTAssertTrue(coordinator.lastOperationCancelled)
+        XCTAssertEqual(coordinator.statusMessage, "Operation cancelled.")
     }
 }

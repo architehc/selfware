@@ -49,7 +49,11 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -181,11 +185,14 @@ data class DirectAppEditPatchDraft(
 @Composable
 fun CustomizeAppSheet(
     bundle: MicroAppBundle,
-    onApplyPatchJson: (appId: String, patchJson: String) -> String?,
+    onApplyPatchJson: ((appId: String, patchJson: String) -> String?)? = null,
+    onApplyPatchJsonSuspend: (suspend (appId: String, patchJson: String) -> String?)? = null,
     onRollback: (appId: String) -> Unit,
     onClose: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val scope = rememberCoroutineScope()
+    var isApplying by remember(bundle.appId) { mutableStateOf(false) }
     val initial = remember(bundle.appId, bundle.version) { DirectAppEditPatchDraft.fromBundle(bundle) }
     var title by remember(bundle.appId, bundle.version) { mutableStateOf(initial.title) }
     var description by remember(bundle.appId, bundle.version) { mutableStateOf(initial.description) }
@@ -565,16 +572,34 @@ fun CustomizeAppSheet(
                         quickCardBody = quickCardBody,
                         quickCardDurationSeconds = quickCardDuration
                     )
-                    val err = onApplyPatchJson(bundle.appId, draft.toPatchJson())
-                    if (err != null) {
-                        statusMessage = err
-                        statusIsError = true
+                    val patchJson = draft.toPatchJson()
+                    if (onApplyPatchJsonSuspend != null) {
+                        isApplying = true
+                        scope.launch {
+                            val err = withContext(Dispatchers.IO) {
+                                onApplyPatchJsonSuspend(bundle.appId, patchJson)
+                            }
+                            isApplying = false
+                            if (err != null) {
+                                statusMessage = err
+                                statusIsError = true
+                            } else {
+                                statusMessage = "Applied direct patch in <2ms -> v${bundle.version + 1} (0 B egress)"
+                                statusIsError = false
+                            }
+                        }
                     } else {
-                        statusMessage = "Applied direct patch in <2ms -> v${bundle.version + 1} (0 B egress)"
-                        statusIsError = false
+                        val err = onApplyPatchJson?.invoke(bundle.appId, patchJson)
+                        if (err != null) {
+                            statusMessage = err
+                            statusIsError = true
+                        } else {
+                            statusMessage = "Applied direct patch in <2ms -> v${bundle.version + 1} (0 B egress)"
+                            statusIsError = false
+                        }
                     }
                 },
-                enabled = !isLocked,
+                enabled = !isLocked && !isApplying,
                 colors = ButtonDefaults.buttonColors(
                     containerColor = previewAccent,
                     contentColor = Color.White

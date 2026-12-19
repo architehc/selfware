@@ -1114,7 +1114,7 @@ data class ComposableStudioState(
 
     fun statusSummaryFor(componentId: String): String = when (componentId) {
         ComposableStudioConstants.WF_TRIGGER_GATE ->
-            "ARMED=${current.triggerGateArmed} · PULSES=${current.triggerPulseCount} · 0 B CLOUD"
+            "FOREGROUND_GATE=${if (current.triggerGateArmed) "READY" else "IDLE"} · PULSES=${current.triggerPulseCount} · 0 B CLOUD"
         ComposableStudioConstants.WF_TAINT_AIRLOCK ->
             "TOOLS_DISARMED=true · SANITIZED=${current.airlockSanitizedCount} · 0 B CLOUD"
         ComposableStudioConstants.WF_HUMAN_SIGNOFF ->
@@ -1122,7 +1122,7 @@ data class ComposableStudioState(
         ComposableStudioConstants.WF_SNAPSHOT_COMMIT ->
             "SNAPSHOT=v${current.snapshotVersion}.enc · 1-TAP_UNDO=READY"
         ComposableStudioConstants.REM_CADENCE_ALARM ->
-            "CADENCE=$cadenceLabel · LOCAL_CRON=ON"
+            "CADENCE=$cadenceLabel · ${design.selfware.substrate.bridge.SovereignBackgroundSchedulerTokens.MANUAL_FOREGROUND_ONLY_LABEL}"
         ComposableStudioConstants.REM_GRACE_SNOOZE ->
             "GRACE_SHIELD=+${current.graceSnoozeMinutes}m · ZERO_SHAME=true"
         ComposableStudioConstants.REM_SINGLE_PIN ->

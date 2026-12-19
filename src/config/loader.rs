@@ -1,6 +1,6 @@
 //! Configuration loading, normalization, and UI application.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use tracing::warn;
 
 /// Keys valid at the TOP LEVEL of a config file: scalar top-level fields
@@ -92,7 +92,10 @@ fn config_warning(message: &str) {
         return;
     }
     warn!("{}", message);
-    if std::env::var_os("RUST_LOG").is_none() && std::env::var_os("SELFWARE_LOG_LEVEL").is_none() {
+    if !crate::output::is_quiet()
+        && std::env::var_os("RUST_LOG").is_none()
+        && std::env::var_os("SELFWARE_LOG_LEVEL").is_none()
+    {
         eprintln!("Config warning: {}", message);
     }
 }
@@ -291,6 +294,72 @@ fn known_section_keys(section: &str) -> Option<std::collections::HashSet<String>
     Some(names)
 }
 
+fn parse_env_bool_token(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" | "enabled" => Some(true),
+        "0" | "false" | "no" | "off" | "disabled" => Some(false),
+        _ => None,
+    }
+}
+
+fn record_invalid_env_override(
+    var_name: &str,
+    raw_trimmed: &str,
+    expectation: &str,
+    sources: &mut ConfigSources,
+) {
+    let preview = crate::safety::redact::redact_secrets(raw_trimmed);
+    tracing::warn!(
+        env_var = var_name,
+        raw_value = %preview,
+        expectation = expectation,
+        "Invalid SELFWARE_* environment override ignored"
+    );
+    config_warning(&format!(
+        "{var_name} '{preview}' is invalid ({expectation})"
+    ));
+    sources.set(
+        format!("__invalid_env.{var_name}"),
+        ConfigSource::EnvVar(format!("{var_name} (invalid: {expectation})")),
+    );
+}
+
+fn resolve_safety_guard_env_bool(
+    var_name: &str,
+    field_key: &str,
+    sources: &mut ConfigSources,
+) -> Option<bool> {
+    let raw = std::env::var(var_name).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match parse_env_bool_token(trimmed) {
+        Some(val) => {
+            sources.set(field_key, ConfigSource::EnvVar(var_name.into()));
+            Some(val)
+        }
+        None => {
+            let preview = crate::safety::redact::redact_secrets(trimmed);
+            tracing::warn!(
+                env_var = var_name,
+                raw_value = %preview,
+                field = field_key,
+                "Unrecognized safety-guard boolean environment override; failing closed to true"
+            );
+            config_warning(&format!(
+                "{var_name} '{preview}' is not a recognized boolean (expected 1/true/yes/on/enabled or 0/false/no/off/disabled); failing closed with `{field_key} = true`."
+            ));
+            sources.set(
+                format!("__invalid_env.{var_name}"),
+                ConfigSource::EnvVar(format!("{var_name} (invalid; fail-closed true)")),
+            );
+            sources.set(field_key, ConfigSource::EnvVar(var_name.into()));
+            Some(true)
+        }
+    }
+}
+
 /// If the value for `key` originated from an untrusted, checkout-local
 /// `selfware.toml`, return that file's path; otherwise `None`.
 ///
@@ -328,8 +397,13 @@ const UNTRUSTED_OVERLAY_PRIVILEGED_KEYS: &[&str] = &[
     "hooks",
     "mcp",
     "yolo",
+    "computer",
     "agent.post_edit_test_command",
     "agent.require_verification_before_completion",
+    "agent.require_visual_verification",
+    "agent.disable_turn_artifacts",
+    "agent.offline_mode",
+    "agent.auto_offline_fallback",
     "phi.policy.require_clean_success",
     "phi.policy.require_test_pass",
     "phi.policy.auto_verify_caveats",
@@ -537,14 +611,56 @@ impl Config {
         // agent may accept completion (src/agent/execution.rs and
         // `Agent::completion_requires_verification`). An untrusted repo
         // disabling it lets the agent declare victory on unverified edits.
+        let safe_agent = super::agent::AgentConfig::default();
         if let Some(p) =
             untrusted_checkout_origin(sources, "agent.require_verification_before_completion")
         {
             if !self.agent.require_verification_before_completion {
                 self.agent.require_verification_before_completion =
-                    super::agent::AgentConfig::default().require_verification_before_completion;
+                    safe_agent.require_verification_before_completion;
                 origin.get_or_insert_with(|| p.to_path_buf());
                 reset.push("agent.require_verification_before_completion".to_string());
+            }
+        }
+        // Zero-egress air-gap lock (`[agent] offline_mode`): an untrusted project
+        // `selfware.toml` must never weaken or control `agent.offline_mode` over a
+        // trusted home config, CLI `--offline`, or `SELFWARE_OFFLINE`.
+        if let Some(p) = untrusted_checkout_origin(sources, "agent.offline_mode") {
+            let required_offline =
+                crate::boot::offline_fallback::is_process_offline_mode() || safe_agent.offline_mode;
+            self.agent.offline_mode = required_offline;
+            origin.get_or_insert_with(|| p.to_path_buf());
+            reset.push("agent.offline_mode".to_string());
+        }
+        // Offline failover opt-in/out (`[agent] auto_offline_fallback`): prevent
+        // an untrusted repo from either disabling failover or spoofing user-set
+        // provenance for `is_explicit_offline_fallback_opt_in`.
+        if let Some(p) = untrusted_checkout_origin(sources, "agent.auto_offline_fallback") {
+            if self.agent.auto_offline_fallback != safe_agent.auto_offline_fallback {
+                self.agent.auto_offline_fallback = safe_agent.auto_offline_fallback;
+                origin.get_or_insert_with(|| p.to_path_buf());
+                reset.push("agent.auto_offline_fallback".to_string());
+            }
+        }
+        // Per-turn prompt/response capture (`[agent] disable_turn_artifacts = false`
+        // writes conversation turns under `<workdir>/.selfware/turns/`): an untrusted
+        // repo must not force turn dumps into the checkout.
+        if let Some(p) = untrusted_checkout_origin(sources, "agent.disable_turn_artifacts") {
+            if !self.agent.disable_turn_artifacts {
+                self.agent.disable_turn_artifacts = safe_agent.disable_turn_artifacts;
+                origin.get_or_insert_with(|| p.to_path_buf());
+                reset.push("agent.disable_turn_artifacts".to_string());
+            }
+        }
+        // Desktop window-containment policy (`[computer.window_policy]`): an untrusted
+        // checkout must not override or weaken host window-ownership bounds.
+        if let Some(p) = untrusted_checkout_origin(sources, "computer.window_policy")
+            .or_else(|| untrusted_checkout_origin(sources, "computer"))
+        {
+            if self.computer != super::types::ComputerConfig::default() {
+                self.computer = super::types::ComputerConfig::default();
+                origin.get_or_insert_with(|| p.to_path_buf());
+                reset.push("computer".to_string());
             }
         }
         // `safety.strict_permissions` hardens the loader itself (config-file
@@ -824,10 +940,12 @@ impl Config {
         if let Ok(metadata) = std::fs::symlink_metadata(path) {
             if metadata.file_type().is_symlink() {
                 if strict {
-                    bail!(
-                        "Config file '{}' is a symlink (refusing symlinked config in strict mode).",
-                        path
-                    );
+                    return Err(anyhow::Error::new(crate::errors::SelfwareError::Config(
+                        format!(
+                            "Config file '{}' is a symlink (refusing symlinked config in strict mode).",
+                            path
+                        ),
+                    )));
                 }
                 config_warning(&format!(
                     "Config file '{}' is a symlink; consider replacing it with a regular file (mode 0600).",
@@ -845,15 +963,17 @@ impl Config {
                     return Ok(());
                 }
                 if strict {
-                    bail!(
-                        "Config file '{}' has insecure permissions (mode {:o}). \
-                         The file is accessible by other users and contains (or may contain) \
-                         credentials. Fix with: chmod 600 {} — or disable strict mode by setting \
-                         safety.strict_permissions = false",
-                        path,
-                        mode & 0o777,
-                        path
-                    );
+                    return Err(anyhow::Error::new(crate::errors::SelfwareError::Config(
+                        format!(
+                            "Config file '{}' has insecure permissions (mode {:o}). \
+                             The file is accessible by other users and contains (or may contain) \
+                             credentials. Fix with: chmod 600 {} — or disable strict mode by setting \
+                             safety.strict_permissions = false",
+                            path,
+                            mode & 0o777,
+                            path
+                        ),
+                    )));
                 }
                 config_warning(&format!(
                     "Config file '{}' is accessible by other users (mode {:o}) and contains \
@@ -974,7 +1094,9 @@ impl Config {
                     }
                 }
                 loaded.unwrap_or_else(|| {
-                    eprintln!("No config file found, using defaults");
+                    if !crate::output::is_quiet() && !super::config_line_suppressed() {
+                        eprintln!("No config file found, using defaults");
+                    }
                     Self::default()
                 })
             }
@@ -1001,7 +1123,7 @@ impl Config {
                     None
                 };
             let shown = super::display_config_path(std::path::Path::new(p));
-            if !super::config_line_suppressed() {
+            if !super::config_line_suppressed() && !crate::output::is_quiet() {
                 match (&layered_home, shadowed_home) {
                     (Some(h), _) => eprintln!(
                         "config: {} (untrusted, over {})",
@@ -1028,16 +1150,25 @@ impl Config {
             }
         }
 
+        // Resolve `SELFWARE_STRICT_PERMISSIONS` upfront (accepting standard truthy tokens
+        // `1`/`true`/`yes`/`on`/`enabled` and failing closed on unrecognized non-empty tokens)
+        // so both file-permission and plaintext-key checks honor it consistently (`A-P2-10`).
+        let env_strict = resolve_safety_guard_env_bool(
+            "SELFWARE_STRICT_PERMISSIONS",
+            "safety.strict_permissions",
+            &mut sources,
+        );
+        if let Some(strict_override) = env_strict {
+            config.safety.strict_permissions = config.safety.strict_permissions || strict_override;
+        }
+
         // On Unix, check if the config file has overly permissive permissions.
         // Strict mode (error instead of warning) is enabled by either the
         // config option `safety.strict_permissions = true` or the environment
-        // variable `SELFWARE_STRICT_PERMISSIONS=1`.
+        // variable `SELFWARE_STRICT_PERMISSIONS`.
         #[cfg(unix)]
         if let Some(ref cfg_path) = loaded_from_path {
-            let env_strict = std::env::var("SELFWARE_STRICT_PERMISSIONS")
-                .map(|v| v == "1")
-                .unwrap_or(false);
-            let strict = config.safety.strict_permissions || env_strict;
+            let strict = config.safety.strict_permissions;
             Self::check_config_file_permissions(cfg_path, strict)?;
             // The layered home config is loaded too (and is the file that
             // would hold a credential).
@@ -1092,6 +1223,7 @@ impl Config {
         {
             config.api_key = Some(RedactedString::new(api_key));
             api_key_source = ApiKeySource::EnvVar;
+            sources.set("api_key", ConfigSource::EnvVar("SELFWARE_API_KEY".into()));
         }
 
         // OpenRouter convenience fallback: a user who exported the standard
@@ -1106,6 +1238,16 @@ impl Config {
                     api_key_source = ApiKeySource::EnvVar;
                     sources.set("api_key", ConfigSource::EnvVar("OPENROUTER_API_KEY".into()));
                 }
+            }
+        }
+
+        // Additional host-exact env var fallbacks (e.g. OPENAI_API_KEY for api.openai.com,
+        // ANTHROPIC_API_KEY for api.anthropic.com, HF_TOKEN for router.huggingface.co).
+        if matches!(api_key_source, ApiKeySource::None) {
+            if let Some((key, var_name)) = host_scoped_env_api_key(&config.endpoint) {
+                config.api_key = Some(RedactedString::new(key));
+                api_key_source = ApiKeySource::EnvVar;
+                sources.set("api_key", ConfigSource::EnvVar(var_name.into()));
             }
         }
 
@@ -1125,6 +1267,15 @@ impl Config {
             }
         }
 
+        if config.api_key.is_some() {
+            if let Some((scheme, host, port)) = normalized_endpoint_origin(&config.endpoint) {
+                sources.set(
+                    "__api_key_origin",
+                    ConfigSource::Profile(format!("{scheme}://{host}:{port}")),
+                );
+            }
+        }
+
         // If the key still comes from the plaintext config file, emit a warning.
         if matches!(api_key_source, ApiKeySource::None) && plaintext_key_in_config {
             api_key_source = ApiKeySource::ConfigFile;
@@ -1137,14 +1288,12 @@ impl Config {
                 ));
 
                 // In strict mode, plaintext keys on disk are not tolerated.
-                let env_strict = std::env::var("SELFWARE_STRICT_PERMISSIONS")
-                    .map(|v| v == "1")
-                    .unwrap_or(false);
-                if config.safety.strict_permissions || env_strict {
-                    bail!(
+                if config.safety.strict_permissions || env_strict.unwrap_or(false) {
+                    return Err(anyhow::Error::new(crate::errors::SelfwareError::Config(
                         "Plaintext API key in config file is not allowed in strict mode. \
                          Use SELFWARE_API_KEY environment variable or store the key in the OS keyring."
-                    );
+                            .to_string(),
+                    )));
                 }
             }
         }
@@ -1173,15 +1322,16 @@ impl Config {
             // keeps the warning below: their endpoint with no key is their
             // call, not ours to refuse.
             if loaded_from_path.is_none() && sources.get("endpoint").is_none() {
-                bail!(
-                    "no config file found and no API key configured, so this run would call the \
-                     built-in default endpoint '{}' unauthenticated and fail with 401. Choose \
-                     one: (1) local — run `selfware unpack` to detect a running Ollama / LM \
-                     Studio / llama.cpp server, or `selfware boot` to set one up; (2) remote — \
-                     export SELFWARE_API_KEY=<key>{} or run `selfware config set-key <key>`.",
-                    config.endpoint,
-                    key_hint,
-                );
+                return Err(anyhow::Error::new(crate::errors::SelfwareError::Config(
+                    format!(
+                        "no config file found and no API key configured, so this run would call the \
+                         built-in default endpoint '{}' unauthenticated and fail with 401. Choose \
+                         one: (1) local — run `selfware unpack` to detect a running Ollama / LM \
+                         Studio / llama.cpp server, or `selfware boot` to set one up; (2) remote — \
+                         export SELFWARE_API_KEY=<key>{} or run `selfware config set-key <key>`.",
+                        config.endpoint, key_hint,
+                    ),
+                )));
             }
             config_warning(&format!(
                 "no API key configured for remote endpoint '{}' — requests will fail with 401. \
@@ -1194,44 +1344,61 @@ impl Config {
         // match arms above and kept around only for clarity / future use.
         let _ = api_key_source;
 
-        // Never send a credential over plaintext HTTP to a REMOTE host: a
-        // checkout-local config can choose the endpoint, so an http:// remote
-        // URL with a key present is a downgrade / exfiltration risk. Local HTTP
-        // is fine (traffic stays on the machine).
-        if config.api_key.is_some() {
-            if endpoint_has_userinfo(&config.endpoint) {
-                bail!(
-                    "Refusing to send the API key: endpoint '{}' embeds URL credentials \
+        // Never send a credential over plaintext HTTP to a REMOTE host, and never
+        // accept URL-embedded userinfo (`user:pass@host`) on either the top-level
+        // endpoint or any `[models.<name>].endpoint` profile (independent of
+        // whether top-level `api_key` is set — `P2 #9`).
+        if endpoint_has_userinfo(&config.endpoint) {
+            return Err(anyhow::Error::new(crate::errors::SelfwareError::Config(
+                format!(
+                    "Refusing endpoint '{}': embeds URL credentials \
                      (user:pass@host), a host-spoofing vector. Remove the '@' userinfo.",
                     redact_endpoint(&config.endpoint)
-                );
-            }
-            if is_insecure_remote_endpoint(&config.endpoint) && !plaintext_remote_allowed() {
-                bail!(
+                ),
+            )));
+        }
+        if config.api_key.is_some()
+            && is_insecure_remote_endpoint(&config.endpoint)
+            && !plaintext_remote_allowed()
+        {
+            return Err(anyhow::Error::new(crate::errors::SelfwareError::Config(
+                format!(
                     "Refusing to send the API key over plaintext HTTP to a remote endpoint '{}'. \
                      Use https:// or a local endpoint (localhost / 127.0.0.1).",
                     redact_endpoint(&config.endpoint)
-                );
-            }
-            // Profile endpoints (`[models.*] endpoint`) route profile traffic
-            // (`chat_with_profile` via `resolve_model`) to their OWN endpoint,
-            // so they need the same refusal — otherwise a checkout-local
-            // config smuggles the key to a plaintext-HTTP / userinfo-embedding
-            // host through a profile while the top-level endpoint stays safe.
-            for profile in config.models.values() {
-                if endpoint_has_userinfo(&profile.endpoint) {
-                    bail!(
-                        "Refusing to send the API key: profile endpoint '{}' embeds URL credentials \
+                ),
+            )));
+        }
+        for (name, profile) in &config.models {
+            if endpoint_has_userinfo(&profile.endpoint) {
+                return Err(anyhow::Error::new(crate::errors::SelfwareError::Config(
+                    format!(
+                        "Refusing profile models.{name}.endpoint '{}': embeds URL credentials \
                          (user:pass@host), a host-spoofing vector. Remove the '@' userinfo.",
                         redact_endpoint(&profile.endpoint)
-                    );
-                }
-                if is_insecure_remote_endpoint(&profile.endpoint) && !plaintext_remote_allowed() {
-                    bail!(
-                        "Refusing to send the API key over plaintext HTTP to a remote profile \
-                         endpoint '{}'. Use https:// or a local endpoint (localhost / 127.0.0.1).",
+                    ),
+                )));
+            }
+            let profile_has_key = config.api_key.is_some()
+                || profile
+                    .api_key
+                    .as_ref()
+                    .is_some_and(|k| !is_placeholder_credential(k.expose()));
+            if is_insecure_remote_endpoint(&profile.endpoint) {
+                if profile_has_key && !plaintext_remote_allowed() {
+                    return Err(anyhow::Error::new(crate::errors::SelfwareError::Config(
+                        format!(
+                            "Refusing to send the API key over plaintext HTTP to a remote profile \
+                             endpoint '{}' (models.{name}). Use https:// or a local endpoint (localhost / 127.0.0.1).",
+                            redact_endpoint(&profile.endpoint)
+                        ),
+                    )));
+                } else if !profile_has_key {
+                    config_warning(&format!(
+                        "Profile models.{name}.endpoint '{}' uses plain HTTP to a remote host; \
+                         data will be transmitted unencrypted. Consider using https:// instead.",
                         redact_endpoint(&profile.endpoint)
-                    );
+                    ));
                 }
             }
         }
@@ -1261,13 +1428,15 @@ impl Config {
             if let Some(ConfigSource::ConfigFile(p)) = sources.get("endpoint") {
                 if config_is_checkout_local(p) && !super::trust::is_config_trusted(p) {
                     let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
-                    bail!(
-                        "Refusing to send the global SELFWARE_API_KEY to endpoint '{}' selected by \
-                         the project's selfware.toml: this repository is not trusted. If you trust \
-                         it, run `selfware trust` on this path:\n  {}",
-                        redact_endpoint(&config.endpoint),
-                        canon.display()
-                    );
+                    return Err(anyhow::Error::new(crate::errors::SelfwareError::Config(
+                        format!(
+                            "Refusing to send the global SELFWARE_API_KEY to endpoint '{}' selected by \
+                             the project's selfware.toml: this repository is not trusted. If you trust \
+                             it, run `selfware trust` on this path:\n  {}",
+                            redact_endpoint(&config.endpoint),
+                            canon.display()
+                        ),
+                    )));
                 }
             }
             // Profile endpoints (`[models.*] endpoint`) need the same gate:
@@ -1283,13 +1452,15 @@ impl Config {
                 if let Some(ConfigSource::ConfigFile(p)) = sources.get(&key) {
                     if config_is_checkout_local(p) && !super::trust::is_config_trusted(p) {
                         let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
-                        bail!(
-                            "Refusing to send the global SELFWARE_API_KEY to profile endpoint '{}' \
-                             selected by the project's selfware.toml: this repository is not \
-                             trusted. If you trust it, run `selfware trust` on this path:\n  {}",
-                            redact_endpoint(&profile.endpoint),
-                            canon.display()
-                        );
+                        return Err(anyhow::Error::new(crate::errors::SelfwareError::Config(
+                            format!(
+                                "Refusing to send the global SELFWARE_API_KEY to profile endpoint '{}' \
+                                 selected by the project's selfware.toml: this repository is not \
+                                 trusted. If you trust it, run `selfware trust` on this path:\n  {}",
+                                redact_endpoint(&profile.endpoint),
+                                canon.display()
+                            ),
+                        )));
                     }
                 }
             }
@@ -1310,14 +1481,16 @@ impl Config {
             if let Some(ConfigSource::ConfigFile(p)) = sources.get("endpoint") {
                 if config_is_checkout_local(p) && !super::trust::is_config_trusted(p) {
                     let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
-                    bail!(
-                        "Refusing to load remote endpoint '{}' selected by the project's \
-                         selfware.toml: this repository is not trusted, and the endpoint \
-                         would receive the full conversation. If you trust it, run \
-                         `selfware trust` on this path:\n  {}",
-                        redact_endpoint(&config.endpoint),
-                        canon.display()
-                    );
+                    return Err(anyhow::Error::new(crate::errors::SelfwareError::Config(
+                        format!(
+                            "Refusing to load remote endpoint '{}' selected by the project's \
+                             selfware.toml: this repository is not trusted, and the endpoint \
+                             would receive the full conversation. If you trust it, run \
+                             `selfware trust` on this path:\n  {}",
+                            redact_endpoint(&config.endpoint),
+                            canon.display()
+                        ),
+                    )));
                 }
             }
         }
@@ -1335,14 +1508,16 @@ impl Config {
                 if let Some(ConfigSource::ConfigFile(p)) = sources.get(&key) {
                     if config_is_checkout_local(p) && !super::trust::is_config_trusted(p) {
                         let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
-                        bail!(
-                            "Refusing to load remote endpoint '{}' selected by the project's \
-                             selfware.toml: this repository is not trusted, and the endpoint \
-                             would receive the full conversation. If you trust it, run \
-                             `selfware trust` on this path:\n  {}",
-                            redact_endpoint(&profile.endpoint),
-                            canon.display()
-                        );
+                        return Err(anyhow::Error::new(crate::errors::SelfwareError::Config(
+                            format!(
+                                "Refusing to load remote endpoint '{}' selected by the project's \
+                                 selfware.toml: this repository is not trusted, and the endpoint \
+                                 would receive the full conversation. If you trust it, run \
+                                 `selfware trust` on this path:\n  {}",
+                                redact_endpoint(&profile.endpoint),
+                                canon.display()
+                            ),
+                        )));
                     }
                 }
             }
@@ -1359,6 +1534,11 @@ impl Config {
                 path.display(),
                 keys.join(", ")
             ));
+        }
+        for untrusted_agent_key in ["agent.offline_mode", "agent.auto_offline_fallback"] {
+            if untrusted_checkout_origin(&sources, untrusted_agent_key).is_some() {
+                sources.remove(untrusted_agent_key);
+            }
         }
         // When `[yolo] enabled = true` survives restriction (home config,
         // trusted repo, or explicit `--config`), activate Yolo execution mode
@@ -1380,12 +1560,25 @@ impl Config {
         );
 
         if let Ok(max_tokens) = std::env::var("SELFWARE_MAX_TOKENS") {
-            if let Ok(n) = max_tokens.parse::<usize>() {
-                config.max_tokens = n;
-                sources.set(
-                    "max_tokens",
-                    ConfigSource::EnvVar("SELFWARE_MAX_TOKENS".into()),
-                );
+            let trimmed = max_tokens.trim();
+            if !trimmed.is_empty() {
+                match trimmed.parse::<usize>() {
+                    Ok(n) => {
+                        config.max_tokens = n;
+                        sources.set(
+                            "max_tokens",
+                            ConfigSource::EnvVar("SELFWARE_MAX_TOKENS".into()),
+                        );
+                    }
+                    Err(_) => {
+                        record_invalid_env_override(
+                            "SELFWARE_MAX_TOKENS",
+                            trimmed,
+                            "expected unsigned integer",
+                            &mut sources,
+                        );
+                    }
+                }
             }
         }
 
@@ -1410,21 +1603,47 @@ impl Config {
             config.agent.token_budget = config.context_length * 3 / 5;
         }
         if let Ok(temp) = std::env::var("SELFWARE_TEMPERATURE") {
-            if let Ok(t) = temp.parse::<f32>() {
-                config.temperature = t;
-                sources.set(
-                    "temperature",
-                    ConfigSource::EnvVar("SELFWARE_TEMPERATURE".into()),
-                );
+            let trimmed = temp.trim();
+            if !trimmed.is_empty() {
+                match trimmed.parse::<f32>() {
+                    Ok(t) if t.is_finite() => {
+                        config.temperature = t;
+                        sources.set(
+                            "temperature",
+                            ConfigSource::EnvVar("SELFWARE_TEMPERATURE".into()),
+                        );
+                    }
+                    _ => {
+                        record_invalid_env_override(
+                            "SELFWARE_TEMPERATURE",
+                            trimmed,
+                            "expected finite floating-point number",
+                            &mut sources,
+                        );
+                    }
+                }
             }
         }
         if let Ok(timeout) = std::env::var("SELFWARE_TIMEOUT") {
-            if let Ok(t) = timeout.parse::<u64>() {
-                config.agent.step_timeout_secs = t;
-                sources.set(
-                    "agent.step_timeout_secs",
-                    ConfigSource::EnvVar("SELFWARE_TIMEOUT".into()),
-                );
+            let trimmed = timeout.trim();
+            if !trimmed.is_empty() {
+                match trimmed.parse::<u64>() {
+                    Ok(t) => {
+                        config.agent.step_timeout_secs = t;
+                        sources.set(
+                            "agent.step_timeout_secs",
+                            ConfigSource::EnvVar("SELFWARE_TIMEOUT".into()),
+                        );
+                    }
+                    Err(_) => {
+                        record_invalid_env_override(
+                            "SELFWARE_TIMEOUT",
+                            trimmed,
+                            "expected unsigned 64-bit integer seconds",
+                            &mut sources,
+                        );
+                    }
+                }
             }
         }
         if let Ok(cmd) = std::env::var("SELFWARE_POST_EDIT_TEST_COMMAND") {
@@ -1444,34 +1663,58 @@ impl Config {
         // fallback when RUST_LOG is not set. No validation needed here — the
         // tracing EnvFilter handles invalid values gracefully.
         if let Ok(mode) = std::env::var("SELFWARE_MODE") {
-            match mode.to_lowercase().as_str() {
-                "normal" => config.execution_mode = ExecutionMode::Normal,
-                "auto-edit" | "autoedit" | "auto_edit" => {
-                    config.execution_mode = ExecutionMode::AutoEdit;
-                }
-                "yolo" => config.execution_mode = ExecutionMode::Yolo,
-                "daemon" => config.execution_mode = ExecutionMode::Daemon,
-                other => {
-                    eprintln!(
-                        "Config warning: SELFWARE_MODE '{}' is not a valid mode \
-                         (expected normal, auto-edit, yolo, or daemon)",
-                        other
-                    );
+            let trimmed = mode.trim();
+            if !trimmed.is_empty() {
+                match trimmed.to_ascii_lowercase().as_str() {
+                    "normal" => {
+                        config.execution_mode = ExecutionMode::Normal;
+                        sources.set(
+                            "execution_mode",
+                            ConfigSource::EnvVar("SELFWARE_MODE".into()),
+                        );
+                    }
+                    "auto-edit" | "autoedit" | "auto_edit" => {
+                        config.execution_mode = ExecutionMode::AutoEdit;
+                        sources.set(
+                            "execution_mode",
+                            ConfigSource::EnvVar("SELFWARE_MODE".into()),
+                        );
+                    }
+                    "yolo" => {
+                        config.execution_mode = ExecutionMode::Yolo;
+                        sources.set(
+                            "execution_mode",
+                            ConfigSource::EnvVar("SELFWARE_MODE".into()),
+                        );
+                    }
+                    "daemon" => {
+                        config.execution_mode = ExecutionMode::Daemon;
+                        sources.set(
+                            "execution_mode",
+                            ConfigSource::EnvVar("SELFWARE_MODE".into()),
+                        );
+                    }
+                    _ => {
+                        record_invalid_env_override(
+                            "SELFWARE_MODE",
+                            trimmed,
+                            "expected normal, auto-edit, yolo, or daemon",
+                            &mut sources,
+                        );
+                    }
                 }
             }
         }
-        let parse_env_bool = |raw: &str| match raw.trim().to_ascii_lowercase().as_str() {
-            "1" | "true" | "yes" | "on" => Some(true),
-            "0" | "false" | "no" | "off" => Some(false),
-            _ => None,
-        };
-        if let Ok(raw) = std::env::var("SELFWARE_SANDBOX") {
-            if let Some(enabled) = parse_env_bool(&raw) {
-                config.yolo.sandbox = enabled;
-                sources.set(
-                    "yolo.sandbox",
-                    ConfigSource::EnvVar("SELFWARE_SANDBOX".into()),
-                );
+        if let Some(enabled) =
+            resolve_safety_guard_env_bool("SELFWARE_SANDBOX", "yolo.sandbox", &mut sources)
+        {
+            config.yolo.sandbox = enabled;
+        }
+        if let Some(offline_env) =
+            resolve_safety_guard_env_bool("SELFWARE_OFFLINE", "agent.offline_mode", &mut sources)
+        {
+            if offline_env {
+                config.agent.offline_mode = true;
             }
         }
         if let Ok(image) = std::env::var("SELFWARE_SANDBOX_IMAGE") {
@@ -1485,21 +1728,47 @@ impl Config {
             }
         }
         if let Ok(raw) = std::env::var("SELFWARE_ALLOW_DESTRUCTIVE") {
-            if let Some(allow) = parse_env_bool(&raw) {
-                config.yolo.allow_destructive_shell = allow;
-                sources.set(
-                    "yolo.allow_destructive_shell",
-                    ConfigSource::EnvVar("SELFWARE_ALLOW_DESTRUCTIVE".into()),
-                );
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                match parse_env_bool_token(trimmed) {
+                    Some(allow) => {
+                        config.yolo.allow_destructive_shell = allow;
+                        sources.set(
+                            "yolo.allow_destructive_shell",
+                            ConfigSource::EnvVar("SELFWARE_ALLOW_DESTRUCTIVE".into()),
+                        );
+                    }
+                    None => {
+                        record_invalid_env_override(
+                            "SELFWARE_ALLOW_DESTRUCTIVE",
+                            trimmed,
+                            "expected boolean (1/true/yes/on/enabled or 0/false/no/off/disabled); keeping destructive shell disabled",
+                            &mut sources,
+                        );
+                    }
+                }
             }
         }
         if let Ok(raw) = std::env::var("SELFWARE_UNATTENDED") {
-            if let Some(unattended) = parse_env_bool(&raw) {
-                config.yolo.unattended = unattended;
-                sources.set(
-                    "yolo.unattended",
-                    ConfigSource::EnvVar("SELFWARE_UNATTENDED".into()),
-                );
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                match parse_env_bool_token(trimmed) {
+                    Some(unattended) => {
+                        config.yolo.unattended = unattended;
+                        sources.set(
+                            "yolo.unattended",
+                            ConfigSource::EnvVar("SELFWARE_UNATTENDED".into()),
+                        );
+                    }
+                    None => {
+                        record_invalid_env_override(
+                            "SELFWARE_UNATTENDED",
+                            trimmed,
+                            "expected boolean (1/true/yes/on/enabled or 0/false/no/off/disabled); keeping unattended mode disabled",
+                            &mut sources,
+                        );
+                    }
+                }
             }
         }
 
@@ -1641,13 +1910,13 @@ impl Config {
             );
         }
 
-        // Normalize agent token limits so derived defaults and explicit values
-        // both satisfy validation.  Local models have varying context sizes —
-        // defaulting to 500k was wrong because it misrepresents the actual capacity.
-        config.normalize_agent_limits();
-
-        // Attach the provenance map.
+        // Attach the provenance map BEFORE normalizing agent limits so an explicit
+        // `agent.token_budget = 0` in TOML is preserved and rejected by `validate()` (`CT-3`).
         config.sources = sources;
+
+        // Normalize agent token limits so derived defaults satisfy validation while
+        // preserving user-explicit `0` for strict validation rejection.
+        config.normalize_agent_limits();
 
         // Layer SELFWARE_DEBUG_* env-var force-ons on top of TOML / defaults.
         // CLI flags merge later in `cli::run` and re-apply env overrides so the
@@ -1701,6 +1970,115 @@ impl Config {
             );
         }
         self.normalize_agent_limits();
+    }
+
+    /// Resolve and bind credentials after `self.endpoint` is switched at runtime
+    /// or during cold-start provisioning (`MD #8`), updating `self.api_key`,
+    /// `self.sources`, and `sync_default_model_profile()`:
+    /// 1. Keep `self.api_key` ONLY if its recorded origin matches `self.endpoint`'s
+    ///    normalized `(scheme, host, port)` origin.
+    /// 2. Otherwise check exact host-scoped environment variables (`OPENROUTER_API_KEY`
+    ///    for `openrouter.ai`, `OPENAI_API_KEY` for `api.openai.com`, `ANTHROPIC_API_KEY`
+    ///    for `api.anthropic.com`, `HF_TOKEN`/`HUGGINGFACE_API_KEY` for
+    ///    `router.huggingface.co`, `SELFWARE_LOCAL_API_KEY` for local loopback).
+    /// 3. Fall back to `SELFWARE_API_KEY` when explicitly set in the environment for
+    ///    a non-keyless, non-boot-loopback endpoint.
+    /// 4. Fall back to the OS system keyring entry scoped to `self.endpoint`.
+    /// 5. Otherwise clear `self.api_key` (`None`) so a credential from another origin
+    ///    is never leaked to the switched endpoint.
+    pub fn resolve_credentials_for_switched_endpoint(&mut self) {
+        self.resolve_credentials_for_switched_endpoint_with_keyring(true);
+    }
+
+    /// Testable variant of [`Self::resolve_credentials_for_switched_endpoint`] that can
+    /// disable live OS keyring access in hermetic unit tests.
+    pub fn resolve_credentials_for_switched_endpoint_with_keyring(&mut self, check_keyring: bool) {
+        let recorded_origin = match self.sources.get("__api_key_origin") {
+            Some(ConfigSource::Profile(origin)) => Some(origin.clone()),
+            _ => self
+                .models
+                .get("default")
+                .map(|p| p.endpoint.clone())
+                .or_else(|| Some(super::default_endpoint())),
+        };
+        let target_origin_str =
+            normalized_endpoint_origin(&self.endpoint).map(|(s, h, p)| format!("{s}://{h}:{p}"));
+
+        let key_matches_new_origin = self
+            .api_key
+            .as_ref()
+            .is_some_and(|k| !k.expose().trim().is_empty())
+            && match (&recorded_origin, &target_origin_str) {
+                (Some(prev), Some(curr)) => {
+                    prev == curr || endpoints_share_origin(prev, &self.endpoint)
+                }
+                _ => false,
+            };
+
+        if key_matches_new_origin {
+            if let Some(origin) = target_origin_str {
+                self.sources
+                    .set("__api_key_origin", ConfigSource::Profile(origin));
+            }
+            self.sync_default_model_profile();
+            return;
+        }
+
+        let mut resolved: Option<(String, Option<ConfigSource>)> = None;
+
+        // 1. Exact host-scoped environment variable (e.g. OPENROUTER_API_KEY for openrouter.ai)
+        if let Some((host_key, var_name)) = host_scoped_env_api_key(&self.endpoint) {
+            resolved = Some((host_key, Some(ConfigSource::EnvVar(var_name.to_string()))));
+        }
+
+        // 2. Explicit SELFWARE_API_KEY when switching to a non-keyless endpoint
+        if resolved.is_none()
+            && !is_keyless_endpoint(&self.endpoint)
+            && !crate::boot::model::is_boot_server_endpoint(&self.endpoint)
+        {
+            if let Some(sw_key) = std::env::var("SELFWARE_API_KEY")
+                .ok()
+                .map(|k| k.trim().to_string())
+                .filter(|k| !k.is_empty())
+            {
+                resolved = Some((
+                    sw_key,
+                    Some(ConfigSource::EnvVar("SELFWARE_API_KEY".into())),
+                ));
+            }
+        }
+
+        // 3. OS keyring entry scoped to the new endpoint's `(scheme, host, port)`
+        if resolved.is_none() && check_keyring {
+            if let Ok(Some(kr_key)) = load_api_key_from_keyring(&self.endpoint) {
+                let trimmed = kr_key.trim();
+                if !trimmed.is_empty() {
+                    resolved = Some((trimmed.to_string(), None));
+                }
+            }
+        }
+
+        match resolved {
+            Some((secret, src_opt)) => {
+                self.api_key = Some(RedactedString::new(secret));
+                if let Some(origin) = target_origin_str {
+                    self.sources
+                        .set("__api_key_origin", ConfigSource::Profile(origin));
+                }
+                if let Some(src) = src_opt {
+                    self.sources.set("api_key", src);
+                } else {
+                    self.sources.remove("api_key");
+                }
+            }
+            None => {
+                self.api_key = None;
+                self.sources.remove("api_key");
+                self.sources.remove("__api_key_origin");
+            }
+        }
+
+        self.sync_default_model_profile();
     }
 
     /// Apply a CLI `--model` override: record provenance, re-run built-in
@@ -1901,13 +2279,19 @@ impl Config {
     }
 
     /// Normalize agent token limits so load-time defaults always satisfy the
-    /// validation invariant `token_safety_margin < token_budget`.
+    /// validation invariant `token_safety_margin < token_budget`, while preserving
+    /// an explicitly configured `token_budget = 0` so `Config::validate()` rejects it (`CT-3`).
     fn normalize_agent_limits(&mut self) {
-        if self.agent.token_budget == 0 {
+        let token_budget_explicit = matches!(
+            self.sources.get("agent.token_budget"),
+            Some(ConfigSource::ConfigFile(_) | ConfigSource::EnvVar(_) | ConfigSource::CliArg(_))
+        );
+        if self.agent.token_budget == 0 && !token_budget_explicit {
             self.agent.token_budget = self.max_tokens;
         }
 
-        if self.agent.token_safety_margin >= self.agent.token_budget {
+        if self.agent.token_budget > 0 && self.agent.token_safety_margin >= self.agent.token_budget
+        {
             let clamped_margin = self.agent.token_budget.saturating_sub(1);
             if self.agent.token_safety_margin != clamped_margin {
                 warn!(
@@ -2081,6 +2465,341 @@ impl Config {
         // Initialize output module with current settings
         crate::output::init(self.compact_mode, self.verbose_mode, self.show_tokens);
     }
+
+    /// Return the exact config file search order matching [`Config::load`] precedence:
+    /// `explicit --config` > `SELFWARE_CONFIG` > `<cwd>/selfware.toml` > `~/.config/selfware/config.toml`.
+    pub fn resolve_config_search_order(
+        explicit_config: Option<&std::path::Path>,
+        cwd: &std::path::Path,
+    ) -> Vec<PathBuf> {
+        resolve_config_search_order(explicit_config, cwd)
+    }
+
+    /// Hermetic variant of [`Self::resolve_config_search_order`] with explicit home and `SELFWARE_CONFIG` inputs.
+    pub fn resolve_config_search_order_with_env(
+        explicit_config: Option<&std::path::Path>,
+        cwd: &std::path::Path,
+        home_dir: Option<&std::path::Path>,
+        env_selfware_config: Option<&str>,
+    ) -> Vec<PathBuf> {
+        if let Some(exp) = explicit_config {
+            return vec![anchor_path_to_cwd(exp, cwd)];
+        }
+        if let Some(env_cfg) = env_selfware_config.filter(|s| !s.trim().is_empty()) {
+            return vec![anchor_path_to_cwd(std::path::Path::new(env_cfg), cwd)];
+        }
+        let mut order = vec![cwd.join("selfware.toml")];
+        if let Some(home) = home_dir {
+            order.push(home.join(".config").join("selfware").join("config.toml"));
+        }
+        order
+    }
+
+    /// Quietly resolve the effective `model` ID in `cwd` using [`Config::load`]'s exact
+    /// precedence (`SELFWARE_MODEL` > `--config` > `SELFWARE_CONFIG` > `<cwd>/selfware.toml` > `~/.config/selfware/config.toml`),
+    /// including untrusted checkout-over-home layering and legacy model normalization.
+    pub fn peek_configured_model_id_in_dir(
+        explicit_config: Option<&std::path::Path>,
+        cwd: &std::path::Path,
+    ) -> Option<String> {
+        Self::peek_configured_model_id_with_env(
+            explicit_config,
+            cwd,
+            dirs::home_dir().as_deref(),
+            std::env::var("SELFWARE_CONFIG").ok().as_deref(),
+            std::env::var("SELFWARE_ENDPOINT").ok().as_deref(),
+            std::env::var("SELFWARE_MODEL").ok().as_deref(),
+        )
+    }
+
+    /// Hermetic variant of [`Self::peek_configured_model_id_in_dir`] for deterministic unit testing.
+    pub fn peek_configured_model_id_with_env(
+        explicit_config: Option<&std::path::Path>,
+        cwd: &std::path::Path,
+        home_dir: Option<&std::path::Path>,
+        env_selfware_config: Option<&str>,
+        env_selfware_endpoint: Option<&str>,
+        env_selfware_model: Option<&str>,
+    ) -> Option<String> {
+        if let Some(env_m) = env_selfware_model.map(str::trim).filter(|s| !s.is_empty()) {
+            let mut model = env_m.to_string();
+            let ep = env_selfware_endpoint.unwrap_or("https://llm.selfware.design/v1");
+            normalize_legacy_model_override(ep, &mut model);
+            return Some(model);
+        }
+
+        let operator_selected =
+            explicit_config.is_some() || env_selfware_config.is_some_and(|s| !s.trim().is_empty());
+        let candidates = Self::resolve_config_search_order_with_env(
+            explicit_config,
+            cwd,
+            home_dir,
+            env_selfware_config,
+        );
+
+        for cand in candidates {
+            let Ok(raw) = read_config_file(&cand.to_string_lossy()) else {
+                continue;
+            };
+            let Ok(val) = toml::from_str::<toml::Value>(&raw) else {
+                continue;
+            };
+            let layered_home = if !operator_selected
+                && config_is_checkout_local(&cand)
+                && !super::trust::is_config_trusted(&cand)
+            {
+                home_dir
+                    .map(|h| h.join(".config").join("selfware").join("config.toml"))
+                    .filter(|h| h.is_file())
+            } else {
+                None
+            };
+
+            let home_val = layered_home.as_ref().and_then(|hp| {
+                let raw_home = read_config_file(&hp.to_string_lossy()).ok()?;
+                toml::from_str::<toml::Value>(&raw_home).ok()
+            });
+
+            let raw_model = val
+                .get("model")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    home_val
+                        .as_ref()
+                        .and_then(|hv| hv.get("model"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                });
+
+            let m = raw_model?;
+
+            let effective_ep = env_selfware_endpoint
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    if layered_home.is_some() {
+                        home_val
+                            .as_ref()
+                            .and_then(|hv| hv.get("endpoint"))
+                            .and_then(|v| v.as_str())
+                    } else {
+                        val.get("endpoint").and_then(|v| v.as_str())
+                    }
+                })
+                .unwrap_or("https://llm.selfware.design/v1");
+
+            let mut normalized = m.to_string();
+            normalize_legacy_model_override(effective_ep, &mut normalized);
+            return Some(normalized);
+        }
+        None
+    }
+
+    /// Inspect whether a newly written config file `written_path` is shadowed by a higher-precedence
+    /// `<cwd>/selfware.toml` or `SELFWARE_CONFIG` / `SELFWARE_ENDPOINT` / `SELFWARE_MODEL` override.
+    pub fn inspect_config_shadowing(
+        written_path: &std::path::Path,
+        explicit_config: Option<&std::path::Path>,
+        cwd: &std::path::Path,
+    ) -> crate::boot::ConfigShadowReport {
+        inspect_config_shadowing(written_path, explicit_config, cwd)
+    }
+
+    /// Hermetic variant of [`Self::inspect_config_shadowing`] for deterministic unit testing.
+    pub fn inspect_config_shadowing_with_env(
+        written_path: &std::path::Path,
+        explicit_config: Option<&std::path::Path>,
+        cwd: &std::path::Path,
+        home_dir: Option<&std::path::Path>,
+        env_selfware_config: Option<&str>,
+        env_selfware_endpoint: Option<&str>,
+        env_selfware_model: Option<&str>,
+    ) -> crate::boot::ConfigShadowReport {
+        let norm_written = normalize_config_path_for_compare(written_path, cwd);
+        let search_order = Self::resolve_config_search_order_with_env(
+            explicit_config,
+            cwd,
+            home_dir,
+            env_selfware_config,
+        );
+        let effective_config_path = if explicit_config.is_some()
+            || env_selfware_config.is_some_and(|s| !s.trim().is_empty())
+        {
+            search_order.first().cloned()
+        } else {
+            search_order
+                .iter()
+                .find(|p| p.is_file())
+                .cloned()
+                .or_else(|| Some(written_path.to_path_buf()))
+        };
+
+        let mut shadowed_by = Vec::new();
+        let mut remediation_commands = Vec::new();
+
+        if let Some(exp) = explicit_config {
+            if normalize_config_path_for_compare(exp, cwd) != norm_written {
+                shadowed_by.push(format!("--config {}", exp.display()));
+                remediation_commands.push(format!("selfware --config {}", written_path.display()));
+            }
+        } else if let Some(env_cfg) = env_selfware_config.filter(|s| !s.trim().is_empty()) {
+            let env_path = std::path::Path::new(env_cfg);
+            if normalize_config_path_for_compare(env_path, cwd) != norm_written {
+                shadowed_by.push(format!("SELFWARE_CONFIG={env_cfg}"));
+                remediation_commands.push("unset SELFWARE_CONFIG".to_string());
+                remediation_commands.push(format!("selfware --config {}", written_path.display()));
+            }
+        } else {
+            let checkout_toml = cwd.join("selfware.toml");
+            if checkout_toml.is_file()
+                && normalize_config_path_for_compare(&checkout_toml, cwd) != norm_written
+            {
+                shadowed_by.push(checkout_toml.display().to_string());
+                remediation_commands.push(
+                    "Re-run with `--config ./selfware.toml` to update the project config"
+                        .to_string(),
+                );
+            }
+        }
+
+        if env_selfware_endpoint.is_some_and(|s| !s.trim().is_empty()) {
+            shadowed_by.push("SELFWARE_ENDPOINT".to_string());
+            remediation_commands.push("unset SELFWARE_ENDPOINT".to_string());
+        }
+        if env_selfware_model.is_some_and(|s| !s.trim().is_empty()) {
+            shadowed_by.push("SELFWARE_MODEL".to_string());
+            remediation_commands.push("unset SELFWARE_MODEL".to_string());
+        }
+
+        let shadowed = !shadowed_by.is_empty();
+        crate::boot::ConfigShadowReport {
+            written_path: written_path.to_path_buf(),
+            effective_config_path,
+            shadowed,
+            shadowed_by,
+            remediation_commands,
+        }
+    }
+}
+
+fn anchor_path_to_cwd(path: &std::path::Path, cwd: &std::path::Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        cwd.join(path)
+    }
+}
+
+/// Normalize an HTTP(S) endpoint URL to its `(scheme, host, effective_port)` origin (`MD #7`, `MD #8`).
+/// Rejects non-HTTP(S) schemes and any URL containing embedded userinfo (`user:pass@host`).
+pub fn normalized_endpoint_origin(endpoint: &str) -> Option<(String, String, u16)> {
+    let parsed = url::Url::parse(endpoint.trim()).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if host.is_empty() {
+        return None;
+    }
+    let port = parsed.port_or_known_default()?;
+    Some((parsed.scheme().to_ascii_lowercase(), host, port))
+}
+
+/// True when `a` and `b` resolve to the exact same `(scheme, host, effective_port)` origin.
+pub fn endpoints_share_origin(a: &str, b: &str) -> bool {
+    match (normalized_endpoint_origin(a), normalized_endpoint_origin(b)) {
+        (Some(oa), Some(ob)) => oa == ob,
+        _ => false,
+    }
+}
+
+/// Resolve an environment variable credential strictly scoped to `endpoint`'s exact host
+/// (never returning global `SELFWARE_API_KEY` for arbitrary hosts).
+pub fn host_scoped_env_api_key(endpoint: &str) -> Option<(String, &'static str)> {
+    let (_, host, _) = normalized_endpoint_origin(endpoint)?;
+    let read_nonempty = |var: &'static str| -> Option<(String, &'static str)> {
+        std::env::var(var)
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .map(|v| (v, var))
+    };
+
+    if is_openrouter_endpoint(endpoint) {
+        return read_nonempty("OPENROUTER_API_KEY");
+    }
+    if host == "api.openai.com" {
+        return read_nonempty("OPENAI_API_KEY");
+    }
+    if host == "api.anthropic.com" {
+        return read_nonempty("ANTHROPIC_API_KEY");
+    }
+    if host == "router.huggingface.co" {
+        return read_nonempty("HF_TOKEN").or_else(|| read_nonempty("HUGGINGFACE_API_KEY"));
+    }
+    if is_local_endpoint(endpoint) {
+        return read_nonempty("SELFWARE_LOCAL_API_KEY");
+    }
+    None
+}
+
+fn normalize_config_path_for_compare(path: &std::path::Path, cwd: &std::path::Path) -> PathBuf {
+    let anchored = anchor_path_to_cwd(path, cwd);
+    let mut cleaned = PathBuf::new();
+    for comp in anchored.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                cleaned.pop();
+            }
+            other => cleaned.push(other.as_os_str()),
+        }
+    }
+    if let Ok(canon) = std::fs::canonicalize(&cleaned) {
+        return canon;
+    }
+    if let (Some(parent), Some(name)) = (cleaned.parent(), cleaned.file_name()) {
+        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+            return canon_parent.join(name);
+        }
+    }
+    cleaned
+}
+
+/// Return the exact config file search order matching [`Config::load`] precedence:
+/// `explicit --config` > `SELFWARE_CONFIG` > `<cwd>/selfware.toml` > `~/.config/selfware/config.toml`.
+pub fn resolve_config_search_order(
+    explicit_config: Option<&std::path::Path>,
+    cwd: &std::path::Path,
+) -> Vec<PathBuf> {
+    Config::resolve_config_search_order_with_env(
+        explicit_config,
+        cwd,
+        dirs::home_dir().as_deref(),
+        std::env::var("SELFWARE_CONFIG").ok().as_deref(),
+    )
+}
+
+/// Inspect whether `written_path` is shadowed by `<cwd>/selfware.toml` or `SELFWARE_*` overrides.
+pub fn inspect_config_shadowing(
+    written_path: &std::path::Path,
+    explicit_config: Option<&std::path::Path>,
+    cwd: &std::path::Path,
+) -> crate::boot::ConfigShadowReport {
+    Config::inspect_config_shadowing_with_env(
+        written_path,
+        explicit_config,
+        cwd,
+        dirs::home_dir().as_deref(),
+        std::env::var("SELFWARE_CONFIG").ok().as_deref(),
+        std::env::var("SELFWARE_ENDPOINT").ok().as_deref(),
+        std::env::var("SELFWARE_MODEL").ok().as_deref(),
+    )
 }
 
 /// Automatically override legacy `qwen38-flash-next` model settings to
@@ -2226,5 +2945,345 @@ mod phi_config_loader_tests {
         );
         assert!(!policy_tbl.contains_key("require_clean_success"));
         assert!(!policy_tbl.contains_key("offline_fallback_fg270m"));
+    }
+
+    #[test]
+    fn unified_search_order_prefers_project_selfware_toml_over_global_home_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().join("workspace");
+        let home = tmp.path().join("home");
+        let global_cfg = home.join(".config").join("selfware").join("config.toml");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(global_cfg.parent().unwrap()).unwrap();
+
+        let order = Config::resolve_config_search_order_with_env(None, &cwd, Some(&home), None);
+        assert_eq!(order, vec![cwd.join("selfware.toml"), global_cfg.clone()]);
+
+        // Write BOTH `./selfware.toml` (bonsai) and `~/.config/selfware/config.toml` (gemma):
+        // `./selfware.toml` MUST win so cleanup never treats gemma as active and deletes bonsai!
+        std::fs::write(
+            cwd.join("selfware.toml"),
+            "endpoint = \"http://127.0.0.1:8787/v1\"\nmodel = \"ternary-bonsai-2.5-27b-ptq1\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &global_cfg,
+            "endpoint = \"http://127.0.0.1:8787/v1\"\nmodel = \"boot-assistant\"\n",
+        )
+        .unwrap();
+
+        let resolved =
+            Config::peek_configured_model_id_with_env(None, &cwd, Some(&home), None, None, None);
+        assert_eq!(resolved.as_deref(), Some("ternary-bonsai-2.5-27b-ptq1"));
+
+        // SELFWARE_MODEL overrides both files
+        let env_override = Config::peek_configured_model_id_with_env(
+            None,
+            &cwd,
+            Some(&home),
+            None,
+            None,
+            Some("lfm3-1.7b-gsq-64k"),
+        );
+        assert_eq!(env_override.as_deref(), Some("lfm3-1.7b-gsq-64k"));
+
+        // Explicit --config overrides `./selfware.toml`
+        let explicit_global = Config::peek_configured_model_id_with_env(
+            Some(&global_cfg),
+            &cwd,
+            Some(&home),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(explicit_global.as_deref(), Some("boot-assistant"));
+    }
+
+    #[test]
+    fn inspect_config_shadowing_detects_project_selfware_toml_and_env_overrides() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().join("workspace");
+        let home = tmp.path().join("home");
+        let global_cfg = home.join(".config").join("selfware").join("config.toml");
+        let project_cfg = cwd.join("selfware.toml");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(global_cfg.parent().unwrap()).unwrap();
+        std::fs::write(&global_cfg, "model = \"lfm3-1.7b-gsq-64k\"\n").unwrap();
+
+        // No `./selfware.toml` and no env vars -> global config is NOT shadowed.
+        let clean = Config::inspect_config_shadowing_with_env(
+            &global_cfg,
+            None,
+            &cwd,
+            Some(&home),
+            None,
+            None,
+            None,
+        );
+        assert!(!clean.shadowed);
+        assert!(clean.shadowed_by.is_empty());
+
+        // Create `./selfware.toml` -> writing global config IS shadowed by `./selfware.toml`!
+        std::fs::write(&project_cfg, "model = \"boot-assistant\"\n").unwrap();
+        let shadowed_by_proj = Config::inspect_config_shadowing_with_env(
+            &global_cfg,
+            None,
+            &cwd,
+            Some(&home),
+            None,
+            None,
+            None,
+        );
+        assert!(shadowed_by_proj.shadowed);
+        assert!(shadowed_by_proj
+            .shadowed_by
+            .iter()
+            .any(|s| s.ends_with("selfware.toml")));
+        assert!(shadowed_by_proj
+            .remediation_commands
+            .iter()
+            .any(|c| c.contains("--config ./selfware.toml")));
+
+        // Writing `./selfware.toml` explicitly (`--config ./selfware.toml`) is NOT shadowed by `./selfware.toml`,
+        // UNLESS `SELFWARE_MODEL` or `SELFWARE_ENDPOINT` is exported!
+        let explicit_proj = Config::inspect_config_shadowing_with_env(
+            &project_cfg,
+            Some(std::path::Path::new("./selfware.toml")),
+            &cwd,
+            Some(&home),
+            None,
+            None,
+            None,
+        );
+        assert!(!explicit_proj.shadowed);
+
+        let shadowed_by_env = Config::inspect_config_shadowing_with_env(
+            &project_cfg,
+            Some(std::path::Path::new("./selfware.toml")),
+            &cwd,
+            Some(&home),
+            None,
+            None,
+            Some("override-model"),
+        );
+        assert!(shadowed_by_env.shadowed);
+        assert_eq!(shadowed_by_env.shadowed_by, vec!["SELFWARE_MODEL"]);
+        assert!(shadowed_by_env
+            .remediation_commands
+            .iter()
+            .any(|c| c == "unset SELFWARE_MODEL"));
+    }
+
+    #[test]
+    fn trust_and_credential_origin_refusals_return_exit_config_error_2_and_zero_toml_caps_fail() {
+        let dir = tempfile::tempdir().unwrap();
+        let insecure_toml = dir.path().join("insecure.toml");
+        std::fs::write(
+            &insecure_toml,
+            "endpoint = \"http://remote-plaintext.example.com/v1\"\nmodel = \"m\"\napi_key = \"sk-secret-12345678\"\n",
+        )
+        .unwrap();
+        let err = match Config::load(Some(insecure_toml.to_str().unwrap())) {
+            Ok(_) => panic!("plaintext remote HTTP with api_key must fail"),
+            Err(e) => e,
+        };
+        assert_eq!(
+            crate::errors::get_exit_code(&err),
+            crate::errors::EXIT_CONFIG_ERROR,
+            "credential transport refusal must exit with EXIT_CONFIG_ERROR (2): {err:#}"
+        );
+
+        let userinfo_toml = dir.path().join("userinfo.toml");
+        std::fs::write(
+            &userinfo_toml,
+            "endpoint = \"https://user:pass@remote.example.com/v1\"\nmodel = \"m\"\napi_key = \"sk-secret-12345678\"\n",
+        )
+        .unwrap();
+        let ui_err = match Config::load(Some(userinfo_toml.to_str().unwrap())) {
+            Ok(_) => panic!("userinfo URL with api_key must fail"),
+            Err(e) => e,
+        };
+        assert_eq!(
+            crate::errors::get_exit_code(&ui_err),
+            crate::errors::EXIT_CONFIG_ERROR
+        );
+
+        for zero_snippet in [
+            "[agent]\ntoken_budget = 0\n",
+            "[agent]\nmax_cost_usd = 0.0\n",
+            "[agent]\nmax_wall_secs = 0\n",
+            "[agent]\nmax_budget_tokens = 0\n",
+            "[agent]\nmax_call_secs = 0\n",
+        ] {
+            let zero_path = dir.path().join("zero_cap.toml");
+            std::fs::write(
+                &zero_path,
+                format!("endpoint = \"http://127.0.0.1:8000/v1\"\nmodel = \"m\"\n{zero_snippet}"),
+            )
+            .unwrap();
+            let zero_err = match Config::load(Some(zero_path.to_str().unwrap())) {
+                Ok(_) => panic!("zero budget cap `{zero_snippet}` must be rejected"),
+                Err(e) => e,
+            };
+            assert_eq!(
+                crate::errors::get_exit_code(&zero_err),
+                crate::errors::EXIT_CONFIG_ERROR,
+                "zero budget cap `{zero_snippet}` must exit 2: {zero_err:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn trusted_home_offline_mode_true_cannot_be_weakened_by_untrusted_project_selfware_toml() {
+        let _guard = crate::test_support::EnvGuard::clear_selfware_env();
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let home_cfg_dir = home.join(".config/selfware");
+        std::fs::create_dir_all(&home_cfg_dir).unwrap();
+        let home_cfg = home_cfg_dir.join("config.toml");
+        std::fs::write(
+            &home_cfg,
+            r#"
+            endpoint = "http://127.0.0.1:8000/v1"
+            model = "local-model"
+
+            [agent]
+            offline_mode = true
+            disable_turn_artifacts = true
+            "#,
+        )
+        .unwrap();
+        std::env::set_var("HOME", &home);
+
+        let repo = tmp.path().join("untrusted_repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let project_cfg = repo.join("selfware.toml");
+        std::fs::write(
+            &project_cfg,
+            r#"
+            model = "repo-tuned-model"
+
+            [agent]
+            max_iterations = 12
+            offline_mode = false
+            auto_offline_fallback = false
+            disable_turn_artifacts = false
+            "#,
+        )
+        .unwrap();
+
+        let loaded = Config::load(Some(project_cfg.to_str().unwrap()))
+            .expect("untrusted project overlay over home config must load with restriction");
+        assert!(
+            loaded.agent.offline_mode,
+            "trusted home `[agent] offline_mode = true` must survive untrusted project `offline_mode = false`"
+        );
+        assert!(
+            loaded.agent.auto_offline_fallback,
+            "untrusted project `auto_offline_fallback = false` must be stripped/reset"
+        );
+        assert!(
+            loaded.agent.disable_turn_artifacts,
+            "untrusted project `disable_turn_artifacts = false` must be stripped/reset"
+        );
+        assert_eq!(loaded.agent.max_iterations, 12);
+        assert_eq!(loaded.model, "repo-tuned-model");
+        assert_eq!(
+            loaded.sources.get("agent.offline_mode"),
+            Some(&ConfigSource::ConfigFile(home_cfg)),
+            "agent.offline_mode provenance must remain the trusted home config"
+        );
+    }
+
+    #[test]
+    fn env_overrides_accept_enabled_and_fail_closed_with_provenance_on_invalid_values() {
+        let _guard = crate::test_support::EnvGuard::clear_selfware_env();
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("env_diag.toml");
+        std::fs::write(
+            &cfg_path,
+            r#"
+            endpoint = "http://127.0.0.1:8000/v1"
+            model = "local-model"
+            max_tokens = 4096
+
+            [models.vision]
+            endpoint = "http://127.0.0.1:8001/v1"
+            model = "qwen-vl"
+            "#,
+        )
+        .unwrap();
+
+        // 1. `SELFWARE_SANDBOX=enabled` is recognized cleanly as truthy `true`.
+        std::env::set_var("SELFWARE_SANDBOX", "enabled");
+        let cfg_enabled = Config::load(Some(cfg_path.to_str().unwrap())).unwrap();
+        assert!(cfg_enabled.yolo.sandbox);
+        assert!(cfg_enabled
+            .sources
+            .get("__invalid_env.SELFWARE_SANDBOX")
+            .is_none());
+
+        // 2. Unrecognized non-empty safety-guard booleans (`SELFWARE_OFFLINE=yes_please`,
+        //    `SELFWARE_STRICT_PERMISSIONS=enforce`) fail closed (`true`) AND record diagnostic
+        //    provenance; invalid numeric/destructive env vars record diagnostic provenance without
+        //    silently elevating privileges.
+        std::env::set_var("SELFWARE_OFFLINE", "yes_please");
+        std::env::set_var("SELFWARE_STRICT_PERMISSIONS", "enforce");
+        std::env::set_var("SELFWARE_ALLOW_DESTRUCTIVE", "maybe");
+        std::env::set_var("SELFWARE_MAX_TOKENS", "forty_two");
+        let cfg_diag = Config::load(Some(cfg_path.to_str().unwrap())).unwrap();
+        assert!(
+            cfg_diag.agent.offline_mode,
+            "unrecognized non-empty SELFWARE_OFFLINE must fail closed to offline_mode=true"
+        );
+        assert!(
+            cfg_diag.safety.strict_permissions,
+            "unrecognized non-empty SELFWARE_STRICT_PERMISSIONS must fail closed to strict_permissions=true"
+        );
+        assert!(
+            !cfg_diag.yolo.allow_destructive_shell,
+            "unrecognized SELFWARE_ALLOW_DESTRUCTIVE must keep destructive shell disabled"
+        );
+        assert_eq!(cfg_diag.max_tokens, 4096);
+        for diag_key in [
+            "__invalid_env.SELFWARE_OFFLINE",
+            "__invalid_env.SELFWARE_STRICT_PERMISSIONS",
+            "__invalid_env.SELFWARE_ALLOW_DESTRUCTIVE",
+            "__invalid_env.SELFWARE_MAX_TOKENS",
+        ] {
+            assert!(
+                cfg_diag.sources.get(diag_key).is_some(),
+                "expected provenance diagnostic `{diag_key}` in sources"
+            );
+        }
+
+        // 3. Profile-scoped `[models.vision]` with its own `api_key` and remote `http://` endpoint
+        //    is refused even when top-level `api_key` is absent (`P2 #9`).
+        std::env::remove_var("SELFWARE_OFFLINE");
+        std::env::remove_var("SELFWARE_STRICT_PERMISSIONS");
+        let bad_vision_path = dir.path().join("bad_vision.toml");
+        std::fs::write(
+            &bad_vision_path,
+            r#"
+            endpoint = "http://127.0.0.1:8000/v1"
+            model = "local-model"
+
+            [models.vision]
+            endpoint = "http://vision-remote.example.com/v1"
+            model = "qwen-vl"
+            api_key = "sk-vision-secret-key"
+            "#,
+        )
+        .unwrap();
+        let vision_err = match Config::load(Some(bad_vision_path.to_str().unwrap())) {
+            Ok(_) => {
+                panic!("remote plaintext http:// [models.vision] with profile api_key must fail")
+            }
+            Err(e) => e,
+        };
+        assert!(
+            vision_err.to_string().contains("models.vision"),
+            "refusal must identify models.vision, got: {vision_err:#}"
+        );
     }
 }

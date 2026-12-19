@@ -633,9 +633,19 @@ pub(crate) struct ProbeCategorySummary {
 /// Inspects CLI subcommands, tool schemas across all 4 sources (`registry`, `fim`,
 /// `context`, `boot`), safety mutability, and guardrails without touching config,
 /// environment secrets, or workspace files.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn run_probe_command(
     args: &ProbeArgs,
     output_format: HeadlessOutputFormat,
+) -> Result<()> {
+    let mut ignored = false;
+    run_probe_command_tracked(args, output_format, &mut ignored)
+}
+
+pub(crate) fn run_probe_command_tracked(
+    args: &ProbeArgs,
+    output_format: HeadlessOutputFormat,
+    json_stdout_emitted: &mut bool,
 ) -> Result<()> {
     let compact = matches!(
         output_format,
@@ -646,12 +656,14 @@ pub(crate) fn run_probe_command(
     if let Some(ref err_msg) = report.error {
         if args.json || compact {
             print_sanitized_json(&report, compact)?;
+            *json_stdout_emitted = true;
         }
         anyhow::bail!("{err_msg}");
     }
 
     if args.json || compact {
         print_sanitized_json(&report, compact)?;
+        *json_stdout_emitted = true;
     } else {
         println!(
             "selfware probe v{}: {} CLI command(s), {} tool(s) ({} boot schemas), {} unmapped",
@@ -892,7 +904,7 @@ fn classify_cli_command(
         "engine" => "engine",
         "mobile" => "mobile",
         "boot" => "boot",
-        "guide" => "guide",
+        "guide" | "tour" => "guide",
         "tools" => "tools",
         "config" => "config",
         "workflow" | "state" => "workflow",
@@ -900,9 +912,8 @@ fn classify_cli_command(
         "run" | "chat" | "resume" | "multi-chat" | "orchestrate" | "tasks" | "task" | "agents"
         | "runs" | "dashboard" | "batch" => "agent",
         "analyze" | "review" | "garden" | "graph" | "artifact-harness" => "analysis",
-        "init" | "status" | "doctor" | "llm-doctor" | "autoconfig" | "unpack" | "probe" => {
-            "diagnostics"
-        }
+        "init" | "status" | "doctor" | "llm-doctor" | "auto-config" | "autoconfig" | "unpack"
+        | "probe" => "diagnostics",
         "mcp" | "mcp-server" | "lsp" => "mcp",
         "skill" | "improve" | "evolve" | "self-evolve" => "evolution",
         "journal" | "journal-entry" | "journal-delete" | "resources" | "demo" | "test"
@@ -912,16 +923,17 @@ fn classify_cli_command(
 
     let mutability = match (top, sub) {
         ("journal-delete", _)
+        | ("journal", "delete")
         | ("models", "clean")
         | ("schedule", "remove")
         | ("resources", "reap") => "destructive",
         (
             "status" | "doctor" | "llm-doctor" | "analyze" | "review" | "garden" | "graph"
             | "journal" | "journal-entry" | "tasks" | "task" | "agents" | "tools" | "probe"
-            | "artifact-harness",
+            | "artifact-harness" | "tour",
             _,
         )
-        | ("config", "show")
+        | ("config", "show" | "validate" | "path")
         | ("state", _)
         | ("resources", "")
         | ("resources", "list")
@@ -2818,8 +2830,9 @@ fn find_balanced_brace_end(s: &str, open_brace_idx: usize) -> Option<usize> {
 }
 
 fn is_clean_ps_env_expr(inner: &str) -> bool {
-    inner.len() >= 4
-        && inner[..4].eq_ignore_ascii_case("env:")
+    inner
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("env:"))
         && !inner.chars().any(|c| {
             c.is_whitespace() || matches!(c, ';' | '|' | '&' | '<' | '>' | '"' | '\'' | '`' | ',')
         })
@@ -4621,5 +4634,57 @@ mod tests {
         assert!(panic_err
             .to_string()
             .contains("Failed to build Clap CLI command tree"));
+    }
+
+    #[test]
+    fn classify_cli_command_marks_journal_delete_config_queries_auto_config_and_tour_honestly() {
+        let (cat_jd, mut_jd, ..) = classify_cli_command("selfware journal delete");
+        assert_eq!(cat_jd, "maintenance");
+        assert_eq!(
+            mut_jd, "destructive",
+            "`selfware journal delete` must be classified as destructive"
+        );
+
+        for sub in ["list", "show", ""] {
+            let path = if sub.is_empty() {
+                "selfware journal".to_string()
+            } else {
+                format!("selfware journal {sub}")
+            };
+            let (_, mutability, ..) = classify_cli_command(&path);
+            assert_eq!(mutability, "read_only", "`{path}` must stay read_only");
+        }
+
+        for sub in ["show", "validate", "path"] {
+            let path = format!("selfware config {sub}");
+            let (cat, mutability, ..) = classify_cli_command(&path);
+            assert_eq!(cat, "config");
+            assert_eq!(mutability, "read_only", "`{path}` must be read_only");
+        }
+        let (_, mut_set_key, ..) = classify_cli_command("selfware config set-key");
+        assert_eq!(mut_set_key, "mutating");
+
+        let (cat_ac, mut_ac, ..) = classify_cli_command("selfware auto-config");
+        assert_eq!(cat_ac, "diagnostics");
+        assert_eq!(mut_ac, "mutating");
+
+        let (cat_tour, mut_tour, ..) = classify_cli_command("selfware tour");
+        assert_eq!(cat_tour, "guide");
+        assert_eq!(mut_tour, "read_only");
+    }
+
+    #[test]
+    fn is_clean_ps_env_expr_handles_multibyte_utf8_without_panicking() {
+        for expr in ["aéé", "éé", "日本語", "env:PATH", "ENV:HOME", "env:aéé", ""] {
+            let _ = is_clean_ps_env_expr(expr);
+        }
+        assert!(!is_clean_ps_env_expr("aéé"));
+        assert!(!is_clean_ps_env_expr("éé"));
+        assert!(is_clean_ps_env_expr("env:PATH"));
+        assert!(is_clean_ps_env_expr("ENV:USERPROFILE"));
+
+        // Also exercise shell argument candidate extraction on `${aéé}` end-to-end.
+        let tokens = tokenize_shell_command("echo ${aéé} ${env:PATH}");
+        assert!(!tokens.is_empty());
     }
 }

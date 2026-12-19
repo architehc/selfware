@@ -132,22 +132,32 @@ impl Drop for BudgetGuard {
 pub(crate) struct ExecGuard {
     _lock: StateLockGuard,
     saved: PathBuf,
+    saved_configured_model: Option<String>,
 }
 
 impl ExecGuard {
     pub(crate) fn hold() -> Self {
         let lock = state_lock();
         let saved = std::env::current_dir().expect("read current dir");
+        let saved_configured_model = crate::token_count::snapshot_configured_model_for_test();
+        crate::token_count::restore_configured_model_for_test(None);
+        crate::tools::file::reset_safety_config_for_tests();
         crate::tools::codemap::update_budget(0, 1_000_000, 0);
         // Start from a non-cancelled state: a prior test may have exercised
         // `request_shutdown`, and `is_cancelled()` observes that global latch.
         crate::reset_shutdown_for_test();
-        Self { _lock: lock, saved }
+        Self {
+            _lock: lock,
+            saved,
+            saved_configured_model,
+        }
     }
 }
 
 impl Drop for ExecGuard {
     fn drop(&mut self) {
+        crate::token_count::restore_configured_model_for_test(self.saved_configured_model.take());
+        crate::tools::file::reset_safety_config_for_tests();
         crate::tools::codemap::update_budget(0, 1_000_000, 0);
         crate::reset_shutdown_for_test();
         let _ = std::env::set_current_dir(&self.saved);
@@ -162,6 +172,7 @@ impl Drop for ExecGuard {
 pub(crate) struct EnvGuard {
     _lock: StateLockGuard,
     saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    saved_configured_model: Option<String>,
     clear_selfware_on_drop: bool,
 }
 
@@ -203,9 +214,12 @@ impl EnvGuard {
     pub(crate) fn capture(keys: &[&'static str]) -> Self {
         let lock = state_lock();
         let saved = keys.iter().map(|k| (*k, std::env::var_os(k))).collect();
+        let saved_configured_model = crate::token_count::snapshot_configured_model_for_test();
+        crate::token_count::restore_configured_model_for_test(None);
         Self {
             _lock: lock,
             saved,
+            saved_configured_model,
             clear_selfware_on_drop: false,
         }
     }
@@ -221,6 +235,8 @@ impl EnvGuard {
             ("HOME", std::env::var_os("HOME")),
             ("XDG_CONFIG_HOME", std::env::var_os("XDG_CONFIG_HOME")),
         ];
+        let saved_configured_model = crate::token_count::snapshot_configured_model_for_test();
+        crate::token_count::restore_configured_model_for_test(None);
         for var in SELFWARE_ENV_VARS {
             std::env::remove_var(var);
         }
@@ -230,6 +246,7 @@ impl EnvGuard {
         Self {
             _lock: lock,
             saved,
+            saved_configured_model,
             clear_selfware_on_drop: true,
         }
     }
@@ -238,10 +255,16 @@ impl EnvGuard {
     pub(crate) fn set(&self, key: &str, value: impl AsRef<std::ffi::OsStr>) {
         std::env::set_var(key, value);
     }
+
+    /// Remove an environment variable while holding the guard.
+    pub(crate) fn remove(&self, key: &str) {
+        std::env::remove_var(key);
+    }
 }
 
 impl Drop for EnvGuard {
     fn drop(&mut self) {
+        crate::token_count::restore_configured_model_for_test(self.saved_configured_model.take());
         for (key, value) in self.saved.drain(..) {
             match value {
                 Some(v) => std::env::set_var(key, v),

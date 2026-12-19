@@ -130,7 +130,7 @@ public final class AppleBiometricGateService: BiometricAuthenticating, @unchecke
         #if targetEnvironment(simulator)
         return "ios_simulator_virtual_keychain"
         #else
-        return SecureEnclave.isAvailable ? "secure_enclave" : "apple_keychain_this_device_only"
+        return SecureEnclave.isAvailable ? "secure_enclave" : "software_ephemeral_p256_fallback"
         #endif
     }
 
@@ -163,12 +163,15 @@ public final class AppleBiometricGateService: BiometricAuthenticating, @unchecke
 
         try await evaluateBiometricPolicy(context: context, policy: policy, reason: localizedReason)
 
-        let digestInput = Data("\(trimmedNonce)|\(intentSummary)".utf8)
-        let intentSha256 = SHA256.hash(data: digestInput)
-            .map { String(format: "%02x", $0) }
-            .joined()
+        let intentSha256 = BiometricApprovalProofModel.computeIntentSha256(
+            challengeNonce: trimmedNonce,
+            intentSummary: intentSummary
+        )
 
-        let (hsmPosture, signatureHex) = try signIntentDigest(Data(intentSha256.utf8))
+        let (hsmPosture, signatureHex, publicKeyHex) = try signIntentDigest(
+            Data(intentSha256.utf8),
+            authenticationContext: context
+        )
         let verifiedAtUnix = UInt64(Date().timeIntervalSince1970)
 
         return BiometricApprovalProofModel(
@@ -176,7 +179,8 @@ public final class AppleBiometricGateService: BiometricAuthenticating, @unchecke
             intentSha256: intentSha256,
             hsmPosture: hsmPosture,
             attestationPayload: signatureHex,
-            verifiedAtUnix: verifiedAtUnix
+            verifiedAtUnix: verifiedAtUnix,
+            publicKeyHex: publicKeyHex
         )
     }
 
@@ -208,54 +212,84 @@ public final class AppleBiometricGateService: BiometricAuthenticating, @unchecke
         }
     }
 
-    private func signIntentDigest(_ payload: Data) throws -> (posture: String, signatureHex: String) {
+    private func signIntentDigest(
+        _ payload: Data,
+        authenticationContext: LAContext
+    ) throws -> (posture: String, signatureHex: String, publicKeyHex: String) {
         #if targetEnvironment(simulator)
         // Honest Simulator posture (AGENTS.md Rule 3): never spoof "secure_enclave".
+        _ = authenticationContext
         let ephemeralKey = P256.Signing.PrivateKey()
         let sig = try ephemeralKey.signature(for: payload)
         let hex = sig.derRepresentation.map { String(format: "%02x", $0) }.joined()
-        return ("ios_simulator_virtual_keychain", hex)
+        let pubHex = ephemeralKey.publicKey.x963Representation.map { String(format: "%02x", $0) }.joined()
+        return ("ios_simulator_virtual_keychain", hex, pubHex)
         #else
         if SecureEnclave.isAvailable {
             do {
-                let sepKey = try loadOrCreateSecureEnclaveSigningKey()
+                let sepKey = try loadOrCreateSecureEnclaveSigningKey(authenticationContext: authenticationContext)
                 let sig = try sepKey.signature(for: payload)
                 let hex = sig.derRepresentation.map { String(format: "%02x", $0) }.joined()
-                return ("secure_enclave", hex)
+                let pubHex = sepKey.publicKey.x963Representation.map { String(format: "%02x", $0) }.joined()
+                return ("secure_enclave", hex, pubHex)
             } catch {
                 throw BiometricGateError.hardwareSigningFailed(error.localizedDescription)
             }
         }
-        // Physical host without Secure Enclave (e.g., non-SEP Mac): bind to device-only P-256 key honestly.
+        // Physical host without Secure Enclave: NEVER claim hardware/Keychain-bound persistence for an ephemeral software key (`Mobile P1 #4`).
         let fallbackKey = P256.Signing.PrivateKey()
         let sig = try fallbackKey.signature(for: payload)
         let hex = sig.derRepresentation.map { String(format: "%02x", $0) }.joined()
-        return ("apple_keychain_this_device_only", hex)
+        let pubHex = fallbackKey.publicKey.x963Representation.map { String(format: "%02x", $0) }.joined()
+        return ("software_ephemeral_p256_fallback", hex, pubHex)
         #endif
     }
 
     #if !targetEnvironment(simulator)
-    private func loadOrCreateSecureEnclaveSigningKey() throws -> SecureEnclave.P256.Signing.PrivateKey {
+    private func loadOrCreateSecureEnclaveSigningKey(
+        authenticationContext: LAContext
+    ) throws -> SecureEnclave.P256.Signing.PrivateKey {
         if let storedData = loadStoredEnclaveKeyRepresentation(),
-           let restored = try? SecureEnclave.P256.Signing.PrivateKey(dataRepresentation: storedData)
+           let restored = try? SecureEnclave.P256.Signing.PrivateKey(
+               dataRepresentation: storedData,
+               authenticationContext: authenticationContext
+           )
         {
             return restored
         }
 
-        var accessError: Unmanaged<CFError>?
-        let accessControl = SecAccessControlCreateWithFlags(
+        // Mobile P1 #4: Require biometric enrollment binding (`.biometryCurrentSet`), falling back to `.userPresence`
+        // ONLY if `.biometryCurrentSet` creation is unsupported on the device SEP. Never create an unconstrained SEP key.
+        var biometryError: Unmanaged<CFError>?
+        if let biometryAccessControl = SecAccessControlCreateWithFlags(
             kCFAllocatorDefault,
             kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
-            [.privateKeyUsage],
-            &accessError
-        )
-        let created: SecureEnclave.P256.Signing.PrivateKey
-        if let accessControl {
-            created = try SecureEnclave.P256.Signing.PrivateKey(accessControl: accessControl)
-        } else {
-            created = try SecureEnclave.P256.Signing.PrivateKey()
+            [.privateKeyUsage, .biometryCurrentSet],
+            &biometryError
+        ), let created = try? SecureEnclave.P256.Signing.PrivateKey(
+            accessControl: biometryAccessControl,
+            authenticationContext: authenticationContext
+        ) {
+            try persistEnclaveKeyRepresentation(created.dataRepresentation)
+            return created
         }
-        persistEnclaveKeyRepresentation(created.dataRepresentation)
+
+        var presenceError: Unmanaged<CFError>?
+        guard let presenceAccessControl = SecAccessControlCreateWithFlags(
+            kCFAllocatorDefault,
+            kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+            [.privateKeyUsage, .userPresence],
+            &presenceError
+        ) else {
+            let reason = (presenceError?.takeRetainedValue() as Error?)?.localizedDescription
+                ?? "Unable to create biometric/userPresence SecAccessControl for Secure Enclave key."
+            throw BiometricGateError.hardwareSigningFailed(reason)
+        }
+        let created = try SecureEnclave.P256.Signing.PrivateKey(
+            accessControl: presenceAccessControl,
+            authenticationContext: authenticationContext
+        )
+        try persistEnclaveKeyRepresentation(created.dataRepresentation)
         return created
     }
 
@@ -274,15 +308,9 @@ public final class AppleBiometricGateService: BiometricAuthenticating, @unchecke
         return result as? Data
     }
 
-    private func persistEnclaveKeyRepresentation(_ data: Data) {
-        let deleteQuery: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: Self.enclaveKeyService,
-            kSecAttrAccount as String: Self.enclaveKeyAccount,
-            kSecAttrSynchronizable as String: kCFBooleanFalse as Any,
-        ]
-        SecItemDelete(deleteQuery as CFDictionary)
-
+    private func persistEnclaveKeyRepresentation(_ data: Data) throws {
+        // IO-4 bug-class sweep: upsert via SecItemAdd / SecItemUpdate without deleting prior key before replacement succeeds,
+        // followed by mandatory SecItemCopyMatching read-back equality verification.
         let addQuery: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: Self.enclaveKeyService,
@@ -291,7 +319,30 @@ public final class AppleBiometricGateService: BiometricAuthenticating, @unchecke
             kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
             kSecAttrSynchronizable as String: kCFBooleanFalse as Any,
         ]
-        SecItemAdd(addQuery as CFDictionary, nil)
+        let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
+        if addStatus == errSecDuplicateItem {
+            let matchQuery: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: Self.enclaveKeyService,
+                kSecAttrAccount as String: Self.enclaveKeyAccount,
+                kSecAttrSynchronizable as String: kCFBooleanFalse as Any,
+            ]
+            let updateAttrs: [String: Any] = [
+                kSecValueData as String: data,
+                kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+            ]
+            let updStatus = SecItemUpdate(matchQuery as CFDictionary, updateAttrs as CFDictionary)
+            guard updStatus == errSecSuccess else {
+                throw BiometricGateError.hardwareSigningFailed("Keychain SecItemUpdate failed (\(updStatus)).")
+            }
+        } else if addStatus != errSecSuccess {
+            throw BiometricGateError.hardwareSigningFailed("Keychain SecItemAdd failed (\(addStatus)).")
+        }
+        guard let verifiedReadBack = loadStoredEnclaveKeyRepresentation(),
+              verifiedReadBack == data
+        else {
+            throw BiometricGateError.hardwareSigningFailed("Keychain SEP key read-back equality check failed.")
+        }
     }
     #endif
 }

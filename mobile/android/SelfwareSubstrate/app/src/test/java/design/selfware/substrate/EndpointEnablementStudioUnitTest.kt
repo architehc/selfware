@@ -1,22 +1,36 @@
 package design.selfware.substrate
 
+import design.selfware.substrate.bridge.KvPrecision
+import design.selfware.substrate.bridge.LedgerSecurityStatus
+import design.selfware.substrate.bridge.PrivacyLedger
+import design.selfware.substrate.bridge.PrivacyMode
 import design.selfware.substrate.ui.EndpointEnablementConstants
 import design.selfware.substrate.ui.EndpointEnablementEvaluator
 import design.selfware.substrate.ui.EndpointEnablementStudioState
 import design.selfware.substrate.ui.EndpointPrivacyTier
+import design.selfware.substrate.ui.EndpointProbeObservation
 import design.selfware.substrate.ui.FrontierAaaTokens
+import design.selfware.substrate.ui.HonestStatusLevel
 import design.selfware.substrate.ui.LocalMixCoResidencyPosture
+import design.selfware.substrate.ui.LocalStackHealthReceipt
 import design.selfware.substrate.ui.LocalStackHealthStatus
 import design.selfware.substrate.ui.LocalStackRuntime
+import design.selfware.substrate.ui.LoopbackHttpHealthProbeResult
+import design.selfware.substrate.ui.MultimodelMixRuntimeReceipt
+import design.selfware.substrate.ui.OpenRouterBrokerReceipt
 import design.selfware.substrate.ui.QuantizedCheckpointProfile
 import design.selfware.substrate.ui.SelfwarePalette
 import design.selfware.substrate.ui.SovereignJourneyPreset
 import design.selfware.substrate.ui.SovereigntyMilestones
+import design.selfware.substrate.ui.TomlPersistenceReceipt
 import design.selfware.substrate.ui.WorkloadRoutingRole
 import design.selfware.substrate.ui.resolveDualRingColors
 import design.selfware.substrate.ui.resolveOnboardingUndoBorderColor
 import design.selfware.substrate.ui.resolveOnboardingUndoLabelColor
 import design.selfware.substrate.ui.wcagContrastRatio
+import java.net.InetAddress
+import java.net.ServerSocket
+import kotlin.concurrent.thread
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -26,17 +40,47 @@ import org.junit.Test
 
 class EndpointEnablementStudioUnitTest {
 
+    private fun measuredZeroByteLedger(
+        kvPrecision: KvPrecision? = KvPrecision.ROTATED_Q4_0,
+        airGapLocked: Boolean = true,
+        cloudBytesSent: Long = 0L,
+        cloudBytesMeasured: Boolean = true
+    ): PrivacyLedger = PrivacyLedger(
+        privacyMode = PrivacyMode.SOVEREIGN_DEVICE_ONLY,
+        airGapLocked = airGapLocked,
+        cloudBytesSent = cloudBytesSent,
+        lanBytesSent = 0L,
+        kvPrecision = kvPrecision,
+        activeModels = emptyList(),
+        cloudBytesMeasured = cloudBytesMeasured,
+        lanBytesMeasured = true,
+        securityStatus = LedgerSecurityStatus.MEASURED
+    )
+
     @Test
     fun defaultStateBootsInZeroCloudAirGapWithDomainLoraAndSixTierRadar() {
         val state = EndpointEnablementStudioState()
         assertTrue(state.airGapHardLock)
-        assertEquals(EndpointEnablementConstants.AIRGAP_POSTURE_BADGE, state.postureBadgeLabel)
+        // Rule 2 & Rule 3 contract update (§4.3 & Mobile P1 #8): Air-Gap boolean alone MUST NOT render VERIFIED;
+        // default unprobed state renders AIRGAP_CONFIGURED_UNPROBED_BADGE at HonestStatusLevel.INFO.
+        assertFalse(state.hasMeasuredZeroEgressReceipt)
+        assertEquals(EndpointEnablementConstants.AIRGAP_CONFIGURED_UNPROBED_BADGE, state.postureBadgeLabel)
+        assertEquals(HonestStatusLevel.INFO, state.postureHonestLevel)
         assertEquals(
             "lora-domain-endpoint-enablement · 3.82 MB",
             state.activeDomainLoraBadge
         )
         assertEquals(0L, state.cloudEgressBytes)
         assertEquals(6, state.endpoints.size)
+
+        // None of the 6 constant catalog endpoints may claim simulated reachability before a live probe
+        assertTrue(state.endpoints.none { it.reachableInCurrentMode })
+        assertTrue(state.endpoints.none { it.probed })
+        assertTrue(
+            state.endpoints
+                .filter { it.wireId != "openrouter_zdr_cloud" }
+                .all { it.statusNote.contains("CONFIGURED (UNVERIFIED)") && it.latencyLabel == "UNPROBED" }
+        )
 
         val names = state.endpoints.map { it.displayName }
         assertTrue(names.any { it.contains("In-Process Rust (:8787)") })
@@ -51,9 +95,43 @@ class EndpointEnablementStudioUnitTest {
         assertEquals(EndpointPrivacyTier.CLOUD_ZDR_AIRLOCK, orEntry.privacyTier)
         assertTrue(orEntry.statusNote.contains(EndpointEnablementConstants.OPENROUTER_AIRGAP_REFUSAL))
 
+        // Unprobed scan increments scanCount without fabricating reachability or zero-egress verification
         val rescanned = EndpointEnablementEvaluator.scanEndpoints(state)
-        assertEquals(2, rescanned.scanCount)
-        assertEquals(0L, rescanned.cloudEgressBytes)
+        assertEquals(1, rescanned.scanCount)
+        assertFalse(rescanned.hasMeasuredZeroEgressReceipt)
+        assertEquals(HonestStatusLevel.INFO, rescanned.postureHonestLevel)
+        assertTrue(rescanned.endpoints.none { it.reachableInCurrentMode })
+
+        // Positive receipt path: real measured 0 B ledger + loopback probe promotes posture to VERIFIED
+        val probedScan = EndpointEnablementEvaluator.scanEndpoints(
+            current = rescanned,
+            endpointProber = { entry ->
+                if (entry.wireId == "ollama_11434") {
+                    EndpointProbeObservation(
+                        reachable = true,
+                        measuredLatencyMs = 5,
+                        httpStatusCode = 200,
+                        statusDetail = "PROBED /health 200 OK"
+                    )
+                } else {
+                    EndpointProbeObservation(
+                        reachable = false,
+                        measuredLatencyMs = 0,
+                        httpStatusCode = 0,
+                        statusDetail = "UNREACHABLE"
+                    )
+                }
+            },
+            measuredLedger = measuredZeroByteLedger()
+        )
+        assertEquals(2, probedScan.scanCount)
+        assertTrue(probedScan.hasMeasuredZeroEgressReceipt)
+        assertEquals(EndpointEnablementConstants.AIRGAP_POSTURE_BADGE, probedScan.postureBadgeLabel)
+        assertEquals(HonestStatusLevel.VERIFIED, probedScan.postureHonestLevel)
+        assertEquals(1, probedScan.endpoints.count { it.reachableInCurrentMode })
+        assertTrue(probedScan.endpoints.first { it.wireId == "ollama_11434" }.reachableInCurrentMode)
+        // Cloud ZDR endpoint MUST NOT even be probed while airGapHardLock == true
+        assertFalse(probedScan.endpoints.first { it.wireId == "openrouter_zdr_cloud" }.probed)
     }
 
     @Test
@@ -124,17 +202,107 @@ class EndpointEnablementStudioUnitTest {
         assertEquals(LocalStackHealthStatus.REFUSED_GUARD, oomRejected.stackHealthStatus)
         assertTrue(oomRejected.stackSummary.contains("REFUSED[spawner_ram_admission_exceeded]"))
 
-        // Valid 127.0.0.1 loopback boot reaches /health READY with 0 B cloud egress
-        val spawned = EndpointEnablementEvaluator.spawnLocalStack(state)
-        assertEquals(LocalStackHealthStatus.HEALTH_READY, spawned.stackHealthStatus)
-        assertEquals("127.0.0.1", spawned.stackBindHost)
-        assertTrue(spawned.stackSummary.contains("/health READY on 127.0.0.1:8080"))
-        assertTrue(spawned.stackSummary.contains("4-bit TurboQuant/GSQ KV"))
-        assertEquals(0L, spawned.cloudEgressBytes)
+        // Unverified spawn without a /health receipt MUST NOT advance to HEALTH_READY
+        val unverifiedSpawn = EndpointEnablementEvaluator.spawnLocalStack(state)
+        assertEquals(LocalStackHealthStatus.UNVERIFIED_NO_RECEIPT, unverifiedSpawn.stackHealthStatus)
+        assertFalse(unverifiedSpawn.kvFourBitConfirmed)
+        assertTrue(unverifiedSpawn.stackSummary.contains("UNVERIFIED[missing_health_receipt]"))
 
-        val stopped = EndpointEnablementEvaluator.stopLocalStack(spawned)
-        assertEquals(LocalStackHealthStatus.STOPPED, stopped.stackHealthStatus)
-        assertTrue(stopped.stackSummary.contains("0 MiB resident"))
+        val errorReceiptSpawn = EndpointEnablementEvaluator.spawnLocalStack(
+            state,
+            healthReceipt = LocalStackHealthReceipt(
+                verified = false,
+                bindHost = "127.0.0.1",
+                port = 8080,
+                httpStatusCode = 503,
+                measuredLatencyMs = 2.5,
+                kvFourBitConfirmed = false,
+                receiptSource = "loopback_health_probe",
+                errorDetail = "Connection refused on 127.0.0.1:8080"
+            )
+        )
+        assertEquals(LocalStackHealthStatus.UNVERIFIED_NO_RECEIPT, errorReceiptSpawn.stackHealthStatus)
+        assertFalse(errorReceiptSpawn.kvFourBitConfirmed)
+
+        // HTTP 200 WITHOUT 4-bit KV confirmation MUST fail closed (Mobile P1 #8)
+        val unconfirmedKvReceipt = LocalStackHealthReceipt(
+            verified = true,
+            bindHost = "127.0.0.1",
+            port = 8080,
+            httpStatusCode = 200,
+            measuredLatencyMs = 1.8,
+            kvFourBitConfirmed = false,
+            receiptSource = "loopback_http_200_f16_kv"
+        )
+        assertFalse(unconfirmedKvReceipt.isValidNonErrorReceipt)
+        val unconfirmedKvSpawn = EndpointEnablementEvaluator.spawnLocalStack(state, healthReceipt = unconfirmedKvReceipt)
+        assertEquals(LocalStackHealthStatus.UNVERIFIED_NO_RECEIPT, unconfirmedKvSpawn.stackHealthStatus)
+        assertFalse(unconfirmedKvSpawn.kvFourBitConfirmed)
+
+        // probeLiveLocalStackHealth requires BOTH HTTP 200 /health AND <=4-bit KV ledger confirmation
+        val f16ProbeReceipt = EndpointEnablementEvaluator.probeLiveLocalStackHealth(
+            runtime = LocalStackRuntime.IN_PROCESS_RUST,
+            bindHost = "127.0.0.1",
+            client = null,
+            httpProber = { _, _ -> LoopbackHttpHealthProbeResult(httpStatusCode = 200, measuredLatencyMs = 1.2, responseBody = "{\"ok\":true}") },
+            ledgerOverride = measuredZeroByteLedger(kvPrecision = KvPrecision.F16)
+        )
+        assertNotNull(f16ProbeReceipt)
+        assertFalse(f16ProbeReceipt!!.isValidNonErrorReceipt)
+        assertFalse(f16ProbeReceipt.kvFourBitConfirmed)
+
+        val validQ4ProbeReceipt = EndpointEnablementEvaluator.probeLiveLocalStackHealth(
+            runtime = LocalStackRuntime.LLAMA_SERVER,
+            bindHost = "127.0.0.1",
+            client = null,
+            httpProber = { _, _ -> LoopbackHttpHealthProbeResult(httpStatusCode = 200, measuredLatencyMs = 2.4, responseBody = "{\"ok\":true}") },
+            ledgerOverride = measuredZeroByteLedger(kvPrecision = KvPrecision.TURBOQUANT_K3V2)
+        )
+        assertNotNull(validQ4ProbeReceipt)
+        assertTrue(validQ4ProbeReceipt!!.isValidNonErrorReceipt)
+        assertTrue(validQ4ProbeReceipt.kvFourBitConfirmed)
+
+        // Real loopback socket HTTP /health probe verification on 127.0.0.1 ephemeral port
+        ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { server ->
+            val port = server.localPort
+            val responder = thread(start = true) {
+                server.accept().use { sock ->
+                    val out = sock.getOutputStream()
+                    val body = "{\"ok\":true,\"kv_precision\":\"gsq_q4_0\"}"
+                    val resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n$body"
+                    out.write(resp.toByteArray(Charsets.UTF_8))
+                    out.flush()
+                }
+            }
+            val liveHttp = EndpointEnablementEvaluator.probeLoopbackHttpHealth("127.0.0.1", port)
+            responder.join(1000)
+            assertEquals(200, liveHttp.httpStatusCode)
+            assertNull(liveHttp.errorDetail)
+            assertTrue(EndpointEnablementEvaluator.isFourBitKvConfirmed(null, liveHttp.responseBody))
+        }
+
+        // Valid 127.0.0.1 loopback boot with verified /health 200 + 4-bit KV receipt reaches /health READY
+        val spawned = EndpointEnablementEvaluator.spawnLocalStack(
+            state,
+            healthReceipt = validQ4ProbeReceipt,
+            measuredLedger = measuredZeroByteLedger(kvPrecision = KvPrecision.TURBOQUANT_K3V2)
+        )
+        assertEquals(LocalStackHealthStatus.HEALTH_READY, spawned.stackHealthStatus)
+        assertTrue(spawned.kvFourBitConfirmed)
+        assertEquals("127.0.0.1", spawned.stackBindHost)
+        assertTrue(spawned.stackSummary.contains("/health 200 OK on 127.0.0.1:8080"))
+        assertTrue(spawned.stackSummary.contains("4-bit TurboQuant/GSQ KV confirmed"))
+        assertTrue(spawned.endpoints.first { it.wireId == "llama_mlx_8080" }.reachableInCurrentMode)
+
+        // Unprobed local stop resets studio state without claiming unverified daemon process release
+        val stoppedUnprobed = EndpointEnablementEvaluator.stopLocalStack(spawned, stopConfirmed = false)
+        assertEquals(LocalStackHealthStatus.STOPPED, stoppedUnprobed.stackHealthStatus)
+        assertFalse(stoppedUnprobed.kvFourBitConfirmed)
+        assertTrue(stoppedUnprobed.stackSummary.contains("CONFIGURED (UNVERIFIED)"))
+
+        val stoppedConfirmed = EndpointEnablementEvaluator.stopLocalStack(spawned, stopConfirmed = true)
+        assertEquals(LocalStackHealthStatus.STOPPED, stoppedConfirmed.stackHealthStatus)
+        assertTrue(stoppedConfirmed.stackSummary.contains("Local stack stop confirmed"))
     }
 
     @Test
@@ -172,20 +340,39 @@ class EndpointEnablementStudioUnitTest {
         assertFalse(noRedaction.openRouterUnlocked)
         assertEquals(EndpointEnablementConstants.OPENROUTER_L3_REDACTION_REFUSAL, noRedaction.openRouterRefusalCode)
 
-        // With all 4 ZDR gates satisfied, broker unlocks verified tool-capable catalog with 0 plaintext keys
-        val unlocked = EndpointEnablementEvaluator.connectOpenRouterBroker(state)
-        assertTrue(unlocked.openRouterUnlocked)
-        assertNull(unlocked.openRouterRefusalCode)
-        assertTrue(unlocked.openRouterCatalog.isNotEmpty())
-        assertTrue(unlocked.openRouterCatalog.all { it.supportsFunctionCalling && it.zdrVerified })
-        assertFalse(EndpointEnablementEvaluator.containsPlaintextSecret(unlocked.tomlPreview))
-        assertTrue(unlocked.tomlPreview.contains("data_collection = \"deny\""))
-        assertTrue(unlocked.tomlPreview.contains(EndpointEnablementConstants.STRONGBOX_KEY_REF))
+        // Rule 2 & Rule 3 contract update (§4.3 & Mobile P1 #8): With all 4 local policy booleans ON but
+        // no live StrongBox/broker probe receipt, draft is labeled CONFIGURED (UNVERIFIED) and endpoint stays unprobed.
+        val unlockedDraft = EndpointEnablementEvaluator.connectOpenRouterBroker(state)
+        assertTrue(unlockedDraft.openRouterUnlocked)
+        assertFalse(unlockedDraft.openRouterBrokerVerified)
+        assertNull(unlockedDraft.openRouterRefusalCode)
+        assertTrue(unlockedDraft.openRouterSummary.contains("CONFIGURED (UNVERIFIED)"))
+        assertFalse(unlockedDraft.endpoints.first { it.wireId == "openrouter_zdr_cloud" }.reachableInCurrentMode)
+        assertTrue(unlockedDraft.openRouterCatalog.isNotEmpty())
+        assertTrue(unlockedDraft.openRouterCatalog.all { it.supportsFunctionCalling && it.zdrVerified })
+        assertFalse(EndpointEnablementEvaluator.containsPlaintextSecret(unlockedDraft.tomlPreview))
+        assertTrue(unlockedDraft.tomlPreview.contains("data_collection = \"deny\""))
+        assertTrue(unlockedDraft.tomlPreview.contains(EndpointEnablementConstants.STRONGBOX_KEY_REF))
 
-        // Re-sealing Air-Gap Hard Lock immediately revokes OpenRouter ZDR catalog
-        val resealed = EndpointEnablementEvaluator.setAirGapHardLock(unlocked, airGapLocked = true)
+        // Positive live broker receipt promotes OpenRouter ZDR broker to verified reachable state
+        val verifiedBroker = EndpointEnablementEvaluator.connectOpenRouterBroker(
+            state,
+            brokerReceipt = OpenRouterBrokerReceipt(
+                verified = true,
+                strongBoxKeyVerified = true,
+                httpStatusCode = 200,
+                measuredLatencyMs = 112,
+                receiptId = "or_zdr_probe_01"
+            )
+        )
+        assertTrue(verifiedBroker.openRouterBrokerVerified)
+        assertTrue(verifiedBroker.endpoints.first { it.wireId == "openrouter_zdr_cloud" }.reachableInCurrentMode)
+
+        // Re-sealing Air-Gap Hard Lock immediately revokes OpenRouter ZDR catalog & broker verification
+        val resealed = EndpointEnablementEvaluator.setAirGapHardLock(verifiedBroker, airGapLocked = true)
         assertTrue(resealed.airGapHardLock)
         assertFalse(resealed.openRouterUnlocked)
+        assertFalse(resealed.openRouterBrokerVerified)
         assertEquals(EndpointEnablementConstants.OPENROUTER_AIRGAP_REFUSAL, resealed.openRouterRefusalCode)
         assertTrue(resealed.openRouterCatalog.isEmpty())
     }
@@ -222,11 +409,24 @@ class EndpointEnablementStudioUnitTest {
             )
         )
 
-        // Register snapshot #1 (swcfg_undo_0001)
+        // Stage draft snapshot #1 (swcfg_undo_0001) — unpersisted in-memory draft MUST report CONFIGURED (UNVERIFIED)
         state = EndpointEnablementEvaluator.registerTomlProfile(state)
         assertEquals(1, state.undoDepth)
         assertEquals("swcfg_undo_0001", state.lastUndoReceiptId)
-        assertTrue(state.routingStatusBadgeLabel.contains("swcfg_undo_0001"))
+        assertFalse(state.tomlPersistedConfirmed)
+        assertEquals("CONFIGURED (UNVERIFIED) · swcfg_undo_0001", state.routingStatusBadgeLabel)
+
+        // Positive persistence receipt marks selfware.toml registration VERIFIED
+        val persisted = EndpointEnablementEvaluator.registerTomlProfile(
+            state,
+            persistenceReceipt = TomlPersistenceReceipt(
+                verified = true,
+                persistedPath = "vault://workspaces/default/selfware.toml",
+                sha256Hex = "a1b2c3d4e5f60718293a4b5c6d7e8f90"
+            )
+        )
+        assertTrue(persisted.tomlPersistedConfirmed)
+        assertEquals("VERIFIED · swcfg_undo_0002", persisted.routingStatusBadgeLabel)
 
         // Mutate state to Hybrid ZDR unlocked + Strata + Qwen4-35B-A3B --ple
         state = EndpointEnablementEvaluator.setAirGapHardLock(state, airGapLocked = false)
@@ -336,28 +536,65 @@ class EndpointEnablementStudioUnitTest {
         assertTrue(titles.any { it.contains("Silero-VAD -> Whisper/Moonshine -> Mirage-51M Quarantine Fence") })
         assertTrue(titles.any { it.contains("9/9 Frontier & Nano Banana Kinetic Apps Ready · 0 B Cloud") })
 
-        // 1. >= 6 GB device budget (4096 MiB available) -> Simultaneous 781.46 MiB + 16/16 LoRA receipt
-        val verified6Gb = EndpointEnablementEvaluator.verifyLocalMultimodelMix(initial)
+        // 1. Rule 2 & Rule 3 contract update (§4.3 & Mobile P1 #8): Without a live runtime receipt,
+        // local parameter check alone MUST remain CONFIGURED (UNVERIFIED) (multimodelMixVerified == false).
+        val unprobed6Gb = EndpointEnablementEvaluator.verifyLocalMultimodelMix(initial)
+        assertFalse(unprobed6Gb.multimodelMixVerified)
+        assertEquals(1, unprobed6Gb.multimodelMixVerifyCount)
+        assertEquals(
+            LocalMixCoResidencyPosture.SIMULTANEOUS_IN_RAM,
+            unprobed6Gb.multimodelMixPosture
+        )
+        assertEquals(781.46, unprobed6Gb.multimodelMixActiveRamMiB, 0.001)
+        assertEquals(EndpointEnablementConstants.CONFIGURED_UNVERIFIED_BADGE, unprobed6Gb.multimodelMixStatusBadgeLabel)
+        assertTrue(unprobed6Gb.multimodelMixReceiptText.contains("CONFIGURED (UNVERIFIED)"))
+
+        // Positive runtime receipt with measured RAM, verified models on disk, and measured 0 B ledger -> VERIFIED
+        val verified6Gb = EndpointEnablementEvaluator.verifyLocalMultimodelMix(
+            initial,
+            runtimeReceipt = MultimodelMixRuntimeReceipt(
+                verified = true,
+                measuredAvailableRamMiB = 3_200,
+                verifiedModelCount = 2,
+                verifiedLoraPackCount = 16,
+                cloudBytesMeasuredZero = true,
+                receiptSource = "jni_probe_ledger_and_compat"
+            )
+        )
         assertTrue(verified6Gb.multimodelMixVerified)
-        assertEquals(1, verified6Gb.multimodelMixVerifyCount)
+        assertTrue(verified6Gb.hasMeasuredZeroEgressReceipt)
         assertEquals(
             LocalMixCoResidencyPosture.SIMULTANEOUS_IN_RAM,
             verified6Gb.multimodelMixPosture
         )
         assertEquals(781.46, verified6Gb.multimodelMixActiveRamMiB, 0.001)
-        assertEquals("VERIFIED · 16/16 LORA · 0 B", verified6Gb.multimodelMixStatusBadgeLabel)
+        assertEquals("VERIFIED · 2 MODELS · 0 B", verified6Gb.multimodelMixStatusBadgeLabel)
         assertTrue(verified6Gb.multimodelMixReceiptText.contains("781.46 MiB"))
-        assertTrue(verified6Gb.multimodelMixReceiptText.contains("233.17/250.00 MiB"))
-        assertTrue(verified6Gb.multimodelMixReceiptText.contains("16/16 LoRA Soup alpha*=0.4278"))
-        assertTrue(verified6Gb.multimodelMixReceiptText.contains("9/9 G1..G9 Ready"))
         assertEquals(0L, verified6Gb.cloudEgressBytes)
 
-        // 2. 3-4 GB low-RAM non-NFC tablet (1400 MiB budget) -> Sequential turboquant_k3v2 595.85 MiB + Ouro L<=2 + Optical QR
+        // 2. 3-4 GB low-RAM non-NFC tablet (1400 MiB budget): unprobed -> CONFIGURED (UNVERIFIED); with receipt -> VERIFIED
         val lowRamTablet = initial.copy(ramBudgetMiB = 1_400)
-        val verifiedTablet = EndpointEnablementEvaluator.verifyLocalMultimodelMix(
+        val unprobedTablet = EndpointEnablementEvaluator.verifyLocalMultimodelMix(
             lowRamTablet,
             thermalLevel = 2,
             nonNfcTablet = true
+        )
+        assertFalse(unprobedTablet.multimodelMixVerified)
+        assertEquals(EndpointEnablementConstants.CONFIGURED_UNVERIFIED_BADGE, unprobedTablet.multimodelMixStatusBadgeLabel)
+        assertTrue(unprobedTablet.multimodelMixReceiptText.contains("Tablet Optical QR Fallback"))
+
+        val verifiedTablet = EndpointEnablementEvaluator.verifyLocalMultimodelMix(
+            lowRamTablet,
+            thermalLevel = 2,
+            nonNfcTablet = true,
+            runtimeReceipt = MultimodelMixRuntimeReceipt(
+                verified = true,
+                measuredAvailableRamMiB = 1_400,
+                verifiedModelCount = 1,
+                verifiedLoraPackCount = 4,
+                cloudBytesMeasuredZero = true,
+                receiptSource = "jni_tablet_probe"
+            )
         )
         assertTrue(verifiedTablet.multimodelMixVerified)
         assertEquals(

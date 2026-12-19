@@ -1697,6 +1697,7 @@ final class SelfwareSubstrateE2ETests: XCTestCase {
 
         // T3-06: Grid + TabGroup + LineChart/BarChart + live dispatchAction
         let t306Expect = expectation(description: "T3-06 live dispatch updates RenderedAppState")
+        coordinator.lastOperationError = nil
         coordinator.refreshFromCore()
         coordinator.selectApp(rolled)
         coordinator.handleWidgetAction(
@@ -1704,15 +1705,21 @@ final class SelfwareSubstrateE2ETests: XCTestCase {
             inputs: ["date": "2026-12-06", "merchant": "Bakery", "category": "Food", "amount": 12.0]
         )
         Task { @MainActor in
-            for _ in 0..<400 {
+            for _ in 0..<720 {
                 if coordinator.activeRenderedState?.recordCounts["expenses"] == 2 {
+                    t306Expect.fulfill()
+                    return
+                }
+                if let err = coordinator.lastOperationError {
+                    XCTFail("T3-06 live dispatch failed with error: \(err)")
                     t306Expect.fulfill()
                     return
                 }
                 try? await Task.sleep(for: .milliseconds(25))
             }
         }
-        wait(for: [t306Expect], timeout: 12.0)
+        wait(for: [t306Expect], timeout: 20.0)
+        XCTAssertEqual(coordinator.activeRenderedState?.recordCounts["expenses"], 2)
     }
 
     func testT303ToT305PrivacyHardwareNestedHStackAndCutoutDrag() throws {

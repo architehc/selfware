@@ -1419,6 +1419,7 @@ fn sample_summary() -> crate::agent::RunSummary {
         preexisting_failures: Vec::new(),
         vision_calls: None,
         total_tokens: 123_456,
+        token_accounting_complete: true,
         cost_usd: Some(0.0123),
         cost_complete: true,
         unmetered_attempts: 0,
@@ -1883,6 +1884,7 @@ fn cost_lines_honest_about_missing_billing() {
         cost_usd: None,
         cost_complete: false,
         unmetered_attempts: 1,
+        token_accounting_complete: true,
     };
     let rendered = SessionUsage::default()
         .with_task(&task)
@@ -3491,19 +3493,22 @@ fn run_bounds_line_says_an_unreported_cost_budget_was_not_enforced() {
 }
 
 #[test]
-fn run_budgets_treat_zero_as_unset_like_the_enforcer() {
+fn run_budgets_reject_explicit_zero_cost_fail_closed_ct3() {
     let mut agent = crate::config::AgentConfig::default();
     assert_eq!(
         crate::agent::RunBudgets::from_config(&agent),
         crate::agent::RunBudgets::default(),
-        "no token/wall/cost budget is configured by default"
+        "no token/wall/cost budget is configured by default (None = uncapped)"
     );
-    agent.max_budget_tokens = Some(0);
-    agent.max_wall_secs = Some(0);
     agent.max_cost_usd = Some(0.0);
+    assert!(
+        crate::agent::RunBudgets::try_from_config(&agent).is_err(),
+        "CT-3: explicit max_cost_usd = 0.0 must be rejected rather than treated as uncapped"
+    );
     assert_eq!(
-        crate::agent::RunBudgets::from_config(&agent),
-        crate::agent::RunBudgets::default()
+        crate::agent::RunBudgets::from_config(&agent).max_cost_usd,
+        Some(0.0),
+        "CT-3: infallible RunBudgets::from_config must clamp invalid 0.0 fail-closed to Some(0.0), never None"
     );
 }
 
@@ -5148,4 +5153,2116 @@ fn cli_ux_actionable_errors_explain_why_and_provide_exact_fix_commands() {
             .is_some_and(|f| f.contains("selfware config path")),
         "{conn_json}"
     );
+}
+
+#[test]
+fn graph_format_json_keeps_fenced_text_mode_while_output_format_json_and_schemas_json_behave_honestly(
+) {
+    use clap::CommandFactory;
+
+    // Verify full Clap tree (including `EngineCommands::Plan::model` id="cohort_model"
+    // and `ConfigCommands::SetKey --from-env`) passes `debug_assert()`.
+    Cli::command().debug_assert();
+
+    // Verify CLI_AFTER_HELP documents exit codes honestly (no phantom 3; 2 covers config/trust/shadowed/uncredentialed setup; 4 covers readiness verification; 6 covers explicit provider choice; 141 present).
+    let root_help = Cli::command().render_long_help().to_string();
+    assert!(
+        root_help
+            .contains("2    CLI usage, flag, config/trust, or shadowed/uncredentialed setup error"),
+        "{root_help}"
+    );
+    assert!(
+        !root_help.contains("3    Configuration or trust validation error"),
+        "phantom exit code 3 must be removed:\n{root_help}"
+    );
+    assert!(
+        root_help.contains("4    Endpoint, auth, network, or live readiness verification failure"),
+        "{root_help}"
+    );
+    assert!(
+        root_help.contains(
+            "6    Confirmation or explicit provider choice required (--no-input/headless)"
+        ),
+        "{root_help}"
+    );
+    assert!(root_help.contains("141  Downstream pipe closed (SIGPIPE)"));
+
+    // 1. Live CI Failure #5: `selfware --quiet --no-color --ascii graph "$ws" --format json --max-nodes 40`
+    //    MUST NOT override `cli.output_format` to `HeadlessOutputFormat::Json`!
+    match parse_cli_with_early_json_args([
+        "selfware",
+        "--quiet",
+        "--no-color",
+        "--ascii",
+        "graph",
+        "/tmp/ws",
+        "--format",
+        "json",
+        "--max-nodes",
+        "40",
+    ]) {
+        EarlyCliParseOutcome::Parsed {
+            cli,
+            json_requested,
+        } => {
+            assert_eq!(cli.output_format, HeadlessOutputFormat::Text);
+            assert!(!json_requested);
+            assert!(matches!(
+                cli.command,
+                Some(Commands::Graph {
+                    format: GraphFormat::Json,
+                    ..
+                })
+            ));
+        }
+        _ => panic!("expected `graph --format json` to parse in fenced text output mode"),
+    }
+
+    // Whereas `graph "$ws" --output-format json` and `graph "$ws" --json` DO select raw JSON mode.
+    for raw_argv in [
+        &[
+            "selfware",
+            "--quiet",
+            "--no-color",
+            "--ascii",
+            "graph",
+            "/tmp/ws",
+            "--output-format",
+            "json",
+            "--max-nodes",
+            "40",
+        ][..],
+        &["selfware", "graph", "/tmp/ws", "--json"][..],
+        &["selfware", "test", "--format", "json"][..],
+    ] {
+        match parse_cli_with_early_json_args(raw_argv) {
+            EarlyCliParseOutcome::Parsed {
+                cli,
+                json_requested,
+            } => {
+                assert_eq!(
+                    cli.output_format,
+                    HeadlessOutputFormat::Json,
+                    "{raw_argv:?}"
+                );
+                assert!(json_requested, "{raw_argv:?}");
+            }
+            _ => panic!("expected Parsed Json outcome for {raw_argv:?}"),
+        }
+    }
+
+    // 2. `--schemas-json` stays pretty-printed (`HeadlessOutputFormat::Text`) by default
+    //    unless `--output-format json` / `--json` was explicitly passed.
+    for schemas_argv in [
+        &["selfware", "tools", "--schemas-json"][..],
+        &["selfware", "boot", "--schemas-json"][..],
+    ] {
+        match parse_cli_with_early_json_args(schemas_argv) {
+            EarlyCliParseOutcome::Parsed {
+                cli,
+                json_requested,
+            } => {
+                assert!(json_requested, "{schemas_argv:?}");
+                assert_eq!(
+                    cli.output_format,
+                    HeadlessOutputFormat::Text,
+                    "`--schemas-json` without `--output-format json` must keep Text format so output stays pretty-printed"
+                );
+            }
+            _ => panic!("expected Parsed outcome for {schemas_argv:?}"),
+        }
+    }
+    match parse_cli_with_early_json_args([
+        "selfware",
+        "tools",
+        "--schemas-json",
+        "--output-format",
+        "json",
+    ]) {
+        EarlyCliParseOutcome::Parsed { cli, .. } => {
+            assert_eq!(cli.output_format, HeadlessOutputFormat::Json);
+        }
+        _ => panic!("expected Parsed outcome"),
+    }
+
+    // 3. `stream-json` requests serialize VersionJson / ParseErrorJson / build_cli_error_json as single-line NDJSON.
+    assert!(raw_args_request_stream_json([
+        "selfware",
+        "--output-format",
+        "stream-json",
+        "--version"
+    ]));
+    assert!(raw_args_request_stream_json([
+        "selfware",
+        "status",
+        "--format=stream-json"
+    ]));
+    assert!(!raw_args_request_stream_json([
+        "selfware", "status", "--json"
+    ]));
+    let err_payload = build_cli_error_json("command_error", Some("status"), "boom");
+    let ndjson_line = format_cli_json_payload(&err_payload, true).unwrap();
+    assert!(
+        !ndjson_line.contains('\n'),
+        "stream-json error payload must be single-line NDJSON: {ndjson_line}"
+    );
+    let pretty_json = format_cli_json_payload(&err_payload, false).unwrap();
+    assert!(pretty_json.contains('\n'));
+}
+
+#[test]
+fn non_tty_confirmations_autoconfig_chat_filter_offline_peek_and_broken_pipe_fail_closed() {
+    // 1. Non-TTY / unattended destructive confirmations return `AgentError::ConfirmationRequired` (exit 6).
+    for (label, unattended, stdin_tty, stderr_tty) in [
+        ("trust --revoke", true, true, true),
+        ("journal delete", false, false, true),
+        ("config set-key", false, true, false),
+    ] {
+        let err = require_interactive_cli_confirmation(
+            label,
+            "confirmation needed",
+            unattended,
+            stdin_tty,
+            stderr_tty,
+        )
+        .expect_err("must fail closed without interactive TTY or in unattended mode");
+        assert!(crate::errors::is_confirmation_error(&err), "{err:#}");
+        assert_eq!(
+            crate::errors::get_exit_code(&err),
+            crate::errors::EXIT_CONFIRMATION_REQUIRED
+        );
+        assert_eq!(crate::errors::get_exit_code(&err), 6);
+    }
+    assert!(
+        require_interactive_cli_confirmation("trust --revoke", "ok", false, true, true).is_ok()
+    );
+
+    // `config set-key --from-env` parses both default and explicit env var names.
+    let cli_default_env =
+        Cli::try_parse_from(["selfware", "config", "set-key", "--from-env"]).unwrap();
+    assert!(matches!(
+        cli_default_env.command,
+        Some(Commands::Config {
+            command: ConfigCommands::SetKey {
+                key: None,
+                from_env: Some(ref v),
+                api_key_stdin: false,
+            }
+        }) if v == "SELFWARE_API_KEY"
+    ));
+
+    // 2. `select_autoconfig_chat_model_id` fails closed on embedding/reranker-only endpoints.
+    let embed_only = vec![
+        "nomic-embed-text:latest".to_string(),
+        "BAAI/bge-reranker-v2-m3".to_string(),
+    ];
+    let err = select_autoconfig_chat_model_id(None, &embed_only)
+        .expect_err("embedding-only endpoint must fail closed in auto-config");
+    assert!(err.to_string().contains("No chat-capable models found"));
+
+    let mixed = vec![
+        "nomic-embed-text:latest".to_string(),
+        "qwen3-coder:14b".to_string(),
+    ];
+    assert_eq!(
+        select_autoconfig_chat_model_id(None, &mixed).unwrap(),
+        "qwen3-coder:14b"
+    );
+
+    // 3. `peek_config_offline_mode` detects `[agent]\noffline_mode = true`.
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_file = tmp.path().join("offline_selfware.toml");
+    std::fs::write(&cfg_file, "[agent]\noffline_mode = true\n").unwrap();
+    let cfg_str = cfg_file.to_string_lossy().to_string();
+    assert!(peek_config_offline_mode(
+        Some(&cfg_str),
+        Some(&cfg_str),
+        Some(tmp.path()),
+    ));
+    std::fs::write(&cfg_file, "[agent]\noffline_mode = false\n").unwrap();
+    assert!(!peek_config_offline_mode(
+        Some(&cfg_str),
+        Some(&cfg_str),
+        Some(tmp.path()),
+    ));
+
+    // 4. `write_headless_line_to` tags `ErrorKind::BrokenPipe` as exit 141 and quiet exit message.
+    struct ClosedPipe;
+    impl std::io::Write for ClosedPipe {
+        fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "closed pipe",
+            ))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let pipe_err = write_headless_line_to(ClosedPipe, "{\"ok\":true}").unwrap_err();
+    assert_eq!(crate::errors::get_exit_code(&pipe_err), 141);
+    assert_eq!(process_exit_message(&pipe_err, false), None);
+
+    // 5. Text `RunSummary` annotates `tokens:` when `!token_accounting_complete`.
+    let mut incomplete_summary = sample_summary();
+    incomplete_summary.token_accounting_complete = false;
+    let rendered = render_run_summary(&incomplete_summary, None);
+    assert!(
+        rendered.contains(
+            "tokens: 123456 total, cost $0.0123 (partial provider token accounting — total_tokens unreported or estimated)"
+        ),
+        "{rendered}"
+    );
+}
+
+#[tokio::test]
+async fn session_result_redacts_failure_mode_secrets_and_tui_exit_propagates_degraded_event_log() {
+    use crate::agent::failure_mode::{FailureKind, FailureMode};
+
+    // 1. `build_session_result` scrubs secrets in `failure_mode` and records `token_accounting_complete`.
+    let cfg = crate::test_support::mock_agent_config("http://127.0.0.1:9/v1");
+    let mut agent = crate::agent::Agent::new(cfg).await.unwrap();
+    agent.set_last_run_failure_mode_for_test(Some(FailureMode {
+        kind: FailureKind::SelfwareError,
+        evidence: "Authorization: Bearer sk-secret-token-9876543210 failed".to_string(),
+        advice: "check key".to_string(),
+        restored_files: Vec::new(),
+    }));
+    let err_res: Result<()> = Err(anyhow::anyhow!("upstream failed"));
+    let sr = build_session_result(&agent, &err_res, 15, None, &headless::PatchBaseline::none());
+    let fm_text = sr.failure_mode.expect("failure_mode populated");
+    assert!(
+        !fm_text.contains("sk-secret-token-9876543210"),
+        "failure_mode must redact bearer secrets: {fm_text}"
+    );
+
+    // 2. `finalize_tui_session_exit` drains resources and propagates terminal/degraded
+    //    `EventLog` persistence failures as `Err` rather than returning `Ok(())`.
+    let tmp = tempfile::tempdir().unwrap();
+    let log_file = tmp.path().join("tui_events.jsonl");
+    agent.set_event_log_for_test(crate::lifecycle::EventLog::at(&log_file));
+    agent
+        .begin_lifecycle_task_for_test("t-tui-forced-exit", "In-flight TUI task")
+        .expect("begin task");
+
+    // Replace the log file with a directory so terminal persistence fails and latches `is_persistence_degraded()`.
+    std::fs::remove_file(&log_file).unwrap();
+    std::fs::create_dir(&log_file).unwrap();
+
+    let mut last_outcome = None;
+    let exit_err = finalize_tui_session_exit(&mut agent, &mut last_outcome)
+        .await
+        .expect_err("degraded EventLog on TUI forced exit must propagate Err");
+    assert!(
+        last_outcome.is_some(),
+        "forced cancel outcome must still be recorded before returning Err"
+    );
+    assert!(
+        format!("{exit_err:#}").contains("EventLog")
+            || format!("{exit_err:#}").contains("persistence")
+            || format!("{exit_err:#}").contains("failed to persist")
+            || format!("{exit_err:#}").contains("lifecycle event log")
+            || format!("{exit_err:#}").contains("directory"),
+        "expected persistence error detail, got: {exit_err:#}"
+    );
+}
+
+#[tokio::test]
+async fn p0_1_informed_provisioning_choice_discloses_all_five_options_and_executes_every_branch() {
+    use crate::boot::model::{
+        shipped_boot_model_spec, ModelResourceReadiness, GUIDE_MIN_FREE_DISK_RESERVE_MB,
+    };
+    use crate::boot::wizard::ScriptedIo;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let _clear_env = crate::test_support::EnvGuard::clear_selfware_env();
+    let home_guard =
+        crate::test_support::EnvGuard::capture(&["HOME", "USERPROFILE", "XDG_CONFIG_HOME"]);
+    home_guard.set("HOME", tmp.path());
+    home_guard.set("USERPROFILE", tmp.path());
+    home_guard.set("XDG_CONFIG_HOME", tmp.path().join(".config"));
+    let _cwd = crate::test_support::CwdGuard::enter(tmp.path());
+    let boot_cache = tmp.path().join("boot_cache");
+    std::fs::create_dir_all(&boot_cache).unwrap();
+
+    let spec = shipped_boot_model_spec();
+    let readiness = ModelResourceReadiness {
+        model_id: spec.id,
+        file_name: spec.file_name,
+        context_length: 32_768,
+        model_already_downloaded: false,
+        required_ram_mb: 512,
+        available_ram_mb: 8_192,
+        ram_measured: true,
+        ram_ok: true,
+        required_disk_mb: 4_370,
+        available_disk_mb: 32_768,
+        disk_measured: true,
+        disk_simulated: false,
+        disk_ok: true,
+        recommended_model_id: spec.id,
+        recommended_context_length: 32_768,
+        tips: Vec::new(),
+    };
+    let ctx_uncached = ProvisioningPromptContext {
+        boot_cache_dir: boot_cache.clone(),
+        local_servers: vec![crate::config::DiscoveredEndpoint {
+            provider: "Ollama (127.0.0.1:11434)".to_string(),
+            endpoint: "http://127.0.0.1:11434/v1".to_string(),
+            model: "qwen3.5:7b".to_string(),
+            context_length: 32_768,
+            multimodal: false,
+        }],
+        recommended_spec: spec,
+        model_cached_verified: false,
+        readiness: readiness.clone(),
+        vram_summary: "Apple Unified (16384 MiB unified)".to_string(),
+        projected_fit: true,
+        authorized_fit: true,
+        credential_status: "present (SELFWARE_API_KEY)".to_string(),
+    };
+
+    // Option [5] Cancel: verify all 5 options & upfront disclosures are printed before acting,
+    // and verify 0 downloads, 0 config writes, 0 server spawns.
+    let mut cancel_io = ScriptedIo::new(["5"]);
+    let choice_cancel = prompt_informed_provisioning_choice_io(&mut cancel_io, &ctx_uncached)
+        .expect("cancel prompt");
+    assert_eq!(choice_cancel, ProvisioningChoice::Cancel);
+    let menu_output = cancel_io.said.join("\n");
+    assert!(
+        menu_output.contains("[1] Use existing local server"),
+        "{menu_output}"
+    );
+    assert!(
+        menu_output.contains("[2] Prepare local model"),
+        "{menu_output}"
+    );
+    assert!(
+        menu_output.contains("[3] Import/cache only"),
+        "{menu_output}"
+    );
+    assert!(
+        menu_output.contains("[4] Use hosted endpoint"),
+        "{menu_output}"
+    );
+    assert!(menu_output.contains("[5] Cancel"), "{menu_output}");
+    assert!(
+        menu_output.contains(&boot_cache.join(spec.file_name).display().to_string()),
+        "must disclose exact destination path: {menu_output}"
+    );
+    assert!(menu_output.contains("huggingface.co"), "{menu_output}");
+    assert!(
+        menu_output.contains(&format!("{} bytes", spec.size_bytes)),
+        "must disclose exact byte count: {menu_output}"
+    );
+    assert!(
+        menu_output.contains(&format!("{GUIDE_MIN_FREE_DISK_RESERVE_MB} MiB reserve")),
+        "must disclose 4,096 MiB disk reserve: {menu_output}"
+    );
+    assert!(menu_output.contains("projected_fit=true"), "{menu_output}");
+    assert!(menu_output.contains("authorized_fit=true"), "{menu_output}");
+    assert!(
+        menu_output.contains("0 prompt/code bytes sent off-device"),
+        "{menu_output}"
+    );
+    assert!(
+        menu_output.contains("Prompts and selected workspace context are transmitted over HTTPS"),
+        "{menu_output}"
+    );
+
+    let mut cfg_cancel = Config::default();
+    let cancel_cfg_save = tmp.path().join("should_not_exist.toml");
+    let cancel_out = execute_informed_provisioning_choice_with_hooks(
+        &mut cancel_io,
+        choice_cancel,
+        &mut cfg_cancel,
+        &boot_cache,
+        Some(&cancel_cfg_save),
+        |_ep, _m| async { panic!("cancel must not probe servers") },
+        |_dir, _s| async { panic!("cancel must not stage weights") },
+        |_m, _c, _u| async { panic!("cancel must not spawn servers") },
+    )
+    .await
+    .unwrap();
+    assert_eq!(cancel_out, ProvisioningExecutionOutcome::ExitCleanly);
+    assert!(!cancel_cfg_save.exists());
+    let cancel_help = cancel_io.said.join("\n");
+    assert!(cancel_help.contains("selfware guide --models"));
+    assert!(cancel_help.contains("selfware boot"));
+    assert!(cancel_help.contains("selfware doctor"));
+    assert!(cancel_help.contains("selfware tour"));
+
+    // Cached weight disclosure shows `0 bytes download (cached & SHA-256 verified...)`.
+    let mut ctx_cached = ctx_uncached.clone();
+    ctx_cached.model_cached_verified = true;
+    let mut cached_io = ScriptedIo::new(["5"]);
+    let _ = prompt_informed_provisioning_choice_io(&mut cached_io, &ctx_cached).unwrap();
+    let cached_menu = cached_io.said.join("\n");
+    assert!(
+        cached_menu.contains("0 bytes download (cached & SHA-256 verified"),
+        "{cached_menu}"
+    );
+
+    // Option [1] Use existing local server (with optional config save).
+    let mut local_io = ScriptedIo::new(["1", "1", "y"]);
+    let choice_local =
+        prompt_informed_provisioning_choice_io(&mut local_io, &ctx_uncached).unwrap();
+    let saved_cfg_path = tmp.path().join("global_config.toml");
+    let mut cfg_local = Config::default();
+    let local_out = execute_informed_provisioning_choice_with_hooks(
+        &mut local_io,
+        choice_local,
+        &mut cfg_local,
+        &boot_cache,
+        Some(&saved_cfg_path),
+        |ep, m| async move {
+            Ok(crate::boot::endpoint_scout::ScoutedEndpoint {
+                provider: "Ollama".to_string(),
+                endpoint: ep,
+                model: m,
+                context_length: Some(32_768),
+                latency_ms: 4,
+                profile_name: None,
+                health_verified: true,
+            })
+        },
+        |_dir, _s| async { panic!("option [1] must not download weights") },
+        |_m, _c, _u| async { panic!("option [1] must not spawn boot server") },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        local_out,
+        ProvisioningExecutionOutcome::ContinueSession {
+            boot_server_started: false
+        }
+    );
+    assert_eq!(cfg_local.endpoint, "http://127.0.0.1:11434/v1");
+    assert_eq!(cfg_local.model, "qwen3.5:7b");
+    assert!(saved_cfg_path.is_file());
+
+    // Option [1] rejects remote URLs so hosted endpoints cannot masquerade as local loopback.
+    let mut bad_local_io = ScriptedIo::new(["1", "https://openrouter.ai/api/v1"]);
+    assert!(prompt_informed_provisioning_choice_io(&mut bad_local_io, &ctx_uncached).is_err());
+
+    // Option [2] Prepare local model -> starts neural engine (`EngineKind::InProcessRust`).
+    let mut prep_io = ScriptedIo::new(["2", ""]);
+    let choice_prep = prompt_informed_provisioning_choice_io(&mut prep_io, &ctx_uncached).unwrap();
+    let mut cfg_prep = Config::default();
+    let prep_out = execute_informed_provisioning_choice_with_hooks(
+        &mut prep_io,
+        choice_prep,
+        &mut cfg_prep,
+        &boot_cache,
+        None,
+        |_ep, _m| async { panic!("unused") },
+        |_dir, _s| async { panic!("unused") },
+        |_model_id, _ctx_len, _explicit| async {
+            Ok((
+                "http://127.0.0.1:8787/v1".to_string(),
+                Some(crate::engine::EngineKind::InProcessRust),
+                Some(32_768),
+            ))
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        prep_out,
+        ProvisioningExecutionOutcome::ContinueSession {
+            boot_server_started: true
+        }
+    );
+    assert_eq!(cfg_prep.endpoint, "http://127.0.0.1:8787/v1");
+    assert_eq!(cfg_prep.model, spec.id);
+
+    // Option [3] Import/cache only (import synthetic local GGUF into boot_cache; 0 servers, ExitCleanly).
+    let src_gguf = tmp.path().join("custom-local-import.gguf");
+    let synth_spec = crate::engine::SyntheticGgufSpec {
+        architecture: "gemma3".into(),
+        name: "import-test".into(),
+        u32_kvs: vec![
+            ("gemma3.block_count".into(), 1),
+            ("gemma3.context_length".into(), 32_768),
+        ],
+        bool_kvs: vec![],
+        u32_array_kvs: vec![],
+        string_array_kvs: vec![],
+        tensors: vec![(
+            "output_norm.weight".into(),
+            vec![32],
+            crate::engine::GgmlType::F32,
+        )],
+    };
+    std::fs::write(
+        &src_gguf,
+        crate::engine::encode_synthetic_gguf_v3(&synth_spec),
+    )
+    .unwrap();
+
+    let mut import_io = ScriptedIo::new(["3", &src_gguf.display().to_string()]);
+    let choice_import =
+        prompt_informed_provisioning_choice_io(&mut import_io, &ctx_uncached).unwrap();
+    let mut cfg_import = Config::default();
+    let import_out = execute_informed_provisioning_choice_with_hooks(
+        &mut import_io,
+        choice_import,
+        &mut cfg_import,
+        &boot_cache,
+        None,
+        |_ep, _m| async { panic!("option [3] must not probe servers") },
+        |_dir, _s| async { panic!("local GGUF import must use 0 network stage calls") },
+        |_m, _c, _u| async { panic!("option [3] must start 0 servers") },
+    )
+    .await
+    .unwrap();
+    assert_eq!(import_out, ProvisioningExecutionOutcome::ExitCleanly);
+    assert!(boot_cache.join("custom-local-import.gguf").is_file());
+
+    // Option [4] Use hosted endpoint (`openrouter` with origin-scoped API key).
+    let mut hosted_io = ScriptedIo::new(["4", "2"]);
+    let choice_hosted =
+        prompt_informed_provisioning_choice_io(&mut hosted_io, &ctx_uncached).unwrap();
+    let mut cfg_hosted = Config {
+        api_key: Some(crate::config::RedactedString::new("sk-or-test-12345")),
+        ..Config::default()
+    };
+    cfg_hosted.sources.set(
+        "__api_key_origin",
+        crate::config::ConfigSource::Profile("https://openrouter.ai:443".to_string()),
+    );
+    let hosted_out = execute_informed_provisioning_choice_with_hooks(
+        &mut hosted_io,
+        choice_hosted,
+        &mut cfg_hosted,
+        &boot_cache,
+        None,
+        |_ep, _m| async { panic!("unused") },
+        |_dir, _s| async { panic!("unused") },
+        |_m, _c, _u| async { panic!("unused") },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        hosted_out,
+        ProvisioningExecutionOutcome::ContinueSession {
+            boot_server_started: false
+        }
+    );
+    assert_eq!(cfg_hosted.endpoint, "https://openrouter.ai/api/v1");
+    assert_eq!(
+        cfg_hosted.api_key.as_ref().map(|k| k.expose()),
+        Some("sk-or-test-12345")
+    );
+}
+
+#[tokio::test]
+async fn p0_1_failed_local_backend_never_reverts_to_hosted_default_and_never_uses_stub_harness() {
+    use crate::boot::wizard::ScriptedIo;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let boot_cache = tmp.path().join("boot_cache");
+    std::fs::create_dir_all(&boot_cache).unwrap();
+
+    // 1. `Config::is_local_backend_intent()` identifies all local targets accurately.
+    assert!(!Config::default().is_local_backend_intent());
+    for local_ep in [
+        "http://127.0.0.1:11434/v1",
+        "http://localhost:8000/v1",
+        "http://[::1]:8080/v1",
+        "http://127.0.0.1:8787/v1",
+    ] {
+        let cfg = Config {
+            endpoint: local_ep.to_string(),
+            ..Config::default()
+        };
+        assert!(
+            cfg.is_local_backend_intent(),
+            "{local_ep} must mark local intent"
+        );
+    }
+    let boot_model_cfg = Config {
+        model: "boot-assistant".to_string(),
+        ..Config::default()
+    };
+    assert!(boot_model_cfg.is_local_backend_intent());
+
+    // 2. Failed Option [1] local server probe fails closed and NEVER resets `config.endpoint`
+    //    back to `https://llm.selfware.design/v1`.
+    let mut cfg_opt1 = Config::default();
+    let mut io1 = ScriptedIo::new(Vec::<String>::new());
+    let err1 = execute_informed_provisioning_choice_with_hooks(
+        &mut io1,
+        ProvisioningChoice::UseExistingLocalServer {
+            endpoint: "http://127.0.0.1:11434/v1".to_string(),
+            model: "qwen3.5:7b".to_string(),
+            context_length: 32_768,
+            save_config: false,
+        },
+        &mut cfg_opt1,
+        &boot_cache,
+        None,
+        |_ep, _m| async { anyhow::bail!("connection refused on 127.0.0.1:11434") },
+        |_dir, _s| async { unreachable!() },
+        |_m, _c, _u| async { unreachable!() },
+    )
+    .await
+    .expect_err("failed local server probe must fail closed");
+    assert_eq!(
+        cfg_opt1.endpoint, "http://127.0.0.1:11434/v1",
+        "must never revert to https://llm.selfware.design/v1"
+    );
+    assert!(err1.to_string().contains("selfware guide --models"));
+
+    // 3. Option [2] returning `EngineKind::StubHarness` is rejected fail-closed and NEVER
+    //    reverts `config.endpoint` to `https://llm.selfware.design/v1`.
+    let mut cfg_stub = Config::default();
+    let mut io2 = ScriptedIo::new(Vec::<String>::new());
+    let err_stub = execute_informed_provisioning_choice_with_hooks(
+        &mut io2,
+        ProvisioningChoice::PrepareLocalModel {
+            model_id: "boot-assistant".to_string(),
+        },
+        &mut cfg_stub,
+        &boot_cache,
+        None,
+        |_ep, _m| async { unreachable!() },
+        |_dir, _s| async { unreachable!() },
+        |_m, _c, _u| async {
+            Ok((
+                "http://127.0.0.1:49888/v1".to_string(),
+                Some(crate::engine::EngineKind::StubHarness),
+                Some(32_768),
+            ))
+        },
+    )
+    .await
+    .expect_err("StubHarness must never be accepted as a coding backend");
+    assert!(err_stub.to_string().contains("StubHarness"));
+    assert_ne!(cfg_stub.endpoint, crate::config::default_endpoint());
+    assert!(cfg_stub.is_local_backend_intent());
+}
+
+#[tokio::test]
+async fn p1_1_cli_allow_offline_fallback_flag_and_headless_preflight_fail_closed_without_opt_in() {
+    use clap::Parser;
+
+    let parsed = Cli::try_parse_from([
+        "selfware",
+        "--allow-offline-fallback",
+        "-p",
+        "inspect workspace",
+        "--output-format",
+        "json",
+    ])
+    .expect("--allow-offline-fallback must parse cleanly");
+    assert!(parsed.allow_offline_fallback);
+    assert!(!parsed.offline);
+
+    // Without `--offline` or `--allow-offline-fallback`, headless preflight MUST fail closed
+    // without mutating `config.endpoint` or `config.model` — even if `SELFWARE_FUNCTIONGEMMA_SCOUT=1` is set!
+    let env_guard = crate::test_support::EnvGuard::capture(&[
+        "SELFWARE_OFFLINE",
+        "SELFWARE_ALLOW_OFFLINE_FALLBACK",
+        "SELFWARE_FUNCTIONGEMMA_SCOUT",
+    ]);
+    std::env::remove_var("SELFWARE_OFFLINE");
+    std::env::remove_var("SELFWARE_ALLOW_OFFLINE_FALLBACK");
+    env_guard.set("SELFWARE_FUNCTIONGEMMA_SCOUT", "1");
+    let _offline = crate::boot::offline_fallback::ScopedProcessOfflineMode::enter(false);
+    let _allow = crate::boot::offline_fallback::ScopedAllowOfflineFallback::enter(false);
+
+    let mut cfg = crate::test_support::mock_agent_config("http://127.0.0.1:9/v1");
+    cfg.model = "configured-primary-model".to_string();
+    let res = preflight_or_rescue_llm_endpoint_with_fallback_intent(&mut cfg, true).await;
+    assert!(
+        res.is_err(),
+        "unopted headless preflight against dead endpoint must fail closed"
+    );
+    assert_eq!(cfg.endpoint, "http://127.0.0.1:9/v1");
+    assert_eq!(cfg.model, "configured-primary-model");
+}
+
+#[tokio::test]
+async fn p0_1_cold_launch_readiness_verification_enforces_credentials_and_first_task_verified_across_hosted_and_local(
+) {
+    use crate::boot::wizard::{ReadinessVerificationOutcome, ScriptedIo};
+    use crate::boot::ReadinessEvidenceLevel;
+
+    let env_guard = crate::test_support::EnvGuard::capture(&[
+        "SELFWARE_API_KEY",
+        "OPENROUTER_API_KEY",
+        "HF_TOKEN",
+        "HUGGINGFACE_API_KEY",
+        "SELFWARE_LOCAL_API_KEY",
+    ]);
+    std::env::remove_var("SELFWARE_API_KEY");
+    std::env::remove_var("OPENROUTER_API_KEY");
+    std::env::remove_var("HF_TOKEN");
+    std::env::remove_var("HUGGINGFACE_API_KEY");
+    std::env::remove_var("SELFWARE_LOCAL_API_KEY");
+
+    let tmp = tempfile::tempdir().unwrap();
+    let boot_cache = tmp.path().join("boot_cache");
+    std::fs::create_dir_all(&boot_cache).unwrap();
+
+    // 1. Hosted provider requiring an API key (`openrouter.ai`) with no credentials fails closed
+    //    immediately (`exit 2`) BEFORE invoking `verify_readiness_fn`.
+    let mut io_no_key = ScriptedIo::new(Vec::<String>::new());
+    let mut cfg_no_key = Config::default();
+    let err_no_key = execute_informed_provisioning_choice_with_readiness_hook(
+        &mut io_no_key,
+        ProvisioningChoice::UseHostedEndpoint {
+            endpoint: "https://openrouter.ai/api/v1".to_string(),
+            model: "qwen/qwen3-coder:free".to_string(),
+        },
+        &mut cfg_no_key,
+        &boot_cache,
+        None,
+        |_ep, _m| async { unreachable!() },
+        |_dir, _s| async { unreachable!() },
+        |_m, _c, _u| async { unreachable!() },
+        |_ep, _m, _k| async {
+            panic!("missing API key must fail closed before calling readiness verifier")
+        },
+    )
+    .await
+    .expect_err("uncredentialed OpenRouter selection must fail closed");
+    assert_eq!(
+        crate::errors::get_exit_code(&err_no_key),
+        2,
+        "{err_no_key:#}"
+    );
+    let no_key_msg = format!("{err_no_key:#}");
+    assert!(no_key_msg.contains("SELFWARE_API_KEY"), "{no_key_msg}");
+    assert!(
+        no_key_msg.contains("selfware config set-key"),
+        "{no_key_msg}"
+    );
+
+    // 2. Hosted provider stopping at `EndpointVerified` (tool calls missing) fails closed (`exit 4`)
+    //    naming `EndpointVerified` and `selfware llm-doctor`.
+    env_guard.set("OPENROUTER_API_KEY", "sk-or-v1-test-token");
+    let mut io_ep_only = ScriptedIo::new(Vec::<String>::new());
+    let mut cfg_ep_only = Config::default();
+    let err_ep_only = execute_informed_provisioning_choice_with_readiness_hook(
+        &mut io_ep_only,
+        ProvisioningChoice::UseHostedEndpoint {
+            endpoint: "https://openrouter.ai/api/v1".to_string(),
+            model: "qwen/qwen3-coder:free".to_string(),
+        },
+        &mut cfg_ep_only,
+        &boot_cache,
+        None,
+        |_ep, _m| async { unreachable!() },
+        |_dir, _s| async { unreachable!() },
+        |_m, _c, _u| async { unreachable!() },
+        |_ep, model, key| async move {
+            assert_eq!(key.as_deref(), Some("sk-or-v1-test-token"));
+            ReadinessVerificationOutcome {
+                level: ReadinessEvidenceLevel::EndpointVerified,
+                served_model: Some(model),
+                context_length: Some(65_536),
+                endpoint_verified: true,
+                tool_use_verified: false,
+                first_task_verified: false,
+                stub_rejected: false,
+                latency_ms: 42,
+                detail: "Stage 2 tool probe did not emit read_workspace_probe".to_string(),
+                stage_notes: vec!["Stage 2 tool call missing.".to_string()],
+            }
+        },
+    )
+    .await
+    .expect_err("EndpointVerified without tool calls must fail closed");
+    assert_eq!(
+        crate::errors::get_exit_code(&err_ep_only),
+        4,
+        "{err_ep_only:#}"
+    );
+    let ep_only_msg = format!("{err_ep_only:#}");
+    assert!(
+        ep_only_msg.contains("EndpointVerified") && ep_only_msg.contains("endpoint_verified"),
+        "{ep_only_msg}"
+    );
+    assert!(ep_only_msg.contains("selfware llm-doctor"), "{ep_only_msg}");
+
+    // 3. Hosted provider passing `FirstTaskVerified` succeeds and retains resolved API key.
+    let mut io_ok = ScriptedIo::new(Vec::<String>::new());
+    let mut cfg_ok = Config::default();
+    let out_ok = execute_informed_provisioning_choice_with_readiness_hook(
+        &mut io_ok,
+        ProvisioningChoice::UseHostedEndpoint {
+            endpoint: "https://openrouter.ai/api/v1".to_string(),
+            model: "qwen/qwen3-coder:free".to_string(),
+        },
+        &mut cfg_ok,
+        &boot_cache,
+        None,
+        |_ep, _m| async { unreachable!() },
+        |_dir, _s| async { unreachable!() },
+        |_m, _c, _u| async { unreachable!() },
+        |_ep, model, key| async move {
+            assert_eq!(key.as_deref(), Some("sk-or-v1-test-token"));
+            ReadinessVerificationOutcome {
+                level: ReadinessEvidenceLevel::FirstTaskVerified,
+                served_model: Some(model),
+                context_length: Some(131_072),
+                endpoint_verified: true,
+                tool_use_verified: true,
+                first_task_verified: true,
+                stub_rejected: false,
+                latency_ms: 55,
+                detail: "all 3 readiness stages verified".to_string(),
+                stage_notes: Vec::new(),
+            }
+        },
+    )
+    .await
+    .expect("FirstTaskVerified hosted provider must succeed");
+    assert_eq!(
+        out_ok,
+        ProvisioningExecutionOutcome::ContinueSession {
+            boot_server_started: false
+        }
+    );
+    assert_eq!(
+        cfg_ok.api_key.as_ref().map(|k| k.expose()),
+        Some("sk-or-v1-test-token")
+    );
+
+    // 4. `UseExistingLocalServer` and `PrepareLocalModel` below `FirstTaskVerified` fail closed (`exit 4`),
+    //    do NOT write unverified config, and NEVER revert `config.endpoint` to hosted defaults.
+    let unsaved_cfg_path = tmp.path().join("must_not_save_unverified.toml");
+    let mut io_local_fail = ScriptedIo::new(Vec::<String>::new());
+    let mut cfg_local_fail = Config::default();
+    let err_local_readiness = execute_informed_provisioning_choice_with_readiness_hook(
+        &mut io_local_fail,
+        ProvisioningChoice::UseExistingLocalServer {
+            endpoint: "http://127.0.0.1:11434/v1".to_string(),
+            model: "local-chat-no-tools".to_string(),
+            context_length: 32_768,
+            save_config: true,
+        },
+        &mut cfg_local_fail,
+        &boot_cache,
+        Some(&unsaved_cfg_path),
+        |ep, m| async move {
+            Ok(crate::boot::endpoint_scout::ScoutedEndpoint {
+                provider: "Ollama".to_string(),
+                endpoint: ep,
+                model: m,
+                context_length: Some(32_768),
+                latency_ms: 3,
+                profile_name: None,
+                health_verified: true,
+            })
+        },
+        |_dir, _s| async { unreachable!() },
+        |_m, _c, _u| async { unreachable!() },
+        |_ep, m, _k| async move {
+            ReadinessVerificationOutcome {
+                level: ReadinessEvidenceLevel::EndpointVerified,
+                served_model: Some(m),
+                context_length: Some(32_768),
+                endpoint_verified: true,
+                tool_use_verified: false,
+                first_task_verified: false,
+                stub_rejected: false,
+                latency_ms: 9,
+                detail: "tool invocation unsupported".to_string(),
+                stage_notes: Vec::new(),
+            }
+        },
+    )
+    .await
+    .expect_err("local server without FirstTaskVerified must fail closed");
+    assert_eq!(crate::errors::get_exit_code(&err_local_readiness), 4);
+    assert!(!unsaved_cfg_path.exists());
+    assert_eq!(cfg_local_fail.endpoint, "http://127.0.0.1:11434/v1");
+    assert!(format!("{err_local_readiness:#}").contains("selfware llm-doctor"));
+
+    let mut io_prep_fail = ScriptedIo::new(Vec::<String>::new());
+    let mut cfg_prep_fail = Config::default();
+    let err_prep_readiness = execute_informed_provisioning_choice_with_readiness_hook(
+        &mut io_prep_fail,
+        ProvisioningChoice::PrepareLocalModel {
+            model_id: "boot-assistant".to_string(),
+        },
+        &mut cfg_prep_fail,
+        &boot_cache,
+        None,
+        |_ep, _m| async { unreachable!() },
+        |_dir, _s| async { unreachable!() },
+        |_m, _c, _u| async {
+            Ok((
+                "http://127.0.0.1:8787/v1".to_string(),
+                Some(crate::engine::EngineKind::InProcessRust),
+                Some(32_768),
+            ))
+        },
+        |_ep, m, _k| async move {
+            ReadinessVerificationOutcome {
+                level: ReadinessEvidenceLevel::ToolUseVerified,
+                served_model: Some(m),
+                context_length: Some(32_768),
+                endpoint_verified: true,
+                tool_use_verified: true,
+                first_task_verified: false,
+                stub_rejected: false,
+                latency_ms: 12,
+                detail: "Stage 3 summary ungrounded".to_string(),
+                stage_notes: Vec::new(),
+            }
+        },
+    )
+    .await
+    .expect_err("PrepareLocalModel below FirstTaskVerified must fail closed");
+    assert_eq!(crate::errors::get_exit_code(&err_prep_readiness), 4);
+    assert_eq!(cfg_prep_fail.endpoint, "http://127.0.0.1:8787/v1");
+    assert!(format!("{err_prep_readiness:#}").contains("ToolUseVerified"));
+}
+
+#[test]
+fn p0_2_unconfigured_unattended_execution_fails_closed_with_exit_6_and_session_result() {
+    use clap::Parser;
+
+    let _offline_guard = crate::boot::offline_fallback::ScopedProcessOfflineMode::enter(false);
+    let env_guard =
+        crate::test_support::EnvGuard::capture(&["SELFWARE_OFFLINE", "SELFWARE_BOOT_MODEL"]);
+    std::env::remove_var("SELFWARE_OFFLINE");
+    std::env::remove_var("SELFWARE_BOOT_MODEL");
+
+    // 1. Bare unconfigured defaults require an explicit unattended provider decision.
+    let bare = Config::default();
+    assert!(requires_explicit_unattended_provider_decision_with_boot_env(&bare, false, None));
+    assert!(!requires_explicit_unattended_provider_decision_with_boot_env(&bare, true, None));
+    assert!(
+        !requires_explicit_unattended_provider_decision_with_boot_env(
+            &bare,
+            false,
+            Some("boot-assistant"),
+        )
+    );
+
+    // 2. Loaded config file clears the gate even when values equal defaults.
+    let mut from_file = Config::default();
+    from_file.sources.set(
+        "__config_path",
+        crate::config::ConfigSource::ConfigFile(std::path::PathBuf::from("/tmp/selfware.toml")),
+    );
+    assert!(!requires_explicit_unattended_provider_decision_with_boot_env(&from_file, false, None));
+
+    // 3. Explicit CLI `--endpoint <url> --model <id>` parses cleanly and clears the gate.
+    let parsed_cli = Cli::try_parse_from([
+        "selfware",
+        "--endpoint",
+        "http://127.0.0.1:11434/v1",
+        "--model",
+        "qwen3.5:7b",
+        "-p",
+        "summarize repo",
+        "--output-format",
+        "json",
+    ])
+    .expect("--endpoint and --model must parse on headless CLI");
+    let mut cli_overridden = Config::default();
+    apply_session_model_overrides(&parsed_cli, &mut cli_overridden).unwrap();
+    assert_eq!(cli_overridden.endpoint, "http://127.0.0.1:11434/v1");
+    assert_eq!(cli_overridden.model, "qwen3.5:7b");
+    assert!(
+        !requires_explicit_unattended_provider_decision_with_boot_env(&cli_overridden, false, None,)
+    );
+
+    // 4. Gate failure produces `AgentError::ConfirmationRequired` -> `EXIT_CONFIRMATION_REQUIRED` (exit 6)
+    //    and serializes a valid JSON / NDJSON `SessionResult` with `exit_status: 6`.
+    let err = enforce_unattended_provider_decision(&bare, false)
+        .expect_err("unconfigured unattended execution must fail closed");
+    assert!(crate::errors::is_confirmation_error(&err), "{err:#}");
+    assert_eq!(
+        crate::errors::get_exit_code(&err),
+        crate::errors::EXIT_CONFIRMATION_REQUIRED
+    );
+    assert_eq!(crate::errors::get_exit_code(&err), 6);
+    let err_chain = format!("{err:#}");
+    assert!(err_chain.contains("provider_selection"), "{err_chain}");
+    assert!(
+        err_chain.contains("Refusing unattended execution against the compiled hosted default"),
+        "{err_chain}"
+    );
+    assert!(
+        err_chain.contains("selfware guide --use <slug> --yes"),
+        "{err_chain}"
+    );
+
+    let sr = build_pre_agent_failed_session_result(&bare, &err);
+    assert_eq!(sr.exit_status, 6);
+    assert_eq!(sr.outcome, "failed");
+    assert_eq!(sr.num_turns, 0);
+    let mut buf = Vec::new();
+    let json_line = headless::try_emit_result_to(&mut buf, &sr, None).unwrap();
+    let parsed_json: serde_json::Value = serde_json::from_str(&json_line).unwrap();
+    assert_eq!(parsed_json["exit_status"], 6);
+    assert_eq!(parsed_json["outcome"], "failed");
+    assert!(
+        parsed_json["stop_reason"]
+            .as_str()
+            .is_some_and(|s| s.contains("explicit host/provider choice")),
+        "{parsed_json}"
+    );
+
+    let guidance = actionable_cli_error_guidance(&err_chain).expect("guidance for exit 6 gate");
+    assert!(guidance.fix.contains("--offline"));
+    let _ = env_guard;
+}
+
+#[tokio::test]
+async fn p1_1_cold_launch_transactional_config_save_preserves_sections_creates_backup_and_warns_on_shadowing(
+) {
+    use crate::boot::wizard::{
+        previous_config_backup_path, ReadinessVerificationOutcome, ScriptedIo,
+    };
+    use crate::boot::ReadinessEvidenceLevel;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let env_guard = crate::test_support::EnvGuard::clear_selfware_env();
+    let home_guard =
+        crate::test_support::EnvGuard::capture(&["HOME", "USERPROFILE", "XDG_CONFIG_HOME"]);
+    home_guard.set("HOME", tmp.path());
+    home_guard.set("USERPROFILE", tmp.path());
+    home_guard.set("XDG_CONFIG_HOME", tmp.path().join(".config"));
+    let _cwd = crate::test_support::CwdGuard::enter(tmp.path());
+    let boot_cache = tmp.path().join("boot_cache");
+    std::fs::create_dir_all(&boot_cache).unwrap();
+    let target_cfg = tmp.path().join("global_config.toml");
+    // Explicit `--config` (`SELFWARE_CONFIG`) points at `target_cfg` so phase 1 verifies
+    // unshadowed transactional save preserves sections and creates `.prev.bak`.
+    env_guard.set("SELFWARE_CONFIG", target_cfg.to_str().unwrap());
+
+    let prior_toml = r#"endpoint = "http://127.0.0.1:8000/v1"
+model = "old-local-model"
+context_length = 16384
+max_tokens = 2048
+
+[safety]
+allowed_paths = ["./**", "/srv/custom/**"]
+strict_permissions = true
+
+[ui]
+theme = "ocean"
+animations = false
+
+[yolo]
+sandbox = true
+
+[[mcp.servers]]
+name = "local-sqlite"
+command = "npx"
+args = ["-y", "mcp-sqlite"]
+"#;
+    std::fs::write(&target_cfg, prior_toml).unwrap();
+
+    let mut io = ScriptedIo::new(Vec::<String>::new());
+    let mut cfg = Config::default();
+    let outcome = execute_informed_provisioning_choice_with_readiness_hook(
+        &mut io,
+        ProvisioningChoice::UseExistingLocalServer {
+            endpoint: "http://127.0.0.1:11434/v1".to_string(),
+            model: "qwen3.5:7b".to_string(),
+            context_length: 32_768,
+            save_config: true,
+        },
+        &mut cfg,
+        &boot_cache,
+        Some(&target_cfg),
+        |ep, m| async move {
+            Ok(crate::boot::endpoint_scout::ScoutedEndpoint {
+                provider: "Ollama".to_string(),
+                endpoint: ep,
+                model: m,
+                context_length: Some(32_768),
+                latency_ms: 2,
+                profile_name: None,
+                health_verified: true,
+            })
+        },
+        |_dir, _s| async { unreachable!() },
+        |_m, _c, _u| async { unreachable!() },
+        |_ep, m, _k| async move {
+            ReadinessVerificationOutcome {
+                level: ReadinessEvidenceLevel::FirstTaskVerified,
+                served_model: Some(m),
+                context_length: Some(32_768),
+                endpoint_verified: true,
+                tool_use_verified: true,
+                first_task_verified: true,
+                stub_rejected: false,
+                latency_ms: 5,
+                detail: "verified".to_string(),
+                stage_notes: Vec::new(),
+            }
+        },
+    )
+    .await
+    .expect("Unshadowed FirstTaskVerified save_config should succeed");
+    assert_eq!(
+        outcome,
+        ProvisioningExecutionOutcome::ContinueSession {
+            boot_server_started: false
+        }
+    );
+
+    // 1. `<target_cfg>.prev.bak` exists with exact prior bytes.
+    let bak_path = previous_config_backup_path(&target_cfg);
+    assert!(
+        bak_path.is_file(),
+        "expected backup at {}",
+        bak_path.display()
+    );
+    assert_eq!(std::fs::read_to_string(&bak_path).unwrap(), prior_toml);
+
+    // 2. Updated config updated endpoint/model while preserving `[safety]`, `[ui]`, `[yolo]`, `[mcp]`.
+    let merged_raw = std::fs::read_to_string(&target_cfg).unwrap();
+    let merged_doc: toml::Value = toml::from_str(&merged_raw).unwrap();
+    assert_eq!(
+        merged_doc["endpoint"].as_str(),
+        Some("http://127.0.0.1:11434/v1")
+    );
+    assert_eq!(merged_doc["model"].as_str(), Some("qwen3.5:7b"));
+    assert_eq!(
+        merged_doc["safety"]["strict_permissions"].as_bool(),
+        Some(true)
+    );
+    assert!(merged_raw.contains("/srv/custom/**"), "{merged_raw}");
+    assert_eq!(merged_doc["ui"]["theme"].as_str(), Some("ocean"));
+    assert_eq!(merged_doc["ui"]["animations"].as_bool(), Some(false));
+    assert_eq!(merged_doc["yolo"]["sandbox"].as_bool(), Some(true));
+    assert_eq!(
+        merged_doc["mcp"]["servers"][0]["name"].as_str(),
+        Some("local-sqlite")
+    );
+    let said_ok = io.said.join("\n");
+    assert!(
+        said_ok.contains(&format!("Rollback backup: {}", bak_path.display())),
+        "{said_ok}"
+    );
+
+    // 3. (§3.2 contract): When shadowed (e.g. by `SELFWARE_MODEL` or a project `./selfware.toml`),
+    // cold local-server setup must fail closed with `SetupReadinessError { shadowed: true, ... }`
+    // (`EXIT_CONFIG_ERROR = 2`) instead of claiming ready success.
+    env_guard.set("SELFWARE_MODEL", "shadowing-env-model");
+    let mut io_shadow = ScriptedIo::new(Vec::<String>::new());
+    let mut cfg_shadow = Config::default();
+    let shadow_err = execute_informed_provisioning_choice_with_readiness_hook(
+        &mut io_shadow,
+        ProvisioningChoice::UseExistingLocalServer {
+            endpoint: "http://127.0.0.1:11434/v1".to_string(),
+            model: "qwen3.5:7b".to_string(),
+            context_length: 32_768,
+            save_config: true,
+        },
+        &mut cfg_shadow,
+        &boot_cache,
+        Some(&target_cfg),
+        |ep, m| async move {
+            Ok(crate::boot::endpoint_scout::ScoutedEndpoint {
+                provider: "Ollama".to_string(),
+                endpoint: ep,
+                model: m,
+                context_length: Some(32_768),
+                latency_ms: 2,
+                profile_name: None,
+                health_verified: true,
+            })
+        },
+        |_dir, _s| async { unreachable!() },
+        |_m, _c, _u| async { unreachable!() },
+        |_ep, m, _k| async move {
+            ReadinessVerificationOutcome {
+                level: ReadinessEvidenceLevel::FirstTaskVerified,
+                served_model: Some(m),
+                context_length: Some(32_768),
+                endpoint_verified: true,
+                tool_use_verified: true,
+                first_task_verified: true,
+                stub_rejected: false,
+                latency_ms: 5,
+                detail: "verified".to_string(),
+                stage_notes: Vec::new(),
+            }
+        },
+    )
+    .await
+    .expect_err("Shadowed save_config must fail closed instead of claiming ready success");
+
+    assert_eq!(
+        crate::errors::get_exit_code(&shadow_err),
+        crate::errors::EXIT_CONFIG_ERROR
+    );
+    let setup_err = shadow_err
+        .downcast_ref::<crate::errors::SetupReadinessError>()
+        .expect("expected typed SetupReadinessError");
+    assert!(setup_err.shadowed, "{setup_err:?}");
+    let said_shadow = io_shadow.said.join("\n");
+    assert!(
+        (said_shadow.contains("shadowed by")
+            || said_shadow.contains("shadowed in this directory by"))
+            && said_shadow.contains("SELFWARE_MODEL"),
+        "{said_shadow}"
+    );
+    let _ = (home_guard, env_guard);
+}
+
+#[tokio::test]
+async fn p1_1_same_name_gguf_import_creates_rollback_backup_rejects_symlinks_and_restores_on_verify_failure(
+) {
+    use crate::boot::wizard::ScriptedIo;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let boot_cache = tmp.path().join("boot_cache");
+    let src_dir_v1 = tmp.path().join("src_v1");
+    let src_dir_v2 = tmp.path().join("src_v2");
+    let src_dir_v3 = tmp.path().join("src_v3");
+    std::fs::create_dir_all(&boot_cache).unwrap();
+    std::fs::create_dir_all(&src_dir_v1).unwrap();
+    std::fs::create_dir_all(&src_dir_v2).unwrap();
+    std::fs::create_dir_all(&src_dir_v3).unwrap();
+
+    let make_gguf = |name: &str, block_count: u32| -> Vec<u8> {
+        let spec = crate::engine::SyntheticGgufSpec {
+            architecture: "gemma3".into(),
+            name: name.into(),
+            u32_kvs: vec![
+                ("gemma3.block_count".into(), block_count),
+                ("gemma3.context_length".into(), 32_768),
+            ],
+            bool_kvs: vec![],
+            u32_array_kvs: vec![],
+            string_array_kvs: vec![],
+            tensors: vec![(
+                "output_norm.weight".into(),
+                vec![32],
+                crate::engine::GgmlType::F32,
+            )],
+        };
+        crate::engine::encode_synthetic_gguf_v3(&spec)
+    };
+
+    let v1_path = src_dir_v1.join("shared-custom.gguf");
+    let v2_path = src_dir_v2.join("shared-custom.gguf");
+    let v3_path = src_dir_v3.join("shared-custom.gguf");
+    std::fs::write(&v1_path, make_gguf("model-v1", 1)).unwrap();
+    std::fs::write(&v2_path, make_gguf("model-v2", 2)).unwrap();
+    std::fs::write(&v3_path, make_gguf("model-v3", 3)).unwrap();
+
+    let v1_sha = crate::boot::model::sha256_file(&v1_path).unwrap();
+    let v2_sha = crate::boot::model::sha256_file(&v2_path).unwrap();
+    assert_ne!(v1_sha, v2_sha);
+
+    // 1. Initial import creates `shared-custom.gguf` with no rollback backup.
+    let (dest1, sha1, _len1, bak1) =
+        import_local_gguf_into_boot_cache(&v1_path, &boot_cache).unwrap();
+    assert_eq!(sha1, v1_sha);
+    assert!(bak1.is_none());
+
+    // 2. Displacing with different same-name GGUF creates `<dest>.prev.bak` and displays it in `ImportOrCacheOnly`.
+    let mut io = ScriptedIo::new(Vec::<String>::new());
+    let mut cfg = Config::default();
+    let out = execute_informed_provisioning_choice_with_hooks(
+        &mut io,
+        ProvisioningChoice::ImportOrCacheOnly {
+            model_id: "boot-assistant".to_string(),
+            local_gguf_source: Some(v2_path.clone()),
+        },
+        &mut cfg,
+        &boot_cache,
+        None,
+        |_ep, _m| async { unreachable!() },
+        |_dir, _s| async { unreachable!() },
+        |_m, _c, _u| async { unreachable!() },
+    )
+    .await
+    .unwrap();
+    assert_eq!(out, ProvisioningExecutionOutcome::ExitCleanly);
+
+    let expected_bak = gguf_prev_backup_path(&dest1);
+    assert!(expected_bak.is_file());
+    assert_eq!(
+        crate::boot::model::sha256_file(&expected_bak).unwrap(),
+        v1_sha,
+        "rollback backup must preserve displaced v1 GGUF byte-for-byte"
+    );
+    assert_eq!(crate::boot::model::sha256_file(&dest1).unwrap(), v2_sha);
+    let import_output = io.said.join("\n");
+    assert!(
+        import_output.contains(&format!("Rollback backup: {}", expected_bak.display())),
+        "{import_output}"
+    );
+
+    // 3. Post-copy verification failure automatically restores `<dest>.prev.bak` back onto `dest`!
+    let verify_fail = import_local_gguf_into_boot_cache_with_verifier(
+        &v3_path,
+        &boot_cache,
+        |_dest, _spec, _sha| anyhow::bail!("simulated post-copy corruption"),
+    );
+    assert!(verify_fail.is_err());
+    assert_eq!(
+        crate::boot::model::sha256_file(&dest1).unwrap(),
+        v2_sha,
+        "failed post-copy verification must automatically restore displaced v2 model onto dest"
+    );
+
+    // 4. Symlinked `<dest>.prev.bak` is rejected fail-closed without overwriting symlink target.
+    #[cfg(unix)]
+    {
+        let victim = tmp.path().join("victim.txt");
+        std::fs::write(&victim, "do-not-clobber").unwrap();
+        std::fs::remove_file(&expected_bak).unwrap();
+        std::os::unix::fs::symlink(&victim, &expected_bak).unwrap();
+        let sym_err = import_local_gguf_into_boot_cache(&v3_path, &boot_cache)
+            .expect_err("symlinked .prev.bak destination must fail closed");
+        assert!(sym_err.to_string().contains("symlinked"));
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "do-not-clobber");
+        assert_eq!(crate::boot::model::sha256_file(&dest1).unwrap(), v2_sha);
+    }
+}
+
+#[test]
+fn p1_4_production_ui_accessibility_applies_config_and_honors_cli_env_config_default_precedence() {
+    use clap::Parser;
+
+    let env_guard = crate::test_support::EnvGuard::capture(&[
+        "NO_COLOR",
+        "TERM",
+        "SELFWARE_REDUCED_MOTION",
+        "REDUCE_MOTION",
+        "SELFWARE_ASCII",
+        "SELFWARE_KEYBOARD_ONLY",
+        "CI",
+    ]);
+    std::env::remove_var("NO_COLOR");
+    env_guard.set("TERM", "xterm-256color");
+    std::env::remove_var("SELFWARE_REDUCED_MOTION");
+    std::env::remove_var("REDUCE_MOTION");
+    std::env::remove_var("SELFWARE_ASCII");
+    std::env::remove_var("SELFWARE_KEYBOARD_ONLY");
+    std::env::remove_var("CI");
+
+    let base_cli = Cli::try_parse_from(["selfware", "status"]).unwrap();
+
+    // 1. Config `[ui]`: `animations = false` and `theme = "no-color"` activate latches in production.
+    let cfg_ui_nocolor = crate::config::UiConfig {
+        theme: "no-color".to_string(),
+        animations: false,
+        ..Default::default()
+    };
+    apply_production_ui_accessibility(&base_cli, Some(&cfg_ui_nocolor), false);
+    assert!(crate::ui::is_reduced_motion_enabled());
+    assert!(crate::ui::is_no_color_enabled());
+    assert!(!crate::ui::is_ascii_only_enabled());
+
+    // 2. Environment variables override Config `[ui]` (`SELFWARE_REDUCED_MOTION=0`, `NO_COLOR=""`, `SELFWARE_ASCII=1`).
+    let cfg_ui_ocean = crate::config::UiConfig {
+        theme: "ocean".to_string(),
+        animations: false,
+        ..Default::default()
+    };
+    env_guard.set("SELFWARE_REDUCED_MOTION", "0");
+    env_guard.set("NO_COLOR", "");
+    env_guard.set("SELFWARE_ASCII", "1");
+    apply_production_ui_accessibility(&base_cli, Some(&cfg_ui_ocean), false);
+    assert!(
+        !crate::ui::is_reduced_motion_enabled(),
+        "SELFWARE_REDUCED_MOTION=0 must override config.ui.animations=false"
+    );
+    assert!(
+        crate::ui::is_no_color_enabled(),
+        "NO_COLOR env must override config.ui.theme=ocean"
+    );
+    assert!(crate::ui::is_ascii_only_enabled());
+    assert!(crate::ui::style::is_ascii_mode());
+
+    // 3. CLI flags override Environment variables and Config `[ui]` (`--ascii`, `--no-color`, `--theme high-contrast`).
+    std::env::remove_var("NO_COLOR");
+    env_guard.set("SELFWARE_ASCII", "0");
+    let cli_flags = Cli::try_parse_from([
+        "selfware",
+        "--no-color",
+        "--ascii",
+        "--theme",
+        "high-contrast",
+        "status",
+    ])
+    .unwrap();
+    apply_production_ui_accessibility(&cli_flags, Some(&cfg_ui_ocean), true);
+    assert!(crate::ui::is_no_color_enabled());
+    assert!(
+        crate::ui::is_ascii_only_enabled(),
+        "--ascii CLI flag must override SELFWARE_ASCII=0"
+    );
+    assert_eq!(
+        crate::ui::current_theme_id(),
+        crate::ui::ThemeId::HighContrast
+    );
+
+    // Reset clean global latches for subsequent tests in process.
+    std::env::remove_var("SELFWARE_ASCII");
+    std::env::remove_var("SELFWARE_REDUCED_MOTION");
+    apply_production_ui_accessibility(&base_cli, None, false);
+}
+
+#[test]
+fn ct12_falsy_selfware_ascii_values_never_enable_ascii_mode() {
+    use clap::Parser;
+
+    let env_guard = crate::test_support::EnvGuard::capture(&[
+        "SELFWARE_ASCII",
+        "TERM",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+    ]);
+    env_guard.set("TERM", "xterm-256color");
+    env_guard.set("LANG", "C");
+    env_guard.set("LC_ALL", "C");
+    env_guard.set("LC_CTYPE", "C");
+
+    let base_cli = Cli::try_parse_from(["selfware", "status"]).unwrap();
+    for falsy in ["0", "false", "FALSE", "no", "off", ""] {
+        env_guard.set("SELFWARE_ASCII", falsy);
+        assert_eq!(
+            parse_accessibility_env_bool("SELFWARE_ASCII"),
+            Some(false),
+            "SELFWARE_ASCII={falsy:?} must parse as Some(false)"
+        );
+        apply_production_ui_accessibility(&base_cli, None, false);
+        assert!(
+            !crate::ui::is_ascii_only_enabled(),
+            "SELFWARE_ASCII={falsy:?} with LANG=C must NOT enable ascii_only"
+        );
+        assert!(
+            !crate::ui::style::is_ascii_mode(),
+            "SELFWARE_ASCII={falsy:?} with LANG=C must NOT enable style::is_ascii_mode()"
+        );
+    }
+
+    std::env::remove_var("SELFWARE_ASCII");
+    apply_production_ui_accessibility(&base_cli, None, false);
+}
+
+#[test]
+fn md7_md8_autoconfig_origin_scoping_and_runtime_endpoint_switch_credentials() {
+    use clap::Parser;
+
+    let env_guard = crate::test_support::EnvGuard::capture(&[
+        "SELFWARE_API_KEY",
+        "OPENROUTER_API_KEY",
+        "OPENAI_API_KEY",
+    ]);
+    std::env::remove_var("SELFWARE_API_KEY");
+    std::env::remove_var("OPENROUTER_API_KEY");
+    std::env::remove_var("OPENAI_API_KEY");
+
+    let mut cfg = Config {
+        endpoint: "https://api.example.com/v1".to_string(),
+        model: "example-coder".to_string(),
+        api_key: Some(crate::config::RedactedString::new(
+            "sk-example-secret-123456",
+        )),
+        ..Config::default()
+    };
+    cfg.sync_default_model_profile();
+
+    // MD #7: Matching normalized origin (when not port-scan auto-discovered) reuses config.api_key.
+    assert_eq!(
+        crate::config::auto_config::resolve_autoconfig_api_key_for_target(
+            None,
+            "https://api.example.com:443/v1/",
+            &cfg,
+            false,
+            false,
+        )
+        .as_deref(),
+        Some("sk-example-secret-123456")
+    );
+
+    // MD #7: Different `-e` target origin or port-scan auto-discovery MUST NEVER leak config.api_key
+    // or global SELFWARE_API_KEY belonging to another origin.
+    env_guard.set("SELFWARE_API_KEY", "sk-global-selfware-should-not-leak");
+    assert_eq!(
+        crate::config::auto_config::resolve_autoconfig_api_key_for_target(
+            None,
+            "http://127.0.0.1:8000/v1",
+            &cfg,
+            false,
+            false,
+        ),
+        None
+    );
+    assert_eq!(
+        crate::config::auto_config::resolve_autoconfig_api_key_for_target(
+            None,
+            "https://api.example.com/v1",
+            &cfg,
+            true,
+            false,
+        ),
+        None,
+        "auto-discovered endpoints must not inherit existing config.api_key"
+    );
+
+    // MD #8: Switching endpoint at runtime to OpenRouter drops the old origin's key and populates
+    // config.api_key + default model profile from OPENROUTER_API_KEY.
+    std::env::remove_var("SELFWARE_API_KEY");
+    env_guard.set("OPENROUTER_API_KEY", "sk-or-v1-switched-live-key");
+    let cli_switch = Cli::try_parse_from([
+        "selfware",
+        "--endpoint",
+        "https://openrouter.ai/api/v1",
+        "status",
+    ])
+    .unwrap();
+    apply_session_model_overrides(&cli_switch, &mut cfg).unwrap();
+    assert_eq!(cfg.endpoint, "https://openrouter.ai/api/v1");
+    assert_eq!(
+        cfg.api_key.as_ref().map(|k| k.expose()),
+        Some("sk-or-v1-switched-live-key")
+    );
+    assert_eq!(
+        cfg.models
+            .get("default")
+            .and_then(|p| p.api_key.as_ref())
+            .map(|k| k.expose()),
+        Some("sk-or-v1-switched-live-key")
+    );
+}
+
+#[test]
+fn ct5_ct8_ct10_ct3_cli_flags_journal_errors_and_unified_autoconfig_toml() {
+    use clap::Parser;
+
+    // CT-5: `--api-key-stdin` parses cleanly on both `config set-key` and `auto-config`,
+    // and conflicts with `--api-key` / positional `KEY`.
+    let set_key_stdin =
+        Cli::try_parse_from(["selfware", "config", "set-key", "--api-key-stdin"]).unwrap();
+    assert!(matches!(
+        set_key_stdin.command,
+        Some(Commands::Config {
+            command: ConfigCommands::SetKey {
+                key: None,
+                from_env: None,
+                api_key_stdin: true,
+            }
+        })
+    ));
+    assert!(Cli::try_parse_from([
+        "selfware",
+        "config",
+        "set-key",
+        "raw-key",
+        "--api-key-stdin"
+    ])
+    .is_err());
+    let ac_stdin =
+        Cli::try_parse_from(["selfware", "auto-config", "--api-key-stdin", "--dry-run"]).unwrap();
+    assert!(matches!(
+        ac_stdin.command,
+        Some(Commands::AutoConfig(AutoConfigArgs {
+            api_key: None,
+            api_key_stdin: true,
+            dry_run: true,
+            ..
+        }))
+    ));
+    assert!(Cli::try_parse_from([
+        "selfware",
+        "auto-config",
+        "--api-key",
+        "k",
+        "--api-key-stdin"
+    ])
+    .is_err());
+
+    // CT-5: Endpoint redaction strips embedded userinfo and query parameters.
+    let redacted =
+        crate::config::redact_endpoint("https://user:supersecret@llm.example.com/v1?api_key=leak");
+    assert!(!redacted.contains("supersecret"));
+    assert!(!redacted.contains("leak"));
+
+    // CT-8: Status journal formatter explicitly reports corrupt/unreadable journal errors.
+    let corrupt_line = format_status_journal_line(0, 0, 0, 0, Some("expected value at line 1"));
+    assert!(corrupt_line.contains("corrupt/unreadable (expected value at line 1)"));
+    assert!(!corrupt_line.contains("0 entries"));
+
+    // CT-10: Unified AutoConfigurator::render_config_toml renders valid TOML with nested
+    // `[extra_body]` and never embeds plaintext `api_key`.
+    let configurator = crate::config::auto_config::AutoConfigurator::new(
+        "http://127.0.0.1:8000/v1",
+        Some("sk-top-secret-do-not-write"),
+    );
+    let mut extra_body = serde_json::Map::new();
+    extra_body.insert(
+        "chat_template_kwargs".to_string(),
+        serde_json::json!({ "enable_thinking": false }),
+    );
+    let cfg = Config {
+        endpoint: "http://127.0.0.1:8000/v1".to_string(),
+        model: "Qwen/Qwen3.5-27B-FP8".to_string(),
+        max_tokens: 16384,
+        context_length: 131072,
+        temperature: 0.2,
+        api_key: Some(crate::config::RedactedString::new(
+            "sk-top-secret-do-not-write",
+        )),
+        extra_body: Some(extra_body),
+        ..Config::default()
+    };
+    let rendered = configurator.render_config_toml(&cfg);
+    assert!(!rendered.contains("sk-top-secret-do-not-write"));
+    let reparsed: Config = toml::from_str(&rendered).expect("rendered TOML must parse as Config");
+    assert_eq!(reparsed.endpoint, "http://127.0.0.1:8000/v1");
+    assert_eq!(reparsed.model, "Qwen/Qwen3.5-27B-FP8");
+    assert!(reparsed.api_key.is_none());
+    assert!(reparsed.extra_body.is_some());
+
+    // CT-3: CLI zero-cap flags fail closed consistently with Config::validate().
+    for zero_args in [
+        &["selfware", "--max-tokens", "0", "status"][..],
+        &["selfware", "--max-budget-tokens", "0", "status"][..],
+        &["selfware", "--max-wall-secs", "0", "status"][..],
+        &["selfware", "--max-cost-usd", "0.0", "status"][..],
+    ] {
+        assert!(
+            Cli::try_parse_from(zero_args).is_err(),
+            "CLI must reject zero budget flag: {zero_args:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn ct2_llm_doctor_json_verdict_refuses_healthy_when_only_models_succeeds() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let (status, body) = if first_line.contains("GET /v1/models") {
+                    (
+                        "200 OK",
+                        r#"{"object":"list","data":[{"id":"mock-coder","object":"model"}]}"#,
+                    )
+                } else {
+                    (
+                        "401 Unauthorized",
+                        r#"{"error":{"message":"invalid key for completions"}}"#,
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let cfg = Config {
+        endpoint: format!("http://{addr}/v1"),
+        model: "mock-coder".to_string(),
+        ..Config::default()
+    };
+    let (healthy, status, diag, report) =
+        probe_llm_doctor_json_verdict(&cfg, std::time::Duration::from_secs(3)).await;
+    server.abort();
+
+    assert!(
+        diag.reachable,
+        "/v1/models succeeded so transport/models check is reachable"
+    );
+    assert!(
+        !healthy,
+        "CT-2: JSON verdict must NOT be healthy when completion/tool-call probes fail"
+    );
+    assert_ne!(status, "healthy");
+    assert!(
+        report
+            .as_ref()
+            .is_none_or(|r| r.had_failures || !r.coding_ready),
+        "CT-2: DoctorReport must record completion/readiness failure"
+    );
+}
+
+#[tokio::test]
+async fn s2_2_model_cli_flag_and_selfware_model_env_alone_refuse_unattended_with_zero_http_requests(
+) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::net::TcpListener;
+
+    let env_guard = crate::test_support::EnvGuard::capture(&[
+        "SELFWARE_ENDPOINT",
+        "SELFWARE_MODEL",
+        "SELFWARE_CONFIG",
+        "SELFWARE_BOOT_URL",
+        "SELFWARE_BOOT_ENDPOINT",
+        "SELFWARE_OFFLINE",
+    ]);
+    env_guard.remove("SELFWARE_ENDPOINT");
+    env_guard.remove("SELFWARE_MODEL");
+    env_guard.remove("SELFWARE_CONFIG");
+    env_guard.remove("SELFWARE_BOOT_URL");
+    env_guard.remove("SELFWARE_BOOT_ENDPOINT");
+    env_guard.remove("SELFWARE_OFFLINE");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+    let srv = tokio::spawn(async move {
+        while listener.accept().await.is_ok() {
+            hits_srv.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    // Case 1: `--model foo` CLI override alone while endpoint remains compiled hosted default.
+    let cli = Cli::try_parse_from(["selfware", "--model", "foo", "-p", "hello"]).unwrap();
+    let mut cfg_cli = Config::default();
+    apply_session_model_overrides(&cli, &mut cfg_cli).unwrap();
+    assert_eq!(cfg_cli.model, "foo");
+    assert_eq!(cfg_cli.endpoint, "https://llm.selfware.design/v1");
+    assert!(
+        requires_explicit_unattended_provider_decision(&cfg_cli, false),
+        "`--model foo` alone must NOT satisfy explicit unattended provider consent"
+    );
+    let err_cli = enforce_unattended_provider_decision(&cfg_cli, false)
+        .expect_err("`--model foo` alone must refuse unattended execution");
+    assert_eq!(
+        crate::errors::get_exit_code(&err_cli),
+        crate::errors::EXIT_CONFIRMATION_REQUIRED
+    );
+
+    // Case 2: `SELFWARE_MODEL=foo` env override alone while endpoint remains compiled hosted default.
+    let mut cfg_env = Config {
+        model: "foo".to_string(),
+        ..Config::default()
+    };
+    cfg_env.sources.set(
+        "model",
+        crate::config::ConfigSource::EnvVar("SELFWARE_MODEL".into()),
+    );
+    assert!(
+        requires_explicit_unattended_provider_decision(&cfg_env, false),
+        "`SELFWARE_MODEL=foo` alone must NOT satisfy explicit unattended provider consent"
+    );
+    let err_env = enforce_unattended_provider_decision(&cfg_env, false)
+        .expect_err("`SELFWARE_MODEL=foo` alone must refuse unattended execution");
+    assert_eq!(
+        crate::errors::get_exit_code(&err_env),
+        crate::errors::EXIT_CONFIRMATION_REQUIRED
+    );
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "zero HTTP requests may occur before unattended provider refusal"
+    );
+
+    // Control: explicit `--endpoint` satisfies the provider choice gate.
+    let cli_explicit = Cli::try_parse_from([
+        "selfware",
+        "--endpoint",
+        "http://127.0.0.1:8000/v1",
+        "--model",
+        "foo",
+        "-p",
+        "hello",
+    ])
+    .unwrap();
+    let mut cfg_explicit = Config::default();
+    apply_session_model_overrides(&cli_explicit, &mut cfg_explicit).unwrap();
+    assert!(!requires_explicit_unattended_provider_decision(
+        &cfg_explicit,
+        false
+    ));
+    srv.abort();
+    let _ = env_guard;
+}
+
+#[tokio::test]
+async fn s3_1_hosted_provisioning_applies_verified_context_length_and_blocks_offline_zero_egress() {
+    use crate::boot::wizard::{ReadinessVerificationOutcome, ScriptedIo};
+    use crate::boot::ReadinessEvidenceLevel;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let _clear_env = crate::test_support::EnvGuard::clear_selfware_env();
+    let tmp = tempfile::tempdir().unwrap();
+    let boot_cache = tmp.path().join("boot_cache");
+    std::fs::create_dir_all(&boot_cache).unwrap();
+
+    // 1. Offline mode blocks hosted provisioning BEFORE calling `verify_readiness_fn`.
+    let probes = Arc::new(AtomicUsize::new(0));
+    let probes_cb = Arc::clone(&probes);
+    let mut offline_cfg = Config::default();
+    offline_cfg.agent.offline_mode = true;
+    let mut io_off = ScriptedIo::default();
+    let off_err = execute_informed_provisioning_choice_with_readiness_hook(
+        &mut io_off,
+        ProvisioningChoice::UseHostedEndpoint {
+            endpoint: "https://llm.selfware.design/v1".to_string(),
+            model: "deepseek-v4.1-flash".to_string(),
+        },
+        &mut offline_cfg,
+        &boot_cache,
+        None,
+        |_ep, _m| async { unreachable!() },
+        |_dir, _s| async { unreachable!() },
+        |_m, _c, _u| async { unreachable!() },
+        move |_ep, _m, _k| {
+            let probes_cb = Arc::clone(&probes_cb);
+            async move {
+                probes_cb.fetch_add(1, Ordering::SeqCst);
+                unreachable!("hosted readiness probe must never run in offline mode")
+            }
+        },
+    )
+    .await
+    .expect_err("offline hosted provisioning must fail closed");
+    assert_eq!(probes.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        crate::errors::get_exit_code(&off_err),
+        crate::errors::EXIT_SAFETY_ERROR
+    );
+
+    // 2. Online hosted provisioning applies verified `context_length` and clamps `max_tokens`.
+    let mut cfg = Config {
+        max_tokens: 65_536,
+        ..Config::default()
+    };
+    let mut io = ScriptedIo::default();
+    let res = execute_informed_provisioning_choice_with_readiness_hook(
+        &mut io,
+        ProvisioningChoice::UseHostedEndpoint {
+            endpoint: "https://llm.selfware.design/v1".to_string(),
+            model: "requested-alias".to_string(),
+        },
+        &mut cfg,
+        &boot_cache,
+        None,
+        |_ep, _m| async { unreachable!() },
+        |_dir, _s| async { unreachable!() },
+        |_m, _c, _u| async { unreachable!() },
+        |_ep, _m, _k| async move {
+            ReadinessVerificationOutcome {
+                level: ReadinessEvidenceLevel::FirstTaskVerified,
+                served_model: Some("served-hosted-model".to_string()),
+                context_length: Some(32_768),
+                endpoint_verified: true,
+                tool_use_verified: true,
+                first_task_verified: true,
+                stub_rejected: false,
+                latency_ms: 12,
+                detail: "verified".to_string(),
+                stage_notes: Vec::new(),
+            }
+        },
+    )
+    .await
+    .expect("verified hosted readiness should succeed");
+    assert_eq!(
+        res,
+        ProvisioningExecutionOutcome::ContinueSession {
+            boot_server_started: false
+        }
+    );
+    assert_eq!(cfg.model, "served-hosted-model");
+    assert_eq!(cfg.context_length, 32_768);
+    assert_eq!(cfg.max_tokens, 16_384);
+}
+
+#[test]
+fn s3_2_s3_5_early_cli_resolves_workdir_config_accessibility_ndjson_report_only_and_verification_summary(
+) {
+    let env_guard = crate::test_support::EnvGuard::capture(&[
+        "SELFWARE_CONFIG",
+        "SELFWARE_ASCII",
+        "SELFWARE_REDUCED_MOTION",
+        "REDUCE_MOTION",
+        "CI",
+        "NO_COLOR",
+        "TERM",
+        "SELFWARE_DOCTOR_REPORT_ONLY",
+    ]);
+    env_guard.remove("SELFWARE_CONFIG");
+    env_guard.remove("SELFWARE_ASCII");
+    env_guard.remove("SELFWARE_REDUCED_MOTION");
+    env_guard.remove("REDUCE_MOTION");
+    env_guard.remove("CI");
+    env_guard.remove("NO_COLOR");
+    env_guard.set("TERM", "xterm-256color");
+    env_guard.remove("SELFWARE_DOCTOR_REPORT_ONLY");
+
+    // 1. `-C` + relative `--config` resolves against original_cwd (what `guide` now receives).
+    let tmp = tempfile::tempdir().unwrap();
+    let orig_cwd = tmp.path().join("caller_cwd");
+    std::fs::create_dir_all(&orig_cwd).unwrap();
+    let rel_cfg = orig_cwd.join("configs").join("custom.toml");
+    std::fs::create_dir_all(rel_cfg.parent().unwrap()).unwrap();
+    std::fs::write(
+        &rel_cfg,
+        r#"[ui]
+ascii_only = true
+no_color = true
+reduced_motion = true
+keyboard_only = true
+"#,
+    )
+    .unwrap();
+
+    let resolved = resolve_config_path(Some("configs/custom.toml"), true, Some(&orig_cwd))
+        .expect("resolved -C relative config path");
+    assert_eq!(std::path::Path::new(&resolved), rel_cfg.as_path());
+
+    // 2. Early `[ui]` accessibility settings (`ascii_only`, `no_color`, `reduced_motion`)
+    // load and apply before early-return subcommands (`guide`, `engine`, `models`).
+    let peeked = peek_config_ui_accessibility(
+        Some("configs/custom.toml"),
+        Some(&resolved),
+        Some(&orig_cwd),
+    );
+    assert_eq!(peeked.ascii_only, Some(true));
+    assert_eq!(peeked.no_color, Some(true));
+    assert_eq!(peeked.reduced_motion, Some(true));
+    assert_eq!(peeked.keyboard_only, Some(true));
+
+    let cli_guide = Cli::try_parse_from(["selfware", "guide"]).unwrap();
+    apply_production_ui_accessibility_with_peeked(
+        &cli_guide,
+        peeked.ui.as_ref(),
+        Some(&peeked),
+        false,
+    );
+    assert!(crate::ui::is_ascii_only_enabled());
+    assert!(crate::ui::is_no_color_enabled());
+    assert!(crate::ui::is_reduced_motion_enabled());
+    assert!(crate::ui::is_keyboard_only_mouse_disabled());
+
+    // Reset global UI latches so subsequent tests see clean defaults.
+    apply_production_ui_accessibility_with_peeked(&cli_guide, None, None, false);
+
+    // 3. `stream-json` emits single-line NDJSON while `json` stays pretty-printed.
+    let sample = serde_json::json!({"ok": true, "nested": {"items": [1, 2, 3]}});
+    let ndjson = format_cli_json_payload(&sample, true).unwrap();
+    assert!(
+        !ndjson.contains('\n'),
+        "NDJSON must be single-line: {ndjson}"
+    );
+    let pretty = format_cli_json_payload(&sample, false).unwrap();
+    assert!(pretty.contains('\n'));
+
+    // 4. `doctor --report-only` and `llm-doctor --report-only` parse cleanly and latch report-only mode.
+    match parse_cli_with_early_json_args(["selfware", "llm-doctor", "--report-only"]) {
+        EarlyCliParseOutcome::Parsed { cli, .. } => {
+            assert!(matches!(cli.command, Some(Commands::LlmDoctor)));
+            assert!(is_doctor_report_only_requested());
+        }
+        _ => panic!("expected Parsed outcome for llm-doctor --report-only"),
+    }
+    set_doctor_report_only_requested(false);
+
+    // 5. `A-P2-14` (`AG-5`): `session_result_json_with_verification` and `render_run_summary`
+    // emit `VerificationSummary` in both JSON/NDJSON and text run summaries.
+    let summary = crate::agent::RunSummary {
+        iterations: 3,
+        turns: 3,
+        max_iterations: 16,
+        budget_extended: false,
+        files_changed: vec!["src/lib.rs".to_string()],
+        verification: Some((true, 2)),
+        verification_checks: vec!["cargo check".to_string(), "cargo test --lib".to_string()],
+        verification_informational: false,
+        preexisting_failures: vec!["cargo test --lib (1 pre-existing)".to_string()],
+        vision_calls: None,
+        total_tokens: 150,
+        token_accounting_complete: true,
+        cost_usd: None,
+        cost_complete: true,
+        unmetered_attempts: 0,
+        call_latency: None,
+        requirements_audit: None,
+        grounding: None,
+        context_summaries_disabled_after: None,
+        reflection_disabled_after: None,
+        synthesis_disabled_after: None,
+        budgets: crate::agent::RunBudgets::default(),
+        hit_iteration_cap: false,
+        resources: None,
+        paused: None,
+        edited_task: None,
+        finish_stall_outcome: None,
+        finish_stall_detail: None,
+        done_check: None,
+        review_coverage: None,
+        workloads: Vec::new(),
+        openrouter_savings: None,
+    };
+    let ver = summary
+        .verification_summary()
+        .expect("VerificationSummary produced");
+    assert!(!ver.passed);
+    assert!(ver.pre_existing_only);
+    assert_eq!(ver.checks, 2);
+
+    let sr = headless::SessionResult {
+        session_id: "sess-ver".to_string(),
+        exit_status: 0,
+        stop_reason: "REAL_EDIT".to_string(),
+        num_turns: 3,
+        patch_bytes: 24,
+        patch_lines: 2,
+        usage: crate::observability::dashboard::TokenUsage::default(),
+        model: "mock-coder".to_string(),
+        duration_ms: 420,
+        failure_mode: None,
+        artifact_dir: None,
+        outcome: "completed".to_string(),
+        files_changed: 1,
+        patch_baseline: "task_start".to_string(),
+        token_accounting_complete: true,
+        answer: Some("done".to_string()),
+        requirements_audit: None,
+        partial: None,
+        resources: None,
+        task_edited: None,
+        review_coverage: None,
+        done_check: None,
+        backend_changes: Vec::new(),
+        queued_work_pending: Vec::new(),
+        queued_work_restored: Vec::new(),
+    };
+    let sr_line =
+        session_result_json_with_verification(&sr, None, Some(&ver)).expect("single-line NDJSON");
+    assert!(!sr_line.contains('\n'));
+    let parsed_sr: serde_json::Value = serde_json::from_str(&sr_line).unwrap();
+    assert_eq!(parsed_sr["verification"]["passed"], false);
+    assert_eq!(parsed_sr["verification"]["pre_existing_only"], true);
+    assert_eq!(parsed_sr["verification"]["checks"], 2);
+
+    let text_summary = render_run_summary(&summary, None);
+    assert!(
+        text_summary.contains("failing before the task too"),
+        "{text_summary}"
+    );
+    let _ = env_guard;
 }

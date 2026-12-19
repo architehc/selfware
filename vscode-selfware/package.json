@@ -38,6 +38,17 @@
         { "id": "selfware.context", "name": "Context Window" },
         { "id": "selfware.actions", "name": "Actions" }
       ]
+    },
+    "configuration": {
+      "title": "Selfware",
+      "properties": {
+        "selfware.binaryPath": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "description": "Absolute path to a trusted external selfware executable (selfware or selfware.exe) outside all opened workspace folders. Workspace and folder overrides are refused."
+        }
+      }
     }
   },
   "scripts": {

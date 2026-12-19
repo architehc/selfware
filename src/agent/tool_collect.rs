@@ -8,6 +8,86 @@ use crate::tool_parser::ParseRejection;
 
 pub(super) type CollectedToolCall = (String, String, Option<String>);
 
+/// Deterministically rewrite colliding native `tool_call_id`s within a single
+/// assistant turn by appending `_dup1`, `_dup2`, ... while avoiding any ID
+/// already present in the batch (`AG-6`). Idempotent when all IDs are unique.
+pub(crate) fn deduplicate_tool_call_ids(calls: &mut [crate::api::types::ToolCall]) -> bool {
+    let mut reserved: std::collections::HashSet<String> = calls
+        .iter()
+        .filter(|tc| !tc.id.is_empty() && !tc.id.starts_with("parsed_"))
+        .map(|tc| tc.id.clone())
+        .collect();
+    let mut seen: std::collections::HashSet<String> =
+        std::collections::HashSet::with_capacity(calls.len());
+    let mut changed = false;
+    for tc in calls.iter_mut() {
+        if tc.id.is_empty() || tc.id.starts_with("parsed_") {
+            continue;
+        }
+        if !seen.insert(tc.id.clone()) {
+            let base = tc.id.clone();
+            let mut suffix_idx = 1usize;
+            let replacement = loop {
+                let candidate = format!("{base}_dup{suffix_idx}");
+                if !reserved.contains(&candidate) && !seen.contains(&candidate) {
+                    break candidate;
+                }
+                suffix_idx += 1;
+            };
+            warn!(
+                "Rewriting duplicate native tool_call_id '{}' -> '{}' for '{}'",
+                base, replacement, tc.function.name
+            );
+            reserved.insert(replacement.clone());
+            seen.insert(replacement.clone());
+            tc.id = replacement;
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Counterpart of [`deduplicate_tool_call_ids`] for `(name, args, Option<id>)` triples (`AG-6`).
+pub(crate) fn deduplicate_collected_tool_call_ids(calls: &mut [CollectedToolCall]) -> bool {
+    let mut reserved: std::collections::HashSet<String> = calls
+        .iter()
+        .filter_map(|(_, _, id)| id.as_ref())
+        .filter(|id| !id.is_empty() && !id.starts_with("parsed_"))
+        .cloned()
+        .collect();
+    let mut seen: std::collections::HashSet<String> =
+        std::collections::HashSet::with_capacity(calls.len());
+    let mut changed = false;
+    for (name, _, id_opt) in calls.iter_mut() {
+        let Some(ref mut id) = id_opt else {
+            continue;
+        };
+        if id.is_empty() || id.starts_with("parsed_") {
+            continue;
+        }
+        if !seen.insert(id.clone()) {
+            let base = id.clone();
+            let mut suffix_idx = 1usize;
+            let replacement = loop {
+                let candidate = format!("{base}_dup{suffix_idx}");
+                if !reserved.contains(&candidate) && !seen.contains(&candidate) {
+                    break candidate;
+                }
+                suffix_idx += 1;
+            };
+            warn!(
+                "Rewriting duplicate collected tool_call_id '{}' -> '{}' for '{}'",
+                base, replacement, name
+            );
+            reserved.insert(replacement.clone());
+            seen.insert(replacement.clone());
+            *id = replacement;
+            changed = true;
+        }
+    }
+    changed
+}
+
 impl Agent {
     /// Collect tool calls from a model response into the agent's internal
     /// `(name, args, id)` triples.
@@ -77,6 +157,7 @@ impl Agent {
                     false
                 }
             });
+            deduplicate_tool_call_ids(&mut extracted);
         }
 
         // Fallback: when the content branch produced nothing (no call and no

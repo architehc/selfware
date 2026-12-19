@@ -1,7 +1,7 @@
 # App Store & Google Play Privacy, Security & Compliance Declarations — Selfware Substrate
 
 > **Application / Bundle Identifier:** `design.selfware.substrate`  
-> **Platforms:** iOS / iPadOS `16.0+` (`arm64`) · Android `10+` (`minSdk = 29`, `targetSdk = 35`, `arm64-v8a`, Android 15/16 16 KB page-size compliant)  
+> **Platforms:** iOS / iPadOS `17.0+` (`arm64`, iPhone XS / A12 Bionic and newer) · Android `10+` (`minSdk = 29`, `targetSdk = 35`, `arm64-v8a`, Android 15/16 16 KB page-size compliant)  
 > **Privacy Posture:** **Air-Gap Hard Lock ON by default** (`PrivacyMode::SovereignDeviceOnly`, **`0 B` ambient cloud egress**, zero analytics/crash/ad SDKs, zero accounts)  
 > **Evidence Standard:** Every claim below is anchored to checked-in source files, Core Lean 4 theorems (`formal/*.lean`), and directly measured verification receipts (`AGENTS.md` Rules 3 & 4).
 
@@ -66,7 +66,7 @@ Bundled into `SelfwareSubstrate.app/PrivacyInfo.xcprivacy` via `mobile/ios/Selfw
 ### 2.4 iOS `Info.plist` / `project.yml` Usage Rationales & Release Entitlements
 
 - **Usage Descriptions (`mobile/ios/SelfwareSubstrateApp/project.yml` & `Info.plist`):** `NSMicrophoneUsageDescription`, `NSSpeechRecognitionUsageDescription`, `NSLocalNetworkUsageDescription`, `NSFaceIDUsageDescription`, `NSCameraUsageDescription`, `NSBluetoothAlwaysUsageDescription`, `NSMotionUsageDescription`, `NFCReaderUsageDescription`, and `NSLocationWhenInUseUsageDescription` — all explicitly enforce foreground/on-device processing with `0 B` cloud egress.
-- **Export Compliance Key (`project.yml`):** `ITSAppUsesNonExemptEncryption: false` (requires completing Path A — 15 CFR § 742.15(b) public open-source notification — or Path B — 15 CFR § 740.17(b)(1) — as detailed in Section 5 before commercial distribution).
+- **Export Compliance Key (`project.yml` & `Info.plist`):** `ITSAppUsesNonExemptEncryption: false` is set in `mobile/ios/SelfwareSubstrateApp/project.yml` (`:64`) and `Info.plist` (`:28–29`), **but no BIS/NSA export-compliance filing receipt is checked into git** (`AGENTS.md` Rule 3: honest compliance status). Retaining `ITSAppUsesNonExemptEncryption = false` on a release archive is valid **only after** completing and archiving Path A (15 CFR § 742.15(b) public open-source notification to BIS & NSA) or Path B (15 CFR § 740.17(b)(1) ECCN `5D992.c` self-classification + France ANSSI import review) in the release compliance dossier as detailed in Section 5; unnotified or closed-source distributions must remove `ITSAppUsesNonExemptEncryption = false` (or set `true`) before submitting to App Store Connect.
 - **Entitlements (`mobile/ios/SelfwareSubstrateApp/Resources/SelfwareSubstrate.release.entitlements`):**
   - `com.apple.developer.kernel.increased-memory-limit = true` (raises iOS Jetsam headroom on 8–12 GB iPhones for Tier 3 MedGemma 2 E4B local weights).
   - `com.apple.developer.nfc.readersession.formats = ["NDEF", "TAG"]` (foreground-only CoreNFC tag check-ins).
@@ -166,7 +166,7 @@ Audited directly from `crates/selfware-mobile/Cargo.toml`, `crates/selfware-mobi
 
 ### 5.2 Regulatory Compliance Paths (EAR 15 CFR § 740.17(b) & § 742.15(b))
 
-Because `aes-gcm 0.10`, `ml-kem 0.3.4`, and `ml-dsa 0.1.2` are statically linked pure-Rust crates inside `SelfwareCore.xcframework` / `libselfware_mobile.so` (i.e., **not** exclusively calling Apple/Android OS cryptography APIs), follow **one** of these verified compliance paths before marking `ITSAppUsesNonExemptEncryption = false` in `Info.plist`:
+Because `aes-gcm 0.10`, `ml-kem 0.3.4`, and `ml-dsa 0.1.2` are statically linked pure-Rust crates inside `SelfwareCore.xcframework` / `libselfware_mobile.so` (i.e., **not** exclusively calling Apple/Android OS cryptography APIs), note the honest repository posture (`AGENTS.md` Rule 3): `mobile/ios/SelfwareSubstrateApp/Info.plist` and `project.yml` currently declare `ITSAppUsesNonExemptEncryption = false` for open-source MIT builds, **and no BIS/NSA compliance filing receipt is checked into this repository**. Release engineering **must** complete and archive **one** of the two compliance paths below in the external release dossier prior to uploading any `.ipa` with `ITSAppUsesNonExemptEncryption = false` (or else remove/set `ITSAppUsesNonExemptEncryption = true` for App Store Connect questionnaire review):
 
 1. **Path A — Publicly Available Open-Source Notification (15 CFR § 742.15(b)) [Recommended for Open-Source MIT Releases]:**
    - `selfware` is MIT-licensed open-source software publicly published at `https://github.com/architehc/selfware`.

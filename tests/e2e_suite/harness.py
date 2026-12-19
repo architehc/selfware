@@ -781,9 +781,11 @@ def make_minimal_gguf_v3(
         _gguf_kv_u32("general.file_type", file_type),
         _gguf_kv_u32(f"{architecture}.context_length", context_length),
         _gguf_kv_u32(f"{architecture}.embedding_length", embedding_length),
+        _gguf_kv_u32(f"{architecture}.feed_forward_length", embedding_length * 4),
         _gguf_kv_u32(f"{architecture}.block_count", block_count),
         _gguf_kv_u32(f"{architecture}.attention.head_count", head_count),
         _gguf_kv_u32(f"{architecture}.attention.head_count_kv", head_count_kv),
+        _gguf_kv_u32(f"{architecture}.attention.sliding_window", 512),
     ]
     # 1 tiny F32 tensor [4, 4] -> 64 bytes
     tensor_desc = (

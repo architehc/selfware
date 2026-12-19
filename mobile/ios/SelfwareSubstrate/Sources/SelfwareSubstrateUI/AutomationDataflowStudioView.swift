@@ -1914,7 +1914,7 @@ public enum AutomationDataflowEngine {
                 } else {
                     statusByNode[nodeId] = .pass
                     let kvTag = node.peakRamMb > 0 ? " · \(node.kvPrecision.displayLabel)" : ""
-                    reasonByNode[nodeId] = "Executed locally in \(node.peakRamMb) MB\(kvTag)."
+                    reasonByNode[nodeId] = "Dry-Run simulated locally in \(node.peakRamMb) MB\(kvTag) (foreground simulation only)."
                     ramByNode[nodeId] = node.peakRamMb
                     taintByNode[nodeId] = node.emittedTaint
                 }
@@ -2069,6 +2069,7 @@ public struct AutomationDataflowStudioState: Equatable, Sendable, CustomStringCo
     public var isCompactDrawerExpanded: Bool
     public var isChromeCollapsed: Bool
     public var statusBanner: String
+    public var osSchedulerReceipt: SovereignOsSchedulerRegistrationReceipt
 
     public init(
         graphs: [AutomationDataflowGraph],
@@ -2080,7 +2081,8 @@ public struct AutomationDataflowStudioState: Equatable, Sendable, CustomStringCo
         showHeartbeatMarkdown: Bool = false,
         isCompactDrawerExpanded: Bool = true,
         isChromeCollapsed: Bool = false,
-        statusBanner: String = "SADG v1 ready · 4 permanent blueprints · \(AutomationDataflowTokens.zeroBytesCloudNbsp)"
+        statusBanner: String = "SADG v1 ready · \(SovereignBackgroundSchedulerTokens.manualForegroundOnlyLabel) · \(AutomationDataflowTokens.zeroBytesCloudNbsp)",
+        osSchedulerReceipt: SovereignOsSchedulerRegistrationReceipt = .unregisteredManualOnly
     ) {
         self.graphs = graphs
         self.selectedGraphId = selectedGraphId
@@ -2092,6 +2094,7 @@ public struct AutomationDataflowStudioState: Equatable, Sendable, CustomStringCo
         self.isCompactDrawerExpanded = isCompactDrawerExpanded
         self.isChromeCollapsed = isChromeCollapsed
         self.statusBanner = statusBanner
+        self.osSchedulerReceipt = osSchedulerReceipt
     }
 
     public static func sampleDeterministicState(
@@ -2182,9 +2185,13 @@ public struct AutomationDataflowStudioState: Equatable, Sendable, CustomStringCo
 
     public mutating func toggleGlobalKillSwitch() {
         globalKillSwitchActive.toggle()
-        statusBanner = globalKillSwitchActive
-            ? "Global Kill-Switch ARMED — all crons & triggers paused unconditionally (ADG5)."
-            : "Global Kill-Switch released — active flows armed locally (\(AutomationDataflowTokens.zeroBytesCloudNbsp))."
+        if globalKillSwitchActive {
+            statusBanner = "Global Kill-Switch ON — all crons & triggers paused unconditionally (ADG5)."
+        } else if osSchedulerReceipt.hasSubmittedOsJob {
+            statusBanner = "Global Kill-Switch released — \(osSchedulerReceipt.honestStatusLabel) (\(AutomationDataflowTokens.zeroBytesCloudNbsp))."
+        } else {
+            statusBanner = "Global Kill-Switch released — \(SovereignBackgroundSchedulerTokens.manualForegroundOnlyLabel) (\(AutomationDataflowTokens.zeroBytesCloudNbsp))."
+        }
     }
 
     public mutating func toggleActiveGraphPaused() {
@@ -2502,6 +2509,12 @@ public struct AutomationDataflowStudioView: View {
             if dynamicTypeSize.isAccessibilitySize {
                 HonestStatusBadge(AutomationDataflowTokens.zeroBytesCloudNbsp, level: .verified)
             }
+
+            HonestStatusBadge(
+                state.osSchedulerReceipt.honestStatusLabel,
+                level: state.osSchedulerReceipt.isOsRegistered ? .verified : .info
+            )
+            .accessibilityIdentifier("sadg_os_scheduler_posture_badge")
 
             // Global Kill-Switch Banner ("Pause All Cron & Triggers")
             Button {

@@ -226,10 +226,9 @@ pub(crate) const DENIED_ENV_VARS: &[&str] = &[
 ///
 /// Direct code-injection and config-swap hooks in [`DENIED_ENV_VARS`] are
 /// always rejected. `PATH`, `LD_LIBRARY_PATH`, and `PYTHONPATH` are permitted
-/// for background daemon/server processes when their entries point to standard
-/// system or workspace-relative directories, and rejected when any entry
-/// points into world-writable temp directories (`/tmp`, `/var/tmp`,
-/// `/dev/shm`) or uses `..` traversal.
+/// for background daemon/server processes only when every segment is a non-empty
+/// absolute directory outside temp/shared/downloads paths, contains no `.` or
+/// `..` relative traversal, and is not world-writable (`mode & 0o002 != 0`).
 pub(crate) fn is_denied_process_env_var(name: &str, value: Option<&str>) -> bool {
     if name.is_empty()
         || name.contains('=')
@@ -246,27 +245,97 @@ pub(crate) fn is_denied_process_env_var(name: &str, value: Option<&str>) -> bool
         let Some(val) = value else {
             return true;
         };
-        return split_path_list_portable(val).into_iter().any(|entry| {
-            let trimmed = entry.trim().trim_matches('"');
-            let lower = trimmed.to_ascii_lowercase().replace('\\', "/");
-            lower == "/tmp"
-                || lower.starts_with("/tmp/")
-                || lower == "/var/tmp"
-                || lower.starts_with("/var/tmp/")
-                || lower == "/dev/shm"
-                || lower.starts_with("/dev/shm/")
-                || lower.ends_with("/windows/temp")
-                || lower.contains("/windows/temp/")
-                || lower.ends_with("/appdata/local/temp")
-                || lower.contains("/appdata/local/temp/")
-                || lower == "%temp%"
-                || lower.starts_with("%temp%/")
-                || lower == "%tmp%"
-                || lower.starts_with("%tmp%/")
-                || trimmed.split(['/', '\\']).any(|seg| seg == "..")
-        });
+        if val.trim().is_empty() {
+            return true;
+        }
+        return split_path_list_portable(val)
+            .into_iter()
+            .any(is_unsafe_process_env_path_segment);
     }
     DENIED_ENV_VARS.contains(&upper.as_str())
+}
+
+fn is_disallowed_env_path_location(lower_slash: &str) -> bool {
+    lower_slash == "/tmp"
+        || lower_slash.starts_with("/tmp/")
+        || lower_slash == "/private/tmp"
+        || lower_slash.starts_with("/private/tmp/")
+        || lower_slash == "/var/tmp"
+        || lower_slash.starts_with("/var/tmp/")
+        || lower_slash == "/private/var/tmp"
+        || lower_slash.starts_with("/private/var/tmp/")
+        || lower_slash == "/dev/shm"
+        || lower_slash.starts_with("/dev/shm/")
+        || lower_slash == "/run/shm"
+        || lower_slash.starts_with("/run/shm/")
+        || lower_slash == "/users/shared"
+        || lower_slash.starts_with("/users/shared/")
+        || lower_slash == "~/downloads"
+        || lower_slash.starts_with("~/downloads/")
+        || ((lower_slash.starts_with("/users/") || lower_slash.starts_with("/home/"))
+            && (lower_slash.ends_with("/downloads") || lower_slash.contains("/downloads/")))
+        || lower_slash.ends_with("/windows/temp")
+        || lower_slash.contains("/windows/temp/")
+        || lower_slash.ends_with("/appdata/local/temp")
+        || lower_slash.contains("/appdata/local/temp/")
+        || lower_slash == "%temp%"
+        || lower_slash.starts_with("%temp%/")
+        || lower_slash == "%tmp%"
+        || lower_slash.starts_with("%tmp%/")
+}
+
+fn is_unsafe_process_env_path_segment(entry: &str) -> bool {
+    let trimmed = entry.trim().trim_matches('"').trim_matches('\'');
+    if trimmed.is_empty() {
+        return true;
+    }
+    let bytes = trimmed.as_bytes();
+    let is_win_abs = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'/' | b'\\');
+    let is_unix_abs = trimmed.starts_with('/');
+    if !is_unix_abs && !is_win_abs {
+        // Reject relative segments (`.`, `./...`, `../...`, `~/...`, bare names).
+        return true;
+    }
+    if trimmed
+        .split(['/', '\\'])
+        .any(|seg| seg == "." || seg == "..")
+    {
+        return true;
+    }
+    let lower = trimmed
+        .trim_end_matches(['/', '\\'])
+        .to_ascii_lowercase()
+        .replace('\\', "/");
+    if is_disallowed_env_path_location(&lower) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(meta) = std::fs::metadata(trimmed) {
+            if (meta.mode() & 0o002) != 0 {
+                return true;
+            }
+        }
+        if let Ok(canon) = std::fs::canonicalize(trimmed) {
+            let canon_lower = canon
+                .to_string_lossy()
+                .trim_end_matches('/')
+                .to_ascii_lowercase();
+            if is_disallowed_env_path_location(&canon_lower) {
+                return true;
+            }
+            if let Ok(cmeta) = std::fs::metadata(&canon) {
+                if (cmeta.mode() & 0o002) != 0 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Split a `PATH` / `PYTHONPATH` / `LD_LIBRARY_PATH` value across both `;` and `:`
@@ -1604,53 +1673,38 @@ impl SafetyChecker {
             // (`tools::patch_apply::git_patch_paths`), which is authoritative.
             "patch_apply" => {
                 let args: serde_json::Value = serde_json::from_str(&call.function.arguments)?;
-                if let Some(diff) = args.get("diff").and_then(|v| v.as_str()) {
-                    let unquoted = |p: &str| -> Result<()> {
-                        if p.starts_with('"') {
-                            return Err(SelfwareError::Safety(SafetyError::PathInvalidEncoding {
-                                reason: format!("C-quoted patch header name {p}"),
+                let has_diff_or_extra_fields = args.get("diff").is_some()
+                    || args
+                        .as_object()
+                        .is_some_and(|obj| obj.keys().any(|k| k != "allow_3way"));
+                if has_diff_or_extra_fields {
+                    match crate::tools::patch_apply::extract_authoritative_patch_rel_targets(&args)
+                    {
+                        Ok(rel_targets) => {
+                            for target in &rel_targets {
+                                reject_gitdir_pointer_write_path(target)?;
+                                self.check_path(target)?;
+                            }
+                        }
+                        Err(err) => {
+                            let msg = err.to_string();
+                            if msg.contains("quoted or control-character") {
+                                return Err(SelfwareError::Safety(
+                                    SafetyError::PathInvalidEncoding { reason: msg },
+                                ));
+                            }
+                            if msg.contains("parent-directory") {
+                                return Err(SelfwareError::Safety(SafetyError::PathTraversal {
+                                    path: msg,
+                                }));
+                            }
+                            return Err(SelfwareError::Safety(SafetyError::BlockedPath {
+                                path: msg,
                             }));
                         }
-                        Ok(())
-                    };
-                    let mut old_path: Option<String> = None;
-                    for line in diff.lines() {
-                        if let Some(rest) = line.strip_prefix("--- ") {
-                            let p = rest.split('\t').next().unwrap_or("").trim();
-                            unquoted(p)?;
-                            let p = p.strip_prefix("a/").unwrap_or(p);
-                            old_path = if p.is_empty() || p == "/dev/null" {
-                                None
-                            } else {
-                                Some(p.to_string())
-                            };
-                        } else if let Some(rest) = line.strip_prefix("+++ ") {
-                            let p = rest.trim();
-                            unquoted(p)?;
-                            let p = p.trim_start_matches("b/");
-                            if p.is_empty() || p == "/dev/null" {
-                                // Deletion: validate the old file path.
-                                if let Some(old) = old_path.take() {
-                                    self.check_path(&old)?;
-                                }
-                            } else {
-                                reject_gitdir_pointer_write_path(p)?;
-                                self.check_path(p)?;
-                            }
-                            old_path = None;
-                        } else if let Some(p) =
-                            ["copy from ", "copy to ", "rename from ", "rename to "]
-                                .iter()
-                                .find_map(|header| line.strip_prefix(header))
-                        {
-                            let p = p.trim();
-                            unquoted(p)?;
-                            if line.starts_with("copy to ") || line.starts_with("rename to ") {
-                                reject_gitdir_pointer_write_path(p)?;
-                            }
-                            self.check_path(p)?;
-                        }
                     }
+                }
+                if let Some(diff) = args.get("diff").and_then(|v| v.as_str()) {
                     self.check_content_for_secrets(diff)?;
                 }
             }
@@ -13369,5 +13423,81 @@ mod outbound_credential_shape_tests {
             checker.check_tool_call(&compose_outside).is_err(),
             "compose_up targeting ../../etc/docker-compose.yml must be blocked by SafetyChecker"
         );
+    }
+
+    #[test]
+    fn s4_process_env_path_list_rejects_empty_relative_shared_downloads_and_world_writable() {
+        for var in ["PATH", "LD_LIBRARY_PATH", "PYTHONPATH"] {
+            for denied_val in [
+                "",
+                ":/usr/bin",
+                "/usr/bin:",
+                "/usr/bin::/bin",
+                ".",
+                "./bin",
+                "../bin",
+                "relative/lib",
+                "/usr/bin:.",
+                "~/Downloads",
+                "~/Downloads/bin",
+                "/Users/Shared",
+                "/Users/Shared/lib",
+                "/Users/alice/Downloads",
+                "/home/alice/Downloads/pkg",
+                "/var/tmp",
+                "/var/tmp/evil",
+                "/private/tmp",
+                "/private/var/tmp/evil",
+            ] {
+                assert!(
+                    super::is_denied_process_env_var(var, Some(denied_val)),
+                    "expected `{var}={denied_val}` to be denied"
+                );
+            }
+
+            assert!(
+                !super::is_denied_process_env_var(var, Some("/usr/bin:/bin:/usr/local/bin")),
+                "standard non-writable system directories must remain allowed for {var}"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let tmp_parent = tempfile::tempdir().unwrap();
+            // Ensure neither the parent nor world_dir is inside `/tmp` or `/var/tmp` if tempdir defaults there:
+            // create inside workspace target/ or check chmod 0o777 vs 0o755 in a dedicated dir under CARGO_MANIFEST_DIR/target!
+            let base_parent = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("target")
+                .join(format!("s4-env-test-{}", uuid::Uuid::new_v4().simple()));
+            std::fs::create_dir_all(&base_parent).unwrap();
+            std::fs::set_permissions(&base_parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let safe_dir = base_parent.join("safe_lib");
+            let world_dir = base_parent.join("world_writable_lib");
+            let sticky_world_dir = base_parent.join("sticky_world_writable_lib");
+            std::fs::create_dir_all(&safe_dir).unwrap();
+            std::fs::create_dir_all(&world_dir).unwrap();
+            std::fs::create_dir_all(&sticky_world_dir).unwrap();
+            std::fs::set_permissions(&safe_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::set_permissions(&world_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+            std::fs::set_permissions(&sticky_world_dir, std::fs::Permissions::from_mode(0o1777))
+                .unwrap();
+
+            assert!(
+                !super::is_denied_process_env_var("PYTHONPATH", Some(safe_dir.to_str().unwrap())),
+                "0o755 directory outside temp must be allowed"
+            );
+            assert!(
+                super::is_denied_process_env_var("PYTHONPATH", Some(world_dir.to_str().unwrap())),
+                "0o777 world-writable directory must be denied"
+            );
+            assert!(
+                super::is_denied_process_env_var("PATH", Some(sticky_world_dir.to_str().unwrap())),
+                "0o1777 sticky world-writable directory must also be denied"
+            );
+
+            let _ = std::fs::remove_dir_all(&base_parent);
+            drop(tmp_parent);
+        }
     }
 }

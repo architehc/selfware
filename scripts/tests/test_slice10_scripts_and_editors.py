@@ -644,6 +644,7 @@ class Slice10ScriptsAndEditorsTests(unittest.TestCase):
     def test_security_and_ci_workflows_pin_trivy_and_share_documented_audit_ignores(self):
         sec_text = (REPO_ROOT / ".github/workflows/security.yml").read_text()
         ci_text = (REPO_ROOT / ".github/workflows/ci.yml").read_text()
+        deny_text = (REPO_ROOT / "deny.toml").read_text()
 
         assert "aquasecurity/trivy-action@master" not in sec_text
         assert "aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25" in sec_text
@@ -652,12 +653,45 @@ class Slice10ScriptsAndEditorsTests(unittest.TestCase):
 
         sec_ignores = sorted(set(re.findall(r"--ignore\s+(RUSTSEC-\d{4}-\d{4})", sec_text)))
         ci_ignores = sorted(set(re.findall(r"--ignore\s+(RUSTSEC-\d{4}-\d{4})", ci_text)))
+
+        try:
+            import tomllib  # Python 3.11+
+
+            deny_cfg = tomllib.loads(deny_text)
+            deny_targets = list(deny_cfg["graph"]["targets"])
+            deny_all_features = bool(deny_cfg["graph"].get("all-features", False))
+            deny_ignores = sorted(set(deny_cfg["advisories"]["ignore"]))
+        except ModuleNotFoundError:
+            targets_m = re.search(r"targets\s*=\s*\[([^\]]+)\]", deny_text, re.S)
+            assert targets_m, "missing targets = [...] in deny.toml"
+            deny_targets = re.findall(r'"([^"]+)"', targets_m.group(1))
+            deny_all_features = bool(re.search(r"^\s*all-features\s*=\s*true\b", deny_text, re.M))
+            ignore_m = re.search(r"\[advisories\].*?ignore\s*=\s*\[([^\]]+)\]", deny_text, re.S)
+            assert ignore_m, "missing [advisories] ignore = [...] in deny.toml"
+            deny_ignores = sorted(set(re.findall(r'"(RUSTSEC-\d{4}-\d{4})"', ignore_m.group(1))))
+
+        for required_target in (
+            "x86_64-unknown-linux-gnu",
+            "aarch64-unknown-linux-gnu",
+            "x86_64-apple-darwin",
+            "aarch64-apple-darwin",
+            "x86_64-pc-windows-msvc",
+        ):
+            self.assertIn(required_target, deny_targets, f"missing {required_target} in deny.toml targets")
+        self.assertTrue(deny_all_features, "deny.toml [graph] must enable all-features = true")
+
         assert sec_ignores, "expected RUSTSEC ignores in security.yml"
-        assert sec_ignores == ci_ignores, f"divergent cargo-audit ignore lists: {sec_ignores} vs {ci_ignores}"
+        self.assertEqual(sec_ignores, ci_ignores, f"divergent cargo-audit ignore lists: {sec_ignores} vs {ci_ignores}")
+        self.assertEqual(
+            sec_ignores,
+            deny_ignores,
+            f"divergent deny.toml vs cargo-audit ignore lists: deny={deny_ignores} vs audit={sec_ignores}",
+        )
 
         for advisory in sec_ignores:
-            assert f"# - {advisory}:" in sec_text, f"{advisory} missing inline reason in security.yml"
-            assert f"# - {advisory}:" in ci_text, f"{advisory} missing inline reason in ci.yml"
+            self.assertIn(f"# - {advisory}:", sec_text, f"{advisory} missing inline reason in security.yml")
+            self.assertIn(f"# - {advisory}:", ci_text, f"{advisory} missing inline reason in ci.yml")
+            self.assertIn(f"# - {advisory}:", deny_text, f"{advisory} missing inline reason in deny.toml")
 
     def test_ci_parity_and_live_endpoint_scripts_enforce_honest_gates(self):
         parity_text = (REPO_ROOT / "scripts/check_ci_parity.sh").read_text()
@@ -673,8 +707,8 @@ class Slice10ScriptsAndEditorsTests(unittest.TestCase):
 
         assert "tests/e2e_suite/run_e2e.py" in ci_text
         assert "tests/e2e_suite/run_r1_r4_e2e.py" in ci_text
-        assert 'app.kubernetes.io/version: "0.9.22"' in k8s_text
-        assert 'image: ghcr.io/architehc/selfware:v0.9.22' in k8s_text
+        assert 'app.kubernetes.io/version: "0.9.23"' in k8s_text
+        assert 'image: ghcr.io/architehc/selfware:v0.9.23' in k8s_text
         assert "imagePullPolicy: IfNotPresent" in k8s_text
         assert "allowPrivilegeEscalation: false" in k8s_text
         assert "readOnlyRootFilesystem: true" in k8s_text
@@ -2256,6 +2290,713 @@ class Slice10ScriptsAndEditorsTests(unittest.TestCase):
                 )
                 self.assertNotEqual(res_sds.returncode, 0, f"expected --allow {bad_allow!r} to fail closed")
                 self.assertIn("invalid domain in --allow", res_sds.stderr)
+
+    def test_shard_r7_ci_release_mobile_precommit_docker_zed_and_editor_contracts(self):
+        import importlib.util
+        import sys
+        import types
+
+        ci_text = (REPO_ROOT / ".github/workflows/ci.yml").read_text()
+        sec_text = (REPO_ROOT / ".github/workflows/security.yml").read_text()
+        rel_text = (REPO_ROOT / ".github/workflows/release.yml").read_text()
+        mob_text = (REPO_ROOT / ".github/workflows/mobile-ci.yml").read_text()
+        parity_text = (REPO_ROOT / "scripts/check_ci_parity.sh").read_text()
+        rule1_gate_text = (REPO_ROOT / "scripts/check_rule1_gate.sh").read_text()
+        hooks_text = (REPO_ROOT / "scripts/install-hooks.sh").read_text()
+        precommit_yaml = (REPO_ROOT / ".pre-commit-config.yaml").read_text()
+        dockerignore_text = (REPO_ROOT / ".dockerignore").read_text()
+        contained_df = (REPO_ROOT / "deploy/contained/Dockerfile").read_text()
+        contained_sh = (REPO_ROOT / "deploy/contained/run-contained.sh").read_text()
+        zed_toml = (REPO_ROOT / "zed-extension/extension.toml").read_text()
+        zed_rs = (REPO_ROOT / "zed-extension/src/lib.rs").read_text()
+        zed_doc = (REPO_ROOT / "docs/zed-extension.md").read_text()
+        nvim_lua = (REPO_ROOT / "editors/neovim/selfware-codemap.lua").read_text()
+
+        # 1. MD #20 / BC-7 & MD #21 & P2-18: selfware-web, selfware-mobile, vscode-selfware, and v* tag CI parity
+        self.assertIn("tags: ['v*']", ci_text)
+        for required_web_cmd in (
+            "cargo fmt -p selfware-web -- --check",
+            "cargo clippy -p selfware-web --all-targets -- -D warnings",
+            "cargo test -p selfware-web",
+        ):
+            self.assertIn(required_web_cmd, ci_text)
+            self.assertIn(required_web_cmd, parity_text)
+        self.assertIn("cargo test -p selfware-mobile --lib", parity_text)
+        self.assertIn("vscode-selfware", parity_text)
+        self.assertIn("npm test", parity_text)
+        self.assertIn("vscode-extension:", ci_text)
+        self.assertIn("working-directory: vscode-selfware", ci_text)
+        self.assertIn("node-version: '20'", ci_text)
+        self.assertIn("npm test", ci_text)
+
+        # 2. MD #25 / BC-5 / BC-2 / MD #26 / P2-18: 40-char action SHA pins across release.yml, ci.yml, and security.yml
+        top_before_jobs = rel_text.split("\njobs:\n", 1)[0]
+        self.assertIn("permissions:\n  contents: read", top_before_jobs)
+        self.assertNotIn("id-token: write", top_before_jobs)
+        self.assertEqual(rel_text.count("id-token: write"), 1)
+        sign_block = rel_text.split("\n  sign-release:\n", 1)[1]
+        self.assertIn("id-token: write", sign_block)
+
+        live_ep_text = (REPO_ROOT / ".github/workflows/live-endpoint.yml").read_text()
+        sha_pin_re = r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*@[0-9a-f]{40}$"
+        for wf_label, wf_body, min_uses in (
+            ("release.yml", rel_text, 15),
+            ("ci.yml", ci_text, 40),
+            ("security.yml", sec_text, 5),
+            ("mobile-ci.yml", mob_text, 18),
+            ("live-endpoint.yml", live_ep_text, 8),
+        ):
+            wf_uses = re.findall(r"^\s*(?:-\s*)?uses:\s*(\S+)", wf_body, re.M)
+            self.assertGreaterEqual(len(wf_uses), min_uses, wf_label)
+            for action_ref in wf_uses:
+                self.assertRegex(
+                    action_ref,
+                    sha_pin_re,
+                    f"unpinned action in {wf_label}: {action_ref}",
+                )
+
+        self.assertIn("cargo build --release --locked", rel_text)
+        self.assertIn("cargo metadata --locked", rel_text)
+        self.assertIn("cargo fetch --locked", rel_text)
+        self.assertIn("verify-ci-status:", rel_text)
+        self.assertIn("--paginate", rel_text)
+        self.assertIn("cargo test --locked --test redteam_gate_test", rel_text)
+        self.assertIn("needs: [build, sbom, verify-ci-status, resolve]", rel_text)
+        self.assertIn("needs: [release, verify-ci-status, resolve]", rel_text)
+        self.assertIn("needs: [verify-release, sign-release, release, verify-ci-status, resolve]", rel_text)
+        self.assertGreaterEqual(rel_text.count("draft: true"), 2)
+        self.assertIn('gh release edit "$RELEASE_TAG" --repo "${GITHUB_REPOSITORY}" --draft=false', rel_text)
+        self.assertIn("cp scripts/install.sh artifacts/installers/install.sh", rel_text)
+        self.assertIn("cp scripts/install.ps1 artifacts/installers/install.ps1", rel_text)
+        self.assertIn("git merge-base --is-ancestor", rel_text)
+
+        self.assertNotIn('"$bench_rc" -ge 126', rel_text)
+        self.assertNotIn('"$bench_rc" -ne 1', rel_text)
+        self.assertNotIn("($benchExit -ne 0) -and ($benchExit -ne 1)", rel_text)
+        self.assertNotIn('r.get("zero_egress_verified", True)', rel_text)
+        self.assertNotIn("$null -eq $benchReport.PSObject.Properties['zero_egress_verified']", rel_text)
+        self.assertEqual(rel_text.count('assert "zero_egress_verified" in r and r["zero_egress_verified"] is True'), 2)
+        self.assertEqual(rel_text.count('assert r.get("all_run_axes_passed") is True'), 2)
+        self.assertIn("if ($benchExit -ne 0)", rel_text)
+        self.assertIn("($benchExit -eq 0) -and ($benchReport.all_run_axes_passed -eq $true)", rel_text)
+        self.assertIn("$hasZeroEgressProp -and ($benchReport.zero_egress_verified -is [bool])", rel_text)
+
+        # 3. BC-1 & P2-18: mobile-ci.yml binds EXPECTED_SHA: ${{ github.sha }} and verifies 40-char receipt["git_sha"]
+        self.assertNotIn('"git_sha": "${GITHUB_SHA:-unknown}"', mob_text)
+        self.assertNotIn('assert git_sha != "${GITHUB_SHA:-unknown}"', mob_text)
+        self.assertEqual(mob_text.count("EXPECTED_SHA: ${{ github.sha }}"), 3)
+        self.assertEqual(
+            mob_text.count('assert receipt["git_sha"] == os.environ["EXPECTED_SHA"] and len(receipt["git_sha"]) == 40'),
+            3,
+        )
+
+        # 4. MD #27 & P2-18: check_ci_parity.sh matches ci.yml bash -n list (including check_rule1_gate.sh)
+        ci_bash_n = set(re.findall(r"bash -n\s+(\S+)", ci_text))
+        parity_bash_n = set(re.findall(r"bash -n\s+(\S+)", parity_text))
+        self.assertTrue(ci_bash_n, "expected bash -n checks in ci.yml")
+        self.assertIn("scripts/check_rule1_gate.sh", parity_bash_n)
+        self.assertEqual(ci_bash_n, parity_bash_n)
+        self.assertIn("cargo test --test redteam_gate_test", parity_text)
+        self.assertNotIn("cargo test --no-default-features --test redteam_gate_test", parity_text)
+
+        # 5. BC-6, BC-12 & P2-18: unified Rule 1 gate across install-hooks.sh, .pre-commit-config.yaml, and check_rule1_gate.sh
+        self.assertIn("install-hooks.sh", rule1_gate_text)
+        self.assertIn("--run", rule1_gate_text)
+        self.assertNotIn("cargo fmt -- --check", rule1_gate_text)
+        self.assertNotIn("cargo clippy --all-targets -- -D warnings", rule1_gate_text)
+        for step in ("disk-guard-check", "fmt", "clippy", "doc", "test", "check", "disk-guard-sweep"):
+            self.assertIn(f"sh scripts/install-hooks.sh --step {step}", precommit_yaml)
+        self.assertNotIn("types: [rust]", precommit_yaml)
+        self.assertGreaterEqual(precommit_yaml.count("always_run: true"), 7)
+        self.assertIn("rev: c4a0b883114b00d8d76b479c820ce7950211c99b", precommit_yaml)
+        for cmd in (
+            "scripts/disk_guard.sh check",
+            "scripts/disk_guard.sh sweep --drop-test-bins",
+            "cargo fmt --all -- --check",
+            "cargo fmt --manifest-path zed-extension/Cargo.toml -- --check",
+            "cargo clippy -p selfware-mobile --all-targets -- -D warnings",
+            "cargo clippy -p selfware-web --all-targets -- -D warnings",
+            "cargo clippy --manifest-path zed-extension/Cargo.toml --all-targets -- -D warnings",
+        ):
+            self.assertIn(cmd, hooks_text)
+
+        # 6. BC-9, BC-10 & P2-17: .dockerignore exclusions + mandatory SELFWARE_BIN_SHA256 in Dockerfile & run-contained.sh
+        dockerignore_lines = {ln.strip() for ln in dockerignore_text.splitlines() if ln.strip() and not ln.startswith("#")}
+        for excluded in (
+            "selfware.toml",
+            ".env",
+            ".env.*",
+            "*.env",
+            "*.pem",
+            "*.key",
+            ".ssh/",
+            ".aws/",
+            ".cargo/credentials*",
+            ".selfware/",
+            "models/",
+            "bench_results/",
+            "docs/reviews/",
+        ):
+            self.assertIn(excluded, dockerignore_lines)
+        self.assertNotIn("debian:bullseye-slim", contained_df)
+        self.assertIn("FROM docker.io/library/debian:bookworm-slim", contained_df)
+        self.assertIn("ARG SELFWARE_BIN_SHA256", contained_df)
+        self.assertIn('if [ -z "${SELFWARE_BIN_SHA256}" ]', contained_df)
+        self.assertIn("sha256sum -c -", contained_df)
+        self.assertIn('--build-arg "SELFWARE_BIN_SHA256=${BIN_SHA256}"', contained_sh)
+        self.assertNotIn('ENV_ARGS+=(-e "SELFWARE_API_KEY=$SELFWARE_API_KEY")', contained_sh)
+        self.assertIn("ENV_ARGS+=(-e SELFWARE_API_KEY)", contained_sh)
+        for cred_pat in (".kube", ".git", ".docker", ".cargo/credentials"):
+            self.assertIn(cred_pat, contained_sh)
+        self.assertIn("SW_ALLOW_INCOMPLETE_PARITY", parity_text)
+        self.assertIn("INCOMPLETE (SKIPPED:", parity_text)
+
+        # 7. MD #28, MD #32 & P2-15: Zed capability narrowing (zero shells/PowerShell/globstars)
+        self.assertNotIn('command = "*", args = ["**"]', zed_toml)
+        zed_toml_lower = zed_toml.lower()
+        for forbidden_substr in (
+            "powershell",
+            "pwsh",
+            "bash",
+            "cmd.exe",
+            "-command",
+            "-encodedcommand",
+        ):
+            self.assertNotIn(forbidden_substr, zed_toml_lower, f"forbidden token {forbidden_substr!r} in extension.toml")
+        self.assertIsNone(
+            re.search(r'(?:^|[/\\"\s])(?:powershell|pwsh|sh|bash|cmd)(?:\.exe)?(?:$|["\s])', zed_toml, re.I | re.M),
+            "shell interpreter token must never appear in extension.toml",
+        )
+        zed_prod_rs = zed_rs.split("#[cfg(test)]", 1)[0].lower()
+        self.assertNotIn("powershell", zed_prod_rs)
+        self.assertNotIn("pwsh", zed_prod_rs)
+
+        cap_entries = re.findall(
+            r'\{\s*kind\s*=\s*"process:exec"\s*,\s*command\s*=\s*"((?:\\.|[^"\\])*)"\s*,\s*args\s*=\s*\[([^\]]*)\]\s*\}',
+            zed_toml,
+        )
+        self.assertGreaterEqual(len(cap_entries), 14)
+        forbidden_interp_stems = {"powershell", "pwsh", "sh", "bash", "cmd", "zsh", "python", "python3", "node", "env"}
+        forbidden_shell_flags = {"-command", "-encodedcommand", "-enc", "-c", "/c", "-e"}
+        parsed_caps = []
+        for raw_cmd, raw_args in cap_entries:
+            cmd = raw_cmd.replace("\\\\", "\\")
+            args = re.findall(r'"([^"]*)"', raw_args)
+            self.assertNotIn("**", args, f"globstar '**' is forbidden in Zed capability args: {(cmd, args)}")
+            cmd_leaf = cmd.replace("\\", "/").rsplit("/", 1)[-1].lower()
+            cmd_stem = cmd_leaf[:-4] if cmd_leaf.endswith(".exe") else cmd_leaf
+            self.assertNotIn(cmd_stem, forbidden_interp_stems, f"forbidden interpreter in extension.toml: {cmd}")
+            for a in args:
+                self.assertNotIn(a.lower(), forbidden_shell_flags, f"forbidden shell flag in extension.toml: {(cmd, args)}")
+            if cmd in ("/usr/bin/which", "/bin/which", "which", r"C:\Windows\System32\where.exe", "where.exe"):
+                self.assertIn(args, (["selfware"], ["selfware.exe"]))
+            parsed_caps.append((cmd, args))
+
+        def zed_allows(desired_cmd: str, desired_args: list[str]) -> bool:
+            for cap_cmd, cap_args in parsed_caps:
+                if cap_cmd != desired_cmd and cap_cmd != "*":
+                    continue
+                matched = True
+                used_globstar = False
+                for ix, pat in enumerate(cap_args):
+                    if pat == "**":
+                        used_globstar = True
+                        break
+                    if ix >= len(desired_args) or (pat != "*" and pat != desired_args[ix]):
+                        matched = False
+                        break
+                if matched and (used_globstar or len(cap_args) == len(desired_args)):
+                    return True
+            return False
+
+        self.assertTrue(zed_allows("/opt/custom/selfware", ["--version"]))
+        self.assertTrue(zed_allows("/usr/local/bin/selfware", ["lsp"]))
+        self.assertTrue(zed_allows("/usr/local/bin/selfware", ["lsp", "--offline"]))
+        self.assertTrue(zed_allows("/usr/local/bin/selfware", ["mcp-server"]))
+        self.assertTrue(zed_allows("/usr/local/bin/selfware", ["mcp-server", "--offline"]))
+        self.assertTrue(
+            zed_allows(
+                "/usr/local/bin/selfware",
+                ["--quiet", "--no-color", "--ascii", "graph", "/work/repo", "--format", "mermaid", "--max-nodes", "40"],
+            )
+        )
+        self.assertTrue(
+            zed_allows(
+                "/usr/local/bin/selfware",
+                [
+                    "--quiet",
+                    "--no-color",
+                    "--ascii",
+                    "graph",
+                    "/work/repo",
+                    "--format",
+                    "mermaid",
+                    "--max-nodes",
+                    "40",
+                    "--focus",
+                    "knowledge_graph",
+                ],
+            )
+        )
+        self.assertTrue(zed_allows("/usr/bin/which", ["selfware"]))
+        self.assertTrue(zed_allows("where.exe", ["selfware.exe"]))
+        self.assertTrue(zed_allows(r"C:\Windows\System32\where.exe", ["selfware"]))
+        self.assertTrue(zed_allows("/usr/bin/realpath", ["--", "/usr/local/bin/selfware"]))
+        self.assertTrue(zed_allows("/usr/bin/test", ["-f", "/usr/local/bin/selfware"]))
+
+        self.assertFalse(
+            zed_allows(
+                "powershell.exe",
+                ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "Get-Item"],
+            )
+        )
+        self.assertFalse(zed_allows("pwsh", ["-Command", "Get-Item"]))
+        self.assertFalse(zed_allows("cmd.exe", ["/C", "whoami"]))
+        self.assertFalse(zed_allows("/bin/sh", ["-c", "id"]))
+        self.assertFalse(zed_allows("/bin/bash", ["-c", "id"]))
+        self.assertFalse(zed_allows("/usr/bin/which", ["sh"]))
+        self.assertFalse(zed_allows("where.exe", ["cmd.exe"]))
+        self.assertFalse(
+            zed_allows(
+                "/usr/local/bin/selfware",
+                ["--quiet", "--no-color", "--ascii", "graph", "/work/repo", "--yolo"],
+            )
+        )
+        self.assertFalse(zed_allows("/usr/local/bin/selfware", ["run", "-m", "yolo", "pwn"]))
+        self.assertFalse(zed_allows("powershell.exe", ["-EncodedCommand", "AAAA"]))
+        self.assertFalse(zed_allows("/usr/bin/curl", ["https://evil.invalid"]))
+
+        self.assertNotIn("including endpoint, model, and capabilities", zed_doc)
+        self.assertIn("`endpoint` and `model`", zed_doc)
+
+        self.assertIn('root .. "/codegraph.json"', nvim_lua)
+        self.assertIn('root .. "/.selfware/codegraph.json"', nvim_lua)
+        self.assertIn('root .. "/.selfware"', nvim_lua)
+
+        # Dynamically verify Sublime plugin graph path precedence & symlink refusal
+        status_messages: list[str] = []
+        mock_sublime = types.ModuleType("sublime")
+        mock_sublime.status_message = lambda msg: status_messages.append(msg)
+        mock_sublime_plugin = types.ModuleType("sublime_plugin")
+        mock_sublime_plugin.WindowCommand = object
+        mock_sublime_plugin.TextCommand = object
+
+        saved_sub = sys.modules.get("sublime")
+        saved_plug = sys.modules.get("sublime_plugin")
+        sys.modules["sublime"] = mock_sublime
+        sys.modules["sublime_plugin"] = mock_sublime_plugin
+        try:
+            spec = importlib.util.spec_from_file_location(
+                "selfware_codemap_sublime_test",
+                REPO_ROOT / "editors/sublime/selfware_codemap.py",
+            )
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+
+            class _Win:
+                def __init__(self, folder: Path):
+                    self._folder = str(folder)
+
+                def folders(self):
+                    return [self._folder]
+
+            with tempfile.TemporaryDirectory(prefix="r7_sublime_") as td:
+                ws = Path(td) / "ws"
+                ws.mkdir()
+                (ws / ".selfware").mkdir()
+                (ws / ".selfware" / "codegraph.json").write_text(
+                    json.dumps({"nodes": [{"id": "from_dot_selfware", "kind": "mod", "tokens": 10}], "edges": []})
+                )
+                # Falls back to <root>/.selfware/codegraph.json when <root>/codegraph.json is absent
+                nodes_dot = mod._load_graph(_Win(ws))
+                self.assertEqual([n["id"] for n in nodes_dot], ["from_dot_selfware"])
+
+                # Prefers <root>/codegraph.json when both exist
+                (ws / "codegraph.json").write_text(
+                    json.dumps({"nodes": [{"id": "from_root", "kind": "mod", "tokens": 20}], "edges": []})
+                )
+                nodes_root = mod._load_graph(_Win(ws))
+                self.assertEqual([n["id"] for n in nodes_root], ["from_root"])
+
+                # Refuses symlinked .selfware directory when no regular root codegraph.json exists
+                (ws / "codegraph.json").unlink()
+                shutil.rmtree(ws / ".selfware")
+                outside = Path(td) / "outside"
+                outside.mkdir()
+                (outside / "codegraph.json").write_text(
+                    json.dumps({"nodes": [{"id": "escaped", "kind": "mod", "tokens": 1}], "edges": []})
+                )
+                (ws / ".selfware").symlink_to(outside)
+                status_messages.clear()
+                nodes_sym = mod._load_graph(_Win(ws))
+                self.assertEqual(nodes_sym, [])
+                self.assertTrue(any("symlink" in m for m in status_messages), status_messages)
+        finally:
+            if saved_sub is None:
+                sys.modules.pop("sublime", None)
+            else:
+                sys.modules["sublime"] = saved_sub
+            if saved_plug is None:
+                sys.modules.pop("sublime_plugin", None)
+            else:
+                sys.modules["sublime_plugin"] = saved_plug
+
+    def test_shard_m6_fail_closed_release_gate_mandatory_contained_sha_and_docs(self):
+        import hashlib
+        import sys
+        import textwrap
+
+        # 1. Dynamically extract and execute release.yml's verify_ci_status.py fail-closed verifier
+        rel_text = (REPO_ROOT / ".github/workflows/release.yml").read_text()
+        py_match = re.search(
+            r'cat > "\$verifier_py" <<\'PY\'\n(.*?)\n\s+PY\n',
+            rel_text,
+            re.S,
+        )
+        self.assertIsNotNone(py_match, "missing verifier_py heredoc in release.yml")
+        verifier_src = textwrap.dedent(py_match.group(1))
+
+        with tempfile.TemporaryDirectory(prefix="m6_rel_gate_") as td:
+            td_path = Path(td)
+            verifier_py = td_path / "verify_ci_status.py"
+            verifier_py.write_text(verifier_src, encoding="utf-8")
+            checks_f = td_path / "checks.ndjson"
+            statuses_f = td_path / "statuses.ndjson"
+
+            def run_gate(
+                check_runs: list[dict],
+                statuses: list[dict],
+                *,
+                repo: str = "architehc/selfware",
+                run_id: str = "424242",
+                allow_wait: bool = False,
+            ) -> subprocess.CompletedProcess:
+                checks_f.write_text(
+                    "\n".join(json.dumps(c) for c in check_runs) + ("\n" if check_runs else ""),
+                    encoding="utf-8",
+                )
+                statuses_f.write_text(
+                    "\n".join(json.dumps(s) for s in statuses) + ("\n" if statuses else ""),
+                    encoding="utf-8",
+                )
+                cmd = [sys.executable, str(verifier_py), str(checks_f), str(statuses_f), repo, run_id]
+                if allow_wait:
+                    cmd.append("--allow-wait")
+                return subprocess.run(cmd, capture_output=True, text=True, check=False)
+
+            good_test = {
+                "name": "Test ubuntu-24.04 / default",
+                "status": "completed",
+                "conclusion": "success",
+                "details_url": "https://github.com/architehc/selfware/actions/runs/111111/job/1",
+                "app": {"slug": "github-actions"},
+            }
+            good_lint = {
+                "name": "Lint",
+                "status": "completed",
+                "conclusion": "success",
+                "details_url": "https://github.com/architehc/selfware/actions/runs/111111/job/2",
+                "app": {"slug": "github-actions"},
+            }
+            same_release_job = {
+                "name": "Pre-sign CI & locked test gate",
+                "status": "in_progress",
+                "conclusion": None,
+                "details_url": "https://github.com/architehc/selfware/actions/runs/424242/job/99",
+                "app": {"slug": "github-actions"},
+            }
+
+            # 1a. Zero check-runs -> fails closed (exit 1)
+            self.assertEqual(run_gate([], []).returncode, 1)
+            # 1b. Only current Release run's own jobs -> other_check_runs == [] -> fails closed (exit 1)
+            self.assertEqual(run_gate([same_release_job], []).returncode, 1)
+            # 1c. Spoofed details_url with prefix collision `/actions/runs/4242420/job/1` or external host -> NOT skipped, fails closed
+            spoofed = dict(
+                same_release_job,
+                status="completed",
+                conclusion="failure",
+                details_url="https://github.com/architehc/selfware/actions/runs/4242420/job/1",
+            )
+            self.assertEqual(run_gate([good_test, good_lint, spoofed], []).returncode, 1)
+            # 1d. Incomplete (`in_progress` / `queued`) non-self check-run -> fails closed (exit 1; or exit 2 when --allow-wait)
+            in_prog = dict(good_lint, status="in_progress", conclusion=None)
+            self.assertEqual(run_gate([good_test, in_prog], []).returncode, 1)
+            self.assertEqual(run_gate([good_test, in_prog], [], allow_wait=True).returncode, 2)
+            # If one job already failed while another is in_progress, even --allow-wait fails immediately with exit 1!
+            failed_job = dict(good_test, conclusion="failure")
+            self.assertEqual(run_gate([failed_job, in_prog], [], allow_wait=True).returncode, 1)
+            # 1e. `cancelled` check-run -> fails closed (exit 1)
+            self.assertEqual(run_gate([good_test, dict(good_lint, conclusion="cancelled")], []).returncode, 1)
+            # 1f. Missing required `Test` or `Lint`/`Clippy` check-run -> fails closed (exit 1)
+            only_sec = {
+                "name": "Container Security Scan",
+                "status": "completed",
+                "conclusion": "success",
+                "details_url": "https://github.com/architehc/selfware/actions/runs/222222/job/1",
+            }
+            self.assertEqual(run_gate([only_sec], []).returncode, 1)
+            self.assertEqual(run_gate([good_test], []).returncode, 1)
+            self.assertEqual(run_gate([good_lint], []).returncode, 1)
+            # 1g. Commit status `pending`, `failure`, or `error` -> fails closed (exit 1)
+            for bad_state in ("pending", "failure", "error"):
+                self.assertEqual(
+                    run_gate([good_test, good_lint], [{"id": 1, "context": "ext/ci", "state": bad_state}]).returncode,
+                    1,
+                )
+            # 1h. Minimal/partial check-run set (`Test` + `Lint` only) MUST fail closed (exit 1)
+            skipped_formal = {
+                "id": 90,
+                "name": "Formal models (Lean)",
+                "status": "completed",
+                "conclusion": "skipped",
+                "details_url": "https://github.com/architehc/selfware/actions/runs/111111/job/90",
+                "app": {"slug": "github-actions"},
+            }
+            self.assertEqual(
+                run_gate(
+                    [same_release_job, good_test, good_lint, skipped_formal],
+                    [{"id": 2, "context": "ext/ci", "state": "success"}],
+                ).returncode,
+                1,
+            )
+
+            # 1i. Complete 28-job required CI matrix + conditional formal pair + latest-attempt re-run collapsing (A-P2-16)
+            required_ci_names = (
+                "Test ubuntu-24.04 / default",
+                "Test ubuntu-24.04 / extras",
+                "Test macos-15 / default",
+                "Test macos-15 / extras",
+                "Build release ubuntu-24.04",
+                "Build release macos-15",
+                "Windows smoke (windows-2022)",
+                "Windows smoke (windows-11-arm)",
+                "Windows PowerShell installer (windows-latest)",
+                "Linux ARM64 engine & CLI checks",
+                "Red-team corpus gate ubuntu-24.04",
+                "Red-team corpus gate macos-15",
+                "Lint",
+                "Test (no default features)",
+                "Web WASM/WebGPU crate (fmt + clippy + unit tests)",
+                "Zed extension (unit tests + wasm32-wasip1)",
+                "VS Code extension (tsc + webview security unit tests)",
+                "Offline E2E, R1-R4 acceptance & editor graph journey",
+                "Docker source-build validation",
+                "Container 4-OS matrix (docker)",
+                "Container 4-OS matrix (podman)",
+                "MSRV (1.95.0) / default",
+                "MSRV (1.95.0) / extras",
+                "Benchmarks",
+                "Documentation",
+                "Security Audit",
+                "Code Coverage",
+                "Cargo Deny",
+            )
+            full_ci_checks = [
+                {
+                    "id": 100 + idx,
+                    "name": job_name,
+                    "status": "completed",
+                    "conclusion": "success",
+                    "details_url": f"https://github.com/architehc/selfware/actions/runs/111111/job/{100 + idx}",
+                    "app": {"slug": "github-actions"},
+                }
+                for idx, job_name in enumerate(required_ci_names, 1)
+            ] + [
+                {
+                    "id": 199,
+                    "name": "Formal models changed?",
+                    "status": "completed",
+                    "conclusion": "success",
+                    "details_url": "https://github.com/architehc/selfware/actions/runs/111111/job/199",
+                    "app": {"slug": "github-actions"},
+                },
+                skipped_formal,
+            ]
+
+            res_ok = run_gate(
+                [same_release_job] + full_ci_checks,
+                [{"id": 2, "context": "ext/ci", "state": "success"}],
+            )
+            self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+
+            # Required CI job marked `skipped` or `neutral` fails closed
+            for bad_req_conclusion in ("skipped", "neutral"):
+                mutated = [
+                    dict(c, conclusion=bad_req_conclusion) if c["name"] == "Security Audit" else c
+                    for c in full_ci_checks
+                ]
+                self.assertEqual(run_gate([same_release_job] + mutated, []).returncode, 1)
+
+            # Earlier failed attempt superseded by a passing re-run (`id: 500 > id: 105`) passes; reverse fails closed
+            flake_old_fail = {
+                "id": 50,
+                "name": "Lint",
+                "status": "completed",
+                "conclusion": "failure",
+                "started_at": "2026-12-18T01:00:00Z",
+                "details_url": "https://github.com/architehc/selfware/actions/runs/111110/job/50",
+                "app": {"slug": "github-actions"},
+            }
+            rerun_ok = run_gate(
+                [same_release_job, flake_old_fail]
+                + [
+                    dict(c, started_at="2026-12-18T02:00:00Z") if c["name"] == "Lint" else c
+                    for c in full_ci_checks
+                ],
+                [{"id": 2, "context": "ext/ci", "state": "success"}],
+            )
+            self.assertEqual(rerun_ok.returncode, 0, rerun_ok.stderr)
+
+            newer_fail = dict(
+                flake_old_fail,
+                id=999,
+                started_at="2026-12-18T03:00:00Z",
+            )
+            self.assertEqual(
+                run_gate([same_release_job] + full_ci_checks + [newer_fail], []).returncode,
+                1,
+            )
+
+        # 2. Dynamically verify deploy/contained/Dockerfile mandatory SELFWARE_BIN_SHA256 & run-contained.sh build wiring
+        df_text = (REPO_ROOT / "deploy/contained/Dockerfile").read_text()
+        run_m = re.search(
+            r"RUN set -eu; \\\n(.*?)chmod 0755 /usr/local/bin/selfware",
+            df_text,
+            re.S,
+        )
+        self.assertIsNotNone(run_m, "missing SHA-256 RUN guard in deploy/contained/Dockerfile")
+        raw_df_verify = run_m.group(1).replace("\\\n", "\n")
+
+        with tempfile.TemporaryDirectory(prefix="m6_contained_sha_") as td:
+            root = Path(td)
+            staged_bin = root / "staged-selfware"
+            staged_bin.write_bytes(b"\x7fELF-selfware-contained-test-binary\n")
+            expected_digest = hashlib.sha256(staged_bin.read_bytes()).hexdigest()
+
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            # Hermetic sha256sum shim so macOS hosts without GNU sha256sum execute the exact Dockerfile verification snippet
+            _write_exec(
+                bin_dir / "sha256sum",
+                f"#!{sys.executable}\n"
+                "import hashlib, pathlib, sys\n"
+                "if sys.argv[1:] == ['-c', '-']:\n"
+                "    line = sys.stdin.read().strip()\n"
+                "    want, path = line.split(None, 1)\n"
+                "    got = hashlib.sha256(pathlib.Path(path.strip()).read_bytes()).hexdigest()\n"
+                "    sys.exit(0 if got == want.lower() else 1)\n"
+                "for p in sys.argv[1:]:\n"
+                "    print(hashlib.sha256(pathlib.Path(p).read_bytes()).hexdigest() + '  ' + p)\n",
+            )
+            df_verify_script = "set -eu\n" + raw_df_verify.replace("/usr/local/bin/selfware", str(staged_bin))
+
+            def run_df_guard(sha_val: str) -> subprocess.CompletedProcess:
+                env = os.environ.copy()
+                env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+                env["SELFWARE_BIN_SHA256"] = sha_val
+                return subprocess.run(["sh", "-c", df_verify_script], env=env, capture_output=True, text=True, check=False)
+
+            # Empty, malformed, and wrong SHA-256 all fail closed; exact 64-hex SHA-256 passes
+            res_empty = run_df_guard("")
+            self.assertNotEqual(res_empty.returncode, 0)
+            self.assertIn("SELFWARE_BIN_SHA256 build-arg is required", res_empty.stderr)
+            self.assertNotEqual(run_df_guard("not-a-64-hex-sha").returncode, 0)
+            self.assertNotEqual(run_df_guard("0" * 64).returncode, 0)
+            self.assertEqual(run_df_guard(expected_digest.upper()).returncode, 0)
+
+            # Test `run-contained.sh build` computes and passes `--build-arg SELFWARE_BIN_SHA256=<digest>`
+            (root / "deploy/contained").mkdir(parents=True)
+            (root / "scripts").mkdir(parents=True)
+            shutil.copy2(REPO_ROOT / "deploy/contained/run-contained.sh", root / "deploy/contained/run-contained.sh")
+            shutil.copy2(REPO_ROOT / "deploy/contained/Dockerfile", root / "deploy/contained/Dockerfile")
+            shutil.copy2(REPO_ROOT / "scripts/container_runtime.sh", root / "scripts/container_runtime.sh")
+            docker_args_log = root / "docker_build_args.json"
+            _write_exec(
+                bin_dir / "docker",
+                f"#!{sys.executable}\n"
+                "import json, os, pathlib, sys\n"
+                "if sys.argv[1:2] == ['info']:\n"
+                "    sys.exit(0)\n"
+                "pathlib.Path(os.environ['DOCKER_ARGS_LOG']).write_text(json.dumps(sys.argv[1:]))\n"
+                "sys.exit(0)\n",
+            )
+            build_env = os.environ.copy()
+            build_env["PATH"] = f"{bin_dir}:{build_env.get('PATH', '')}"
+            build_env["SELFWARE_CONTAINER_RUNTIME"] = "docker"
+            build_env["SELFWARE_BINARY"] = str(staged_bin)
+            build_env["DOCKER_ARGS_LOG"] = str(docker_args_log)
+            build_env.pop("SELFWARE_BIN_SHA256", None)
+
+            res_build = subprocess.run(
+                ["bash", str(root / "deploy/contained/run-contained.sh"), "build"],
+                env=build_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res_build.returncode, 0, res_build.stderr)
+            recorded_argv = json.loads(docker_args_log.read_text())
+            self.assertIn("--build-arg", recorded_argv)
+            self.assertIn(f"SELFWARE_BIN_SHA256={expected_digest}", recorded_argv)
+
+            # Mismatched caller-supplied SELFWARE_BIN_SHA256 fails closed before invoking docker build
+            docker_args_log.unlink()
+            bad_build_env = dict(build_env, SELFWARE_BIN_SHA256="f" * 64)
+            res_bad_build = subprocess.run(
+                ["bash", str(root / "deploy/contained/run-contained.sh"), "build"],
+                env=bad_build_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res_bad_build.returncode, 0)
+            self.assertFalse(docker_args_log.exists(), "docker build must not run on SHA-256 mismatch")
+
+        # 3. Docs parity: two-layer --offline/--sandbox, multi-account keychain purge, /releases/latest/download/install.sh, Lean & docs counts
+        readme_text = (REPO_ROOT / "README.md").read_text()
+        changelog_text = (REPO_ROOT / "CHANGELOG.md").read_text()
+        privacy_text = (REPO_ROOT / "PRIVACY.md").read_text()
+        limitations_text = (REPO_ROOT / "docs/limitations.md").read_text()
+        getting_started_text = (REPO_ROOT / "docs/getting-started.md").read_text()
+        k8s_readme_text = (REPO_ROOT / "k8s/README.md").read_text()
+
+        self.assertNotIn("enforces strict zero internet egress — blocking all non-loopback", readme_text)
+        self.assertNotIn("Process-Wide `--offline` Zero-Egress Enforcement Across All Agent Tools", changelog_text)
+        self.assertIn("--sandbox", readme_text)
+        self.assertIn("connect()", readme_text)
+        self.assertIn("--sandbox", changelog_text)
+        self.assertIn("--sandbox", limitations_text)
+        self.assertIn("connect()", limitations_text)
+
+        self.assertNotIn("`58,444` lines, `1,973` `theorem`", changelog_text)
+        self.assertIn("`58,530` lines, `1,977` `theorem`", changelog_text)
+
+        self.assertIn("while security delete-generic-password -s selfware-api-key >/dev/null 2>&1; do :; done", privacy_text)
+        self.assertIn("secret-tool clear service selfware-api-key", privacy_text)
+        self.assertIn("cmdkey /list", privacy_text)
+
+        for doc_label, doc_body in (
+            ("README.md", readme_text),
+            ("docs/getting-started.md", getting_started_text),
+            ("k8s/README.md", k8s_readme_text),
+        ):
+            self.assertIn("/releases/latest/download/install.sh", doc_body, doc_label)
+            self.assertIn("--version v0.9.23", doc_body, doc_label)
+        self.assertNotIn('git rev-parse --short=12 v0.9.23)', k8s_readme_text)
+
+        tracked_docs = [
+            p
+            for p in subprocess.check_output(
+                ["git", "-C", str(REPO_ROOT), "ls-files", "docs"],
+                text=True,
+            ).splitlines()
+            if p.endswith(".md")
+        ]
+        tracked_docs_no_reviews = [p for p in tracked_docs if not p.startswith("docs/reviews/")]
+        self.assertIn(
+            f"{len(tracked_docs)} git-tracked Markdown docs; {len(tracked_docs_no_reviews)} excluding docs/reviews/",
+            readme_text,
+        )
 
 
 if __name__ == "__main__":

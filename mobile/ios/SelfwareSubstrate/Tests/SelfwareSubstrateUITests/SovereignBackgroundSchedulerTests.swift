@@ -759,4 +759,36 @@ final class SovereignBackgroundSchedulerTests: XCTestCase {
         let desc = SovereignBackgroundPolicyEngine.blueprintReceiptOcrExpenseVault().description
         XCTAssertTrue(desc.contains("[REDACTED_VAULT_DATA]"))
     }
+
+    func testIO3HonestOsSchedulerReceiptNeverClaimsArmedOrExecutedWithoutOsRegistration() throws {
+        let inMemDriver = InMemoryBackgroundTaskDriver()
+        let scheduler = SovereignBackgroundScheduler(driver: inMemDriver)
+        _ = scheduler.registerPermittedTasks { $0.markCompleted(true) }
+        _ = try scheduler.reconcileAndSubmit(
+            blueprints: SovereignBackgroundPolicyEngine.canonicalStarterBlueprints(),
+            snapshot: .nominalFlagship()
+        )
+        _ = try scheduler.executeBackgroundWake(
+            job: SovereignBackgroundPolicyEngine.blueprintMorningSovereignBriefing(),
+            snapshot: .nominalFlagship(),
+            nowUnixMs: 1_765_670_800_000
+        )
+
+        let receipt = scheduler.currentOsRegistrationReceipt
+        XCTAssertFalse(receipt.isOsRegistered)
+        XCTAssertFalse(receipt.hasSubmittedOsJob)
+        XCTAssertFalse(receipt.hasExecutedOsWake)
+        XCTAssertEqual(
+            receipt.honestStatusLabel,
+            "Manual / Foreground Only (OS background scheduler not registered)"
+        )
+
+        var studioState = AutomationDataflowStudioState.sampleDeterministicState()
+        studioState.toggleGlobalKillSwitch()
+        studioState.toggleGlobalKillSwitch()
+        XCTAssertTrue(
+            studioState.statusBanner.contains("Manual / Foreground Only (OS background scheduler not registered)")
+        )
+        XCTAssertFalse(studioState.statusBanner.contains("armed locally"))
+    }
 }

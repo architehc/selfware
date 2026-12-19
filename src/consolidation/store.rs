@@ -14,6 +14,12 @@ use crate::analysis::vector_store::{EmbeddingProvider, TfIdfEmbeddingProvider, V
 
 const STORE_MANIFEST_FILENAME: &str = ".store_manifest.v1";
 
+/// Maximum number of consolidated records retained in [`LongTermStore`] (`SM-7`).
+/// When exceeded on `store` / `append` / `compact_records`, the oldest records
+/// (by `(sequence_order, created_at, id)`) are pruned atomically under the
+/// exclusive directory flock and generation manifest commit.
+pub const MAX_CONSOLIDATED_RECORDS: usize = 1_000;
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct StoreManifest {
     schema_version: u32,
@@ -178,6 +184,8 @@ pub struct LongTermStore {
     collection_name: String,
     /// Directory for persisting records as JSON.
     storage_dir: std::path::PathBuf,
+    /// Maximum number of consolidated records retained on disk and in the index (`SM-7`).
+    max_records: usize,
     /// Offline embedding provider (default: TfIdf).
     embedder: Arc<dyn EmbeddingProvider>,
     /// Serializes async `store` / `append` / `compact_records` / `index_existing` / auto-reindex
@@ -284,6 +292,7 @@ impl LongTermStore {
         Self {
             collection_name: "consolidated".into(),
             storage_dir,
+            max_records: MAX_CONSOLIDATED_RECORDS,
             embedder,
             async_op_lock: AsyncMutex::new(()),
             process_dir_lock,
@@ -298,6 +307,185 @@ impl LongTermStore {
             #[cfg(test)]
             after_pre_mutation_hook: StdMutex::new(None),
         }
+    }
+
+    /// Override the maximum number of retained consolidated records (clamped to `>= 1`).
+    pub fn with_max_records(mut self, max_records: usize) -> Self {
+        self.max_records = max_records.max(1);
+        self
+    }
+
+    /// Atomically prune the oldest persisted `.json` records when `storage_dir`
+    /// exceeds `self.max_records` (`MAX_CONSOLIDATED_RECORDS = 1_000`, `SM-7`).
+    /// Caller MUST hold `process_dir_lock`, `commit_lock`, and exclusive `LOCK_EX`.
+    fn prune_excess_records_unlocked(&self) -> Result<Vec<String>> {
+        self.prune_records_to_limit_unlocked(self.max_records)
+    }
+
+    fn prune_records_to_limit_unlocked(&self, max_records: usize) -> Result<Vec<String>> {
+        let mut json_paths = Vec::new();
+        for entry in std::fs::read_dir(&self.storage_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("json") {
+                json_paths.push(path);
+            }
+        }
+        if json_paths.len() <= max_records {
+            return Ok(Vec::new());
+        }
+
+        let mut parsed_entries: Vec<(
+            std::path::PathBuf,
+            String,
+            u64,
+            chrono::DateTime<chrono::Utc>,
+        )> = Vec::with_capacity(json_paths.len());
+        for path in json_paths {
+            let meta = std::fs::symlink_metadata(&path)?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(anyhow!(
+                    "Refusing symlink or non-regular record file during retention pruning: {}",
+                    path.display()
+                ));
+            }
+            let raw = crate::tools::file::read_to_string_capped(
+                &path,
+                crate::tools::file::MAX_SOURCE_READ_SIZE,
+            )
+            .map_err(|e| {
+                anyhow!(
+                    "Failed to read record {} during retention pruning: {e}",
+                    path.display()
+                )
+            })?;
+            let rec = serde_json::from_str::<TemporalRecord>(&raw).map_err(|e| {
+                anyhow!(
+                    "Failed to parse record {} during retention pruning: {e}",
+                    path.display()
+                )
+            })?;
+            parsed_entries.push((path, rec.id, rec.sequence_order, rec.created_at));
+        }
+
+        if parsed_entries.len() <= max_records {
+            return Ok(Vec::new());
+        }
+
+        parsed_entries.sort_by(|a, b| {
+            a.2.cmp(&b.2)
+                .then_with(|| a.3.cmp(&b.3))
+                .then_with(|| a.1.cmp(&b.1))
+        });
+
+        let excess = parsed_entries.len() - max_records;
+        let mut pruned_ids = Vec::with_capacity(excess);
+        for (path, id, _, _) in parsed_entries.into_iter().take(excess) {
+            match crate::session::checkpoint::unlink_regular_file_nofollow(&path) {
+                Ok(()) => pruned_ids.push(id),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => pruned_ids.push(id),
+                Err(e) => {
+                    return Err(anyhow!(
+                        "Failed to prune excess consolidated record '{}' ({}): {e}",
+                        id,
+                        path.display()
+                    ));
+                }
+            }
+        }
+        Ok(pruned_ids)
+    }
+
+    /// Enforce an explicit on-disk record retention cap (`max_records`) directly over
+    /// `*.json` record files under `process_dir_lock` + `commit_lock` + `LOCK_EX`
+    /// without going through [`Self::load_all`]'s 512-file (`MAX_LOADED_FILES`)
+    /// truncation ceiling (`P3`). Returns the number of pruned records.
+    pub fn enforce_retention_cap(&self, max_records: usize) -> Result<usize> {
+        let _proc_guard = self
+            .process_dir_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut gen_guard = self.commit_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+        let dir_exists = match self.validate_storage_dir() {
+            Ok(exists) => exists,
+            Err(e) => {
+                self.index_complete.store(false, Ordering::Release);
+                return Err(e);
+            }
+        };
+        if !dir_exists {
+            return Ok(0);
+        }
+
+        #[cfg(unix)]
+        let _dir_flock = match acquire_storage_dir_flock(&self.storage_dir, true) {
+            Ok(g) => g,
+            Err(e) => {
+                self.index_complete.store(false, Ordering::Release);
+                return Err(e);
+            }
+        };
+
+        let mut json_count = 0usize;
+        for entry in std::fs::read_dir(&self.storage_dir)? {
+            let entry = entry?;
+            if entry.path().extension().and_then(|e| e.to_str()) == Some("json") {
+                json_count += 1;
+            }
+        }
+        if json_count <= max_records {
+            return Ok(0);
+        }
+
+        let manifest_before = match read_on_disk_manifest_unlocked(&self.storage_dir) {
+            Ok(m) => m,
+            Err(e) => {
+                self.index_complete.store(false, Ordering::Release);
+                return Err(e);
+            }
+        };
+        let disk_gen_before = manifest_before.generation;
+        let was_index_complete = self.index_complete.swap(false, Ordering::AcqRel)
+            && !manifest_before.incomplete
+            && gen_guard.synced_disk_generation == Some(disk_gen_before);
+
+        let working_gen = disk_gen_before.saturating_add(1);
+        write_on_disk_manifest_unlocked(&self.storage_dir, working_gen, true)?;
+        #[cfg(test)]
+        self.fire_after_pre_mutation_hook();
+
+        let pruned_ids = match self.prune_records_to_limit_unlocked(max_records) {
+            Ok(ids) => ids,
+            Err(err) => {
+                gen_guard.synced_disk_generation = None;
+                self.index_complete.store(false, Ordering::Release);
+                return Err(err);
+            }
+        };
+
+        let next_gen = working_gen.saturating_add(1);
+        write_on_disk_manifest_unlocked(&self.storage_dir, next_gen, false)?;
+
+        {
+            let mut emb_map = self.embeddings.write().unwrap_or_else(|e| e.into_inner());
+            let mut rec_map = self.records.write().unwrap_or_else(|e| e.into_inner());
+            for pid in &pruned_ids {
+                emb_map.remove(pid);
+                rec_map.remove(pid);
+            }
+            gen_guard.local_seq = gen_guard.local_seq.wrapping_add(1);
+            if was_index_complete {
+                gen_guard.opened_disk_generation = Some(next_gen);
+                gen_guard.synced_disk_generation = Some(next_gen);
+                self.index_complete.store(true, Ordering::Release);
+            } else {
+                gen_guard.synced_disk_generation = None;
+                self.index_complete.store(false, Ordering::Release);
+            }
+        }
+
+        Ok(pruned_ids.len())
     }
 
     #[cfg(test)]
@@ -631,8 +819,10 @@ impl LongTermStore {
         let mut errors = Vec::new();
         let mut persisted_by_id: HashMap<String, TemporalRecord> = HashMap::new();
         let mut persisted_order: Vec<String> = Vec::new();
+        let mut pruned_ids: Vec<String> = Vec::new();
 
         let (
+            stored,
             index_matched_disk,
             had_existing_json,
             write_seq,
@@ -715,9 +905,24 @@ impl LongTermStore {
                 }
             }
 
+            let written_in_batch = persisted_by_id.len();
+            if written_in_batch > 0 && errors.is_empty() {
+                match self.prune_excess_records_unlocked() {
+                    Ok(pruned) => {
+                        for pid in &pruned {
+                            persisted_by_id.remove(pid);
+                        }
+                        pruned_ids = pruned;
+                    }
+                    Err(e) => {
+                        errors.push(e.to_string());
+                    }
+                }
+            }
+
             let mut target_disk_gen = working_gen;
             let batch_has_errors = !errors.is_empty();
-            if !persisted_by_id.is_empty() {
+            if written_in_batch > 0 || !pruned_ids.is_empty() {
                 let next_gen = working_gen.saturating_add(1);
                 write_on_disk_manifest_unlocked(&self.storage_dir, next_gen, batch_has_errors)?;
                 target_disk_gen = next_gen;
@@ -730,11 +935,12 @@ impl LongTermStore {
             } else if batch_has_errors {
                 gen_guard.synced_disk_generation = None;
             }
-            if !persisted_by_id.is_empty() || batch_has_errors {
+            if written_in_batch > 0 || !pruned_ids.is_empty() || batch_has_errors {
                 gen_guard.local_seq = gen_guard.local_seq.wrapping_add(1);
                 self.index_complete.store(false, Ordering::Release);
             }
             (
+                persisted_by_id.len(),
                 matched_disk,
                 had_existing,
                 gen_guard.local_seq,
@@ -743,7 +949,6 @@ impl LongTermStore {
             )
         };
 
-        let stored = persisted_by_id.len();
         let mut embed_failed = false;
         let mut staged_embeddings: HashMap<String, Vec<f32>> =
             HashMap::with_capacity(persisted_order.len());
@@ -784,6 +989,10 @@ impl LongTermStore {
             {
                 let mut emb_map = self.embeddings.write().unwrap_or_else(|e| e.into_inner());
                 let mut rec_map = self.records.write().unwrap_or_else(|e| e.into_inner());
+                for pid in &pruned_ids {
+                    emb_map.remove(pid);
+                    rec_map.remove(pid);
+                }
                 for (id, emb) in staged_embeddings {
                     emb_map.insert(id, emb);
                 }
@@ -1024,10 +1233,29 @@ impl LongTermStore {
             }
         }
 
+        let pruned_during_compact = if dir_exists {
+            match self.prune_excess_records_unlocked() {
+                Ok(pruned) => pruned,
+                Err(err) => {
+                    gen_guard.synced_disk_generation = None;
+                    self.index_complete.store(false, Ordering::Release);
+                    return Err(err);
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        for pid in &pruned_during_compact {
+            staged_embeddings.remove(pid);
+            staged_records.remove(pid);
+        }
+
         // 5. Advance persisted manifest generation and clear `incomplete = false` under LOCK_EX
-        //    ONLY after all replacement writes and superseded unlinks succeed.
+        //    ONLY after all replacement writes, superseded unlinks, and retention pruning succeed.
         let mut next_disk_gen = working_gen;
-        if dir_exists && (!written_paths.is_empty() || unlinked_any) {
+        if dir_exists
+            && (!written_paths.is_empty() || unlinked_any || !pruned_during_compact.is_empty())
+        {
             next_disk_gen = working_gen.saturating_add(1);
             write_on_disk_manifest_unlocked(&self.storage_dir, next_disk_gen, false)?;
         } else if will_attempt_disk_io {
@@ -1039,7 +1267,7 @@ impl LongTermStore {
             )?;
         }
 
-        // 6. Commit in-memory index + cache atomically.
+        // 6. Commit in-memory index + cache atomically (`stored` counts post-pruning survivors).
         let stored = staged_records.len();
         {
             let mut emb_map = self.embeddings.write().unwrap_or_else(|e| e.into_inner());
@@ -1047,6 +1275,10 @@ impl LongTermStore {
             for id in &ids_to_unlink {
                 emb_map.remove(id);
                 rec_map.remove(id);
+            }
+            for pid in &pruned_during_compact {
+                emb_map.remove(pid);
+                rec_map.remove(pid);
             }
             for (id, emb) in staged_embeddings {
                 emb_map.insert(id, emb);
@@ -1072,6 +1304,7 @@ impl LongTermStore {
     }
 
     pub const MAX_LOADED_FILES: usize = 512;
+    pub const MAX_CONSOLIDATED_RECORDS: usize = MAX_CONSOLIDATED_RECORDS;
 
     /// Number of records currently held in the in-memory vector retrieval index.
     pub fn indexed_record_count(&self) -> usize {
@@ -2495,5 +2728,123 @@ mod shard_b4_remove_records_tests {
                 .incomplete
         );
         drop(reader);
+    }
+
+    #[tokio::test]
+    async fn sm7_enforces_max_consolidated_records_retention_cap_atomically() {
+        use crate::analysis::vector_store::MockEmbeddingProvider;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = LongTermStore::with_embedder(
+            dir.path().to_path_buf(),
+            Arc::new(MockEmbeddingProvider::new(16)),
+        );
+        assert_eq!(LongTermStore::MAX_CONSOLIDATED_RECORDS, 1_000);
+
+        // 1. Seed 1,000 records (at exact default `MAX_CONSOLIDATED_RECORDS` cap) + append 5 more.
+        let mut initial_batch = Vec::with_capacity(MAX_CONSOLIDATED_RECORDS);
+        for idx in 0..MAX_CONSOLIDATED_RECORDS {
+            let mut rec = sample_record(&format!("cap-{idx:04}"));
+            rec.sequence_order = idx as u64;
+            initial_batch.push(rec);
+        }
+        store.store(&initial_batch).await.unwrap();
+        assert_eq!(store.indexed_record_count(), MAX_CONSOLIDATED_RECORDS);
+
+        for extra in 0..5usize {
+            let seq = MAX_CONSOLIDATED_RECORDS + extra;
+            let mut rec = sample_record(&format!("cap-{seq:04}"));
+            rec.sequence_order = seq as u64;
+            store.append(&rec).await.unwrap();
+        }
+
+        // 2. Oldest 5 (`cap-0000`..`cap-0004`) are pruned atomically from BOTH disk and index,
+        //    leaving strictly `MAX_CONSOLIDATED_RECORDS` (1,000) newest records (`cap-0005`..`cap-1004`).
+        assert!(!store.is_incomplete());
+        assert_eq!(store.indexed_record_count(), MAX_CONSOLIDATED_RECORDS);
+        let disk_json_count = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("json"))
+            .count();
+        assert_eq!(disk_json_count, MAX_CONSOLIDATED_RECORDS);
+        for pruned_idx in 0..5usize {
+            assert!(
+                !dir.path()
+                    .join(format!("cap-{pruned_idx:04}.json"))
+                    .exists(),
+                "oldest record cap-{pruned_idx:04} must be pruned on disk"
+            );
+        }
+        assert!(dir.path().join("cap-0005.json").exists());
+        assert!(dir.path().join("cap-1004.json").exists());
+
+        // Reloading a fresh instance indexes the exact 1,000 retained records cleanly.
+        let reloaded = LongTermStore::with_embedder(
+            dir.path().to_path_buf(),
+            Arc::new(MockEmbeddingProvider::new(16)),
+        );
+        assert_eq!(
+            reloaded.index_existing().await.unwrap(),
+            MAX_CONSOLIDATED_RECORDS
+        );
+    }
+
+    #[tokio::test]
+    async fn p3_enforce_retention_cap_above_512_files_and_post_prune_stored_count() {
+        use crate::analysis::vector_store::MockEmbeddingProvider;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = LongTermStore::with_embedder(
+            dir.path().to_path_buf(),
+            Arc::new(MockEmbeddingProvider::new(16)),
+        );
+
+        // 1. Seed 550 files (> MAX_LOADED_FILES = 512), where `load_all()` fails closed on truncation,
+        //    and verify `enforce_retention_cap(200)` prunes all 350 oldest files directly!
+        let mut big_batch = Vec::with_capacity(550);
+        for idx in 0..550usize {
+            let mut rec = sample_record(&format!("over512-{idx:04}"));
+            rec.sequence_order = idx as u64;
+            big_batch.push(rec);
+        }
+        let seed_res = store.store(&big_batch).await.unwrap();
+        assert_eq!(seed_res.stored, 550);
+        assert!(
+            store.load_all().is_err(),
+            "load_all() must fail closed above 512 files"
+        );
+
+        let pruned = store
+            .enforce_retention_cap(200)
+            .expect("enforce_retention_cap must work above 512 files");
+        assert_eq!(pruned, 350);
+        assert_eq!(store.indexed_record_count(), 200);
+        let kept = store.load_all().expect("<=512 files now load cleanly");
+        assert_eq!(kept.len(), 200);
+        assert!(kept.iter().any(|r| r.id == "over512-0549"));
+        assert!(!kept.iter().any(|r| r.id == "over512-0349"));
+
+        // 2. When a `store()` batch exceeds `max_records`, `result.stored` reflects ONLY the
+        //    records from that batch that survived retention pruning (not pre-prune writes).
+        let capped_dir = tempfile::tempdir().unwrap();
+        let capped_store = LongTermStore::with_embedder(
+            capped_dir.path().to_path_buf(),
+            Arc::new(MockEmbeddingProvider::new(16)),
+        )
+        .with_max_records(3);
+        let mut batch_of_five = Vec::new();
+        for idx in 0..5usize {
+            let mut rec = sample_record(&format!("b-{idx}"));
+            rec.sequence_order = idx as u64;
+            batch_of_five.push(rec);
+        }
+        let capped_res = capped_store.store(&batch_of_five).await.unwrap();
+        assert_eq!(
+            capped_res.stored, 3,
+            "stored count must reflect post-pruning survivors (3 of 5), got {}",
+            capped_res.stored
+        );
+        assert_eq!(capped_store.indexed_record_count(), 3);
     }
 }

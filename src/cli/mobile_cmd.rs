@@ -3134,9 +3134,19 @@ fn open_hub_for_trusted_roots(
         upstream_ep,
         model_name,
     );
-    hub.refresh_trusted_roots_from_disk_if_present()
-        .map_err(|e| anyhow::anyhow!("failed loading trusted roots store: {e}"))?;
+    hub.sync_live_trust_and_state_from_disk()
+        .map_err(|e| anyhow::anyhow!("failed loading trusted roots/mesh state store: {e}"))?;
     Ok(hub)
+}
+
+fn sync_active_in_process_hub_if_registered(project_root: &std::path::Path) {
+    if let Some(live) =
+        crate::evolve::server::device_mesh::DeviceMeshHub::active_or_persisted_for_workspace(
+            project_root,
+        )
+    {
+        let _ = live.sync_live_trust_and_state_from_disk();
+    }
 }
 
 fn format_trusted_roots_summary(
@@ -3241,6 +3251,7 @@ pub(crate) fn enroll_mesh_trusted_roots_for_project(
     let _saved_path = hub
         .save_trusted_roots_to_disk()
         .map_err(|e| anyhow::anyhow!("failed persisting mesh_trusted_roots.json: {e}"))?;
+    sync_active_in_process_hub_if_registered(project_root);
     let store = hub
         .export_trusted_roots_store()
         .map_err(|e| anyhow::anyhow!("failed exporting trusted roots store: {e}"))?;
@@ -3261,6 +3272,7 @@ pub(crate) fn remove_mesh_trusted_root_for_project(
     let _ = hub
         .save_trusted_roots_to_disk()
         .map_err(|e| anyhow::anyhow!("failed persisting mesh_trusted_roots.json: {e}"))?;
+    sync_active_in_process_hub_if_registered(project_root);
     let store = hub
         .export_trusted_roots_store()
         .map_err(|e| anyhow::anyhow!("failed exporting trusted roots store: {e}"))?;
@@ -3282,6 +3294,7 @@ pub(crate) fn revoke_mesh_attestation_serial_for_project(
     let _ = hub
         .save_trusted_roots_to_disk()
         .map_err(|e| anyhow::anyhow!("failed persisting mesh_trusted_roots.json: {e}"))?;
+    sync_active_in_process_hub_if_registered(project_root);
     let store = hub
         .export_trusted_roots_store()
         .map_err(|e| anyhow::anyhow!("failed exporting trusted roots store: {e}"))?;
@@ -3302,6 +3315,7 @@ pub(crate) fn unrevoke_mesh_attestation_serial_for_project(
     let _ = hub
         .save_trusted_roots_to_disk()
         .map_err(|e| anyhow::anyhow!("failed persisting mesh_trusted_roots.json: {e}"))?;
+    sync_active_in_process_hub_if_registered(project_root);
     let store = hub
         .export_trusted_roots_store()
         .map_err(|e| anyhow::anyhow!("failed exporting trusted roots store: {e}"))?;

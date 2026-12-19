@@ -99,8 +99,57 @@ const MAX_CARGO_DIAGNOSTIC_CHARS: usize = 6_000;
 /// Maximum character budget for `cargo_fmt` diff/diagnostic output.
 const MAX_CARGO_FMT_DIFF_CHARS: usize = 16_000;
 
+/// Redact a raw cargo subprocess stream (`stdout` or `stderr`) BEFORE head/tail character
+/// truncation so secrets spanning a character budget or stream byte cap cannot leak (`P1-3`).
+pub(crate) fn redact_cargo_text_stream(raw_bytes: &[u8], stream_truncated: bool) -> String {
+    let raw = String::from_utf8_lossy(raw_bytes);
+    let pre = crate::safety::redact::redact_stream_before_truncation(&raw, stream_truncated);
+    crate::safety::redact::redact_secrets(&pre).into_owned()
+}
+
+/// Redact `cargo check` / `cargo clippy` `--message-format=json` NDJSON `stdout` line by line
+/// (preserving valid JSON diagnostic lines while scrubbing every string leaf, non-JSON line,
+/// and byte-truncated tail fragment via `redact_stream_before_truncation` + `redact_secrets`).
+pub(crate) fn redact_cargo_json_stdout(raw_bytes: &[u8], stdout_truncated: bool) -> String {
+    let raw = String::from_utf8_lossy(raw_bytes);
+    if raw.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(raw.len());
+    for segment in raw.split_inclusive('\n') {
+        let (body, term) = match segment.strip_suffix("\r\n") {
+            Some(b) => (b, "\r\n"),
+            None => match segment.strip_suffix('\n') {
+                Some(b) => (b, "\n"),
+                None => (segment, ""),
+            },
+        };
+        if body.trim().is_empty() {
+            out.push_str(body);
+            out.push_str(term);
+            continue;
+        }
+        if let Ok(mut json_val) = serde_json::from_str::<Value>(body) {
+            crate::safety::redact::redact_json_for_model(&mut json_val);
+            crate::safety::redact::redact_json(&mut json_val);
+            if let Ok(serialized) = serde_json::to_string(&json_val) {
+                out.push_str(&serialized);
+                out.push_str(term);
+                continue;
+            }
+        }
+        let is_tail_cut = stdout_truncated && term.is_empty();
+        let pre = crate::safety::redact::redact_stream_before_truncation(body, is_tail_cut);
+        let scrubbed = crate::safety::redact::redact_secrets(&pre);
+        out.push_str(&scrubbed);
+        out.push_str(term);
+    }
+    out
+}
+
 /// Combine `cargo fmt` stdout (where `rustfmt --check` writes diffs) and stderr
-/// (where cargo/rustfmt writes errors/warnings), bounding with head+tail preservation.
+/// (where cargo/rustfmt writes errors/warnings), redacting both streams before
+/// bounding with head+tail preservation.
 pub(crate) fn bound_cargo_fmt_output(
     stdout_bytes: &[u8],
     stderr_bytes: &[u8],
@@ -110,13 +159,12 @@ pub(crate) fn bound_cargo_fmt_output(
     stderr_truncated: bool,
     max_chars: usize,
 ) -> crate::tools::TruncatedOutput {
-    let stdout = String::from_utf8_lossy(stdout_bytes);
-    let raw_stderr = String::from_utf8_lossy(stderr_bytes);
-    let stderr = crate::safety::redact::redact_secrets(&raw_stderr);
+    let stdout = redact_cargo_text_stream(stdout_bytes, stdout_truncated);
+    let stderr = redact_cargo_text_stream(stderr_bytes, stderr_truncated);
     let combined = match (stdout.is_empty(), stderr.is_empty()) {
         (false, false) => format!("{stdout}\n{stderr}"),
-        (false, true) => stdout.into_owned(),
-        (true, false) => stderr.into_owned(),
+        (false, true) => stdout,
+        (true, false) => stderr,
         (true, true) => String::new(),
     };
     let total_bytes = stdout_total_bytes.saturating_add(stderr_total_bytes);
@@ -336,8 +384,12 @@ impl Tool for CargoTest {
         let mut cmd = tokio::process::Command::new(cargo_program());
         crate::safety::process_env::sanitize_command_env(&mut cmd);
         crate::safety::process_env::pin_rustup_toolchain(&mut cmd);
+        crate::tools::apply_offline_child_env(&mut cmd);
         cmd.in_workspace_root();
         cmd.arg("test");
+        if crate::boot::offline_fallback::is_process_offline_mode() {
+            cmd.arg("--offline");
+        }
 
         if let Some(pkg) = package {
             cmd.arg("-p").arg(pkg);
@@ -380,10 +432,8 @@ impl Tool for CargoTest {
             Err(e) => anyhow::bail!("Failed to execute cargo test: {}", e),
         };
 
-        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-        let stderr =
-            crate::safety::redact::redact_secrets(&String::from_utf8_lossy(&output.stderr))
-                .into_owned();
+        let stdout = redact_cargo_text_stream(&output.stdout, output.stdout_truncated);
+        let stderr = redact_cargo_text_stream(&output.stderr, output.stderr_truncated);
 
         // Parse test results from output
         let (tests, failures) = parse_test_output(&stdout, &stderr);
@@ -494,8 +544,12 @@ impl Tool for CargoCheck {
         let mut cmd = tokio::process::Command::new(cargo_program());
         crate::safety::process_env::sanitize_command_env(&mut cmd);
         crate::safety::process_env::pin_rustup_toolchain(&mut cmd);
+        crate::tools::apply_offline_child_env(&mut cmd);
         cmd.in_workspace_root();
         cmd.arg("check");
+        if crate::boot::offline_fallback::is_process_offline_mode() {
+            cmd.arg("--offline");
+        }
         cmd.arg("--message-format=json");
 
         if args
@@ -537,10 +591,8 @@ impl Tool for CargoCheck {
             Err(e) => anyhow::bail!("Failed to execute cargo check: {}", e),
         };
 
-        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-        let stderr =
-            crate::safety::redact::redact_secrets(&String::from_utf8_lossy(&output.stderr))
-                .into_owned();
+        let stdout = redact_cargo_json_stdout(&output.stdout, output.stdout_truncated);
+        let stderr = redact_cargo_text_stream(&output.stderr, output.stderr_truncated);
 
         // Parse JSON messages from stdout
         let (mut errors, warnings) = parse_cargo_json_messages(&stdout);
@@ -633,8 +685,12 @@ impl Tool for CargoClippy {
         let mut cmd = tokio::process::Command::new(cargo_program());
         crate::safety::process_env::sanitize_command_env(&mut cmd);
         crate::safety::process_env::pin_rustup_toolchain(&mut cmd);
+        crate::tools::apply_offline_child_env(&mut cmd);
         cmd.in_workspace_root();
         cmd.arg("clippy");
+        if crate::boot::offline_fallback::is_process_offline_mode() {
+            cmd.arg("--offline");
+        }
         cmd.arg("--message-format=json");
         cmd.kill_on_drop(true);
 
@@ -680,10 +736,8 @@ impl Tool for CargoClippy {
             Err(e) => anyhow::bail!("Failed to execute cargo clippy: {}", e),
         };
 
-        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-        let stderr =
-            crate::safety::redact::redact_secrets(&String::from_utf8_lossy(&output.stderr))
-                .into_owned();
+        let stdout = redact_cargo_json_stdout(&output.stdout, output.stdout_truncated);
+        let stderr = redact_cargo_text_stream(&output.stderr, output.stderr_truncated);
 
         // Parse clippy lints from JSON output
         let lints = parse_clippy_json_messages(&stdout);
@@ -767,6 +821,7 @@ impl Tool for CargoFmt {
         let mut cmd = tokio::process::Command::new(cargo_program());
         crate::safety::process_env::sanitize_command_env(&mut cmd);
         crate::safety::process_env::pin_rustup_toolchain(&mut cmd);
+        crate::tools::apply_offline_child_env(&mut cmd);
         cmd.in_workspace_root();
         cmd.arg("fmt");
         cmd.kill_on_drop(true);
@@ -1221,3 +1276,111 @@ fn parse_clippy_lint(message: &Value) -> Option<ClippyLint> {
 #[cfg(test)]
 #[path = "../../tests/unit/tools/cargo/cargo_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod cargo_pre_truncation_redaction_tests {
+    use super::*;
+
+    #[test]
+    fn cargo_test_and_fmt_pre_truncation_stdout_redaction_prevents_split_secret_leaks() {
+        // Build a failing test stdout whose `println!` secret straddles `MAX_CARGO_TEST_STDOUT_CHARS` (8,000).
+        let huge_secret = format!(
+            "HeadCargoTestSecret123_{}_TailCargoTestSecret456",
+            "S".repeat(MAX_CARGO_TEST_STDOUT_CHARS)
+        );
+        let raw_test_stdout = format!(
+            "running 1 test\ntest auth::leaking_test ... FAILED\n\nfailures:\n\n---- auth::leaking_test stdout ----\nAPI_SECRET=\"{huge_secret}\"\nthread 'auth::leaking_test' panicked at 'boom'\n\nfailures:\n    auth::leaking_test\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out\n"
+        );
+        let redacted_stdout = redact_cargo_text_stream(raw_test_stdout.as_bytes(), false);
+        let (tests, failures) = parse_test_output(&redacted_stdout, "");
+        assert_eq!(tests.len(), 1);
+        assert_eq!(tests[0].status, TestStatus::Failed);
+        assert_eq!(failures.len(), 1);
+        let fail_out = failures[0].stdout.as_deref().unwrap_or("");
+        assert!(
+            !fail_out.contains("HeadCargoTestSecret123")
+                && !fail_out.contains("TailCargoTestSecret456"),
+            "parsed failure stdout leaked secret: {fail_out}"
+        );
+
+        let bounded = crate::tools::truncate_chars_head_tail(
+            &redacted_stdout,
+            MAX_CARGO_TEST_STDOUT_CHARS,
+            raw_test_stdout.len() as u64,
+            false,
+        );
+        assert!(
+            !bounded.text.contains("HeadCargoTestSecret123")
+                && !bounded.text.contains("TailCargoTestSecret456"),
+            "bounded cargo_test stdout leaked split secret: {}",
+            bounded.text
+        );
+
+        // `bound_cargo_fmt_output` scrubs both stdout diff secrets split across `max_chars` and byte-truncated secrets.
+        let fmt_diff = format!(
+            "Diff in src/config.rs at line 10:\n-let password = \"FmtHeadSecret789_{}_FmtTailSecret012\";\n",
+            "F".repeat(600)
+        );
+        let fmt_bounded = bound_cargo_fmt_output(
+            fmt_diff.as_bytes(),
+            b"API_KEY=\"CutAtStderrCap999",
+            fmt_diff.len() as u64,
+            26,
+            false,
+            true,
+            120,
+        );
+        assert!(
+            !fmt_bounded.text.contains("FmtHeadSecret789")
+                && !fmt_bounded.text.contains("FmtTailSecret012")
+                && !fmt_bounded.text.contains("CutAtStderrCap999"),
+            "bound_cargo_fmt_output leaked secret: {}",
+            fmt_bounded.text
+        );
+    }
+
+    #[test]
+    fn cargo_check_and_clippy_ndjson_stdout_redacts_snippets_while_preserving_diagnostics() {
+        let ndjson = serde_json::json!({
+            "reason": "compiler-message",
+            "message": {
+                "level": "error",
+                "code": {"code": "E0308"},
+                "message": "mismatched types near api_key=\"sk-1234567890abcdef1234567890\"",
+                "spans": [{
+                    "file_name": "src/main.rs",
+                    "is_primary": true,
+                    "line_start": 12,
+                    "column_start": 5,
+                    "text": [{"text": "    let password = \"CompilerSnippetSecret98765\";"}]
+                }],
+                "children": [{
+                    "level": "help",
+                    "message": "try removing DB_PASS=\"ClippyHelpSecret54321\""
+                }]
+            }
+        })
+        .to_string()
+            + "\n";
+
+        let scrubbed = redact_cargo_json_stdout(ndjson.as_bytes(), false);
+        let (errors, _warnings) = parse_cargo_json_messages(&scrubbed);
+        assert_eq!(errors.len(), 1, "JSON diagnostic parsing must stay intact");
+        assert_eq!(errors[0].file, "src/main.rs");
+        assert!(
+            !errors[0].message.contains("sk-1234567890abcdef1234567890")
+                && !errors[0].snippet.contains("CompilerSnippetSecret98765")
+                && !errors[0]
+                    .suggestion
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("ClippyHelpSecret54321"),
+            "CompilerError leaked secret: {:?}",
+            errors[0]
+        );
+
+        let lints = parse_clippy_json_messages(&scrubbed);
+        assert_eq!(lints.len(), 1);
+        assert!(!lints[0].message.contains("sk-1234567890abcdef1234567890"));
+    }
+}

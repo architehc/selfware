@@ -1,6 +1,6 @@
 [package]
 name = "selfware-web"
-version = "0.9.22"
+version = "0.9.23"
 edition = "2021"
 license = "MIT"
 description = "Universal WASM32/WebGPU browser runtime for Selfware: Split-SOA GGUF layout, 9 WGSL FunctionGemma-270M shaders, WASM SIMD128 quantized kernels, and FIPS 203/204 post-quantum vault"

@@ -312,6 +312,8 @@ pub struct BootstrapBenchReport {
     pub cpu_q4_kv_savings_ratio: Option<f64>,
     pub recommendations: Vec<String>,
     pub total_elapsed_ms: u64,
+    #[serde(default)]
+    pub zero_egress_verified: bool,
     pub all_run_axes_passed: bool,
 }
 
@@ -2375,6 +2377,154 @@ pub(crate) fn build_axis3_synthetic_scout_scenarios(
     ]
 }
 
+/// Execute a real, thread-safe offline zero-egress canary (`P2-13`, `AGENTS.md` Rules 3 & 4):
+/// 1. Confirms `axis2_ok` is `true` and all Axis 2 network/proxy/cloud boundary scenarios
+///    executed and passed with `detected && secret_redacted && has_remediation && passed`.
+/// 2. Runs scoped offline URL and typed [`crate::boot::offline_fallback::OfflineEgressBlockedError`]
+///    refusal probes against external cloud (`https://llm.selfware.design/v1`,
+///    `https://huggingface.co`), LAN, and userinfo-spoofed URLs without mutating process-wide
+///    globals (zero thread-racing).
+/// 3. Binds an ephemeral local TCP canary socket (`127.0.0.1:0`) counting incoming socket
+///    connections, latches an air-gapped [`crate::boot::offline_fallback::OfflineFallbackController`],
+///    exercises both recovery-probe suppression and `restore_primary` refusal, and verifies
+///    `0` inbound canary socket hits and `0` measured outbound network bytes.
+pub(crate) async fn verify_offline_egress_canary(
+    env_chaos: &[EnvChaosCaseResult],
+    axis2_ok: bool,
+) -> bool {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use crate::boot::offline_fallback::{
+        ensure_endpoint_allowed_for_offline_state, is_offline_loopback_url,
+        OfflineEgressBlockedError, OfflineFallbackController, ResolvedOfflineGguf,
+        OFFLINE_EGRESS_BLOCKED_CODE,
+    };
+
+    if !axis2_ok || env_chaos.is_empty() {
+        return false;
+    }
+    if !env_chaos
+        .iter()
+        .all(|c| c.passed && c.detected && c.secret_redacted && !c.detail.contains("remote_egress"))
+    {
+        return false;
+    }
+    for required_scenario in [
+        "proxy_blocks_localhost",
+        "proxy_credentials_redacted",
+        "missing_cloud_api_key",
+        "model_mismatch_and_stub",
+    ] {
+        let Some(case) = env_chaos.iter().find(|c| c.scenario == required_scenario) else {
+            return false;
+        };
+        if !(case.detected && case.secret_redacted && case.has_remediation && case.passed) {
+            return false;
+        }
+    }
+
+    // Verify non-loopback, cloud, HF, LAN, and credential-bearing URLs are strictly rejected
+    // with typed `OfflineEgressBlockedError` and redacted userinfo.
+    for forbidden_url in [
+        "https://llm.selfware.design/v1",
+        "https://huggingface.co",
+        "https://huggingface.co/api/models",
+        "https://openrouter.ai/api/v1",
+        "http://127.0.0.1@evil.example.com/v1",
+        "http://user:canary_secret_9988@127.0.0.1:8080/v1",
+        "http://192.168.1.50:8000/v1",
+    ] {
+        if is_offline_loopback_url(forbidden_url) {
+            return false;
+        }
+        let Err(err) = ensure_endpoint_allowed_for_offline_state(forbidden_url, true) else {
+            return false;
+        };
+        let Some(blocked) = err.downcast_ref::<OfflineEgressBlockedError>() else {
+            return false;
+        };
+        if blocked.code() != OFFLINE_EGRESS_BLOCKED_CODE
+            || blocked.target.contains("canary_secret_9988")
+        {
+            return false;
+        }
+    }
+
+    for allowed_loopback in [
+        "http://127.0.0.1:8787/v1",
+        "http://[::1]:11434/v1",
+        "http://localhost:8000/v1",
+    ] {
+        if !is_offline_loopback_url(allowed_loopback)
+            || ensure_endpoint_allowed_for_offline_state(allowed_loopback, true).is_err()
+        {
+            return false;
+        }
+    }
+
+    // Measured socket-level air-gap canary: zero connections and zero outbound bytes to primary.
+    let Ok(canary_listener) = TcpListener::bind("127.0.0.1:0").await else {
+        return false;
+    };
+    let Ok(canary_addr) = canary_listener.local_addr() else {
+        return false;
+    };
+    let canary_hits = Arc::new(AtomicUsize::new(0));
+    let canary_hits_bg = Arc::clone(&canary_hits);
+    let canary_task = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = canary_listener.accept().await {
+            canary_hits_bg.fetch_add(1, Ordering::SeqCst);
+            let _ = stream.shutdown().await;
+        }
+    });
+
+    let mut cfg = crate::config::Config {
+        endpoint: format!("http://{canary_addr}/v1"),
+        model: "canary-primary".to_string(),
+        ..Default::default()
+    };
+    cfg.agent.offline_mode = true;
+    cfg.agent.auto_offline_fallback = false;
+
+    let mut controller = OfflineFallbackController::new();
+    controller.clear_queue_store_path();
+    let resolved = ResolvedOfflineGguf {
+        path: PathBuf::from("synthetic-airgap-canary.gguf"),
+        model_id: model::SHIPPED_BOOT_MODEL_ID.to_string(),
+        architecture: "gemma3".to_string(),
+        sha256: "0".repeat(64),
+        size_bytes: model::MODEL_SIZE_BYTES,
+        context_length: model::FUNCTIONGEMMA_CTX_32K,
+        pinned_sha256_verified: true,
+    };
+    let latched = controller.latch_with_running_loopback_server(
+        &mut cfg,
+        resolved,
+        "http://127.0.0.1:8787/v1".to_string(),
+        true,
+    );
+    controller.start_recovery_probe_if_eligible(Duration::from_millis(10));
+    tokio::time::sleep(Duration::from_millis(25)).await;
+
+    let restore_res = controller.restore_primary(&mut cfg).await;
+    controller.stop_recovery_probe();
+    canary_task.abort();
+
+    let restore_blocked_typed = match restore_res {
+        Err(err) => err
+            .downcast_ref::<OfflineEgressBlockedError>()
+            .is_some_and(|e| e.code() == OFFLINE_EGRESS_BLOCKED_CODE),
+        Ok(_) => false,
+    };
+
+    restore_blocked_typed
+        && canary_hits.load(Ordering::SeqCst) == 0
+        && controller.outbound_network_bytes() == 0
+        && latched.status.air_gap
+        && !latched.status.bloom_verification_claimed
+}
+
 /// Run the full 4-axis Selfware Bootstrap Benchmark according to `config`.
 pub async fn run_bootstrap_benchmark(config: BootstrapBenchConfig) -> BootstrapBenchReport {
     let total_started = Instant::now();
@@ -2452,8 +2602,12 @@ pub async fn run_bootstrap_benchmark(config: BootstrapBenchConfig) -> BootstrapB
         && axis3.scout_passed == axis3.scout_total;
     let axis4_complete =
         axis4.status == AxisStatus::Pass && axis4.perf_matrix.iter().any(perf_row_is_measured_live);
-    let all_run_axes_passed =
-        non_simulated_axis1_ok && axis2_ok && axis3_complete && axis4_complete;
+    let zero_egress_verified = verify_offline_egress_canary(&env_chaos, axis2_ok).await;
+    let all_run_axes_passed = non_simulated_axis1_ok
+        && axis2_ok
+        && axis3_complete
+        && axis4_complete
+        && zero_egress_verified;
 
     let mut report = BootstrapBenchReport {
         host_summary,
@@ -2486,6 +2640,7 @@ pub async fn run_bootstrap_benchmark(config: BootstrapBenchConfig) -> BootstrapB
         cpu_q4_kv_savings_ratio: axis4.cpu_q4_kv_savings_ratio,
         recommendations: Vec::new(),
         total_elapsed_ms: total_started.elapsed().as_millis() as u64,
+        zero_egress_verified,
         all_run_axes_passed,
     };
 
@@ -2512,6 +2667,7 @@ pub fn ensure_bootstrap_bench_passed(report: &BootstrapBenchReport) -> anyhow::R
     let axis4_complete = report.axis4_perf_status == AxisStatus::Pass
         && report.perf_matrix.iter().any(perf_row_is_measured_live);
     if !report.all_run_axes_passed
+        || !report.zero_egress_verified
         || !non_simulated_axis1_ok
         || !axis2_ok
         || !axis3_complete
@@ -2898,6 +3054,7 @@ mod required_tool_choice_tests {
             cpu_q4_kv_savings_ratio: None,
             recommendations: Vec::new(),
             total_elapsed_ms: 10,
+            zero_egress_verified: true,
             all_run_axes_passed: true,
         };
         report.recommendations = generate_bootstrap_recommendations(&report);
@@ -3080,5 +3237,35 @@ mod required_tool_choice_tests {
             true,
         );
         assert_eq!(cfg_isolated.model_path, None);
+    }
+
+    #[tokio::test]
+    async fn p2_13_verify_offline_egress_canary_executes_refusal_probes_and_gates_axis2() {
+        let mut chaos = run_axis2_env_chaos().await;
+        assert!(
+            !chaos.is_empty() && chaos.iter().all(|c| c.passed),
+            "all Axis 2 chaos cases must pass before canary verification"
+        );
+        assert!(
+            verify_offline_egress_canary(&chaos, true).await,
+            "measured offline zero-egress canary must pass when Axis 2 passes"
+        );
+        assert!(
+            !verify_offline_egress_canary(&chaos, false).await,
+            "zero_egress_verified must be false when axis2_ok is false"
+        );
+
+        // Failing or unredacted chaos scenario must cause `verify_offline_egress_canary` to fail closed.
+        chaos[0].secret_redacted = false;
+        assert!(
+            !verify_offline_egress_canary(&chaos, true).await,
+            "unredacted Axis 2 scenario must fail zero_egress_verified"
+        );
+        chaos[0].secret_redacted = true;
+        chaos[0].detail.push_str(" remote_egress");
+        assert!(
+            !verify_offline_egress_canary(&chaos, true).await,
+            "remote_egress marker in Axis 2 detail must fail zero_egress_verified"
+        );
     }
 }

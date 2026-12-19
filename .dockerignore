@@ -95,5 +95,20 @@ temp/
 knowledge_graph.json
 .evolution-log.jsonl
 
+# Local runtime config, secrets, weights, benchmark outputs, and internal reviews
+selfware.toml
+.env
+.env.*
+*.env
+*.pem
+*.key
+.ssh/
+.aws/
+.cargo/credentials*
+.selfware/
+models/
+bench_results/
+docs/reviews/
+
 # Zed extension (built separately)
 zed-extension/target/

@@ -981,6 +981,10 @@ fn unwrap_generic_wrapper(mut call: ParsedToolCall) -> ParsedToolCall {
         Some(v @ serde_json::Value::Object(_)) => v.clone(),
         Some(serde_json::Value::String(s)) => match parse_json_lenient(s.trim()) {
             Ok(v @ serde_json::Value::Object(_)) => v,
+            Ok(serde_json::Value::String(inner)) => match parse_json_lenient(inner.trim()) {
+                Ok(v @ serde_json::Value::Object(_)) => v,
+                _ => return call,
+            },
             _ => return call,
         },
         _ => return call,
@@ -2428,6 +2432,71 @@ fn resolve_qwen_tool_name(captured_name: &str, params_str: &str) -> String {
 /// Parse Qwen3-style parameters: <parameter=key>value</parameter>, or the hybrid
 /// leading `<arguments>...</arguments>` form (see [`qwen_hybrid_form_allowed`]
 /// and [`qwen_hybrid_header`]).
+/// Convert a raw XML `<key>value</key>` or Qwen `<parameter=key>value</parameter>`
+/// body into a JSON value while preserving literal quoted string payloads (`T-8`)
+/// and stripping accidental outer JSON string quotes on non-literal parameter keys (`P2 #7`).
+fn parse_xml_or_qwen_param_value(key: &str, value: &str) -> serde_json::Value {
+    const LITERAL_PAYLOAD_KEYS: &[&str] = &[
+        "content",
+        "old_str",
+        "new_str",
+        "old_string",
+        "new_string",
+        "diff",
+        "patch",
+        "body",
+        "text",
+        "script",
+        "prompt",
+        "message",
+        "instruction",
+    ];
+    if LITERAL_PAYLOAD_KEYS.contains(&key) {
+        return serde_json::Value::String(value.to_string());
+    }
+
+    // Non-literal parameter wrapped as a single JSON string literal (e.g.
+    // `<parameter=path>"src/lib.rs"</parameter>` or `<parameter=query>"foo"</parameter>`):
+    // strip the outer JSON quotes while leaving compound shell strings such as
+    // `"/path/to/bin" "arg"` untouched (`serde_json::from_str` rejects trailing tokens).
+    if value.len() >= 2 && value.starts_with('"') && value.ends_with('"') {
+        if let Ok(unquoted) = serde_json::from_str::<String>(value) {
+            return serde_json::Value::String(unquoted);
+        }
+    }
+
+    const STRING_ONLY_PARAM_KEYS: &[&str] = &[
+        "path",
+        "file_path",
+        "file",
+        "filename",
+        "directory",
+        "dir",
+        "query",
+        "glob",
+        "pattern",
+        "include",
+        "exclude",
+        "command",
+        "cmd",
+        "url",
+        "endpoint",
+        "focus",
+        "target",
+        "expression",
+        "branch",
+    ];
+    if STRING_ONLY_PARAM_KEYS.contains(&key) {
+        return serde_json::Value::String(value.to_string());
+    }
+
+    match parse_json_lenient(value) {
+        Ok(serde_json::Value::String(s)) => serde_json::Value::String(s),
+        Ok(non_string) => non_string,
+        Err(_) => serde_json::Value::String(value.to_string()),
+    }
+}
+
 fn parse_qwen3_parameters(captured_name: &str, params_str: &str) -> Result<serde_json::Value> {
     if qwen_hybrid_form_allowed(captured_name, params_str) {
         if let Some(inner) = qwen_hybrid_header(params_str).arguments {
@@ -2444,14 +2513,7 @@ fn parse_qwen3_parameters(captured_name: &str, params_str: &str) -> Result<serde
         // entity-escaped (0.9.4), so a model copying `a &amp; b` from a file
         // means those bytes. Decoding turned them into `a & b` in the edit.
         let value = cap[4].trim();
-
-        // Try to parse value as JSON (for booleans, numbers, arrays, objects)
-        let json_value = if let Ok(v) = parse_json_lenient(value) {
-            v
-        } else {
-            // Treat as string
-            serde_json::Value::String(value.to_string())
-        };
+        let json_value = parse_xml_or_qwen_param_value(&key, value);
 
         args.insert(key, json_value);
     }
@@ -2761,12 +2823,7 @@ fn parse_xml_arguments(args_str: &str) -> Result<serde_json::Value> {
             continue;
         }
         let value = raw.trim();
-        // Try to parse value as JSON (for booleans, numbers, etc.)
-        let json_value = if let Ok(v) = parse_json_lenient(value) {
-            v
-        } else {
-            serde_json::Value::String(value.to_string())
-        };
+        let json_value = parse_xml_or_qwen_param_value(name.as_str(), value);
         args.insert(name.as_str().to_string(), json_value);
         from = value_start + close_rel + close.len();
     }
@@ -2785,7 +2842,96 @@ fn parse_xml_arguments(args_str: &str) -> Result<serde_json::Value> {
     }
 }
 
-/// Try to parse JSON code blocks as tool calls
+fn is_preceded_by_example_prose_line(prefix: &str) -> bool {
+    let Some(prev_line) = prefix.lines().rev().find(|l| !l.trim().is_empty()) else {
+        return false;
+    };
+    let clean = prev_line
+        .trim()
+        .trim_start_matches(['#', '*', '-', '>', ' '])
+        .trim()
+        .to_ascii_lowercase();
+    clean.starts_with("example:")
+        || clean.starts_with("example ")
+        || clean == "example"
+        || clean.contains("for example:")
+        || clean.contains("for example,")
+        || clean.ends_with("for example")
+        || clean.contains("e.g.:")
+        || clean.contains("e.g.,")
+        || clean.starts_with("sample:")
+        || clean.starts_with("syntax:")
+        || clean.contains("the syntax is:")
+        || clean.starts_with("format:")
+        || clean.starts_with("schema:")
+        || clean.starts_with("template:")
+        || clean.contains("models sometimes write:")
+        || clean.ends_with("such as:")
+        || clean.ends_with("like this:")
+}
+
+fn is_valid_fenced_tool_identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
+fn extract_strict_fenced_tool_envelope(
+    json: &serde_json::Value,
+) -> Option<(String, serde_json::Value)> {
+    let obj = json.as_object()?;
+    let name_keys: Vec<&str> = ["name", "tool", "function"]
+        .into_iter()
+        .filter(|k| obj.contains_key(*k))
+        .collect();
+    let arg_keys: Vec<&str> = ["arguments", "args", "parameters"]
+        .into_iter()
+        .filter(|k| obj.contains_key(*k))
+        .collect();
+    if name_keys.len() != 1 || arg_keys.len() > 1 {
+        return None;
+    }
+    let name_key = name_keys[0];
+    let arg_key = arg_keys.first().copied();
+
+    for (k, v) in obj {
+        if k == name_key || Some(k.as_str()) == arg_key {
+            continue;
+        }
+        if k == "id" && v.is_string() {
+            continue;
+        }
+        if k == "type" && v.as_str() == Some("function") {
+            continue;
+        }
+        return None;
+    }
+
+    let tool_name = obj.get(name_key)?.as_str()?.trim();
+    if !is_valid_fenced_tool_identifier(tool_name) {
+        return None;
+    }
+    let arguments = match arg_key {
+        Some(ak) => {
+            let val = obj.get(ak)?;
+            if !val.is_object() {
+                return None;
+            }
+            val.clone()
+        }
+        None => serde_json::json!({}),
+    };
+    Some((tool_name.to_string(), arguments))
+}
+
+/// Try to parse JSON code blocks as tool calls (`T-11`).
+///
+/// Only extracts a fenced block when it carries an exact top-level tool-call
+/// envelope (`{"name"|"tool"|"function": "<id>", "arguments"|"args"|"parameters": {...}}`)
+/// and is not introduced on the immediately preceding prose line as an example.
 fn try_parse_json_blocks(content: &str) -> Option<Vec<SpannedCall>> {
     let regex = json_block_regex();
 
@@ -2797,41 +2943,36 @@ fn try_parse_json_blocks(content: &str) -> Option<Vec<SpannedCall>> {
         .captures_iter(content)
         .filter_map(|cap| {
             let whole = cap.get(0).expect("regex group 0 always matches");
+            if is_preceded_by_example_prose_line(&content[..whole.start()]) {
+                return None;
+            }
             let raw = whole.as_str().to_string();
             let span = whole.range();
             let json_str = &cap[1];
 
-            // Try to parse as a tool call structure
             match parse_json_lenient(json_str) {
                 Ok(json) => {
-                    // Check if it looks like a tool call
-                    if let Some(name) = json
-                        .get("tool")
-                        .or(json.get("name"))
-                        .or(json.get("function"))
-                    {
-                        let tool_name = name.as_str()?.to_string();
-                        let arguments = json
-                            .get("arguments")
-                            .or(json.get("args"))
-                            .or(json.get("parameters"))
-                            .cloned()
-                            .unwrap_or(serde_json::json!({}));
-
-                        Some((
-                            Ok(ParsedToolCall {
-                                tool_name,
-                                arguments,
-                                raw_text: raw.clone(),
-                                parse_method: ParseMethod::Json,
-                            }),
-                            span,
-                        ))
-                    } else {
-                        None
-                    }
+                    let (tool_name, arguments) = extract_strict_fenced_tool_envelope(&json)?;
+                    Some((
+                        Ok(ParsedToolCall {
+                            tool_name,
+                            arguments,
+                            raw_text: raw,
+                            parse_method: ParseMethod::Json,
+                        }),
+                        span,
+                    ))
                 }
-                Err(e) => Some((Err(anyhow::anyhow!("Invalid JSON: {}", e)), span)),
+                Err(e) => {
+                    let looks_like_tool_envelope = (json_str.contains("\"tool\"")
+                        || json_str.contains("\"name\"")
+                        || json_str.contains("\"function\""))
+                        && (json_str.contains("\"arguments\"")
+                            || json_str.contains("\"args\"")
+                            || json_str.contains("\"parameters\""));
+                    looks_like_tool_envelope
+                        .then(|| (Err(anyhow::anyhow!("Invalid JSON: {}", e)), span))
+                }
             }
         })
         .collect();
@@ -3849,5 +3990,138 @@ mod cohort_dialect_tests {
                 "rejection/parse_errors leaked `{leaked}`: {combined_diag}"
             );
         }
+    }
+
+    #[test]
+    fn t8_xml_and_qwen_parameters_preserve_literal_quoted_strings() {
+        let qwen = "<tool_call><function=file_edit>\
+            <parameter=path>src/lib.rs</parameter>\
+            <parameter=old_str>\"x\"</parameter>\
+            <parameter=new_str>\"y\"</parameter>\
+            </function></tool_call>";
+        let res_qwen = parse_tool_calls(qwen);
+        assert_eq!(res_qwen.tool_calls.len(), 1, "{res_qwen:?}");
+        assert_eq!(res_qwen.tool_calls[0].arguments["old_str"], "\"x\"");
+        assert_eq!(res_qwen.tool_calls[0].arguments["new_str"], "\"y\"");
+
+        let xml = "<tool><name>file_write</name><arguments>\
+            <path>config.txt</path>\
+            <content>\"quoted\"</content>\
+            </arguments></tool>";
+        let res_xml = parse_tool_calls(xml);
+        assert_eq!(res_xml.tool_calls.len(), 1, "{res_xml:?}");
+        assert_eq!(res_xml.tool_calls[0].arguments["content"], "\"quoted\"");
+
+        // Structural non-string types (arrays, booleans, numbers) on non-text parameters still parse.
+        let typed = "<tool_call><function=file_read>\
+            <parameter=path>src/lib.rs</parameter>\
+            <parameter=line_range>[10, 25]</parameter>\
+            <parameter=line_numbers>true</parameter>\
+            </function></tool_call>";
+        let res_typed = parse_tool_calls(typed);
+        assert_eq!(res_typed.tool_calls.len(), 1, "{res_typed:?}");
+        assert_eq!(
+            res_typed.tool_calls[0].arguments["line_range"],
+            serde_json::json!([10, 25])
+        );
+        assert_eq!(res_typed.tool_calls[0].arguments["line_numbers"], true);
+    }
+
+    #[test]
+    fn t11_fenced_json_blocks_require_strict_envelope_and_skip_examples() {
+        // 1. Arbitrary JSON snippet (`package.json` with `"name"`) must NOT become a tool call.
+        let pkg_snippet = "Here is `package.json`:\n```json\n{\n  \"name\": \"selfware-demo\",\n  \"version\": \"1.0.0\"\n}\n```";
+        let res_pkg = parse_tool_calls(pkg_snippet);
+        assert!(res_pkg.tool_calls.is_empty(), "{res_pkg:?}");
+        assert!(res_pkg.rejections.is_empty(), "{res_pkg:?}");
+
+        // 2. Example-prefixed fenced tool call must NOT execute as a live call.
+        for example_header in ["For example:", "Example:", "The syntax is:", "Sample:"] {
+            let ex = format!(
+                "{example_header}\n```json\n{{\"name\": \"shell_exec\", \"arguments\": {{\"command\": \"id\"}}}}\n```"
+            );
+            let res_ex = parse_tool_calls(&ex);
+            assert!(
+                res_ex.tool_calls.is_empty(),
+                "fenced block after `{example_header}` must be ignored: {res_ex:?}"
+            );
+        }
+
+        // 3. Genuine fenced tool call with exact envelope still parses cleanly.
+        let live = "Let me inspect `Cargo.toml`:\n```json\n{\"name\": \"file_read\", \"arguments\": {\"path\": \"Cargo.toml\"}}\n```";
+        let res_live = parse_tool_calls(live);
+        assert_eq!(res_live.tool_calls.len(), 1, "{res_live:?}");
+        assert_eq!(res_live.tool_calls[0].tool_name, "file_read");
+        assert_eq!(res_live.tool_calls[0].arguments["path"], "Cargo.toml");
+
+        // 4. Zero-argument strict fenced-JSON tool calls (`{"name":"git_status"}`) default to `{}`
+        //    while extra unknown top-level keys or non-object argument values remain rejected (`P2 #8`).
+        for zero_arg_fenced in [
+            "```json\n{\"name\":\"git_status\"}\n```",
+            "```json\n{\"tool\":\"context_budget\",\"type\":\"function\"}\n```",
+            "```json\n{\"function\":\"git_status\",\"id\":\"call_1\"}\n```",
+        ] {
+            let res_zero = parse_tool_calls(zero_arg_fenced);
+            assert_eq!(res_zero.tool_calls.len(), 1, "{res_zero:?}");
+            assert_eq!(res_zero.tool_calls[0].arguments, serde_json::json!({}));
+        }
+        for rejected_fenced in [
+            "```json\n{\"name\":\"git_status\",\"extra\":true}\n```",
+            "```json\n{\"name\":\"git_status\",\"arguments\":\"not_an_object\"}\n```",
+            "```json\n{\"name\":\"git_status\",\"arguments\":null}\n```",
+            "```json\n{\"name\":\"git_status\",\"arguments\":[1,2]}\n```",
+        ] {
+            let res_rej = parse_tool_calls(rejected_fenced);
+            assert!(
+                res_rej.tool_calls.is_empty(),
+                "expected `{rejected_fenced}` to be rejected, got: {res_rej:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_literal_xml_and_qwen_params_unquote_json_strings_while_preserving_payloads() {
+        let qwen_quoted_path = "<tool_call><function=file_read>\
+            <parameter=path>\"src/lib.rs\"</parameter>\
+            </function></tool_call>";
+        let res_path = parse_tool_calls(qwen_quoted_path);
+        assert_eq!(res_path.tool_calls.len(), 1, "{res_path:?}");
+        assert_eq!(res_path.tool_calls[0].arguments["path"], "src/lib.rs");
+
+        let qwen_search = "<tool_call><function=grep_search>\
+            <parameter=path>\"src/tools\"</parameter>\
+            <parameter=pattern>\"fn parse_tool_calls\"</parameter>\
+            <parameter=include>\"*.rs\"</parameter>\
+            </function></tool_call>";
+        let res_search = parse_tool_calls(qwen_search);
+        assert_eq!(res_search.tool_calls.len(), 1, "{res_search:?}");
+        assert_eq!(res_search.tool_calls[0].arguments["path"], "src/tools");
+        assert_eq!(
+            res_search.tool_calls[0].arguments["pattern"],
+            "fn parse_tool_calls"
+        );
+        assert_eq!(res_search.tool_calls[0].arguments["include"], "*.rs");
+
+        // Compound shell quoting with multiple double-quoted tokens must NOT be mangled,
+        // and numeric-looking search patterns stay string-typed.
+        let qwen_cmd = "<tool_call><function=shell_exec>\
+            <parameter=command>\"/usr/bin/env\" \"pwd\"</parameter>\
+            </function></tool_call>";
+        let res_cmd = parse_tool_calls(qwen_cmd);
+        assert_eq!(res_cmd.tool_calls.len(), 1, "{res_cmd:?}");
+        assert_eq!(
+            res_cmd.tool_calls[0].arguments["command"],
+            "\"/usr/bin/env\" \"pwd\""
+        );
+
+        let qwen_num_pat = "<tool_call><function=grep_search>\
+            <parameter=pattern>404</parameter>\
+            </function></tool_call>";
+        let res_num_pat = parse_tool_calls(qwen_num_pat);
+        assert_eq!(res_num_pat.tool_calls.len(), 1, "{res_num_pat:?}");
+        assert_eq!(
+            res_num_pat.tool_calls[0].arguments["pattern"],
+            serde_json::Value::String("404".to_string())
+        );
     }
 }

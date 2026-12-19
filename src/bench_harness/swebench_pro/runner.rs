@@ -401,6 +401,9 @@ fn update_manifest_entry(
 /// `result.json`); any infrastructure-level error (no quants, dataset load
 /// failure, output dir unwritable) bails.
 pub fn run_swebench_pro(opts: SwebenchProOpts) -> Result<()> {
+    if let Some(ref ep) = opts.endpoint {
+        crate::boot::offline_fallback::ensure_endpoint_allowed_in_offline_mode(ep)?;
+    }
     if opts.official_eval && opts.prompt_mode != "official" {
         bail!(
             "--official-eval requires --prompt-mode official; diagnostic prompts include oracle test fields"
@@ -2717,6 +2720,20 @@ mod symlink_safety_tests {
         assert_eq!(
             std::fs::read(&outside_file).unwrap(),
             b"OUTSIDE_PRED_SENTINEL"
+        );
+    }
+
+    #[test]
+    fn a_p2_21_run_swebench_pro_refuses_remote_endpoint_in_offline_mode() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _offline = crate::boot::offline_fallback::ScopedProcessOfflineMode::enter(true);
+        let mut opts = sample_opts(tmp.path().join("out"));
+        opts.endpoint = Some("https://api.example.com/v1".to_string());
+        let err = run_swebench_pro(opts)
+            .expect_err("remote swebench_pro endpoint must fail closed in --offline mode");
+        assert!(
+            err.to_string().contains("offline_egress_blocked"),
+            "unexpected err: {err}"
         );
     }
 }

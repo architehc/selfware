@@ -628,11 +628,18 @@ async fn all_cached_audit_skips_insufficient_memory_honestly_and_validates_dirs(
     assert!(!batch_behavior_report_is_ok(2, 0, 0, 0, 0, false));
     assert!(!batch_behavior_report_is_ok(0, 0, 0, 0, 0, true));
 
-    // Unmeasured unified Apple GPU memory MUST NOT inflate measured behavior-audit headroom.
-    let unmeasured_apple = crate::engine::HardwareProfile::from_json_str(
+    // Unmeasured unified Apple GPU memory MUST NOT inflate measured behavior-audit headroom,
+    // and simulated hardware profiles MUST always return `(0, false)` (`P1 #3`).
+    let mut unmeasured_apple = crate::engine::HardwareProfile::from_json_str(
         r#"{"os":"macos","arch":"aarch64","cpu_brand":"Apple M3 Max","cpu_cores":14,"cpu_isa":"Arm64NeonDotProd","ram_total_mb":65536,"ram_available_mb":16000,"ram_available_measured":true,"gpus":[{"vendor":"Apple","name":"Apple M3 Max","vram_total_mb":65536,"vram_free_mb":0,"vram_free_measured":false,"unified_memory":true}]}"#,
     )
     .unwrap();
+    assert_eq!(
+        measured_behavior_audit_memory(&unmeasured_apple, None),
+        (0, false),
+        "simulated hardware profile must never report measured memory for live behavior audit"
+    );
+    unmeasured_apple.simulated = false;
     assert_eq!(
         measured_behavior_audit_memory(&unmeasured_apple, None),
         (16_000, true)

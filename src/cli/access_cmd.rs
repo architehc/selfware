@@ -130,11 +130,17 @@ pub(crate) async fn run_access_command(
                 AccessSetCommands::ApiKey {
                     endpoint,
                     value,
+                    api_key_stdin,
                     allow_plaintext_remote,
                     apply,
                     dry_run,
-                    ..
+                    json,
                 } => {
+                    if !*api_key_stdin && value.is_some() && !*json && !as_json {
+                        eprintln!(
+                            "Warning: passing an API key on the command line exposes it in process listings (`ps`); prefer `--api-key-stdin`."
+                        );
+                    }
                     let mut r = AccessSetRequest::dry_run(
                         AccessKind::Api,
                         endpoint.clone().unwrap_or_else(|| "api-key".to_string()),

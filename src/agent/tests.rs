@@ -1266,6 +1266,7 @@ async fn test_agent_new_rejects_tiny_context_budget() {
 )]
 #[cfg(feature = "resilience")]
 async fn test_apply_recovery_action_fallback_switches_endpoint() {
+    let _tok = crate::token_count::IsolatedTokenizerGuard::isolate_for_test(Some("mock-model"));
     let server = MockLlmServer::builder().with_response("done").build().await;
     let remote_endpoint = format!("{}/v1", server.url());
     let mut config = Config {
@@ -1317,9 +1318,17 @@ async fn test_apply_recovery_action_fallback_switches_endpoint() {
     );
     assert_eq!(agent.config.context_length, 32768);
     assert_eq!(agent.config.max_tokens, 2048);
+    let measured_overhead = agent.measure_prompt_overhead_for_config(&agent.config);
+    let (expected_max_ctx, _) = agent
+        .config
+        .derive_context_budget_with_measured_overhead(measured_overhead)
+        .unwrap();
+    assert!(
+        expected_max_ctx <= 32768 - 2048 - (32768 / 5),
+        "measured overhead budget ({expected_max_ctx}) must reserve at least the 20% baseline margin"
+    );
     assert_eq!(
-        agent.max_context_tokens,
-        32768 - 2048 - (32768 / 5),
+        agent.max_context_tokens, expected_max_ctx,
         "install_config must recompute max_context_tokens for the fallback profile"
     );
     assert_eq!(
@@ -1344,6 +1353,8 @@ async fn test_apply_recovery_action_fallback_switches_endpoint() {
 )]
 #[cfg(feature = "resilience")]
 async fn test_apply_recovery_action_fallback_synthesizes_local_profile_with_conservative_context() {
+    let _tok =
+        crate::token_count::IsolatedTokenizerGuard::isolate_for_test(Some("deepseek-v4.1-flash"));
     let server = MockLlmServer::builder().with_response("done").build().await;
     let remote_endpoint = format!("{}/v1", server.url());
     let config = Config {
@@ -1378,9 +1389,17 @@ async fn test_apply_recovery_action_fallback_synthesizes_local_profile_with_cons
         crate::config::UNKNOWN_MODEL_CONTEXT_LENGTH
     );
     assert_eq!(agent.config.max_tokens, 8192);
+    let measured_overhead = agent.measure_prompt_overhead_for_config(&agent.config);
+    let (expected_max_ctx, _) = agent
+        .config
+        .derive_context_budget_with_measured_overhead(measured_overhead)
+        .unwrap();
+    assert!(
+        expected_max_ctx <= 32_768 - 8192 - (32_768 / 5),
+        "measured overhead budget ({expected_max_ctx}) must reserve at least the 20% baseline margin"
+    );
     assert_eq!(
-        agent.max_context_tokens,
-        32_768 - 8192 - (32_768 / 5),
+        agent.max_context_tokens, expected_max_ctx,
         "synthesized unknown local model must use conservative 32k context budget"
     );
     server.stop().await;
@@ -1721,23 +1740,49 @@ async fn test_headless_auto_edit_reaches_cargo_check_after_edit_and_completes() 
     // 1.47M tokens on exactly this edit → verify shape).
     let _g = crate::test_support::ExecGuard::hold();
 
-    // Scratch deliverable inside docs/ (created mid-run so it is NOT part of
-    // the checkpoint's baseline dirty set and IS shown by `git ls-files
-    // --others`), auto-removed on drop. Cargo ignores non-Rust content, so
-    // the real `cargo check` that the agent runs cannot be affected by it.
-    let scratch_dir = std::env::current_dir()
-        .expect("current dir")
-        .join("docs")
-        .join(format!(".sw_e2e_scratch_{}", std::process::id()));
-    std::fs::create_dir_all(&scratch_dir).expect("create scratch dir");
-    struct ScratchCleanup(std::path::PathBuf);
-    impl Drop for ScratchCleanup {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
+    // Run inside an isolated minimal Rust + Git workspace rather than the live
+    // repository root so the real `cargo_check` tool invocation neither mutates
+    // `docs/` during `git commit` nor contends on the root `target/` build lock
+    // across a 13k-test parallel suite (`300s` cargo timeout under full load).
+    // Commit the baseline crate first so `docs/notes.md` created mid-run is NOT
+    // part of the checkpoint's baseline dirty set and IS surfaced by
+    // `git ls-files --others`, matching a clean repository checkout.
+    let temp_ws = tempfile::tempdir().expect("create temp workspace");
+    std::fs::create_dir_all(temp_ws.path().join("src")).expect("create src dir");
+    std::fs::create_dir_all(temp_ws.path().join("docs")).expect("create docs dir");
+    std::fs::write(
+        temp_ws.path().join("Cargo.toml"),
+        "[package]\nname = \"sw_autoedit_smoke\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .expect("write minimal Cargo.toml");
+    std::fs::write(
+        temp_ws.path().join("src/lib.rs"),
+        "pub fn smoke_ok() -> bool {\n    true\n}\n",
+    )
+    .expect("write minimal src/lib.rs");
+    let git_scope = crate::safety::git_exec::GitScope::Internal;
+    if crate::safety::git_exec::git_command(temp_ws.path(), git_scope)
+        .args(["init", "-q"])
+        .status()
+        .is_ok_and(|s| s.success())
+    {
+        let _ = crate::safety::git_exec::git_command(temp_ws.path(), git_scope)
+            .args(["config", "user.email", "test@selfware.local"])
+            .status();
+        let _ = crate::safety::git_exec::git_command(temp_ws.path(), git_scope)
+            .args(["config", "user.name", "Selfware Test"])
+            .status();
+        let _ = crate::safety::git_exec::git_command(temp_ws.path(), git_scope)
+            .args(["add", "Cargo.toml", "src/lib.rs"])
+            .status();
+        let _ = crate::safety::git_exec::git_command(temp_ws.path(), git_scope)
+            .args(["commit", "-qm", "baseline"])
+            .status();
     }
-    let _cleanup = ScratchCleanup(scratch_dir);
-    let scratch_rel = format!("docs/.sw_e2e_scratch_{}/notes.md", std::process::id());
+    let env = crate::test_support::EnvGuard::capture(&["CARGO_TARGET_DIR"]);
+    env.set("CARGO_TARGET_DIR", temp_ws.path().join("target"));
+    let _cwd = crate::test_support::CwdGuard::enter(temp_ws.path());
+    let scratch_rel = "docs/notes.md".to_string();
 
     let task = format!(
         "Fix task: update {} (scratch notes file) then run cargo check to verify the project still compiles.",
@@ -2478,6 +2523,7 @@ async fn turns_run_equals_step_started_events() {
 async fn a_dead_summarizer_is_called_at_most_the_cap_per_task() {
     use crate::testing::mock_api::MockResponse;
     use std::sync::Arc;
+    let _tok = crate::token_count::IsolatedTokenizerGuard::isolate_for_test(Some("mock-model"));
     let server = MockLlmServer::builder()
         .with_default_response(MockResponse::Error {
             status: 500,
@@ -2567,6 +2613,7 @@ async fn a_dead_summarizer_is_called_at_most_the_cap_per_task() {
 /// ordinary growth reopens it (the failure count is kept).
 #[tokio::test]
 async fn hard_compression_rebases_the_summary_backoff() {
+    let _tok = crate::token_count::IsolatedTokenizerGuard::isolate_for_test(Some("mock-model"));
     let config = mock_agent_config("http://127.0.0.1:1/v1".to_string(), false);
     let mut agent = Agent::new(config).await.unwrap();
     agent.compressor = context::ContextCompressor::new(20_000);

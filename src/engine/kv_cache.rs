@@ -32,6 +32,11 @@ use anyhow::{bail, ensure, Result};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
+#[cfg(test)]
+thread_local! {
+    static FAIL_KV_FA_SPAWN_AT_CHUNK: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
 use crate::engine::quant_kernels::{
     axpby_f32_slice, axpy_f32_slice, axpy_q4_0_f32, axpy_q8_0_f32, dequantize_q4_0_block,
     dequantize_q8_0_block, dot_f32_slice, f16_to_f32, f32_to_f16, fwht_normalized_inplace,
@@ -2080,39 +2085,95 @@ impl PagedKvLayer {
         let heads_per_worker = n_q_heads.div_ceil(workers);
         let chunk_elems = heads_per_worker * head_dim;
         let mut results: Vec<Result<()>> = Vec::with_capacity(workers);
+        let slots: Vec<std::sync::Mutex<Option<&mut [f32]>>> = out_heads
+            .chunks_mut(chunk_elems)
+            .map(|chunk| std::sync::Mutex::new(Some(chunk)))
+            .collect();
+        let run_head_chunk = |out_chunk: &mut [f32],
+                              q_start_head: usize,
+                              q_count: usize,
+                              q_chunk: &[f32],
+                              vr: Range<usize>|
+         -> Result<()> {
+            let mut scratch = if self.padded_head_dim > STACK_HEAD_SCRATCH_CAP {
+                vec![0.0f32; 2 * self.padded_head_dim]
+            } else {
+                Vec::new()
+            };
+            for local_h in 0..q_count {
+                let global_qh = q_start_head + local_h;
+                let kv_h = global_qh / gqa_group;
+                let q_slice = &q_chunk[local_h * head_dim..(local_h + 1) * head_dim];
+                let o_slice = &mut out_chunk[local_h * head_dim..(local_h + 1) * head_dim];
+                self.flash_attention_head(
+                    vr.clone(),
+                    kv_h,
+                    q_slice,
+                    scale,
+                    attn_logit_softcap,
+                    o_slice,
+                    &mut scratch,
+                    isa,
+                )?;
+            }
+            Ok(())
+        };
 
         std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(workers);
-            for (chunk_idx, out_chunk) in out_heads.chunks_mut(chunk_elems).enumerate() {
+            let mut handles = Vec::with_capacity(slots.len());
+            let mut fallback_indices = Vec::new();
+            for (chunk_idx, slot_ref) in slots.iter().enumerate() {
                 let q_start_head = chunk_idx * heads_per_worker;
-                let q_count = out_chunk.len() / head_dim;
+                let q_count = (n_q_heads - q_start_head).min(heads_per_worker);
                 let q_chunk =
                     &q_heads[q_start_head * head_dim..(q_start_head + q_count) * head_dim];
                 let vr = valid_range.clone();
-                handles.push(scope.spawn(move || -> Result<()> {
-                    let mut scratch = if self.padded_head_dim > STACK_HEAD_SCRATCH_CAP {
-                        vec![0.0f32; 2 * self.padded_head_dim]
-                    } else {
-                        Vec::new()
-                    };
-                    for local_h in 0..q_count {
-                        let global_qh = q_start_head + local_h;
-                        let kv_h = global_qh / gqa_group;
-                        let q_slice = &q_chunk[local_h * head_dim..(local_h + 1) * head_dim];
-                        let o_slice = &mut out_chunk[local_h * head_dim..(local_h + 1) * head_dim];
-                        self.flash_attention_head(
-                            vr.clone(),
-                            kv_h,
-                            q_slice,
-                            scale,
-                            attn_logit_softcap,
-                            o_slice,
-                            &mut scratch,
-                            isa,
-                        )?;
-                    }
-                    Ok(())
-                }));
+
+                #[cfg(test)]
+                let injected_fail = FAIL_KV_FA_SPAWN_AT_CHUNK.with(|c| c.get() == Some(chunk_idx));
+                #[cfg(not(test))]
+                let injected_fail = false;
+
+                let spawn_res = if injected_fail {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        "injected selfware-kv-fa spawn failure",
+                    ))
+                } else {
+                    std::thread::Builder::new()
+                        .name("selfware-kv-fa".into())
+                        .spawn_scoped(scope, move || -> Result<()> {
+                            let mut guard = slot_ref.lock().unwrap_or_else(|e| e.into_inner());
+                            let Some(out_chunk) = guard.take() else {
+                                return Ok(());
+                            };
+                            run_head_chunk(out_chunk, q_start_head, q_count, q_chunk, vr)
+                        })
+                };
+
+                match spawn_res {
+                    Ok(h) => handles.push(h),
+                    Err(_) => fallback_indices.push(chunk_idx),
+                }
+            }
+            for chunk_idx in fallback_indices {
+                if let Some(out_chunk) = slots[chunk_idx]
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                {
+                    let q_start_head = chunk_idx * heads_per_worker;
+                    let q_count = out_chunk.len() / head_dim;
+                    let q_chunk =
+                        &q_heads[q_start_head * head_dim..(q_start_head + q_count) * head_dim];
+                    results.push(run_head_chunk(
+                        out_chunk,
+                        q_start_head,
+                        q_count,
+                        q_chunk,
+                        valid_range.clone(),
+                    ));
+                }
             }
             for handle in handles {
                 results.push(handle.join().unwrap_or_else(|_| {
@@ -12641,5 +12702,54 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn flash_attention_heads_falls_back_inline_when_scoped_spawn_fails() {
+        let mut layer = PagedKvLayer::new(2, 64, 256, None, KvPrecision::Q8_0, 32).unwrap();
+        let seq_len = 160usize;
+        for pos in 0..seq_len {
+            let k: Vec<f32> = (0..128)
+                .map(|i| ((pos * 7 + i) as f32 * 0.05).sin())
+                .collect();
+            let v: Vec<f32> = (0..128)
+                .map(|i| ((pos * 11 + i) as f32 * 0.07).cos())
+                .collect();
+            layer.append_kv(pos, &k, &v).unwrap();
+        }
+        let n_q_heads = 8usize;
+        let q: Vec<f32> = (0..(n_q_heads * 64))
+            .map(|i| (i as f32 * 0.09).sin())
+            .collect();
+        let scale = 1.0 / 8.0f32;
+        let mut expected = vec![0.0f32; n_q_heads * 64];
+        layer
+            .flash_attention_heads(
+                0..seq_len,
+                n_q_heads,
+                &q,
+                scale,
+                None,
+                &mut expected,
+                CpuIsa::Scalar,
+                1,
+            )
+            .unwrap();
+
+        let mut actual = vec![0.0f32; n_q_heads * 64];
+        FAIL_KV_FA_SPAWN_AT_CHUNK.with(|c| c.set(Some(2)));
+        let res = layer.flash_attention_heads(
+            0..seq_len,
+            n_q_heads,
+            &q,
+            scale,
+            None,
+            &mut actual,
+            CpuIsa::Scalar,
+            4,
+        );
+        FAIL_KV_FA_SPAWN_AT_CHUNK.with(|c| c.set(None));
+        res.expect("scoped spawn failure must fall back inline without panic");
+        assert_eq!(actual, expected);
     }
 }

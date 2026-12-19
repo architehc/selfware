@@ -16,7 +16,21 @@ use std::time::{Duration, Instant};
 use crate::api::merge_extra_body;
 use crate::config::Config;
 use crate::doctor::{config_checks, CheckStatus as DoctorCheckStatus};
+#[cfg(test)]
 use crate::testing::verification::truncate_str;
+
+macro_rules! dprintln {
+    () => {
+        if !crate::output::is_json_mode() {
+            println!();
+        }
+    };
+    ($($arg:tt)*) => {
+        if !crate::output::is_json_mode() {
+            println!($($arg)*);
+        }
+    };
+}
 
 // ── Timeout applied to every HTTP probe ──────────────────────────────────────
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -204,6 +218,13 @@ pub struct DoctorReport {
     /// Active per-workload quota table and the matched profile's measured
     /// endpoint quotas (Step 0b), as display lines.
     pub quota_table: Vec<String>,
+    /// Measured 5-stage coding-readiness evidence level (`P0.1`).
+    #[serde(default)]
+    pub readiness_level: crate::boot::ReadinessEvidenceLevel,
+    /// `true` ONLY when `readiness_level` reaches `first_task_verified` with
+    /// zero `FAIL`-level checks (`P0.1`).
+    #[serde(default)]
+    pub coding_ready: bool,
     /// `true` if any check had a FAIL outcome.
     pub had_failures: bool,
 }
@@ -225,6 +246,8 @@ impl DoctorReport {
             capabilities: Vec::new(),
             server_capacity_checks: Vec::new(),
             quota_table: Vec::new(),
+            readiness_level: crate::boot::ReadinessEvidenceLevel::ConfigWrittenUnverified,
+            coding_ready: false,
             had_failures: false,
         }
     }
@@ -234,35 +257,111 @@ impl DoctorReport {
 
 /// Run the full LLM doctor diagnostic.
 ///
-/// Prints human-readable output to stdout for interactive use **and** returns
-/// a structured [`DoctorReport`] so callers (JSON mode, CI, programmatic
-/// consumers) can inspect individual check outcomes without parsing terminal
-/// text.
+/// Prints human-readable output to stdout for interactive use (or structured
+/// JSON when `output::is_json_mode()` is active) **and** returns a structured
+/// [`DoctorReport`] so callers can inspect individual check outcomes.
 ///
-/// Returns `Ok(report)` on success and `Err(...)` if any FAIL-level check is
-/// encountered (so the binary can exit with a non-zero code in CI / scripts).
-/// The `DoctorReport` is still attached to the error via [`anyhow::Context`]
-/// when possible, but callers that want the report even on failure can use
-/// [`run_llm_doctor_report`] instead.
+/// Returns `Ok(report)` ONLY when `report.coding_ready` is `true`
+/// (`readiness_level == FirstTaskVerified`) and no `FAIL`-level check occurred;
+/// otherwise returns `Err(SetupReadinessError)`.
 pub async fn run_llm_doctor(config: &Config) -> Result<DoctorReport> {
+    run_llm_doctor_with_options(config, false).await
+}
+
+/// Variant of [`run_llm_doctor`] supporting `--report-only` (`report_only = true`),
+/// which emits the full diagnostic report and exits `0` for informational inspection
+/// while preserving zero-egress refusal when `--offline` blocks a non-loopback endpoint.
+pub async fn run_llm_doctor_with_options(
+    config: &Config,
+    report_only: bool,
+) -> Result<DoctorReport> {
+    let json_out = crate::output::is_json_mode();
     let (report, had_fail) = run_llm_doctor_inner(config).await?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    }
+    if report_only {
+        return Ok(report);
+    }
     if had_fail {
+        if json_out {
+            crate::mark_failure_reported();
+        }
         if let Some(ref reach) = report.endpoint_reachable {
             if matches!(reach.status, CheckOutcome::Fail) {
-                return Err(anyhow::anyhow!(
-                    "LLM endpoint `{}` is unreachable: {}",
-                    crate::config::redact_endpoint(&config.endpoint),
-                    reach.detail
-                ));
+                return Err(anyhow::Error::new(crate::errors::SetupReadinessError {
+                    readiness_level: report.readiness_level.as_str().to_string(),
+                    shadowed: false,
+                    live_endpoint_failure: true,
+                    detail: format!(
+                        "LLM endpoint `{}` is unreachable: {}",
+                        crate::config::redact_endpoint(&config.endpoint),
+                        reach.detail
+                    ),
+                }));
             }
         }
-        eprintln!(
-            "{}",
-            "  llm-doctor finished with FAILures — see remediation hints above."
-                .red()
+        let live_failure = report
+            .model_available
+            .as_ref()
+            .is_some_and(|c| matches!(c.status, CheckOutcome::Fail))
+            || report
+                .connection_test
+                .as_ref()
+                .is_some_and(|c| matches!(c.status, CheckOutcome::Fail))
+            || report
+                .capabilities
+                .iter()
+                .any(|c| matches!(c.status, CheckOutcome::Fail))
+            || report
+                .server_capacity_checks
+                .iter()
+                .any(|c| matches!(c.status, CheckOutcome::Fail));
+        if !json_out {
+            eprintln!(
+                "{}",
+                "  llm-doctor finished with FAILures — see remediation hints above."
+                    .red()
+                    .bold()
+            );
+        }
+        return Err(anyhow::Error::new(crate::errors::SetupReadinessError {
+            readiness_level: report.readiness_level.as_str().to_string(),
+            shadowed: false,
+            live_endpoint_failure: live_failure,
+            detail: format!(
+                "llm-doctor: one or more checks failed (readiness={})",
+                report.readiness_level.as_str()
+            ),
+        }));
+    }
+    if !report.coding_ready {
+        if json_out {
+            crate::mark_failure_reported();
+        } else {
+            eprintln!(
+                "{}",
+                format!(
+                    "  llm-doctor finished at `{}` (coding_ready=false) — see tool-calling and workspace readiness hints above.",
+                    report.readiness_level.as_str()
+                )
+                .yellow()
                 .bold()
-        );
-        return Err(anyhow::anyhow!("llm-doctor: one or more checks failed"));
+            );
+        }
+        let live_probed = report
+            .endpoint_reachable
+            .as_ref()
+            .is_some_and(|c| matches!(c.status, CheckOutcome::Pass));
+        return Err(anyhow::Error::new(crate::errors::SetupReadinessError {
+            readiness_level: report.readiness_level.as_str().to_string(),
+            shadowed: false,
+            live_endpoint_failure: live_probed,
+            detail: format!(
+                "llm-doctor finished at `{}` (coding_ready=false): full coding readiness requires `first_task_verified`.",
+                report.readiness_level.as_str()
+            ),
+        }));
     }
     Ok(report)
 }
@@ -346,6 +445,20 @@ impl EndpointPreflight {
 /// status arrives as `Ok`. A backend that answers 404 because it does not
 /// implement `/models` is therefore reachable and is left to the run itself.
 pub async fn preflight_endpoint(config: &Config) -> Result<EndpointPreflight> {
+    preflight_endpoint_observed(config, None).await
+}
+
+/// Variant of [`preflight_endpoint`] recording every outbound HTTP request attempt
+/// in `observer` (`§3.3`).
+pub async fn preflight_endpoint_observed(
+    config: &Config,
+    observer: Option<&crate::boot::endpoint_scout::ProbeTrafficObserver>,
+) -> Result<EndpointPreflight> {
+    crate::boot::offline_fallback::ensure_endpoint_allowed_for_offline_state(
+        &config.endpoint,
+        config.agent.offline_mode,
+    )?;
+
     let skipped = std::env::var(PREFLIGHT_SKIP_ENV)
         .map(|v| {
             let v = v.trim();
@@ -372,6 +485,9 @@ pub async fn preflight_endpoint(config: &Config) -> Result<EndpointPreflight> {
         if attempt > 1 {
             tokio::time::sleep(PREFLIGHT_BACKOFF * (attempt - 1)).await;
         }
+        if let Some(obs) = observer {
+            obs.record_http11_request("GET", &url, None, 0);
+        }
         match client.get(&url).send().await {
             Ok(resp) => {
                 let status = resp.status();
@@ -381,12 +497,15 @@ pub async fn preflight_endpoint(config: &Config) -> Result<EndpointPreflight> {
                 if let Some(ref body) = parsed_body {
                     if crate::boot::model::is_stub_json_value(body) {
                         let safe_endpoint = redact_url_for_display(&config.endpoint);
-                        anyhow::bail!(
+                        let msg = format!(
                             "LLM endpoint `{}` answered with non-neural StubHarness metadata (`is_stub: true` / `neural_inference: false`).\n\
                              Start a real neural LLM backend (llama-server / vLLM / SGLang / Ollama / LM Studio), or set {}=1 to skip this probe.",
                             safe_endpoint,
                             PREFLIGHT_SKIP_ENV
                         );
+                        return Err(anyhow::Error::new(crate::errors::SelfwareError::Api(
+                            crate::errors::ApiError::Network(msg),
+                        )));
                     }
                 }
                 let models = parsed_body
@@ -409,49 +528,59 @@ pub async fn preflight_endpoint(config: &Config) -> Result<EndpointPreflight> {
     })?;
     let safe_endpoint = redact_url_for_display(&config.endpoint);
     let safe_err = redact_reqwest_error(&last_error, &[&url, &config.endpoint]);
-    anyhow::bail!(
+    let msg = format!(
         "LLM endpoint `{}` is unreachable after {} attempts: {}\n\
          No task can run without a model backend. Start the server that should answer \
          there (vLLM / SGLang / Ollama / llama.cpp / LM Studio), or point `endpoint` at \
          one that is listening. `selfware llm-doctor` prints the full diagnostic; \
          {}=1 skips this probe.",
-        safe_endpoint,
-        PREFLIGHT_ATTEMPTS,
-        safe_err,
-        PREFLIGHT_SKIP_ENV
-    )
+        safe_endpoint, PREFLIGHT_ATTEMPTS, safe_err, PREFLIGHT_SKIP_ENV
+    );
+    Err(anyhow::Error::new(crate::errors::SelfwareError::Api(
+        crate::errors::ApiError::Network(msg),
+    )))
 }
 
 /// Internal implementation shared by both public entry points.
 async fn run_llm_doctor_inner(config: &Config) -> Result<(DoctorReport, bool)> {
+    crate::boot::offline_fallback::ensure_endpoint_allowed_for_offline_state(
+        &config.endpoint,
+        config.agent.offline_mode,
+    )?;
     let mut report = DoctorReport::new();
+    if config.endpoint.trim().is_empty() || config.model.trim().is_empty() {
+        report.readiness_level = crate::boot::ReadinessEvidenceLevel::Unconfigured;
+    } else {
+        report.readiness_level = crate::boot::ReadinessEvidenceLevel::ConfigWrittenUnverified;
+    }
+    report.coding_ready = false;
     let mut had_fail = false;
-    println!();
-    println!(
+    dprintln!();
+    dprintln!(
         "{}",
         "╭─────────────────────────────────────────────╮"
             .bold()
             .cyan()
     );
-    println!(
+    dprintln!(
         "{}",
         "│         LLM Doctor — Backend Diagnostic     │"
             .bold()
             .cyan()
     );
-    println!(
+    dprintln!(
         "{}",
         "╰─────────────────────────────────────────────╯"
             .bold()
             .cyan()
     );
-    println!();
+    dprintln!();
 
     let endpoint = config.endpoint.clone();
     let model_name = config.model.clone();
 
     // ── Step 0: Config sanity checks (unified [PASS]/[WARN]/[FAIL] format) ──
-    println!("{}", "Step 0: Config Sanity".bold().underline());
+    dprintln!("{}", "Step 0: Config Sanity".bold().underline());
     for c in config_checks(config) {
         let printed_fail =
             print_unified_check(&c.name, c.status, &c.message, c.fix_hint.as_deref());
@@ -463,7 +592,7 @@ async fn run_llm_doctor_inner(config: &Config) -> Result<(DoctorReport, bool)> {
             fix_hint: c.fix_hint,
         });
     }
-    println!();
+    dprintln!();
 
     // Quotas this session runs under — the per-workload table (thinking /
     // max_tokens per kind of turn) and the matched profile's measured
@@ -471,17 +600,57 @@ async fn run_llm_doctor_inner(config: &Config) -> Result<(DoctorReport, bool)> {
     // even when the endpoint is down.
     let quota_lines = quota_report_lines(config);
     if !quota_lines.is_empty() {
-        println!("{}", "Step 0b: Endpoint Quotas".bold().underline());
+        dprintln!("{}", "Step 0b: Endpoint Quotas".bold().underline());
         for line in &quota_lines {
-            println!("  {line}");
+            dprintln!("  {line}");
         }
-        println!();
+        dprintln!();
         report.quota_table = quota_lines;
     }
 
     // Step 1: Detect Backend
-    println!("{}", "Step 1: Detecting Backend".bold().underline());
+    dprintln!("{}", "Step 1: Detecting Backend".bold().underline());
     let api_key = config.api_key.as_ref().map(|k| k.expose());
+    if crate::boot::model::is_boot_server_endpoint(&endpoint)
+        && crate::boot::model::active_boot_server_kind()
+            == Some(crate::engine::EngineKind::StubHarness)
+    {
+        let safe_endpoint = redact_url_for_display(&endpoint);
+        print_unified_check(
+            "endpoint reachable",
+            DoctorCheckStatus::Missing,
+            &format!(
+                "`{}` is backed by non-neural StubHarness (`EngineKind::StubHarness`)",
+                safe_endpoint
+            ),
+            Some("Start a real neural LLM backend (pure-Rust engine / vLLM / SGLang / Ollama / LM Studio)."),
+        );
+        report.endpoint_reachable = Some(DoctorCheckResult {
+            name: "endpoint reachable".to_string(),
+            status: CheckOutcome::Fail,
+            detail: format!(
+                "`{}` is backed by non-neural StubHarness (`EngineKind::StubHarness`)",
+                safe_endpoint
+            ),
+            fix_hint: Some("Start a real neural LLM backend (pure-Rust engine / vLLM / SGLang / Ollama / LM Studio).".to_string()),
+        });
+        report.readiness_level = crate::boot::ReadinessEvidenceLevel::ConfigWrittenUnverified;
+        report.coding_ready = false;
+        report.had_failures = true;
+        dprintln!();
+        dprintln!("{}", "Step 9: Readiness Evidence".bold().underline());
+        print_unified_check(
+            "Readiness Evidence",
+            CheckOutcome::Warn,
+            &format!(
+                "{} (coding_ready=false — StubHarness rejected)",
+                report.readiness_level.as_str()
+            ),
+            Some("Full coding readiness requires `first_task_verified` against a real neural backend."),
+        );
+        dprintln!();
+        return Ok((report, true));
+    }
     let detection = detect_backend(&endpoint, api_key).await;
 
     match &detection {
@@ -501,7 +670,7 @@ async fn run_llm_doctor_inner(config: &Config) -> Result<(DoctorReport, bool)> {
             });
             report.backend = Some(det.backend.to_string());
             report.available_models = det.models.iter().map(|m| m.id.clone()).collect();
-            println!(
+            dprintln!(
                 "  {} Models available: {}",
                 ">>".green(),
                 det.models.len().to_string().bright_white()
@@ -511,7 +680,7 @@ async fn run_llm_doctor_inner(config: &Config) -> Result<(DoctorReport, bool)> {
                     .max_model_len
                     .map(|l| format!(" (ctx: {})", l))
                     .unwrap_or_default();
-                println!("     - {}{}", m.id.bright_white(), ctx.dimmed());
+                dprintln!("     - {}{}", m.id.bright_white(), ctx.dimmed());
             }
             // Configured model is in the list?
             let configured_in_list = find_matching_model(&det.models, &model_name).is_some();
@@ -548,7 +717,7 @@ async fn run_llm_doctor_inner(config: &Config) -> Result<(DoctorReport, bool)> {
         Err(e) => {
             let safe_endpoint = redact_url_for_display(&endpoint);
             let raw_err = e.to_string().replace(&endpoint, &safe_endpoint);
-            let err_str = crate::safety::redact::redact_secrets(&raw_err).into_owned();
+            let err_str = scrub_configured_api_key_and_secrets(&raw_err, api_key);
             let fix_hint = if err_str.contains("401")
                 || err_str.contains("403")
                 || err_str.to_lowercase().contains("unauthorized")
@@ -571,7 +740,15 @@ async fn run_llm_doctor_inner(config: &Config) -> Result<(DoctorReport, bool)> {
                 fix_hint: Some(fix_hint.to_string()),
             });
             report.had_failures = true;
-            println!();
+            dprintln!();
+            dprintln!("{}", "Step 9: Readiness Evidence".bold().underline());
+            print_unified_check(
+                "Readiness Evidence",
+                CheckOutcome::Warn,
+                &format!("{} (coding_ready=false)", report.readiness_level.as_str()),
+                Some(fix_hint),
+            );
+            dprintln!();
             // Return the populated report with `had_fail = true` so
             // `run_llm_doctor_report` honors its contract of returning the
             // structured DoctorReport even when the endpoint is unreachable,
@@ -579,7 +756,7 @@ async fn run_llm_doctor_inner(config: &Config) -> Result<(DoctorReport, bool)> {
             return Ok((report, true));
         }
     }
-    println!();
+    dprintln!();
 
     let det = detection.unwrap();
 
@@ -589,25 +766,25 @@ async fn run_llm_doctor_inner(config: &Config) -> Result<(DoctorReport, bool)> {
     let thinking_support = probe_thinking_support(&endpoint, &model_name, config).await;
 
     // Step 2: Model Analysis
-    println!("{}", "Step 2: Model Analysis".bold().underline());
+    dprintln!("{}", "Step 2: Model Analysis".bold().underline());
     analyse_model(&det, config);
-    println!();
+    dprintln!();
 
     // Step 3: Template / Chat Format Check
-    println!(
+    dprintln!(
         "{}",
         "Step 3: Template / Chat Format Check".bold().underline()
     );
     check_template(&det, config, thinking_support);
-    println!();
+    dprintln!();
 
     // Step 4: Capability Assessment
-    println!("{}", "Step 4: Capability Assessment".bold().underline());
+    dprintln!("{}", "Step 4: Capability Assessment".bold().underline());
     assess_capabilities(&model_name);
-    println!();
+    dprintln!();
 
     // Step 5: Connection Test
-    println!("{}", "Step 5: Connection Test".bold().underline());
+    dprintln!("{}", "Step 5: Connection Test".bold().underline());
     let conn_result = connection_test(&endpoint, &model_name, config).await;
     match &conn_result {
         Ok(res) => {
@@ -630,9 +807,9 @@ async fn run_llm_doctor_inner(config: &Config) -> Result<(DoctorReport, bool)> {
             report.latency_ms = Some(total_ms);
             report.tokens_per_second = res.tokens_per_second;
             report.tool_calling_works = res.tool_calling_works;
-            println!("  {} Response latency: {}", ">>".green(), detail);
+            dprintln!("  {} Response latency: {}", ">>".green(), detail);
             if let Some(tps) = res.tokens_per_second {
-                println!(
+                dprintln!(
                     "  {} Estimated throughput: {:.1} tokens/s",
                     ">>".green(),
                     tps
@@ -640,21 +817,21 @@ async fn run_llm_doctor_inner(config: &Config) -> Result<(DoctorReport, bool)> {
             }
             match res.tool_calling_works {
                 Some(true) => {
-                    println!(
+                    dprintln!(
                         "  {} Tool calling: {}",
                         ">>".green(),
                         "working".green().bold()
                     );
                 }
                 Some(false) => {
-                    println!(
+                    dprintln!(
                         "  {} Tool calling: {}",
                         "!!".yellow(),
                         "not working or unsupported".yellow()
                     );
                 }
                 None => {
-                    println!(
+                    dprintln!(
                         "  {} Tool calling: {}",
                         "--".dimmed(),
                         "skipped (could not test)".dimmed()
@@ -663,15 +840,16 @@ async fn run_llm_doctor_inner(config: &Config) -> Result<(DoctorReport, bool)> {
             }
         }
         Err(e) => {
-            println!(
+            let safe_err = scrub_configured_api_key_and_secrets(&e.to_string(), api_key);
+            dprintln!(
                 "  {} Connection test failed: {}",
                 "!!".red().bold(),
-                e.to_string().red()
+                safe_err.red()
             );
             report.connection_test = Some(DoctorCheckResult {
                 name: "connection test".to_string(),
                 status: CheckOutcome::Fail,
-                detail: e.to_string(),
+                detail: safe_err,
                 fix_hint: Some(
                     "Check the API key and model configuration in selfware.toml.".to_string(),
                 ),
@@ -683,16 +861,16 @@ async fn run_llm_doctor_inner(config: &Config) -> Result<(DoctorReport, bool)> {
             had_fail = true;
         }
     }
-    println!();
+    dprintln!();
 
     // Step 6: Recommendations Tree
-    println!("{}", "Step 6: Recommendations".bold().underline());
+    dprintln!("{}", "Step 6: Recommendations".bold().underline());
     print_recommendations(&det, config, conn_result.as_ref().ok(), thinking_support);
-    println!();
+    dprintln!();
 
     // Step 7: Capabilities matrix (tools / streaming / thinking / multimodal /
     // streamed tool calling)
-    println!("{}", "Step 7: Capabilities Matrix".bold().underline());
+    dprintln!("{}", "Step 7: Capabilities Matrix".bold().underline());
     let caps = probe_capabilities(&endpoint, &model_name, config, thinking_support).await;
     let tools_status = match conn_result
         .as_ref()
@@ -831,7 +1009,7 @@ async fn run_llm_doctor_inner(config: &Config) -> Result<(DoctorReport, bool)> {
         fix_hint: stc_fix.map(String::from),
     });
     report.streaming_tool_call = Some(stream_tc);
-    println!();
+    dprintln!();
 
     // Step 8: Server capacity check — compare /get_server_info (SGLang)
     // against the configured model's needs. Silent when the server does not
@@ -839,7 +1017,7 @@ async fn run_llm_doctor_inner(config: &Config) -> Result<(DoctorReport, bool)> {
     if let Some(info) = fetch_server_info(&endpoint, api_key).await {
         let capacity_rows = server_capacity_checks(&info, config);
         if !capacity_rows.is_empty() {
-            println!("{}", "Step 8: Server Capacity Check".bold().underline());
+            dprintln!("{}", "Step 8: Server Capacity Check".bold().underline());
             for (name, status, detail, fix_hint) in capacity_rows {
                 had_fail |= print_unified_check(&name, status, &detail, fix_hint.as_deref());
                 report.server_capacity_checks.push(DoctorCheckResult {
@@ -849,9 +1027,141 @@ async fn run_llm_doctor_inner(config: &Config) -> Result<(DoctorReport, bool)> {
                     fix_hint,
                 });
             }
-            println!();
+            dprintln!();
         }
     }
+
+    // Step 9: Unified 5-stage Readiness Evidence (`P0.1`, `AGENTS.md` Rule 3)
+    // - Unreachable / failed connection / unlisted model / StubHarness -> `ConfigWrittenUnverified`
+    // - Endpoint reachable & basic completion works, but tool calling warned/failed (`NoToolCall` / `Broken` / `Warn`) -> `EndpointVerified`
+    // - Real `ToolRegistry` read-only tool call succeeded -> `ToolUseVerified`
+    // - Real `ToolRegistry` read-only workspace task succeeded with grounded summary -> `FirstTaskVerified`
+    let matched_served_model = find_matching_model(&det.models, &model_name).map(|m| m.id.clone());
+    let basic_tools_ok = tools_status == DoctorCheckStatus::Ok;
+    let stream_tools_ok = !config.agent.streaming
+        || report
+            .streaming_tool_call
+            .as_ref()
+            .is_some_and(|s| s.verdict == StreamToolCallVerdict::Delivered);
+
+    let mut readiness_note = String::new();
+    if conn_result.is_err() || matched_served_model.is_none() {
+        report.readiness_level = crate::boot::ReadinessEvidenceLevel::ConfigWrittenUnverified;
+        report.coding_ready = false;
+        readiness_note = "completion or model availability failed".to_string();
+    } else if !basic_tools_ok || !stream_tools_ok {
+        report.readiness_level = crate::boot::ReadinessEvidenceLevel::EndpointVerified;
+        report.coding_ready = false;
+        readiness_note =
+            "endpoint verified, but tool calling warned/failed (never sufficient for coding readiness)"
+                .to_string();
+    } else if let Some(ref served_id) = matched_served_model {
+        let probe_timeout = connection_test_timeout(config);
+        match build_probe_client(&endpoint, probe_timeout) {
+            Ok(probe_client) => {
+                let cwd = std::env::current_dir().ok();
+                let safe_api_key = api_key.filter(|_| {
+                    let chat_url = format!("{}/chat/completions", endpoint.trim_end_matches('/'));
+                    crate::config::api_key::assert_credential_endpoint_safe(&chat_url, true).is_ok()
+                });
+                let mut stage_notes = Vec::new();
+                match crate::boot::wizard::verify_tool_and_first_task_stages_in_workspace_with_client(
+                    &probe_client,
+                    &endpoint,
+                    served_id,
+                    safe_api_key,
+                    cwd.as_deref(),
+                    &mut stage_notes,
+                )
+                .await
+                {
+                    Err(true) => {
+                        report.readiness_level =
+                            crate::boot::ReadinessEvidenceLevel::ConfigWrittenUnverified;
+                        report.coding_ready = false;
+                        had_fail = true;
+                        readiness_note =
+                            "rejected non-neural StubHarness during workspace readiness probe"
+                                .to_string();
+                    }
+                    Err(false) | Ok((false, _)) => {
+                        report.readiness_level =
+                            crate::boot::ReadinessEvidenceLevel::EndpointVerified;
+                        report.coding_ready = false;
+                        readiness_note = stage_notes.last().cloned().unwrap_or_else(|| {
+                            "real ToolRegistry read-only tool call did not succeed".to_string()
+                        });
+                    }
+                    Ok((true, false)) => {
+                        report.readiness_level =
+                            crate::boot::ReadinessEvidenceLevel::ToolUseVerified;
+                        report.coding_ready = false;
+                        readiness_note = stage_notes.last().cloned().unwrap_or_else(|| {
+                            "ToolRegistry call succeeded, but workspace task summary was ungrounded"
+                                .to_string()
+                        });
+                    }
+                    Ok((true, true)) => {
+                        let core_config_failed = report
+                            .config_checks
+                            .iter()
+                            .any(|c| matches!(c.status, CheckOutcome::Fail));
+                        report.readiness_level =
+                            crate::boot::ReadinessEvidenceLevel::FirstTaskVerified;
+                        if !core_config_failed {
+                            report.coding_ready = true;
+                            readiness_note =
+                                "endpoint, real ToolRegistry read-only tool call, and grounded workspace task all verified"
+                                    .to_string();
+                        } else {
+                            report.coding_ready = false;
+                            readiness_note =
+                                "workspace task verified (`first_task_verified`), but one or more FAIL-level config sanity checks remain"
+                                    .to_string();
+                        }
+                    }
+                }
+            }
+            Err(_) => {
+                report.readiness_level = crate::boot::ReadinessEvidenceLevel::EndpointVerified;
+                report.coding_ready = false;
+                readiness_note = "failed to build workspace probe client".to_string();
+            }
+        }
+    }
+
+    dprintln!("{}", "Step 9: Readiness Evidence".bold().underline());
+    let readiness_check_outcome = if report.coding_ready {
+        CheckOutcome::Pass
+    } else {
+        CheckOutcome::Warn
+    };
+    let readiness_detail = if readiness_note.is_empty() {
+        format!(
+            "{} (coding_ready={})",
+            report.readiness_level.as_str(),
+            report.coding_ready
+        )
+    } else {
+        format!(
+            "{} (coding_ready={}) — {}",
+            report.readiness_level.as_str(),
+            report.coding_ready,
+            readiness_note
+        )
+    };
+    let readiness_fix = if report.coding_ready {
+        None
+    } else {
+        Some("Ensure tool-aware chat templates are enabled on your backend so real read-only ToolRegistry workspace tasks (`directory_tree` / `file_read`) reach `first_task_verified`.")
+    };
+    print_unified_check(
+        "Readiness Evidence",
+        readiness_check_outcome,
+        &readiness_detail,
+        readiness_fix,
+    );
+    dprintln!();
 
     report.had_failures = had_fail;
 
@@ -908,10 +1218,10 @@ fn print_unified_check(
             format!("{} — {}", name, detail).dimmed().to_string(),
         ),
     };
-    println!("  {} {}", tag, line);
+    dprintln!("  {} {}", tag, line);
     if outcome != CheckOutcome::Pass && outcome != CheckOutcome::Skip {
         if let Some(hint) = fix_hint {
-            println!("         {} {}", "How to fix:".bold().cyan(), hint);
+            dprintln!("         {} {}", "How to fix:".bold().cyan(), hint);
         }
     }
     outcome == CheckOutcome::Fail
@@ -1141,10 +1451,8 @@ pub(crate) fn redact_reqwest_error(err: &reqwest::Error, raw_urls: &[&str]) -> S
 /// configured URL is `https://`, and bypass system `HTTP_PROXY` / `ALL_PROXY`
 /// variables when probing a loopback/local endpoint, matching
 /// [`crate::api::ApiClient::new`].
-pub(crate) fn build_probe_client(
-    endpoint: &str,
-    timeout: Duration,
-) -> std::result::Result<Client, reqwest::Error> {
+pub(crate) fn build_probe_client(endpoint: &str, timeout: Duration) -> Result<Client> {
+    crate::boot::offline_fallback::ensure_endpoint_allowed_in_offline_mode(endpoint)?;
     let mut builder = Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(timeout);
@@ -1158,7 +1466,7 @@ pub(crate) fn build_probe_client(
     if crate::config::api_key::is_local_endpoint(endpoint) {
         builder = builder.no_proxy();
     }
-    builder.build()
+    builder.build().map_err(anyhow::Error::from)
 }
 
 /// Probe whether the backend accepts `chat_template_kwargs` (Qwen-style
@@ -1281,15 +1589,10 @@ async fn probe_capabilities(
     }
     caps.streaming = match req.send().await {
         Ok(resp) if resp.status().is_success() => {
-            let text = resp.text().await.unwrap_or_default();
-            let has_sse_error = text.lines().any(|line| {
-                line.trim_start()
-                    .strip_prefix("data:")
-                    .and_then(|d| serde_json::from_str::<Value>(d.trim()).ok())
-                    .is_some_and(|v| v.get("error").is_some())
-            });
-            // Look for SSE chunk markers without an embedded error event.
-            Some(text.contains("data:") && text.contains("\n") && !has_sse_error)
+            match read_bounded_sse_stream_body(resp, Duration::from_secs(10)).await {
+                Ok(text) => Some(validate_doctor_sse_stream_probe_body(&text)),
+                Err(_) => Some(false),
+            }
         }
         Ok(resp) if resp.status().as_u16() == 401 || resp.status().as_u16() == 403 => None,
         Ok(_) => Some(false),
@@ -1298,20 +1601,83 @@ async fn probe_capabilities(
 
     // ── behavioral vision conditioning probe ──
     if let Some(target) = resolve_vision_target(model, config) {
-        let target_base = target.endpoint.trim_end_matches('/');
-        let target_url = format!("{}/chat/completions", target_base);
-        let vision_client = build_probe_client(target.endpoint, probe_timeout).unwrap_or(client);
-        caps.multimodal = Some(
-            probe_vision_conditioning(&vision_client, &target_url, target.model, target.api_key)
-                .await,
-        );
-        caps.multimodal_target = Some(target.label);
+        if crate::boot::offline_fallback::ensure_endpoint_allowed_for_offline_state(
+            target.endpoint,
+            config.agent.offline_mode,
+        )
+        .is_ok()
+        {
+            if let Ok(vision_client) = build_probe_client(target.endpoint, probe_timeout) {
+                let target_base = target.endpoint.trim_end_matches('/');
+                let target_url = format!("{}/chat/completions", target_base);
+                caps.multimodal = Some(
+                    probe_vision_conditioning(
+                        &vision_client,
+                        &target_url,
+                        target.model,
+                        target.api_key,
+                    )
+                    .await,
+                );
+                caps.multimodal_target = Some(target.label);
+            }
+        }
     }
 
     caps
 }
 
-// ── Streamed tool-call probe ────────────────────────────────────────────────
+// ── SSE stream validation & streamed tool-call probe ────────────────────────
+
+const MAX_SSE_STREAM_PROBE_BYTES: usize = 64 * 1024;
+
+async fn read_bounded_sse_stream_body(
+    mut resp: reqwest::Response,
+    chunk_timeout: Duration,
+) -> std::result::Result<String, Option<reqwest::Error>> {
+    let mut buf = Vec::new();
+    while buf.len() < MAX_SSE_STREAM_PROBE_BYTES {
+        match tokio::time::timeout(chunk_timeout, resp.chunk()).await {
+            Ok(Ok(Some(chunk))) => {
+                let take = chunk.len().min(MAX_SSE_STREAM_PROBE_BYTES - buf.len());
+                buf.extend_from_slice(&chunk[..take]);
+            }
+            Ok(Ok(None)) => break,
+            Ok(Err(err)) => return Err(Some(err)),
+            Err(_) => return Err(None),
+        }
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// Validate an SSE streaming probe body using the shared [`crate::config::auto_config::validate_sse_stream_probe_body`]
+/// parser plus requiring at least one parsed SSE `data:` JSON frame whose `choices`
+/// array contains a `delta` object (and zero `"error"` / `StubHarness` frames; `P2-10`).
+pub(crate) fn validate_doctor_sse_stream_probe_body(text: &str) -> bool {
+    if !crate::config::auto_config::validate_sse_stream_probe_body(text) {
+        return false;
+    }
+    text.lines().any(|raw_line| {
+        let Some(rest) = raw_line.trim().strip_prefix("data:") else {
+            return false;
+        };
+        let payload = rest.trim();
+        if payload.is_empty() || payload == "[DONE]" {
+            return false;
+        }
+        serde_json::from_str::<Value>(payload)
+            .ok()
+            .and_then(|v| {
+                v.get("choices")?
+                    .as_array()?
+                    .first()?
+                    .get("delta")?
+                    .as_object()
+                    .map(|_| ())
+            })
+            .is_some()
+    })
+}
 
 /// Classify the raw body of a `stream: true` chat-completions response that
 /// carried a tool-call payload. Pure so the verdict logic is fixture-testable.
@@ -1346,6 +1712,9 @@ fn classify_streaming_tool_call_body(body: &str) -> StreamToolCallVerdict {
         let Ok(event) = serde_json::from_str::<Value>(payload) else {
             continue;
         };
+        if event.get("error").is_some() || crate::boot::model::is_stub_json_value(&event) {
+            return StreamToolCallVerdict::Broken;
+        }
         let Some(delta) = event
             .get("choices")
             .and_then(|c| c.as_array())
@@ -1415,7 +1784,11 @@ async fn probe_streaming_tool_call(
     let client = match build_probe_client(endpoint, probe_timeout) {
         Ok(c) => c,
         Err(e) => {
-            let safe_err = redact_reqwest_error(&e, &[endpoint]);
+            let safe_err = if let Some(re) = e.downcast_ref::<reqwest::Error>() {
+                redact_reqwest_error(re, &[endpoint])
+            } else {
+                crate::observability::telemetry::redact_secrets(&e.to_string())
+            };
             return StreamingToolCallProbe {
                 verdict: StreamToolCallVerdict::Broken,
                 detail: format!("probe client could not be built: {safe_err}"),
@@ -1509,18 +1882,24 @@ async fn probe_streaming_tool_call(
             detail: format!(
                 "stream request returned HTTP {}: {}",
                 status,
-                truncate_str(&err_body, 200)
+                format_redacted_http_error_body(&err_body, api_key.as_deref())
             ),
         };
     }
 
-    let text = match resp.text().await {
+    let text = match read_bounded_sse_stream_body(resp, probe_timeout).await {
         Ok(t) => t,
-        Err(e) => {
+        Err(Some(e)) => {
             let safe_err = redact_reqwest_error(&e, &[&url, endpoint]);
             return StreamingToolCallProbe {
                 verdict: StreamToolCallVerdict::Broken,
                 detail: format!("could not read stream body: {safe_err}"),
+            };
+        }
+        Err(None) => {
+            return StreamingToolCallProbe {
+                verdict: StreamToolCallVerdict::Broken,
+                detail: "timed out reading stream body".to_string(),
             };
         }
     };
@@ -1984,10 +2363,20 @@ async fn detect_backend(endpoint: &str, api_key: Option<&str>) -> Result<Detecti
 
     let status = resp.status();
     if !status.is_success() {
+        let err_body = resp.text().await.unwrap_or_default();
+        if err_body.trim().is_empty() {
+            anyhow::bail!(
+                "Endpoint returned HTTP {} for GET {}",
+                status,
+                safe_models_url
+            );
+        }
+        let safe_snippet = format_redacted_http_error_body(&err_body, api_key);
         anyhow::bail!(
-            "Endpoint returned HTTP {} for GET {}",
+            "Endpoint returned HTTP {} for GET {}: {}",
             status,
-            safe_models_url
+            safe_models_url,
+            safe_snippet
         );
     }
 
@@ -2331,18 +2720,18 @@ fn analyse_model(det: &DetectionResult, config: &Config) {
     let is_qwen35 = is_qwen35_model(configured_model);
 
     if let Some(model) = matching {
-        println!(
+        dprintln!(
             "  {} Configured model found: {}",
             "ok".green().bold(),
             model.id.bright_white()
         );
-        println!(
+        dprintln!(
             "  {} Selfware context_length (config): {} tokens",
             ">>".green(),
             config.context_length.to_string().bright_white()
         );
         let mem = crate::boot::model::measure_memory_snapshot();
-        println!(
+        dprintln!(
             "  {} Memory footprint (measured): {}",
             ">>".green(),
             mem.summary_line().bright_white()
@@ -2360,18 +2749,18 @@ fn analyse_model(det: &DetectionResult, config: &Config) {
             } else {
                 "!!".yellow().bold()
             };
-            println!(
+            dprintln!(
                 "  {} Resource readiness (RAM & disk): {}",
                 badge,
                 readiness.summary_line().bright_white()
             );
             for tip in &readiness.tips {
-                println!("     {}", tip.cyan());
+                dprintln!("     {}", tip.cyan());
             }
         }
 
         if let Some(ctx) = model.max_model_len {
-            println!(
+            dprintln!(
                 "  {} Backend context length (from /models): {} tokens",
                 ">>".green(),
                 ctx.to_string().bright_white()
@@ -2379,44 +2768,44 @@ fn analyse_model(det: &DetectionResult, config: &Config) {
 
             if config.context_length < ctx as usize {
                 if config.context_length >= MIN_RECOMMENDED_CONTEXT as usize {
-                    println!(
+                    dprintln!(
                         "  {} Configured context_length ({}) operates within backend capacity ({}) (operational margin)",
                         "ok".green().bold(),
                         config.context_length,
                         ctx
                     );
                 } else {
-                    println!(
+                    dprintln!(
                         "  {} Configured context_length ({}) is below backend max_model_len ({})",
                         ">>".yellow(),
                         config.context_length,
                         ctx
                     );
-                    println!(
+                    dprintln!(
                         "     Raise selfware.toml {} to use the full window.",
                         "context_length".bright_white()
                     );
                 }
             } else if config.context_length > ctx as usize {
-                println!(
+                dprintln!(
                     "  {} Configured context_length ({}) exceeds backend max_model_len ({})",
                     "!!".yellow().bold(),
                     config.context_length,
                     ctx
                 );
-                println!(
+                dprintln!(
                     "     Lower {} or increase the backend limit to avoid runtime overflows.",
                     "context_length".bright_white()
                 );
             } else {
-                println!(
+                dprintln!(
                     "  {} Selfware context_length matches the backend limit",
                     "ok".green().bold()
                 );
             }
 
             if ctx < MIN_RECOMMENDED_CONTEXT {
-                println!(
+                dprintln!(
                     "  {} Context length {} is below recommended minimum ({})",
                     "!!".yellow().bold(),
                     ctx,
@@ -2424,21 +2813,21 @@ fn analyse_model(det: &DetectionResult, config: &Config) {
                 );
                 print_context_extension_help(&det.backend);
             } else {
-                println!("  {} Context length is sufficient", "ok".green().bold());
+                dprintln!("  {} Context length is sufficient", "ok".green().bold());
             }
         } else if let Some(train_ctx) = model.n_ctx_train() {
-            println!(
+            dprintln!(
                 "  {} Model training window metadata (n_ctx_train): {} tokens (active server n_ctx not verified; `/props` unavailable)",
                 "--".dimmed(),
                 train_ctx.to_string().bright_white()
             );
         } else {
-            println!(
+            dprintln!(
                 "  {} Could not determine context length from model info",
                 "--".dimmed()
             );
             if is_qwen35 {
-                println!(
+                dprintln!(
                     "  {} Qwen3.5 models support up to 131072 tokens — ensure your backend is configured accordingly",
                     ">>".yellow()
                 );
@@ -2446,26 +2835,26 @@ fn analyse_model(det: &DetectionResult, config: &Config) {
             }
         }
     } else {
-        println!(
+        dprintln!(
             "  {} Configured model '{}' was not found in the backend's model list",
             "!!".yellow().bold(),
             configured_model.bright_white()
         );
-        println!(
+        dprintln!(
             "  {} Selfware config context_length: {} tokens",
             ">>".green(),
             config.context_length.to_string().bright_white()
         );
         if !det.models.is_empty() {
-            println!("     Available models:");
+            dprintln!("     Available models:");
             for m in &det.models {
-                println!("       - {}", m.id);
+                dprintln!("       - {}", m.id);
             }
         }
     }
 
     if is_qwen35 {
-        println!(
+        dprintln!(
             "  {} Qwen3.5 series detected — checking model-specific recommendations",
             ">>".cyan()
         );
@@ -2482,54 +2871,54 @@ fn is_qwen_model(name: &str) -> bool {
 }
 
 fn print_context_extension_help(backend: &Backend) {
-    println!(
+    dprintln!(
         "  {} To extend context length, use the appropriate flag:",
         ">>".yellow()
     );
     match backend {
         Backend::Colibri => {
-            println!("     colibri: configure model context window on the server");
+            dprintln!("     colibri: configure model context window on the server");
         }
         Backend::Sglang => {
-            println!(
+            dprintln!(
                 "     sglang: {} or {}",
                 "--context-length 131072".bright_white(),
                 "--max-model-len 131072".bright_white()
             );
         }
         Backend::Vllm => {
-            println!("     vllm: {}", "--max-model-len 131072".bright_white());
+            dprintln!("     vllm: {}", "--max-model-len 131072".bright_white());
         }
         Backend::Ollama => {
-            println!(
+            dprintln!(
                 "     ollama: set {} in your Modelfile",
                 "num_ctx 131072".bright_white()
             );
         }
         Backend::LlamaCpp => {
-            println!("     llama.cpp: {}", "-c 131072".bright_white());
+            dprintln!("     llama.cpp: {}", "-c 131072".bright_white());
         }
         Backend::SelfwareNative => {
-            println!(
+            dprintln!(
                 "     selfware-rust-native: {}",
                 "--ctx-size 32768 --kv q4_rot --prefix-cache".bright_white()
             );
         }
         Backend::LmStudio => {
-            println!("     LM Studio: set context length in the model settings UI");
+            dprintln!("     LM Studio: set context length in the model settings UI");
         }
         Backend::Unknown(_) => {
-            println!("     Check your backend's documentation for context length flags.");
-            println!("     Common options:");
-            println!(
+            dprintln!("     Check your backend's documentation for context length flags.");
+            dprintln!("     Common options:");
+            dprintln!(
                 "       sglang:    {}",
                 "--context-length 131072".bright_white()
             );
-            println!(
+            dprintln!(
                 "       vllm:      {}",
                 "--max-model-len 131072".bright_white()
             );
-            println!("       llama.cpp: {}", "-c 131072".bright_white());
+            dprintln!("       llama.cpp: {}", "-c 131072".bright_white());
         }
     }
 }
@@ -2542,39 +2931,39 @@ fn check_template(det: &DetectionResult, config: &Config, thinking_support: Opti
 
     match det.backend {
         Backend::Colibri => {
-            println!(
+            dprintln!(
                 "  {} colibri custom backend detected — checking chat template and thinking control",
                 "ok".green().bold()
             );
             if thinking_support == Some(true) {
-                println!(
+                dprintln!(
                     "  {} Endpoint accepts chat_template_kwargs — per-workload thinking control active.",
                     "ok".green().bold()
                 );
             }
         }
         Backend::Sglang => {
-            println!(
+            dprintln!(
                 "  {} sglang detected — checking chat template configuration",
                 ">>".green()
             );
             if is_qwen {
-                println!(
+                dprintln!(
                     "  {} For Qwen models, ensure the Jinja template supports tool calling.",
                     ">>".cyan()
                 );
-                println!(
+                dprintln!(
                     "     Recommended: {} (sglang auto-detects from model metadata)",
                     "--chat-template auto".bright_white()
                 );
-                println!("     If tool calls fail, try specifying a template explicitly:");
-                println!(
+                dprintln!("     If tool calls fail, try specifying a template explicitly:");
+                dprintln!(
                     "       {}",
                     "--chat-template /path/to/qwen_tool_call.jinja".bright_white()
                 );
                 match configured_enable_thinking(config) {
                     Some(false) => {
-                        println!(
+                        dprintln!(
                             "  {} Selfware config already sets {}",
                             "ok".green().bold(),
                             "chat_template_kwargs.enable_thinking = false".bright_white()
@@ -2582,22 +2971,22 @@ fn check_template(det: &DetectionResult, config: &Config, thinking_support: Opti
                     }
                     configured => match thinking_disable_advice(configured, thinking_support) {
                         Some(advice) => {
-                            println!("  {} {}", "!!".yellow().bold(), advice.yellow().bold());
-                            println!(
+                            dprintln!("  {} {}", "!!".yellow().bold(), advice.yellow().bold());
+                            dprintln!(
                                 "     Add {}",
                                 "[extra_body]\nchat_template_kwargs = { enable_thinking = false }"
                                     .bright_white()
                             );
                         }
                         None if thinking_support == Some(true) => {
-                            println!(
+                            dprintln!(
                                 "  {} Endpoint accepts chat_template_kwargs — thinking control available (no need to disable).",
                                 "ok".green().bold()
                             );
                         }
                         None => {
                             // No typed signal (probe skipped) — no advice.
-                            println!(
+                            dprintln!(
                                 "  {} Thinking-control support could not be probed — no recommendation.",
                                 "--".dimmed()
                             );
@@ -2605,7 +2994,7 @@ fn check_template(det: &DetectionResult, config: &Config, thinking_support: Opti
                     },
                 }
             } else {
-                println!(
+                dprintln!(
                     "  {} Use {} to let sglang auto-detect the template",
                     ">>".cyan(),
                     "--chat-template auto".bright_white()
@@ -2613,96 +3002,96 @@ fn check_template(det: &DetectionResult, config: &Config, thinking_support: Opti
             }
         }
         Backend::Vllm => {
-            println!(
+            dprintln!(
                 "  {} vllm detected — checking chat template configuration",
                 ">>".green()
             );
             if is_qwen {
-                println!(
+                dprintln!(
                     "  {} Qwen models with vllm: the bundled chat template usually",
                     ">>".cyan()
                 );
-                println!("     supports tool calling out of the box.");
-                println!(
+                dprintln!("     supports tool calling out of the box.");
+                dprintln!(
                     "     If issues arise, pass {} for Hermes-style tool use.",
                     "--tool-call-parser hermes".bright_white()
                 );
-                println!(
+                dprintln!(
                     "     Or enable the auto parser: {}",
                     "--enable-auto-tool-choice".bright_white()
                 );
             } else {
-                println!(
+                dprintln!(
                     "  {} vllm typically auto-selects the chat template from model metadata.",
                     ">>".cyan()
                 );
             }
         }
         Backend::Ollama => {
-            println!(
+            dprintln!(
                 "  {} Ollama uses built-in templates per model — no manual config needed.",
                 "ok".green().bold()
             );
             if is_qwen {
-                println!(
+                dprintln!(
                     "  {} Ollama's Qwen templates generally support tool calling.",
                     ">>".cyan()
                 );
-                println!(
+                dprintln!(
                     "  {} If tool calls don't work, make sure you're using a recent",
                     ">>".yellow()
                 );
-                println!("     Ollama version (>= 0.5.0) with native tool support.");
+                dprintln!("     Ollama version (>= 0.5.0) with native tool support.");
             }
         }
         Backend::LlamaCpp => {
-            println!(
+            dprintln!(
                 "  {} llama.cpp: ensure you're using {} for Qwen models",
                 ">>".cyan(),
                 "--chat-template chatml".bright_white()
             );
             if is_qwen {
-                println!(
+                dprintln!(
                     "  {} Tool calling with llama.cpp may require a custom",
                     "!!".yellow().bold()
                 );
-                println!("     grammar or GBNF constraint. Consider sglang or vllm for");
-                println!("     full tool-calling support.");
+                dprintln!("     grammar or GBNF constraint. Consider sglang or vllm for");
+                dprintln!("     full tool-calling support.");
             }
         }
         Backend::SelfwareNative => {
-            println!(
+            dprintln!(
                 "  {} selfware-rust-native: built-in pure-Rust engine handles chat templates, tool calling, FlashAttention, 4-bit RotatedQ4_0 KV, and prefix caching automatically.",
                 "ok".green().bold(),
             );
         }
         Backend::LmStudio => {
-            println!(
+            dprintln!(
                 "  {} LM Studio: template is configured in the UI per model.",
                 "ok".green().bold()
             );
             if is_qwen {
-                println!(
+                dprintln!(
                     "  {} Ensure \"Chat Template\" is set to the model's native format.",
                     ">>".cyan()
                 );
-                println!(
+                dprintln!(
                     "  {} Tool calling support in LM Studio depends on the model and version.",
                     ">>".yellow()
                 );
             }
         }
         Backend::Unknown(_) => {
-            println!(
+            dprintln!(
                 "  {} Unknown backend — cannot verify chat template configuration.",
                 "--".dimmed()
             );
             if is_qwen {
-                println!(
+                dprintln!(
                     "  {} For Qwen models, ensure the backend applies a Jinja template",
                     ">>".yellow()
                 );
-                println!("     that supports tool calling (function-call tokens).");
+                dprintln!("     that supports tool calling (function-call tokens).");
             }
         }
     }
@@ -2759,7 +3148,7 @@ fn assess_capabilities(model_name: &str) {
     // measured here (Steps 5 and 7 measure). Say so on screen; the old
     // "Quality tier: Good" + generic Strengths/Limitations read as a
     // measured verdict (0.9.1 field finding).
-    println!(
+    dprintln!(
         "  {} {} {}",
         "--".dimmed(),
         "Heuristic from the model name only (not measured):".dimmed(),
@@ -2767,8 +3156,8 @@ fn assess_capabilities(model_name: &str) {
     );
 
     // Feature compatibility
-    println!();
-    println!(
+    dprintln!();
+    dprintln!(
         "  {} {}",
         ">>".green(),
         "Expected feature support (name heuristic; Steps 5 and 7 measure tools/streaming):".bold()
@@ -2789,9 +3178,9 @@ fn assess_capabilities(model_name: &str) {
 
     for (feature, supported) in &features {
         if *supported {
-            println!("     {} {}", "ok".green(), feature);
+            dprintln!("     {} {}", "ok".green(), feature);
         } else {
-            println!("     {} {} (may be limited)", "!!".yellow(), feature);
+            dprintln!("     {} {} (may be limited)", "!!".yellow(), feature);
         }
     }
 }
@@ -2892,7 +3281,12 @@ async fn connection_test(
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
-        anyhow::bail!("Completion request returned HTTP {}: {}", status, body);
+        let safe_snippet = format_redacted_http_error_body(&body, api_key.as_deref());
+        anyhow::bail!(
+            "Completion request returned HTTP {}: {}",
+            status,
+            safe_snippet
+        );
     }
 
     let queue_wait_ms = resp
@@ -2910,6 +3304,25 @@ async fn connection_test(
             redact_reqwest_error(&e, &[&completions_url, endpoint])
         )
     })?;
+    if crate::boot::model::is_stub_json_value(&body)
+        || body
+            .get("choices")
+            .and_then(|c| c.as_array())
+            .is_some_and(|arr| {
+                arr.iter().any(|choice| {
+                    choice
+                        .get("message")
+                        .and_then(|m| m.get("content"))
+                        .and_then(|c| c.as_str())
+                        .is_some_and(|s| s.contains("EngineKind::StubHarness"))
+                })
+            })
+    {
+        anyhow::bail!(
+            "Completion response from {} returned non-neural StubHarness metadata",
+            redact_url_for_display(&completions_url)
+        );
+    }
     let infer_duration = match queue_wait_ms {
         Some(q) => latency
             .saturating_sub(Duration::from_millis(q))
@@ -3215,7 +3628,7 @@ fn print_recommendations(
     }
 
     for line in recommendations_box(&backend_str, model_display, &ctx_str, &checks) {
-        println!("{line}");
+        dprintln!("{line}");
     }
 }
 
@@ -3269,6 +3682,41 @@ enum CheckStatus {
     Ok,
     Warn,
     Info,
+}
+
+/// Maximum character length of a redacted HTTP error body snippet in `llm-doctor`
+/// diagnostics (`MD #6`, matching bounded error reporting in `ApiClient::http_status_error`).
+const MAX_HTTP_ERROR_BODY_PREVIEW_CHARS: usize = 256;
+
+fn scrub_configured_api_key_and_secrets(raw: &str, api_key: Option<&str>) -> String {
+    let mut scrubbed = crate::safety::redact::redact_secrets(raw).into_owned();
+    if let Some(key) = api_key {
+        let trimmed = key.trim();
+        if trimmed.len() >= 8 {
+            if key != trimmed {
+                scrubbed = scrubbed.replace(key, "[REDACTED]");
+            }
+            scrubbed = scrubbed.replace(trimmed, "[REDACTED]");
+        }
+    }
+    scrubbed
+}
+
+pub(crate) fn format_redacted_http_error_body(raw_body: &str, api_key: Option<&str>) -> String {
+    let scrubbed = scrub_configured_api_key_and_secrets(raw_body, api_key);
+    let collapsed = scrubbed.trim();
+    if collapsed.is_empty() {
+        "(empty error body)".to_string()
+    } else if collapsed.chars().count() <= MAX_HTTP_ERROR_BODY_PREVIEW_CHARS {
+        collapsed.to_string()
+    } else {
+        let mut head: String = collapsed
+            .chars()
+            .take(MAX_HTTP_ERROR_BODY_PREVIEW_CHARS.saturating_sub(3))
+            .collect();
+        head.push_str("...");
+        head
+    }
 }
 
 fn connection_test_timeout(config: &Config) -> Duration {
@@ -3404,5 +3852,371 @@ mod slice8_tests {
             !full2.contains("api_key=secret") && !full2.contains("connpw"),
             "connection_test leaked secret: {full2}"
         );
+    }
+
+    #[tokio::test]
+    async fn llm_doctor_computes_unified_readiness_level_and_fails_nonzero_when_not_coding_ready() {
+        use crate::boot::ReadinessEvidenceLevel;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 1. Server where `/models` and basic completion work, but tool calling produces plain text (`NoToolCall` / `Warn`)
+        //    -> `EndpointVerified`, `coding_ready == false`, `run_llm_doctor` returns `SetupReadinessError` (`EXIT_API_ERROR` = 4)!
+        let warn_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let warn_addr = warn_listener.local_addr().unwrap();
+        let warn_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = warn_listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 8192];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let (ct, body) = if req.starts_with("GET /v1/models") {
+                    (
+                        "application/json",
+                        r#"{"object":"list","data":[{"id":"plain-chat-model","max_model_len":32768}]}"#,
+                    )
+                } else if req.contains("\"stream\":true") || req.contains("\"stream\": true") {
+                    (
+                        "text/event-stream",
+                        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"4\"},\"finish_reason\":null}]}\n\ndata: [DONE]\n\n",
+                    )
+                } else if req.starts_with("POST /v1/chat/completions") {
+                    (
+                        "application/json",
+                        r#"{"id":"c1","model":"plain-chat-model","choices":[{"index":0,"message":{"role":"assistant","content":"hello"}}],"usage":{"completion_tokens":2}}"#,
+                    )
+                } else {
+                    ("application/json", "{}")
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let warn_cfg = Config {
+            endpoint: format!("http://{warn_addr}/v1"),
+            model: "plain-chat-model".to_string(),
+            ..Default::default()
+        };
+        let warn_report = run_llm_doctor_report(&warn_cfg).await.unwrap();
+        assert_eq!(
+            warn_report.readiness_level,
+            ReadinessEvidenceLevel::EndpointVerified
+        );
+        assert!(!warn_report.coding_ready);
+
+        let warn_err = run_llm_doctor(&warn_cfg)
+            .await
+            .expect_err("NoToolCall / EndpointVerified must fail run_llm_doctor");
+        assert_eq!(
+            crate::errors::get_exit_code(&warn_err),
+            crate::errors::EXIT_API_ERROR
+        );
+        assert!(crate::errors::as_setup_readiness_error(&warn_err).is_some());
+        warn_srv.abort();
+
+        // 2. Server that honors calculator tool calls, SSE streamed tool calls, AND real ToolRegistry `directory_tree` + grounded summary
+        //    -> `FirstTaskVerified`, `coding_ready == true`, `run_llm_doctor` returns `Ok`!
+        let ready_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ready_addr = ready_listener.local_addr().unwrap();
+        let ready_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = ready_listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 16384];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let (ct, body) = if req.starts_with("GET /v1/models") {
+                    (
+                        "application/json",
+                        r#"{"object":"list","data":[{"id":"ready-coder","max_model_len":65536}]}"#,
+                    )
+                } else if (req.contains("\"stream\":true") || req.contains("\"stream\": true"))
+                    && req.contains("\"calculator\"")
+                {
+                    (
+                        "text/event-stream",
+                        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_s1\",\"type\":\"function\",\"function\":{\"name\":\"calculator\",\"arguments\":\"{\\\"expression\\\":\\\"2+2\\\"}\"}}]},\"finish_reason\":null}]}\n\ndata: [DONE]\n\n",
+                    )
+                } else if req.contains("\"stream\":true") || req.contains("\"stream\": true") {
+                    (
+                        "text/event-stream",
+                        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\ndata: [DONE]\n\n",
+                    )
+                } else if req.contains("\"calculator\"") {
+                    (
+                        "application/json",
+                        r#"{"id":"tc1","model":"ready-coder","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_c1","type":"function","function":{"name":"calculator","arguments":"{\"expression\":\"2+2\"}"}}]}}]}"#,
+                    )
+                } else if req.contains("\"tools\"") && req.contains("directory_tree") {
+                    (
+                        "application/json",
+                        r#"{"id":"tc2","model":"ready-coder","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_dt","type":"function","function":{"name":"directory_tree","arguments":"{\"path\":\".\",\"max_depth\":1}"}}]}}]}"#,
+                    )
+                } else if req.contains("\"role\":\"tool\"") || req.contains("<tool_result") {
+                    (
+                        "application/json",
+                        r#"{"id":"s3","model":"ready-coder","choices":[{"index":0,"message":{"role":"assistant","content":"The workspace contains Cargo.toml and src."}}]}"#,
+                    )
+                } else if req.starts_with("POST /v1/chat/completions") {
+                    (
+                        "application/json",
+                        r#"{"id":"c1","model":"ready-coder","choices":[{"index":0,"message":{"role":"assistant","content":"ok"}}],"usage":{"completion_tokens":1}}"#,
+                    )
+                } else {
+                    ("application/json", "{}")
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let ready_cfg = Config {
+            endpoint: format!("http://{ready_addr}/v1"),
+            model: "ready-coder".to_string(),
+            ..Default::default()
+        };
+        let ready_report = run_llm_doctor(&ready_cfg)
+            .await
+            .expect("full FirstTaskVerified endpoint must pass run_llm_doctor");
+        assert_eq!(
+            ready_report.readiness_level,
+            ReadinessEvidenceLevel::FirstTaskVerified
+        );
+        assert!(ready_report.coding_ready);
+        let serialized = serde_json::to_value(&ready_report).unwrap();
+        assert_eq!(serialized["readiness_level"], "first_task_verified");
+        assert_eq!(serialized["coding_ready"], true);
+        ready_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn llm_doctor_scrubs_echoed_api_keys_and_bounds_401_429_error_bodies() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let custom_key = "custom-gateway-token-9876543210-secret";
+        let sk_key = "sk-proj-abcdefghijklmnopqrstuvwxyz123456";
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 8192];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let (status_line, body) = if req.starts_with("GET /v1/models") {
+                    (
+                        "200 OK",
+                        r#"{"object":"list","data":[{"id":"echo-model","max_model_len":32768}]}"#
+                            .to_string(),
+                    )
+                } else if req.contains("\"stream\":true") || req.contains("\"stream\": true") {
+                    (
+                        "429 Too Many Requests",
+                        format!(
+                            "Rate limit exceeded for key {} and upstream {} {}",
+                            custom_key,
+                            sk_key,
+                            "X".repeat(600)
+                        ),
+                    )
+                } else {
+                    (
+                        "401 Unauthorized",
+                        format!(
+                            "{{\"error\":{{\"message\":\"Invalid API key provided: {} / {}\",\"pad\":\"{}\"}}}}",
+                            custom_key,
+                            sk_key,
+                            "Y".repeat(600)
+                        ),
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let cfg = Config {
+            endpoint: format!("http://{addr}/v1"),
+            model: "echo-model".to_string(),
+            api_key: Some(crate::config::RedactedString::new(custom_key)),
+            ..Default::default()
+        };
+
+        let report = run_llm_doctor_report(&cfg).await.unwrap();
+        assert!(report.had_failures);
+        let conn_detail = &report.connection_test.as_ref().unwrap().detail;
+        assert!(
+            !conn_detail.contains(custom_key) && !conn_detail.contains(sk_key),
+            "connection_test leaked echoed API key: {conn_detail}"
+        );
+        assert!(conn_detail.contains("[REDACTED]"));
+
+        let stream_probe = probe_streaming_tool_call(&cfg.endpoint, "echo-model", &cfg).await;
+        assert_eq!(stream_probe.verdict, StreamToolCallVerdict::Broken);
+        assert!(
+            !stream_probe.detail.contains(custom_key) && !stream_probe.detail.contains(sk_key),
+            "probe_streaming_tool_call leaked echoed API key: {}",
+            stream_probe.detail
+        );
+
+        let snippet = format_redacted_http_error_body(
+            &format!("bad key {custom_key} {}", "Z".repeat(500)),
+            Some(custom_key),
+        );
+        assert!(!snippet.contains(custom_key));
+        assert!(snippet.chars().count() <= 256);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn p2_10_llm_doctor_streaming_probe_rejects_non_json_sse_and_plain_json_without_sse_choices(
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        assert!(!validate_doctor_sse_stream_probe_body(""));
+        assert!(!validate_doctor_sse_stream_probe_body("data: not-json\n"));
+        assert!(!validate_doctor_sse_stream_probe_body("data: [DONE]\n\n"));
+        assert!(!validate_doctor_sse_stream_probe_body(
+            r#"{"id":"plain","choices":[{"index":0,"message":{"role":"assistant","content":"hi"}}]}"#
+        ));
+        assert!(!validate_doctor_sse_stream_probe_body(
+            "data: {\"id\":\"non-delta\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"hi\"}}]}\n\n"
+        ));
+        assert!(!validate_doctor_sse_stream_probe_body(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\ndata: {\"error\":{\"message\":\"upstream failed\"}}\n"
+        ));
+        assert!(validate_doctor_sse_stream_probe_body(
+            "data: {\"id\":\"1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n"
+        ));
+
+        for invalid_stream_body in [
+            "data: not-json\n",
+            r#"{"id":"plain","choices":[{"index":0,"message":{"role":"assistant","content":"hi"}}]}"#,
+            "data: [DONE]\n\n",
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let payload = invalid_stream_body.to_string();
+            let srv = tokio::spawn(async move {
+                loop {
+                    let Ok((mut s, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let (ct, body) =
+                        if req.contains("\"stream\":true") || req.contains("\"stream\": true") {
+                            ("text/event-stream", payload.as_str())
+                        } else {
+                            ("application/json", "{}")
+                        };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                }
+            });
+
+            let endpoint = format!("http://{addr}/v1");
+            let cfg = Config {
+                endpoint: endpoint.clone(),
+                model: "broken-sse-model".to_string(),
+                ..Default::default()
+            };
+            let caps = probe_capabilities(&endpoint, "broken-sse-model", &cfg, None).await;
+            assert_eq!(
+                caps.streaming,
+                Some(false),
+                "HTTP 200 payload `{invalid_stream_body}` must NOT be marked as valid SSE streaming"
+            );
+            srv.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn s2_1_s3_1_a_p2_12_llm_doctor_enforces_offline_zero_egress_exit_4_and_report_only() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 1. Offline mode (`config.agent.offline_mode = true`) refuses non-loopback endpoints
+        // BEFORE constructing clients or sending any probes (`EXIT_SAFETY_ERROR = 5`).
+        let mut off_cfg = Config {
+            endpoint: "https://api.openai.com/v1".to_string(),
+            model: "gpt-4.1".to_string(),
+            ..Default::default()
+        };
+        off_cfg.agent.offline_mode = true;
+
+        let preflight_off_err = preflight_endpoint(&off_cfg)
+            .await
+            .expect_err("offline preflight must block non-loopback endpoint");
+        assert_eq!(
+            crate::errors::get_exit_code(&preflight_off_err),
+            crate::errors::EXIT_SAFETY_ERROR
+        );
+        let doctor_off_err = run_llm_doctor(&off_cfg)
+            .await
+            .expect_err("offline run_llm_doctor must block non-loopback endpoint");
+        assert_eq!(
+            crate::errors::get_exit_code(&doctor_off_err),
+            crate::errors::EXIT_SAFETY_ERROR
+        );
+
+        // 2. Live HTTP 401 auth failure returns `EXIT_ENDPOINT_ERROR` (`4`, not setup exit `2`),
+        // while `run_llm_doctor_with_options(..., true)` (`--report-only`) returns `Ok(())`.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf).await;
+                let body = r#"{"error":{"message":"invalid api key"}}"#;
+                let resp = format!(
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let auth_fail_cfg = Config {
+            endpoint: format!("http://{addr}/v1"),
+            model: "test-model".to_string(),
+            ..Default::default()
+        };
+        let auth_err = run_llm_doctor(&auth_fail_cfg)
+            .await
+            .expect_err("HTTP 401 live endpoint failure must fail llm-doctor");
+        assert_eq!(
+            crate::errors::get_exit_code(&auth_err),
+            crate::errors::EXIT_ENDPOINT_ERROR,
+            "live HTTP 401 failure must map to EXIT_ENDPOINT_ERROR (4), got: {auth_err:#}"
+        );
+        run_llm_doctor_with_options(&auth_fail_cfg, true)
+            .await
+            .expect("--report-only must exit 0 even when live endpoint is unhealthy");
+        srv.abort();
     }
 }

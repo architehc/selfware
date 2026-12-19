@@ -1,4 +1,10 @@
-//! Health check system for monitoring component health
+//! Health check system for monitoring component health.
+//!
+//! By default, the HTTP health listener binds to loopback (`127.0.0.1`) so
+//! local workstation runs do not expose an unauthenticated port on LAN/Wi-Fi
+//! interfaces. Containerized deployments that receive Docker or Kubernetes
+//! kubelet pod-IP liveness probes can opt into `0.0.0.0` (or `::`) via
+//! [`HealthEndpointConfig::with_bind_addr`] or `SELFWARE_HEALTH_BIND_ADDR`.
 
 /// Health status
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -120,16 +126,90 @@ pub async fn handle_health_connection(mut stream: tokio::net::TcpStream) {
     let _ = stream.shutdown().await;
 }
 
-/// Start a minimal HTTP health endpoint on the given port.
+/// Configuration for the minimal HTTP health endpoint.
 ///
-/// Returns **200** with body `healthy\n` when the supervised component is
-/// healthy, or **503** with body `unhealthy\n` when it is not.  This is
-/// designed for Docker HEALTHCHECK and Kubernetes liveness probes.
-pub async fn start_health_endpoint(port: u16) -> anyhow::Result<()> {
+/// Defaults to loopback (`127.0.0.1`) for local safety; override via
+/// [`Self::with_bind_addr`] or `SELFWARE_HEALTH_BIND_ADDR` (for example,
+/// `0.0.0.0` in Docker / Kubernetes pod-IP liveness probes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HealthEndpointConfig {
+    bind_addr: std::net::IpAddr,
+    port: u16,
+}
+
+impl HealthEndpointConfig {
+    /// Create a health endpoint configuration bound to `127.0.0.1:<port>`.
+    pub fn new(port: u16) -> Self {
+        Self {
+            bind_addr: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            port,
+        }
+    }
+
+    /// Create a health endpoint configuration reading `SELFWARE_HEALTH_BIND_ADDR`
+    /// when set to a valid IP literal, falling back to `127.0.0.1`.
+    pub fn from_env_or_default(port: u16) -> Self {
+        Self {
+            bind_addr: resolve_health_bind_addr_from_env(),
+            port,
+        }
+    }
+
+    /// Override the IP address to bind (e.g. `IpAddr::V4(Ipv4Addr::UNSPECIFIED)`
+    /// for container / Kubernetes kubelet pod-IP probes).
+    pub fn with_bind_addr(mut self, bind_addr: std::net::IpAddr) -> Self {
+        self.bind_addr = bind_addr;
+        self
+    }
+
+    /// Configured bind IP address.
+    pub fn bind_addr(&self) -> std::net::IpAddr {
+        self.bind_addr
+    }
+
+    /// Configured TCP port.
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// Full socket address (`<bind_addr>:<port>`).
+    pub fn socket_addr(&self) -> std::net::SocketAddr {
+        std::net::SocketAddr::new(self.bind_addr, self.port)
+    }
+
+    /// Bind and serve the HTTP health endpoint indefinitely.
+    pub async fn serve(self) -> anyhow::Result<()> {
+        start_health_endpoint_on(self.socket_addr()).await
+    }
+}
+
+fn parse_health_bind_addr(raw: Option<&str>) -> std::net::IpAddr {
+    let default_loopback = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return default_loopback;
+    };
+    match trimmed.parse::<std::net::IpAddr>() {
+        Ok(ip) => ip,
+        Err(err) => {
+            tracing::warn!(
+                value = trimmed,
+                error = %err,
+                "Invalid SELFWARE_HEALTH_BIND_ADDR; falling back to 127.0.0.1"
+            );
+            default_loopback
+        }
+    }
+}
+
+fn resolve_health_bind_addr_from_env() -> std::net::IpAddr {
+    let val = std::env::var("SELFWARE_HEALTH_BIND_ADDR").ok();
+    parse_health_bind_addr(val.as_deref())
+}
+
+async fn start_health_endpoint_on(addr: std::net::SocketAddr) -> anyhow::Result<()> {
     use tokio::net::TcpListener;
 
-    let addr = format!("127.0.0.1:{}", port);
-    let listener = TcpListener::bind(&addr).await?;
+    let listener = TcpListener::bind(addr).await?;
     tracing::info!("Health endpoint listening on {}", addr);
 
     loop {
@@ -139,13 +219,39 @@ pub async fn start_health_endpoint(port: u16) -> anyhow::Result<()> {
     }
 }
 
-/// Start health endpoint if SELFWARE_HEALTH_PORT env var is set.
+/// Start a minimal HTTP health endpoint on the given port.
+///
+/// Binds `127.0.0.1:<port>` by default for local safety, or
+/// `<SELFWARE_HEALTH_BIND_ADDR>:<port>` when `SELFWARE_HEALTH_BIND_ADDR` is set
+/// (e.g. `0.0.0.0` for Docker `HEALTHCHECK` and Kubernetes kubelet pod-IP
+/// liveness probes). Returns **200** with body `healthy\n` when healthy, or
+/// **503** with body `unhealthy\n` otherwise.
+pub async fn start_health_endpoint(port: u16) -> anyhow::Result<()> {
+    HealthEndpointConfig::from_env_or_default(port)
+        .serve()
+        .await
+}
+
+/// Start a minimal HTTP health endpoint bound explicitly to `bind_addr:port`.
+pub async fn start_health_endpoint_with_bind_addr(
+    bind_addr: std::net::IpAddr,
+    port: u16,
+) -> anyhow::Result<()> {
+    HealthEndpointConfig::new(port)
+        .with_bind_addr(bind_addr)
+        .serve()
+        .await
+}
+
+/// Start health endpoint if `SELFWARE_HEALTH_PORT` env var is set (binding
+/// `SELFWARE_HEALTH_BIND_ADDR` or `127.0.0.1` by default).
 /// Spawns the server as a background tokio task.
 pub fn maybe_start_health_endpoint() {
     if let Ok(port_str) = std::env::var("SELFWARE_HEALTH_PORT") {
         if let Ok(port) = port_str.parse::<u16>() {
+            let cfg = HealthEndpointConfig::from_env_or_default(port);
             tokio::spawn(async move {
-                if let Err(e) = start_health_endpoint(port).await {
+                if let Err(e) = cfg.serve().await {
                     tracing::error!("Health endpoint failed: {}", e);
                 }
             });
@@ -160,3 +266,34 @@ mod heartbeat_tests;
 #[cfg(test)]
 #[path = "../../tests/unit/supervision/health/health_main_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod bind_addr_tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    #[test]
+    fn health_endpoint_config_defaults_to_loopback_and_supports_with_bind_addr_and_env() {
+        let default_cfg = HealthEndpointConfig::new(8088);
+        assert_eq!(default_cfg.bind_addr(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert_eq!(default_cfg.port(), 8088);
+        assert_eq!(default_cfg.socket_addr(), "127.0.0.1:8088".parse().unwrap());
+
+        let container_cfg = default_cfg.with_bind_addr(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+        assert_eq!(container_cfg.bind_addr(), IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+        assert_eq!(container_cfg.socket_addr(), "0.0.0.0:8088".parse().unwrap());
+
+        assert_eq!(
+            parse_health_bind_addr(None),
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        );
+        assert_eq!(
+            parse_health_bind_addr(Some("0.0.0.0")),
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+        );
+        assert_eq!(
+            parse_health_bind_addr(Some("not-an-ip")),
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        );
+    }
+}

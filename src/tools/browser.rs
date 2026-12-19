@@ -106,19 +106,48 @@ struct PinnedTarget {
     resolver_rule: String,
 }
 
+/// Fast pre-filter before spawning `--version` probes so non-existent candidates
+/// do not burn blocking threads or process spawns under heavy test/CI concurrency.
+fn executable_candidate_exists(bin: &str) -> bool {
+    if bin.contains('/') || bin.contains('\\') {
+        return Path::new(bin).is_file();
+    }
+    let Some(path_os) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path_os).any(|dir| {
+        if dir.join(bin).is_file() {
+            return true;
+        }
+        #[cfg(windows)]
+        {
+            if !bin.ends_with(".exe") && dir.join(format!("{bin}.exe")).is_file() {
+                return true;
+            }
+        }
+        false
+    })
+}
+
 /// Detect available browser for automation
 async fn detect_browser() -> Result<BrowserType> {
     if playwright_runtime_available().await {
         return Ok(BrowserType::Playwright);
     }
 
-    async fn probe_version_ok(bin: &'static str) -> bool {
+    async fn probe_version_ok(bin: String) -> bool {
+        if !executable_candidate_exists(&bin) {
+            return false;
+        }
         tokio::task::spawn_blocking(move || {
-            let mut cmd = std::process::Command::new(bin);
+            let mut cmd = std::process::Command::new(&bin);
             cmd.sanitized_env().arg("--version");
+            // Allow 20s for macOS/Linux Chromium dynamic framework cold start under
+            // heavy parallel CPU/disk load so installed Chrome does not spuriously
+            // time out and fall through to Curl/NativeHttp.
             crate::tools::process_guard::std_output_bounded_in_process_group(
                 &mut cmd,
-                std::time::Duration::from_secs(5),
+                std::time::Duration::from_secs(20),
                 64 * 1024,
             )
             .map(|o| o.status.success())
@@ -128,15 +157,26 @@ async fn detect_browser() -> Result<BrowserType> {
         .unwrap_or(false)
     }
 
+    for env_key in [
+        "SELFWARE_CHROME_EXECUTABLE_PATH",
+        "SELFWARE_PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH",
+    ] {
+        if let Ok(explicit_bin) = std::env::var(env_key) {
+            if !explicit_bin.is_empty() && probe_version_ok(explicit_bin.clone()).await {
+                return Ok(BrowserType::Chrome(explicit_bin));
+            }
+        }
+    }
+
     // Try Chrome/Chromium/Edge first
     for &browser in chrome_candidates() {
-        if probe_version_ok(browser).await {
+        if probe_version_ok(browser.to_string()).await {
             return Ok(BrowserType::Chrome(browser.to_string()));
         }
     }
 
     // Fallback to curl when available
-    if probe_version_ok("curl").await {
+    if probe_version_ok("curl".to_string()).await {
         return Ok(BrowserType::Curl);
     }
 
@@ -201,6 +241,9 @@ fn configure_playwright_command(cmd: &mut Command) {
 }
 
 async fn playwright_runtime_available() -> bool {
+    if !executable_candidate_exists("node") {
+        return false;
+    }
     let mut cmd = Command::new("node");
     crate::safety::process_env::sanitize_command_env(&mut cmd);
     crate::tools::workspace_root::CommandRootExt::in_workspace_root(&mut cmd);
@@ -275,7 +318,8 @@ fn configure_chromium_proxy(cmd: &mut Command, proxy: &GuardedProxy) {
 
 async fn guarded_proxy_for_target(target: &PinnedTarget) -> Result<GuardedProxy> {
     let parsed = url::Url::parse(&target.url).context("Invalid browser target URL")?;
-    let allow_private = std::env::var("SELFWARE_ALLOW_PRIVATE_NETWORK").unwrap_or_default() == "1";
+    let allow_private = !crate::boot::offline_fallback::is_process_offline_mode()
+        && std::env::var("SELFWARE_ALLOW_PRIVATE_NETWORK").unwrap_or_default() == "1";
     GuardedProxy::start(allow_private, Some(&parsed)).await
 }
 
@@ -283,6 +327,7 @@ fn should_stage_chrome_output_for_home(output_path: &Path, home_dir: Option<&Pat
     output_path.is_absolute() && home_dir.is_some_and(|home| !output_path.starts_with(home))
 }
 
+#[allow(dead_code)]
 fn should_stage_chrome_output(output_path: &Path) -> bool {
     let home_dir = std::env::var_os("HOME").map(PathBuf::from);
     should_stage_chrome_output_for_home(output_path, home_dir.as_deref())
@@ -310,22 +355,30 @@ fn chrome_staging_output_path(requested_output: &Path) -> Result<PathBuf> {
     Ok(base_dir
         .join(".selfware")
         .join("browser-output")
-        .join(format!("{}-{}", std::process::id(), unique))
+        .join(format!(
+            "{}-{}-{}",
+            std::process::id(),
+            unique,
+            uuid::Uuid::new_v4().simple()
+        ))
         .join(file_name))
 }
 
+/// Stage every browser artifact write (Chrome CLI and Playwright alike) into an
+/// isolated private staging file so external browser processes never open
+/// `output_path` directly (`T-2`), then commit via `write_bytes_atomic_checked`.
 async fn prepare_chrome_output_path(output_path: &str) -> Result<(PathBuf, Option<PathBuf>)> {
     let requested_output = PathBuf::from(output_path);
-    if !should_stage_chrome_output(&requested_output) {
-        ensure_output_parent(&requested_output).await?;
-        return Ok((requested_output, None));
-    }
-
     let staged_output = chrome_staging_output_path(&requested_output)?;
     if let Some(parent) = staged_output.parent() {
         tokio::fs::create_dir_all(parent)
             .await
             .with_context(|| format!("Failed to create Chrome staging dir {}", parent.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
     }
 
     Ok((staged_output.clone(), Some(staged_output)))
@@ -333,27 +386,36 @@ async fn prepare_chrome_output_path(output_path: &str) -> Result<(PathBuf, Optio
 
 fn validate_browser_output_path(output_path: &str, tool_name: &str) -> Result<()> {
     let safety = crate::tools::file::resolve_safety_config(None);
-    crate::tools::file::validate_tool_path(output_path, &safety)
+    crate::tools::file::validate_tool_path_for_write(output_path, &safety)
         .with_context(|| format!("{tool_name} output_path validation failed"))
-}
-
-async fn ensure_output_parent(output_path: &Path) -> Result<()> {
-    if let Some(parent) = output_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .with_context(|| format!("Failed to create browser output dir {}", parent.display()))?;
-    }
-    Ok(())
 }
 
 async fn finalize_chrome_output_path(
     requested_output: &str,
     staged_output: Option<&Path>,
 ) -> Result<(bool, Option<u64>)> {
-    let requested_output = PathBuf::from(requested_output);
+    let requested_output_buf = PathBuf::from(requested_output);
+    let safety = crate::tools::file::resolve_safety_config(None);
 
     if let Some(staged_output) = staged_output {
-        if tokio::fs::symlink_metadata(staged_output).await.is_ok() {
+        let staged_dir = staged_output.parent().map(Path::to_path_buf);
+        let commit_res: Result<()> = async {
+            let staged_meta = match tokio::fs::symlink_metadata(staged_output).await {
+                Ok(meta) => meta,
+                Err(_) => {
+                    return Err(anyhow::anyhow!("Browser capture produced no output file"));
+                }
+            };
+            if staged_meta.file_type().is_symlink() || !staged_meta.is_file() {
+                anyhow::bail!(
+                    "Browser capture staged output is not a regular file: {}",
+                    staged_output.display()
+                );
+            }
+            if staged_meta.len() == 0 {
+                return Err(anyhow::anyhow!("Browser capture produced no output file"));
+            }
+
             let staged_owned = staged_output.to_path_buf();
             let staged_bytes = crate::tools::workspace_root::spawn_blocking(move || {
                 crate::tools::file::read_regular_single_link_bytes_capped(
@@ -362,31 +424,37 @@ async fn finalize_chrome_output_path(
                 )
             })
             .await??;
-
-            if let Some(parent) = requested_output
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-            {
-                tokio::fs::create_dir_all(parent).await.with_context(|| {
-                    format!("Failed to create browser output dir {}", parent.display())
-                })?;
+            if staged_bytes.is_empty() {
+                return Err(anyhow::anyhow!("Browser capture produced no output file"));
             }
 
-            tokio::fs::write(&requested_output, &staged_bytes)
-                .await
-                .with_context(|| {
-                    format!(
-                        "Failed to write staged browser output from {} to {}",
-                        staged_output.display(),
-                        requested_output.display()
-                    )
-                })?;
-
-            let _ = tokio::fs::remove_file(staged_output).await;
+            crate::tools::file::write_bytes_atomic_checked(
+                &requested_output_buf,
+                &staged_bytes,
+                &safety,
+            )
+            .await
+            .with_context(|| {
+                format!(
+                    "Failed to atomically commit staged browser output from {} to {}",
+                    staged_output.display(),
+                    requested_output_buf.display()
+                )
+            })?;
+            Ok(())
         }
+        .await;
+
+        let _ = tokio::fs::remove_file(staged_output).await;
+        if let Some(dir) = staged_dir {
+            let _ = tokio::fs::remove_dir(&dir).await;
+        }
+        commit_res?;
     }
 
-    let meta = tokio::fs::symlink_metadata(&requested_output).await.ok();
+    let meta = tokio::fs::symlink_metadata(&requested_output_buf)
+        .await
+        .ok();
     let file_exists = meta.is_some();
     let file_size = meta.map(|m| m.len());
 
@@ -494,12 +562,19 @@ impl BrowserFetch {
             .get("url")
             .and_then(|v| v.as_str())
             .ok_or_else(|| anyhow::anyhow!("url is required"))?;
+        crate::tools::enforce_offline_loopback_url(url, "browser_fetch")?;
 
         let timeout_secs = args
             .get("timeout_secs")
             .and_then(|v| v.as_u64())
             .unwrap_or(30);
         let user_agent = args.get("user_agent").and_then(|v| v.as_str());
+        let javascript = args.get("javascript").and_then(|v| v.as_bool());
+        let wait_for = args
+            .get("wait_for")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let pinned_target = resolve_and_pin_target(url)?;
         let proxy = guarded_proxy_for_target(&pinned_target).await?;
 
@@ -507,23 +582,65 @@ impl BrowserFetch {
 
         match browser {
             BrowserType::Chrome(chrome_path) => {
+                if wait_for.is_some() {
+                    anyhow::bail!(
+                        "browser_fetch `wait_for` selector requires the Playwright backend (headless Chrome `--dump-dom` CLI cannot wait on CSS selectors)"
+                    );
+                }
+                if javascript == Some(false) {
+                    // Headless Chrome CLI executes scripts unconditionally under `--dump-dom`;
+                    // fetch via the DNS-pinned native HTTP client so `javascript: false` is honored honestly (`T-4`).
+                    let mut raw =
+                        fetch_with_native_http(&pinned_target, timeout_secs, user_agent).await?;
+                    raw.note = Some(
+                        "JavaScript disabled (`javascript: false` fetched via native HTTP without script execution)",
+                    );
+                    return Ok(raw);
+                }
                 fetch_with_chrome(
                     &chrome_path,
                     &pinned_target,
                     timeout_secs,
                     user_agent,
-                    args,
                     &proxy,
                 )
                 .await
             }
             BrowserType::Playwright => {
-                fetch_with_playwright(&pinned_target, timeout_secs, user_agent, args, &proxy).await
+                fetch_with_playwright(
+                    &pinned_target,
+                    timeout_secs,
+                    user_agent,
+                    javascript,
+                    wait_for,
+                    &proxy,
+                )
+                .await
             }
             BrowserType::Curl => {
+                if wait_for.is_some() {
+                    anyhow::bail!(
+                        "browser_fetch `wait_for` selector requires the Playwright backend (curl fallback cannot wait on CSS selectors)"
+                    );
+                }
+                if javascript == Some(true) {
+                    anyhow::bail!(
+                        "browser_fetch `javascript: true` requested, but no JavaScript-capable browser backend (Playwright/Chrome) is available"
+                    );
+                }
                 fetch_with_curl(&pinned_target, timeout_secs, user_agent, &proxy).await
             }
             BrowserType::NativeHttp => {
+                if wait_for.is_some() {
+                    anyhow::bail!(
+                        "browser_fetch `wait_for` selector requires the Playwright backend (native HTTP fallback cannot wait on CSS selectors)"
+                    );
+                }
+                if javascript == Some(true) {
+                    anyhow::bail!(
+                        "browser_fetch `javascript: true` requested, but no JavaScript-capable browser backend (Playwright/Chrome) is available"
+                    );
+                }
                 fetch_with_native_http(&pinned_target, timeout_secs, user_agent).await
             }
         }
@@ -603,7 +720,7 @@ impl Tool for BrowserFetch {
                 },
                 "wait_for": {
                     "type": "string",
-                    "description": "CSS selector to wait for before returning (Chrome only)"
+                    "description": "CSS selector to wait for before returning (Playwright backend only; fails closed on backends that cannot wait on selectors)"
                 },
                 "timeout_secs": {
                     "type": "integer",
@@ -611,7 +728,7 @@ impl Tool for BrowserFetch {
                 },
                 "javascript": {
                     "type": "boolean",
-                    "description": "Enable JavaScript rendering (default: true for Chrome, false for curl)"
+                    "description": "Enable JavaScript rendering (default: true when a browser backend is available; false disables page script execution)"
                 },
                 "user_agent": {
                     "type": "string",
@@ -633,11 +750,8 @@ async fn fetch_with_chrome(
     target: &PinnedTarget,
     timeout_secs: u64,
     user_agent: Option<&str>,
-    args: &Value,
     proxy: &GuardedProxy,
 ) -> Result<RawFetchResult> {
-    let _wait_for = args.get("wait_for").and_then(|v| v.as_str());
-
     // Create a temporary file for output
     let temp_dir = std::env::temp_dir();
     let output_file = temp_dir.join(format!("browser_fetch_{}.html", std::process::id()));
@@ -729,13 +843,27 @@ async fn fetch_with_playwright(
     target: &PinnedTarget,
     timeout_secs: u64,
     user_agent: Option<&str>,
-    _args: &Value,
+    javascript: Option<bool>,
+    wait_for: Option<&str>,
     proxy: &GuardedProxy,
 ) -> Result<RawFetchResult> {
     let safe_url = escape_js_string(&target.url);
-    let ua_option = user_agent
-        .map(|ua| format!("userAgent: '{}'", escape_js_string(ua)))
-        .unwrap_or_default();
+    let mut ctx_opts: Vec<String> = Vec::new();
+    if let Some(ua) = user_agent {
+        ctx_opts.push(format!("userAgent: '{}'", escape_js_string(ua)));
+    }
+    if javascript == Some(false) {
+        ctx_opts.push("javaScriptEnabled: false".to_string());
+    }
+    let ctx_opts_js = ctx_opts.join(", ");
+    let wait_for_js = match wait_for {
+        Some(sel) => format!(
+            "await page.waitForSelector('{}', {{ timeout: {} }});",
+            escape_js_string(sel),
+            timeout_secs * 1000
+        ),
+        None => String::new(),
+    };
     let launch_args = if target.host_is_ip {
         "[]".to_string()
     } else {
@@ -754,15 +882,17 @@ async fn fetch_with_playwright(
     }});
     const page = await context.newPage();
     await page.goto('{}', {{ timeout: {} }});
+    {}
     const html = await page.content();
     console.log(html);
     await browser.close();
 }})();
 "#,
         launch_prelude,
-        ua_option,
+        ctx_opts_js,
         safe_url,
-        timeout_secs * 1000
+        timeout_secs * 1000,
+        wait_for_js
     );
 
     let mut cmd = Command::new("node");
@@ -798,7 +928,11 @@ async fn fetch_with_playwright(
         stderr,
         stderr_total_bytes,
         stderr_stream_truncated: false,
-        note: None,
+        note: if javascript == Some(false) {
+            Some("JavaScript disabled (Playwright javaScriptEnabled=false)")
+        } else {
+            None
+        },
     })
 }
 
@@ -882,8 +1016,10 @@ async fn fetch_with_native_http(
     timeout_secs: u64,
     user_agent: Option<&str>,
 ) -> Result<RawFetchResult> {
+    crate::tools::enforce_offline_loopback_url(&target.url, "browser_fetch")?;
     let parsed_url = reqwest::Url::parse(&target.url).context("Invalid URL")?;
-    let allow_private = std::env::var("SELFWARE_ALLOW_PRIVATE_NETWORK").unwrap_or_default() == "1";
+    let allow_private = !crate::boot::offline_fallback::is_process_offline_mode()
+        && std::env::var("SELFWARE_ALLOW_PRIVATE_NETWORK").unwrap_or_default() == "1";
     let policy = crate::tools::net_policy::validate_url_target(&parsed_url, allow_private)?;
     let ua = user_agent.unwrap_or("Mozilla/5.0 (compatible; Selfware/1.0)");
 
@@ -896,6 +1032,9 @@ async fn fetch_with_native_http(
                 policy.allow_localhost,
             ),
         ));
+    if crate::boot::offline_fallback::is_process_offline_mode() {
+        builder = builder.no_proxy();
+    }
     if !target.host_is_ip {
         builder = builder.resolve(
             &target.host,
@@ -907,6 +1046,11 @@ async fn fetch_with_native_http(
         .redirect(reqwest::redirect::Policy::custom(move |attempt| {
             if attempt.previous().len() > 5 {
                 return attempt.error("Too many redirects");
+            }
+            if let Err(err) =
+                crate::tools::enforce_offline_loopback_url(attempt.url().as_str(), "browser_fetch")
+            {
+                return attempt.error(err);
             }
             if let Err(err) =
                 crate::tools::net_policy::validate_redirect_target(attempt.url(), &policy)
@@ -1018,6 +1162,7 @@ impl Tool for BrowserScreenshot {
             .get("url")
             .and_then(|v| v.as_str())
             .ok_or_else(|| anyhow::anyhow!("url is required"))?;
+        crate::tools::enforce_offline_loopback_url(url, self.name())?;
         let pinned_target = resolve_and_pin_target(url)?;
         let proxy = guarded_proxy_for_target(&pinned_target).await?;
 
@@ -1117,8 +1262,7 @@ impl Tool for BrowserScreenshot {
             }
             BrowserType::Playwright => {
                 let safe_url = escape_js_string(&pinned_target.url);
-                let safe_output_path = escape_js_string(output_path);
-                ensure_output_parent(Path::new(output_path)).await?;
+                let safe_output_path = escape_js_string(&chrome_output_path.to_string_lossy());
                 let full_page = args
                     .get("full_page")
                     .and_then(|v| v.as_bool())
@@ -1172,9 +1316,8 @@ impl Tool for BrowserScreenshot {
                 let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
                 let stderr_meta =
                     crate::tools::truncate_output_meta(&stderr, 8_192, stderr.len() as u64, false);
-                let raw_meta = tokio::fs::symlink_metadata(output_path).await.ok();
-                let file_exists = raw_meta.is_some();
-                let raw_file_size = raw_meta.map(|m| m.len());
+                let (file_exists, raw_file_size) =
+                    finalize_chrome_output_path(output_path, staged_output_path.as_deref()).await?;
                 let verify_path = PathBuf::from(output_path);
                 let verified = crate::tools::workspace_root::spawn_blocking(move || {
                     verify_captured_screenshot_file(&verify_path)
@@ -1257,6 +1400,7 @@ impl Tool for BrowserPdf {
             .get("url")
             .and_then(|v| v.as_str())
             .ok_or_else(|| anyhow::anyhow!("url is required"))?;
+        crate::tools::enforce_offline_loopback_url(url, self.name())?;
         let pinned_target = resolve_and_pin_target(url)?;
         let proxy = guarded_proxy_for_target(&pinned_target).await?;
 
@@ -1351,8 +1495,7 @@ impl Tool for BrowserPdf {
             }
             BrowserType::Playwright => {
                 let safe_url = escape_js_string(&pinned_target.url);
-                let safe_output_path = escape_js_string(output_path);
-                ensure_output_parent(Path::new(output_path)).await?;
+                let safe_output_path = escape_js_string(&chrome_output_path.to_string_lossy());
                 let launch_args = if pinned_target.host_is_ip {
                     "[]".to_string()
                 } else {
@@ -1399,9 +1542,8 @@ impl Tool for BrowserPdf {
                 let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
                 let stderr_meta =
                     crate::tools::truncate_output_meta(&stderr, 8_192, stderr.len() as u64, false);
-                let raw_meta = tokio::fs::symlink_metadata(output_path).await.ok();
-                let file_exists = raw_meta.is_some();
-                let raw_file_size = raw_meta.map(|m| m.len());
+                let (file_exists, raw_file_size) =
+                    finalize_chrome_output_path(output_path, staged_output_path.as_deref()).await?;
                 let verify_path = PathBuf::from(output_path);
                 let verified = crate::tools::workspace_root::spawn_blocking(move || {
                     verify_captured_pdf_file(&verify_path)
@@ -1483,6 +1625,7 @@ impl Tool for BrowserEval {
             .get("url")
             .and_then(|v| v.as_str())
             .ok_or_else(|| anyhow::anyhow!("url is required"))?;
+        crate::tools::enforce_offline_loopback_url(url, self.name())?;
         let pinned_target = resolve_and_pin_target(url)?;
         let proxy = guarded_proxy_for_target(&pinned_target).await?;
 
@@ -1628,6 +1771,9 @@ impl Tool for BrowserLinks {
     }
 
     async fn execute(&self, args: Value) -> Result<Value> {
+        if let Some(url) = args.get("url").and_then(|v| v.as_str()) {
+            crate::tools::enforce_offline_loopback_url(url, self.name())?;
+        }
         // Fetch un-truncated HTML directly via `BrowserFetch::fetch_raw` so links in the
         // middle of pages > 10 KB are never dropped by `BrowserFetch`'s display truncation.
         let fetch_tool = BrowserFetch;
@@ -1678,6 +1824,7 @@ pub(crate) fn extract_links_from_html(html: &str, filter: Option<&str>) -> Vec<S
 // ============================================================================
 
 fn resolve_and_pin_target(url: &str) -> Result<PinnedTarget> {
+    crate::tools::enforce_offline_loopback_url(url, "browser")?;
     let parsed = url::Url::parse(url).context("Invalid URL")?;
     if parsed.scheme() != "http" && parsed.scheme() != "https" {
         anyhow::bail!("Only HTTP and HTTPS URLs are allowed");
@@ -1687,14 +1834,28 @@ fn resolve_and_pin_target(url: &str) -> Result<PinnedTarget> {
         .host_str()
         .ok_or_else(|| anyhow::anyhow!("URL host is required"))?
         .to_string();
+    // Unconditional cloud-metadata hostname block before any DNS lookup (`T-10`),
+    // matching `http_request` / `net_policy::validate_url_target`.
+    if crate::tools::net_policy::is_cloud_metadata_hostname(&host) {
+        anyhow::bail!("Blocked request to cloud metadata endpoint: {}", host);
+    }
     let resolver_host = host_for_socket_resolution(&host);
     let port = parsed.port_or_known_default().unwrap_or(80);
     let parsed_ip = crate::tools::net_policy::parse_host_ip_with_zone(&host);
     let host_is_ip = parsed_ip.is_some();
-    let allow_private = std::env::var("SELFWARE_ALLOW_PRIVATE_NETWORK").unwrap_or_default() == "1";
-    let allow_localhost = is_local_endpoint(url) || is_trusted_local_browser_host(&host);
+    let offline = crate::boot::offline_fallback::is_process_offline_mode();
+    let allow_private =
+        !offline && std::env::var("SELFWARE_ALLOW_PRIVATE_NETWORK").unwrap_or_default() == "1";
+    let allow_localhost = if offline {
+        crate::boot::offline_fallback::is_offline_loopback_url(url)
+    } else {
+        is_local_endpoint(url) || is_trusted_local_browser_host(&host)
+    };
 
     let ip = if let Some((ip, has_zone)) = parsed_ip {
+        if crate::tools::net_policy::is_cloud_metadata_ip(&ip) {
+            anyhow::bail!("Blocked request to cloud metadata address: {}", host);
+        }
         if has_zone {
             anyhow::bail!("Blocked IPv6 zone-ID literal in URL host: {}", host);
         }
@@ -1709,6 +1870,16 @@ fn resolve_and_pin_target(url: &str) -> Result<PinnedTarget> {
             anyhow::bail!("Host {} did not resolve to any addresses", host);
         }
 
+        for addr in &addrs {
+            if crate::tools::net_policy::is_cloud_metadata_ip(&addr.ip()) {
+                anyhow::bail!(
+                    "Blocked request to cloud metadata address: {} -> {}",
+                    host,
+                    addr.ip()
+                );
+            }
+        }
+
         if !allow_private
             && !allow_localhost
             && addrs.iter().any(|addr| is_private_network_ip(&addr.ip()))
@@ -1721,6 +1892,15 @@ fn resolve_and_pin_target(url: &str) -> Result<PinnedTarget> {
 
         addrs[0].ip()
     };
+
+    if crate::tools::net_policy::is_cloud_metadata_ip(&ip) {
+        anyhow::bail!("Blocked request to cloud metadata address: {}", ip);
+    }
+    if offline && !ip.is_loopback() {
+        return Err(anyhow::Error::new(
+            crate::boot::offline_fallback::OfflineEgressBlockedError::for_endpoint("browser", url),
+        ));
+    }
 
     if !allow_private && !allow_localhost && is_private_network_ip(&ip) {
         anyhow::bail!(
@@ -1803,6 +1983,216 @@ fn truncate_output(output: &str, max_len: usize) -> String {
 /// process cwd instead of the workspace.
 fn default_output_path(file_name: &str) -> String {
     crate::tools::workspace_root::anchor(&format!(".selfware/browser-output/{file_name}"))
+}
+
+#[cfg(test)]
+mod shard_r2_t2_t10_tests {
+    use super::*;
+
+    #[test]
+    fn t10_resolve_and_pin_target_blocks_cloud_metadata_hosts_and_ips_unconditionally() {
+        for meta_url in [
+            "http://169.254.169.254/latest/meta-data/",
+            "http://100.100.100.200/latest/meta-data/",
+            "http://[fd00:ec2::254]/latest/meta-data/",
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "http://metadata.azure.com/metadata/instance",
+        ] {
+            let err = resolve_and_pin_target(meta_url)
+                .expect_err("cloud metadata target must be refused unconditionally");
+            assert!(
+                err.to_string().contains("cloud metadata"),
+                "expected cloud metadata refusal for `{meta_url}`, got: {err}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn t2_browser_output_uses_validate_for_write_and_atomic_nofollow_commit() {
+        let _lock = crate::test_support::state_lock();
+        crate::tools::file::reset_safety_config_for_tests();
+        let ws = tempfile::tempdir().unwrap();
+        let ws_canon = ws.path().canonicalize().unwrap();
+        let safety = crate::config::SafetyConfig {
+            allowed_paths: vec![format!("{}/**", ws_canon.display())],
+            denied_paths: Vec::new(),
+            ..Default::default()
+        };
+        crate::tools::file::init_safety_config(&safety);
+
+        // 1. `.selfware/tool_results/` is readable under `validate_tool_path` but MUST be rejected
+        //    by `validate_browser_output_path` (`validate_for_write`) so spilled tool outputs cannot be forged.
+        let spill_dir = ws_canon.join(".selfware").join("tool_results");
+        std::fs::create_dir_all(&spill_dir).unwrap();
+        let forged_spill = spill_dir.join("forged.png");
+        let err = crate::tools::workspace_root::sync_scope(
+            crate::tools::workspace_root::WorkspaceRoot::fixed(ws_canon.clone()),
+            || validate_browser_output_path(&forged_spill.to_string_lossy(), "browser_screenshot"),
+        )
+        .expect_err(
+            "browser output validation must use validate_for_write and reject tool_results",
+        );
+        assert!(err.to_string().contains("validation failed"), "{err}");
+
+        // 2. `finalize_chrome_output_path` never follows a symlink at `requested_output`.
+        let victim = ws_canon.join("victim.txt");
+        std::fs::write(&victim, b"DO_NOT_OVERWRITE").unwrap();
+        let symlink_out = ws_canon.join("shot.png");
+        std::os::unix::fs::symlink(&victim, &symlink_out).unwrap();
+
+        let (staged_path, staged_opt) = prepare_chrome_output_path(&symlink_out.to_string_lossy())
+            .await
+            .unwrap();
+        let png_bytes: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52,
+        ];
+        std::fs::write(&staged_path, png_bytes).unwrap();
+
+        crate::tools::workspace_root::scope(
+            crate::tools::workspace_root::WorkspaceRoot::fixed(ws_canon.clone()),
+            finalize_chrome_output_path(&symlink_out.to_string_lossy(), staged_opt.as_deref()),
+        )
+        .await
+        .expect("atomic commit replaces symlink itself without following it");
+
+        assert_eq!(
+            std::fs::read(&victim).unwrap(),
+            b"DO_NOT_OVERWRITE",
+            "symlink target must never be overwritten"
+        );
+        let out_meta = std::fs::symlink_metadata(&symlink_out).unwrap();
+        assert!(
+            !out_meta.file_type().is_symlink() && out_meta.is_file(),
+            "output path must now be a regular file"
+        );
+        assert_eq!(std::fs::read(&symlink_out).unwrap(), png_bytes);
+        crate::tools::file::reset_safety_config_for_tests();
+    }
+
+    #[tokio::test]
+    async fn t4_browser_fetch_javascript_false_never_executes_scripts() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let body = "<html><body><div id='out'>STATIC_ONLY</div><script>document.getElementById('out').textContent='JS_RAN';</script></body></html>";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let res = BrowserFetch
+            .execute(json!({
+                "url": format!("http://127.0.0.1:{}/", addr.port()),
+                "javascript": false,
+                "timeout_secs": 10
+            }))
+            .await
+            .expect("browser_fetch with javascript: false must succeed on loopback");
+        let text = res["text"].as_str().unwrap_or("");
+        assert!(
+            text.contains("STATIC_ONLY") && !text.contains("JS_RAN"),
+            "javascript: false must never execute inline page scripts: {res}"
+        );
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn p2_8_finalize_chrome_output_path_rejects_missing_or_empty_staged_file_with_stale_destination(
+    ) {
+        let _lock = crate::test_support::state_lock();
+        crate::tools::file::reset_safety_config_for_tests();
+        let ws = tempfile::tempdir().unwrap();
+        let ws_canon = ws.path().canonicalize().unwrap();
+        let safety = crate::config::SafetyConfig {
+            allowed_paths: vec![format!("{}/**", ws_canon.display())],
+            denied_paths: Vec::new(),
+            ..Default::default()
+        };
+        crate::tools::file::init_safety_config(&safety);
+
+        // Pre-existing valid PNG and PDF at destination paths:
+        let stale_png = ws_canon.join("stale_shot.png");
+        let valid_png_bytes: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52,
+        ];
+        std::fs::write(&stale_png, valid_png_bytes).unwrap();
+        assert!(verify_captured_screenshot_file(&stale_png).is_ok());
+
+        let stale_pdf = ws_canon.join("stale_doc.pdf");
+        let valid_pdf_bytes: &[u8] = b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\n%%EOF\n";
+        std::fs::write(&stale_pdf, valid_pdf_bytes).unwrap();
+        assert!(verify_captured_pdf_file(&stale_pdf).is_ok());
+
+        // 1. Missing staged PNG must return Err rather than succeeding against stale_png.
+        let (_staged_png, staged_png_opt) =
+            prepare_chrome_output_path(&stale_png.to_string_lossy())
+                .await
+                .unwrap();
+        let missing_png_err = crate::tools::workspace_root::scope(
+            crate::tools::workspace_root::WorkspaceRoot::fixed(ws_canon.clone()),
+            finalize_chrome_output_path(&stale_png.to_string_lossy(), staged_png_opt.as_deref()),
+        )
+        .await
+        .expect_err("missing staged PNG must fail even when stale PNG exists at destination");
+        assert!(
+            missing_png_err
+                .to_string()
+                .contains("Browser capture produced no output file"),
+            "unexpected error: {missing_png_err:#}"
+        );
+
+        // 2. Missing staged PDF must return Err rather than succeeding against stale_pdf.
+        let (_staged_pdf, staged_pdf_opt) =
+            prepare_chrome_output_path(&stale_pdf.to_string_lossy())
+                .await
+                .unwrap();
+        let missing_pdf_err = crate::tools::workspace_root::scope(
+            crate::tools::workspace_root::WorkspaceRoot::fixed(ws_canon.clone()),
+            finalize_chrome_output_path(&stale_pdf.to_string_lossy(), staged_pdf_opt.as_deref()),
+        )
+        .await
+        .expect_err("missing staged PDF must fail even when stale PDF exists at destination");
+        assert!(
+            missing_pdf_err
+                .to_string()
+                .contains("Browser capture produced no output file"),
+            "unexpected error: {missing_pdf_err:#}"
+        );
+
+        // 3. 0-byte staged file must also fail immediately with the same error.
+        let (empty_staged, empty_staged_opt) =
+            prepare_chrome_output_path(&stale_png.to_string_lossy())
+                .await
+                .unwrap();
+        std::fs::write(&empty_staged, b"").unwrap();
+        let empty_err = crate::tools::workspace_root::scope(
+            crate::tools::workspace_root::WorkspaceRoot::fixed(ws_canon),
+            finalize_chrome_output_path(&stale_png.to_string_lossy(), empty_staged_opt.as_deref()),
+        )
+        .await
+        .expect_err("0-byte staged file must fail immediately");
+        assert!(
+            empty_err
+                .to_string()
+                .contains("Browser capture produced no output file"),
+            "unexpected error: {empty_err:#}"
+        );
+
+        crate::tools::file::reset_safety_config_for_tests();
+    }
 }
 
 #[cfg(test)]

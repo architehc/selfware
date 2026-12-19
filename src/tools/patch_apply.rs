@@ -80,12 +80,200 @@ fn push_unique_target(targets: &mut Vec<String>, path: &str) {
     }
 }
 
+static STRICT_UNIFIED_DIFF_TIMESTAMP_RE: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"^(?:\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:\s*(?:Z|[+-]\d{2}:?\d{2}|[A-Z]{2,5}))?)?|(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun),?\s+(?:(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{1,2}|\d{1,2}\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec))\s+(?:\d{2}:\d{2}:\d{2}\s+\d{4}|\d{4}\s+\d{2}:\d{2}:\d{2})(?:\s+(?:[+-]\d{4}|[A-Z]{2,5}))?)$",
+        )
+        .expect("valid unified diff timestamp regex")
+    });
+
+fn is_strict_unified_diff_timestamp(candidate: &str) -> bool {
+    let trimmed = candidate.trim();
+    !trimmed.is_empty() && STRICT_UNIFIED_DIFF_TIMESTAMP_RE.is_match(trimmed)
+}
+
+/// Strip a trailing tab-separated or strict space-separated ISO/ctime unified diff timestamp from
+/// a `--- ` / `+++ ` header token, failing closed on unquoted tab-less headers that contain
+/// unrecognized spaces or trailing whitespace (`P0-F`).
+fn strip_unified_diff_header_timestamp_strict(raw: &str) -> Result<&str> {
+    let raw = raw.strip_suffix('\r').unwrap_or(raw);
+    if let Some((before_tab, _ts)) = raw.split_once('\t') {
+        if before_tab.is_empty()
+            || before_tab.starts_with(char::is_whitespace)
+            || before_tab.ends_with(char::is_whitespace)
+        {
+            anyhow::bail!(
+                "patch_apply rejects leading or trailing whitespace in unified diff path header: '{}'",
+                raw
+            );
+        }
+        return Ok(before_tab);
+    }
+    if raw.is_empty() || raw.starts_with(char::is_whitespace) {
+        anyhow::bail!(
+            "patch_apply rejects empty or leading-whitespace unified diff path header: '{}'",
+            raw
+        );
+    }
+    if !raw.contains(' ') {
+        if raw.ends_with(char::is_whitespace) {
+            anyhow::bail!(
+                "patch_apply rejects trailing whitespace in unified diff path header: '{}'",
+                raw
+            );
+        }
+        return Ok(raw);
+    }
+    for (idx, ch) in raw.char_indices() {
+        if ch == ' ' {
+            let path_part = &raw[..idx];
+            let ts_part = &raw[idx + 1..];
+            if !path_part.is_empty()
+                && !path_part.ends_with(char::is_whitespace)
+                && !ts_part.is_empty()
+                && is_strict_unified_diff_timestamp(ts_part)
+            {
+                return Ok(path_part);
+            }
+        }
+    }
+    anyhow::bail!(
+        "patch_apply rejects unquoted space-containing unified diff header without a valid trailing timestamp: '{}'",
+        raw
+    )
+}
+
+/// Lenient companion for stats/display-artifact helpers (`parse_diff_stats`, `diff_sides_by_target`).
+fn strip_unified_diff_header_timestamp_lenient(raw: &str) -> &str {
+    let raw = raw.strip_suffix('\r').unwrap_or(raw);
+    if let Some((before_tab, _)) = raw.split_once('\t') {
+        return before_tab;
+    }
+    if raw.contains(' ') {
+        for (idx, ch) in raw.char_indices() {
+            if ch == ' ' {
+                let path_part = &raw[..idx];
+                let ts_part = &raw[idx + 1..];
+                if !path_part.is_empty()
+                    && !path_part.ends_with(char::is_whitespace)
+                    && is_strict_unified_diff_timestamp(ts_part)
+                {
+                    return path_part;
+                }
+            }
+        }
+    }
+    raw
+}
+
+/// Parse `(lhs_raw, rhs_raw)` from the remainder of a `diff --git <lhs> <rhs>` line (`P0-F`).
+///
+/// 1. Rejects leading/trailing whitespace so paths with trailing spaces never silently trim.
+/// 2. Checks exact symmetric midpoint equality (`a/<p> b/<p>` or `<pfx1>/<p> <pfx2>/<p>`) FIRST so
+///    legitimate paths containing `" b/"` (e.g. `diff --git a/dir b/f.rs b/dir b/f.rs`) parse 1:1
+///    with `git apply`.
+/// 3. Fails closed whenever multiple `" b/"` occurrences (or multiple unprefixed spaces) exist
+///    without forming an exact symmetric pair.
+fn parse_diff_git_header_raw_pair<'a>(
+    rest: &'a str,
+    full_line: &str,
+) -> Result<(&'a str, &'a str)> {
+    let rest = rest.strip_suffix('\r').unwrap_or(rest);
+    if rest.is_empty()
+        || rest.starts_with(char::is_whitespace)
+        || rest.ends_with(char::is_whitespace)
+    {
+        anyhow::bail!(
+            "patch_apply rejects empty, leading-whitespace, or trailing-whitespace 'diff --git' header: {full_line}"
+        );
+    }
+
+    if let Some(a_rest) = rest.strip_prefix("a/") {
+        if a_rest.len() >= 3 && (a_rest.len() - 3) % 2 == 0 {
+            let mid = (a_rest.len() - 3) / 2;
+            if a_rest.is_char_boundary(mid)
+                && a_rest.is_char_boundary(mid + 3)
+                && &a_rest[mid..mid + 3] == " b/"
+                && a_rest[..mid] == a_rest[mid + 3..]
+            {
+                let lhs_end = 2 + mid;
+                return Ok((&rest[..lhs_end], &rest[lhs_end + 1..]));
+            }
+        }
+        let b_count = a_rest.matches(" b/").count();
+        if b_count == 0 {
+            anyhow::bail!(
+                "git could not parse malformed 'diff --git' header in patch_apply: {full_line}"
+            );
+        }
+        if b_count > 1 {
+            anyhow::bail!(
+                "patch_apply rejects ambiguous 'diff --git' header with multiple ' b/' occurrences: {full_line}"
+            );
+        }
+        let (a_sub, _b_sub) = a_rest.split_once(" b/").expect("b_count == 1");
+        let lhs_end = 2 + a_sub.len();
+        return Ok((&rest[..lhs_end], &rest[lhs_end + 1..]));
+    }
+
+    // Non-`a/` prefix: check exact `<s1> <s1>` or symmetric `<pfx1>/<p> <pfx2>/<p>` first.
+    if rest.len() >= 3 && (rest.len() - 1).is_multiple_of(2) {
+        let mid = (rest.len() - 1) / 2;
+        if rest.is_char_boundary(mid)
+            && rest.as_bytes()[mid] == b' '
+            && rest[..mid] == rest[mid + 1..]
+        {
+            return Ok((&rest[..mid], &rest[mid + 1..]));
+        }
+    }
+    if let Some((pfx1, after_s1)) = rest.split_once('/') {
+        if !pfx1.is_empty() && !pfx1.contains(char::is_whitespace) {
+            let mut sym_matches = Vec::new();
+            for (idx, ch) in after_s1.char_indices() {
+                if ch == ' ' {
+                    let p_lhs = &after_s1[..idx];
+                    let rhs_cand = &after_s1[idx + 1..];
+                    if let Some((pfx2, p_rhs)) = rhs_cand.split_once('/') {
+                        if !pfx2.is_empty()
+                            && !pfx2.contains(char::is_whitespace)
+                            && !p_lhs.is_empty()
+                            && p_lhs == p_rhs
+                        {
+                            let lhs_total = pfx1.len() + 1 + idx;
+                            sym_matches.push((&rest[..lhs_total], &rest[lhs_total + 1..]));
+                        }
+                    }
+                }
+            }
+            if sym_matches.len() == 1 {
+                return Ok(sym_matches[0]);
+            }
+            if sym_matches.len() > 1 {
+                anyhow::bail!(
+                    "patch_apply rejects ambiguous non-standard 'diff --git' header: {full_line}"
+                );
+            }
+        }
+    }
+
+    let (lhs, rhs) = rest.split_once(' ').ok_or_else(|| {
+        anyhow!("git could not parse malformed 'diff --git' header in patch_apply: {full_line}")
+    })?;
+    if lhs.is_empty() || rhs.is_empty() || rhs.contains(' ') {
+        anyhow::bail!(
+            "git could not parse ambiguous unprefixed 'diff --git' header in patch_apply: {full_line}"
+        );
+    }
+    Ok((lhs, rhs))
+}
+
 /// Strip a single `-p1` path component (matching `git apply` default `-p1`)
 /// when `p` does not start with `prefix`, returning both the primary cleaned
 /// path and any `-p1`-stripped alias so non-`a/`/`b/` prefixes like `x/foo`
 /// cannot bypass `validate_tool_path`.
 fn push_diff_header_targets(targets: &mut Vec<String>, raw: &str, prefix: &str) {
-    let p = raw.split('\t').next().unwrap_or("").trim();
+    let p = strip_unified_diff_header_timestamp_lenient(raw);
     if p.is_empty() || p == "/dev/null" {
         return;
     }
@@ -94,44 +282,31 @@ fn push_diff_header_targets(targets: &mut Vec<String>, raw: &str, prefix: &str) 
         return;
     }
     if let Some(stripped) = p.strip_prefix(prefix) {
-        let cleaned = stripped.trim().trim_start_matches('/');
-        push_unique_target(targets, cleaned);
+        let cleaned = stripped.trim_start_matches('/');
+        if !cleaned.is_empty() && cleaned != "/dev/null" && !targets.iter().any(|t| t == cleaned) {
+            targets.push(cleaned.to_string());
+        }
         return;
     }
-    push_unique_target(targets, p);
+    if !targets.iter().any(|t| t == p) {
+        targets.push(p.to_string());
+    }
     if !prefix.is_empty() {
         if let Some((_, rest)) = p.split_once('/') {
-            let stripped = rest.trim().trim_start_matches('/');
-            push_unique_target(targets, stripped);
+            let stripped = rest.trim_start_matches('/');
+            if !stripped.is_empty()
+                && stripped != "/dev/null"
+                && !targets.iter().any(|t| t == stripped)
+            {
+                targets.push(stripped.to_string());
+            }
         }
     }
 }
 
-/// Strip an optional git `a/` or `b/` diff prefix and trailing timestamp field.
-fn clean_diff_header_path<'a>(raw: &'a str, prefix: &str) -> &'a str {
-    let p = raw.split('\t').next().unwrap_or("").trim();
-    p.strip_prefix(prefix).unwrap_or(p).trim()
-}
-
-/// Extract `(a_path, b_path)` from a `diff --git a/<old> b/<new>` header line.
-///
-/// Handles the standard `a/… b/…` form (splitting on the last `" b/"` occurrence)
-/// and `--no-prefix` headers whose two paths contain no spaces.
+/// Extract `(a_raw, b_raw)` from a `diff --git` header line.
 fn parse_diff_git_header_paths(rest: &str) -> Option<(&str, &str)> {
-    let rest = rest.trim();
-    if let Some(a_rest) = rest.strip_prefix("a/") {
-        let (a_path, b_path) = a_rest.rsplit_once(" b/")?;
-        return Some((a_path.trim(), b_path.trim()));
-    }
-    let (a_path, b_path) = rest.split_once(' ')?;
-    let b_path = b_path.trim();
-    if b_path.contains(' ') {
-        return None;
-    }
-    Some((
-        a_path.strip_prefix("a/").unwrap_or(a_path),
-        b_path.strip_prefix("b/").unwrap_or(b_path),
-    ))
+    parse_diff_git_header_raw_pair(rest, rest).ok()
 }
 
 fn decode_git_c_escapes_preview(raw: &str) -> String {
@@ -181,13 +356,22 @@ fn decode_git_c_escapes_preview(raw: &str) -> String {
 /// or contain control characters.
 pub(crate) fn check_diff_header_safety(diff: &str) -> std::result::Result<(), String> {
     for line in diff.lines() {
+        let line = line.strip_suffix('\r').unwrap_or(line);
         if let Some(rest) = line.strip_prefix("diff --git ") {
-            let trimmed = rest.trim();
-            if trimmed.contains('"') || rest.chars().any(|c| c.is_control()) {
-                let preview = decode_git_c_escapes_preview(trimmed);
+            if rest.contains('"') || rest.chars().any(|c| c.is_control()) {
+                let preview = decode_git_c_escapes_preview(rest.trim());
                 return Err(format!(
                     "patch_apply rejects quoted or control-character diff header: {} (decoded: {})",
                     line, preview
+                ));
+            }
+            if rest.is_empty()
+                || rest.starts_with(char::is_whitespace)
+                || rest.ends_with(char::is_whitespace)
+            {
+                return Err(format!(
+                    "patch_apply rejects leading or trailing whitespace in diff --git header: {}",
+                    line
                 ));
             }
         } else if let Some(rest) = line
@@ -196,27 +380,32 @@ pub(crate) fn check_diff_header_safety(diff: &str) -> std::result::Result<(), St
             .or_else(|| line.strip_prefix("copy from "))
             .or_else(|| line.strip_prefix("copy to "))
         {
-            let p = rest.split('\t').next().unwrap_or("").trim();
-            if p.contains('"')
-                || rest.chars().any(|c| c.is_control() && c != '\t')
-                || p.chars().any(|c| c.is_control())
-            {
-                let preview = decode_git_c_escapes_preview(p);
+            if rest.contains('"') || rest.chars().any(|c| c.is_control()) {
+                let preview = decode_git_c_escapes_preview(rest);
                 return Err(format!(
                     "patch_apply rejects quoted or control-character rename/copy header: {} (decoded: {})",
                     line, preview
+                ));
+            }
+            if rest.is_empty()
+                || rest.starts_with(char::is_whitespace)
+                || rest.ends_with(char::is_whitespace)
+            {
+                return Err(format!(
+                    "patch_apply rejects leading or trailing whitespace in rename/copy header: '{}'",
+                    line
                 ));
             }
         } else if let Some(rest) = line
             .strip_prefix("--- ")
             .or_else(|| line.strip_prefix("+++ "))
         {
-            let p = rest.split('\t').next().unwrap_or("").trim();
+            let p = rest.split('\t').next().unwrap_or("");
             if p.contains('"')
                 || rest.chars().any(|c| c.is_control() && c != '\t')
                 || p.chars().any(|c| c.is_control())
             {
-                let preview = decode_git_c_escapes_preview(p);
+                let preview = decode_git_c_escapes_preview(p.trim());
                 return Err(format!(
                     "patch_apply rejects quoted or control-character file header: {} (decoded: {})",
                     line, preview
@@ -288,12 +477,18 @@ pub(crate) fn validate_patch_apply_args(args: &Value) -> Result<(&str, bool)> {
 }
 
 fn validate_and_strip_authoritative_rel_path(
-    raw: &str,
+    token: &str,
     strip_prefix_opt: Option<&str>,
 ) -> Result<Option<String>> {
-    let token = raw.split('\t').next().unwrap_or("").trim();
+    let token = token.strip_suffix('\r').unwrap_or(token);
     if token.is_empty() || token == "/dev/null" {
         return Ok(None);
+    }
+    if token.starts_with(char::is_whitespace) || token.ends_with(char::is_whitespace) {
+        anyhow::bail!(
+            "patch_apply rejects leading or trailing whitespace in diff path '{}'",
+            token
+        );
     }
     if token.contains('"') || token.contains('\0') || token.chars().any(char::is_control) {
         anyhow::bail!(
@@ -305,11 +500,17 @@ fn validate_and_strip_authoritative_rel_path(
         anyhow::bail!("patch_apply rejects absolute paths: {}", token);
     }
     let cleaned = match strip_prefix_opt {
-        Some(pfx) => token.strip_prefix(pfx).unwrap_or(token).trim(),
+        Some(pfx) => token.strip_prefix(pfx).unwrap_or(token),
         None => token,
     };
     if cleaned.is_empty() || cleaned == "/dev/null" {
         return Ok(None);
+    }
+    if cleaned.starts_with(char::is_whitespace) || cleaned.ends_with(char::is_whitespace) {
+        anyhow::bail!(
+            "patch_apply rejects leading or trailing whitespace in diff path '{}'",
+            token
+        );
     }
     if cleaned.starts_with('/') {
         anyhow::bail!("patch_apply rejects absolute paths: {}", token);
@@ -333,7 +534,26 @@ fn validate_and_strip_authoritative_rel_path(
     Ok(Some(cleaned.to_string()))
 }
 
-/// Extract validated, deduplicated workspace-relative target paths from `patch_apply` `args` (`P0 #5b`).
+fn insert_p1_authoritative_rel_targets(
+    rel_targets: &mut BTreeSet<String>,
+    token: &str,
+    expected_prefix: &str,
+) -> Result<bool> {
+    if let Some(p) = validate_and_strip_authoritative_rel_path(token, Some(expected_prefix))? {
+        if !token.starts_with(expected_prefix) {
+            if let Some((_, p1_stripped)) = p.split_once('/') {
+                if let Some(p1) = validate_and_strip_authoritative_rel_path(p1_stripped, None)? {
+                    rel_targets.insert(p1);
+                }
+            }
+        }
+        rel_targets.insert(p);
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Extract validated, deduplicated workspace-relative target paths from `patch_apply` `args` (`P0 #5b`, `P0-F`).
 pub(crate) fn extract_authoritative_patch_rel_targets(args: &Value) -> Result<Vec<String>> {
     let (diff, _allow_3way) = validate_patch_apply_args(args)?;
 
@@ -353,7 +573,8 @@ pub(crate) fn extract_authoritative_patch_rel_targets(args: &Value) -> Result<Ve
     let mut saw_git_binary_without_targets = false;
     let mut cur_section_has_path = false;
 
-    for line in diff.lines() {
+    for raw_line in diff.lines() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         if old_rem > 0 || new_rem > 0 {
             if line.starts_with('\\') {
                 continue;
@@ -377,62 +598,21 @@ pub(crate) fn extract_authoritative_patch_rel_targets(args: &Value) -> Result<Ve
 
         if let Some(rest) = line.strip_prefix("diff --git ") {
             cur_section_has_path = false;
-            let trimmed = rest.trim();
-            let (a_raw, b_raw) = if let Some(a_rest) = trimmed.strip_prefix("a/") {
-                a_rest.rsplit_once(" b/").ok_or_else(|| {
-                    anyhow!(
-                        "git could not parse malformed 'diff --git' header in patch_apply: {line}"
-                    )
-                })?
-            } else {
-                let (lhs, rhs) = trimmed.split_once(' ').ok_or_else(|| {
-                    anyhow!(
-                        "git could not parse malformed 'diff --git' header in patch_apply: {line}"
-                    )
-                })?;
-                if rhs.trim().contains(' ') {
-                    anyhow::bail!(
-                        "git could not parse ambiguous unprefixed 'diff --git' header in patch_apply: {line}"
-                    );
-                }
-                (lhs.trim(), rhs.trim())
-            };
-            if let Some(p) = validate_and_strip_authoritative_rel_path(a_raw, Some("a/"))? {
-                rel_targets.insert(p);
+            let (lhs_raw, rhs_raw) = parse_diff_git_header_raw_pair(rest, line)?;
+            if insert_p1_authoritative_rel_targets(&mut rel_targets, lhs_raw, "a/")? {
                 cur_section_has_path = true;
             }
-            if let Some(p) = validate_and_strip_authoritative_rel_path(b_raw, Some("b/"))? {
-                rel_targets.insert(p);
+            if insert_p1_authoritative_rel_targets(&mut rel_targets, rhs_raw, "b/")? {
                 cur_section_has_path = true;
             }
         } else if let Some(rest) = line.strip_prefix("--- ") {
-            if let Some(p) = validate_and_strip_authoritative_rel_path(rest, Some("a/"))? {
-                let raw_tok = rest.split('\t').next().unwrap_or("").trim();
-                if !raw_tok.starts_with("a/") {
-                    if let Some((_, p1_stripped)) = p.split_once('/') {
-                        if let Some(p1) =
-                            validate_and_strip_authoritative_rel_path(p1_stripped, None)?
-                        {
-                            rel_targets.insert(p1);
-                        }
-                    }
-                }
-                rel_targets.insert(p);
+            let tok = strip_unified_diff_header_timestamp_strict(rest)?;
+            if insert_p1_authoritative_rel_targets(&mut rel_targets, tok, "a/")? {
                 cur_section_has_path = true;
             }
         } else if let Some(rest) = line.strip_prefix("+++ ") {
-            if let Some(p) = validate_and_strip_authoritative_rel_path(rest, Some("b/"))? {
-                let raw_tok = rest.split('\t').next().unwrap_or("").trim();
-                if !raw_tok.starts_with("b/") {
-                    if let Some((_, p1_stripped)) = p.split_once('/') {
-                        if let Some(p1) =
-                            validate_and_strip_authoritative_rel_path(p1_stripped, None)?
-                        {
-                            rel_targets.insert(p1);
-                        }
-                    }
-                }
-                rel_targets.insert(p);
+            let tok = strip_unified_diff_header_timestamp_strict(rest)?;
+            if insert_p1_authoritative_rel_targets(&mut rel_targets, tok, "b/")? {
                 cur_section_has_path = true;
             }
         } else if let Some(rest) = line
@@ -716,9 +896,9 @@ pub(crate) fn parse_diff_stats(diff: &str) -> (usize, usize, usize, Vec<String>)
         if let Some(rest) = line.strip_prefix("diff --git ") {
             in_hunk = false;
             git_files += 1;
-            if let Some((a_path, b_path)) = parse_diff_git_header_paths(rest) {
-                push_unique_target(&mut targets, a_path);
-                push_unique_target(&mut targets, b_path);
+            if let Some((a_raw, b_raw)) = parse_diff_git_header_paths(rest) {
+                push_diff_header_targets(&mut targets, a_raw, "a/");
+                push_diff_header_targets(&mut targets, b_raw, "b/");
             }
         } else if let Some(rest) = line.strip_prefix("--- ") {
             in_hunk = false;
@@ -736,7 +916,11 @@ pub(crate) fn parse_diff_stats(diff: &str) -> (usize, usize, usize, Vec<String>)
                 .or_else(|| line.strip_prefix("copy from "))
                 .or_else(|| line.strip_prefix("copy to "))
             {
-                push_unique_target(&mut targets, clean_diff_header_path(rest, ""));
+                let exact = rest.strip_suffix('\r').unwrap_or(rest);
+                if !exact.is_empty() && exact != "/dev/null" && !targets.iter().any(|t| t == exact)
+                {
+                    targets.push(exact.to_string());
+                }
             }
         } else if line.starts_with('+') && !line.starts_with("+++") {
             insertions += 1;
@@ -760,8 +944,17 @@ pub(crate) fn diff_sides_by_target(diff: &str) -> Vec<(String, String, String)> 
     let mut out: Vec<(String, String, String)> = Vec::new();
     for line in diff.lines() {
         if let Some(target) = line.strip_prefix("+++ ") {
-            let target = target.split('\t').next().unwrap_or("").trim();
-            let target = target.strip_prefix("b/").unwrap_or(target).trim();
+            let target = strip_unified_diff_header_timestamp_lenient(target);
+            if target == "/dev/null" || target.is_empty() {
+                continue;
+            }
+            let target = if let Some(stripped) = target.strip_prefix("b/") {
+                stripped
+            } else if let Some((_, p1)) = target.split_once('/') {
+                p1
+            } else {
+                target
+            };
             if !target.is_empty() && target != "/dev/null" {
                 out.push((target.to_string(), String::new(), String::new()));
             }
@@ -1009,6 +1202,49 @@ fn git_apply_command(args: &[&str]) -> tokio::process::Command {
     cmd
 }
 
+fn resolve_git_reported_path_under_canon_root(
+    canon_ws_root: &Path,
+    git_path: &str,
+) -> Result<PathBuf> {
+    if git_path.is_empty() || git_path.contains('\0') {
+        anyhow::bail!(
+            "patch_apply refused empty or NUL-containing path reported by git apply: {:?}",
+            git_path
+        );
+    }
+    let rel_path = Path::new(git_path);
+    if rel_path.is_absolute() {
+        anyhow::bail!(
+            "patch_apply refused absolute path reported by git apply: '{}'",
+            git_path
+        );
+    }
+    let mut resolved = canon_ws_root.to_path_buf();
+    let mut pushed = false;
+    for comp in rel_path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(seg) if !seg.is_empty() => {
+                resolved.push(seg);
+                pushed = true;
+            }
+            _ => {
+                anyhow::bail!(
+                    "patch_apply refused disallowed path component reported by git apply: '{}'",
+                    git_path
+                );
+            }
+        }
+    }
+    if !pushed {
+        anyhow::bail!(
+            "patch_apply refused workspace-root target reported by git apply: '{}'",
+            git_path
+        );
+    }
+    Ok(resolved)
+}
+
 /// Apply a unified diff using `git apply` with validation and optional 3-way fallback.
 #[derive(Default)]
 pub struct PatchApply {
@@ -1105,6 +1341,14 @@ impl Tool for PatchApply {
         let git_paths = git_patch_paths(&temp_path_str).await?;
         for path in &git_paths {
             validate_patch_path(path, &safety)?;
+            let resolved_git_path =
+                resolve_git_reported_path_under_canon_root(&canon_ws_root, path)?;
+            if !authoritative_targets.contains(&resolved_git_path) {
+                anyhow::bail!(
+                    "patch_apply blocked path '{}' reported by git apply that was absent from authoritative pre-dispatch targets",
+                    path
+                );
+            }
         }
 
         if let Err(msg) = check_diff_header_safety(diff) {
@@ -1160,6 +1404,14 @@ impl Tool for PatchApply {
                 if matches!(stripped_check, Ok(ref out) if out.status.success()) {
                     for path in git_patch_paths(&t_path).await? {
                         validate_patch_path(&path, &safety)?;
+                        let resolved_git_path =
+                            resolve_git_reported_path_under_canon_root(&canon_ws_root, &path)?;
+                        if !authoritative_targets.contains(&resolved_git_path) {
+                            anyhow::bail!(
+                                "patch_apply blocked path '{}' reported by git apply that was absent from authoritative pre-dispatch targets",
+                                path
+                            );
+                        }
                     }
                     numbered_temp = Some(t);
                 }
@@ -1371,5 +1623,184 @@ mod p0_5b_authoritative_targets_tests {
         ];
         assert_eq!(extracted, expected);
         assert_eq!(mesh_extracted, expected);
+    }
+
+    #[tokio::test]
+    async fn p0_f_patch_apply_header_divergences_and_safety_checker_parity() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = std::fs::canonicalize(dir.path()).unwrap();
+        std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo)
+            .status()
+            .unwrap();
+
+        // 1. Space-separated unified diff timestamps (`--- a/Cargo.toml 2026-01-01 00:00:00 +0000`
+        //    and `--- /dev/null 1970-01-01 00:00:00 +0000`).
+        let ts_edit = concat!(
+            "--- a/Cargo.toml 2026-01-01 00:00:00 +0000\n",
+            "+++ b/Cargo.toml 2026-01-01 00:00:01.123456789 +0000\n",
+            "@@ -1 +1 @@\n",
+            "-name = \"old\"\n",
+            "+name = \"new\"\n",
+        );
+        let ts_rel =
+            extract_authoritative_patch_rel_targets(&serde_json::json!({ "diff": ts_edit }))
+                .expect("space-separated ISO timestamp must parse");
+        assert_eq!(ts_rel, vec!["Cargo.toml".to_string()]);
+        let ts_sides = diff_sides_by_target(ts_edit);
+        assert_eq!(ts_sides.len(), 1);
+        assert_eq!(ts_sides[0].0, "Cargo.toml");
+
+        let devnull_ts = concat!(
+            "--- /dev/null 1970-01-01 00:00:00 +0000\n",
+            "+++ b/fresh.rs Thu Jan  1 00:00:00 1970\n",
+            "@@ -0,0 +1 @@\n",
+            "+pub fn ok() {}\n",
+        );
+        let devnull_rel =
+            extract_authoritative_patch_rel_targets(&serde_json::json!({ "diff": devnull_ts }))
+                .expect("/dev/null with space-separated timestamp must be recognized as /dev/null");
+        assert_eq!(devnull_rel, vec!["fresh.rs".to_string()]);
+
+        // Unquoted space-containing tab-less header WITHOUT a valid timestamp must fail closed!
+        let bad_space_hdr =
+            "--- a/Cargo.toml not-a-timestamp\n+++ b/Cargo.toml\n@@ -1 +1 @@\n-a\n+b\n";
+        assert!(
+            extract_authoritative_patch_rel_targets(&serde_json::json!({ "diff": bad_space_hdr }))
+                .is_err(),
+            "tab-less space header without valid timestamp must fail closed"
+        );
+
+        // 2. Non-`a/`/`b/` `-p1` prefixes in `diff --git` (`diff --git x/Cargo.toml y/Cargo.toml`).
+        let non_ab_git = "diff --git x/.env y/.env\nold mode 100644\nnew mode 100755\n";
+        let non_ab_args = serde_json::json!({ "diff": non_ab_git });
+        let non_ab_rel = extract_authoritative_patch_rel_targets(&non_ab_args)
+            .expect("non-a/b -p1 diff --git targets extracted");
+        assert!(
+            non_ab_rel.contains(&".env".to_string()),
+            "must extract -p1 stripped `.env` from `diff --git x/.env y/.env`: {non_ab_rel:?}"
+        );
+
+        // SafetyChecker::check_tool_call unified with `extract_authoritative_patch_rel_targets` MUST block it!
+        let checker =
+            crate::safety::checker::SafetyChecker::new(&crate::config::SafetyConfig::default());
+        let mk_call = |diff_str: &str| crate::api::types::ToolCall {
+            id: "tc_1".to_string(),
+            call_type: "function".to_string(),
+            function: crate::api::types::ToolFunction {
+                name: "patch_apply".to_string(),
+                arguments: serde_json::json!({ "diff": diff_str }).to_string(),
+            },
+        };
+        assert!(
+            checker.check_tool_call(&mk_call(non_ab_git)).is_err(),
+            "SafetyChecker must block `diff --git x/.env y/.env`"
+        );
+        assert!(
+            checker
+                .check_tool_call(&mk_call(
+                    "--- a/.env 2026-01-01 00:00:00 +0000\n+++ /dev/null 1970-01-01 00:00:00 +0000\n@@ -1 +0,0 @@\n-SECRET=1\n"
+                ))
+                .is_err(),
+            "SafetyChecker must block space-timestamped `.env` deletion"
+        );
+
+        // 3. `" b/"` substring inside a legitimate symmetric path (`a/dir b/.env b/dir b/.env`)
+        //    vs ambiguous multiple `" b/"` occurrences!
+        let sym_b_sub = "diff --git a/dir b/.env b/dir b/.env\nold mode 100644\nnew mode 100755\n";
+        let sym_rel =
+            extract_authoritative_patch_rel_targets(&serde_json::json!({ "diff": sym_b_sub }))
+                .expect("symmetric `a/<p> b/<p>` containing ` b/` must parse 1:1 with git apply");
+        assert_eq!(sym_rel, vec!["dir b/.env".to_string()]);
+        assert!(
+            checker.check_tool_call(&mk_call(sym_b_sub)).is_err(),
+            "SafetyChecker must block `dir b/.env` extracted via symmetric midpoint check"
+        );
+
+        let ambig_b_sub =
+            "diff --git a/dir b/one.rs b/other b/two.rs\nsimilarity index 100%\nrename from dir b/one.rs\nrename to other b/two.rs\n";
+        assert!(
+            extract_authoritative_patch_rel_targets(&serde_json::json!({ "diff": ambig_b_sub }))
+                .is_err(),
+            "asymmetric diff --git header with multiple ` b/` occurrences must fail closed"
+        );
+
+        // 4. Trailing spaces on `rename from/to` and `copy from/to` fail closed instead of silently `.trim_end()`!
+        for trailing_ws_diff in [
+            "diff --git a/old.rs b/new.rs\nsimilarity index 100%\nrename from old.rs \nrename to new.rs\n",
+            "diff --git a/old.rs b/new.rs\nsimilarity index 100%\nrename from old.rs\nrename to new.rs \n",
+            "diff --git a/old.rs b/new.rs\nsimilarity index 100%\ncopy from old.rs \ncopy to new.rs\n",
+            "diff --git a/old.rs b/new.rs\nsimilarity index 100%\ncopy from old.rs\ncopy to new.rs \n",
+        ] {
+            assert!(
+                extract_authoritative_patch_rel_targets(&serde_json::json!({ "diff": trailing_ws_diff }))
+                    .is_err(),
+                "trailing space on rename/copy header must fail closed: {trailing_ws_diff:?}"
+            );
+            assert!(
+                checker.check_tool_call(&mk_call(trailing_ws_diff)).is_err(),
+                "SafetyChecker must reject trailing space on rename/copy header"
+            );
+        }
+
+        // End-to-end `PatchApply::execute` succeeds when space-timestamped unified diff targets match `git_patch_paths`.
+        std::fs::write(repo.join("Cargo.toml"), "name = \"old\"\n").unwrap();
+        let exec_res = crate::tools::workspace_root::scope(
+            crate::tools::workspace_root::WorkspaceRoot::fixed(repo.clone()),
+            PatchApply::new().execute(serde_json::json!({
+                "diff": ts_edit,
+                "allow_3way": false
+            })),
+        )
+        .await
+        .expect("space-timestamped unified diff must apply cleanly when authoritative subset matches git_patch_paths");
+        assert_eq!(exec_res["files_changed"], 1);
+        assert_eq!(
+            std::fs::read_to_string(repo.join("Cargo.toml")).unwrap(),
+            "name = \"new\"\n"
+        );
+    }
+
+    #[test]
+    fn diff_git_only_mode_empty_binary_and_quoted_headers_extract_both_paths_or_fail_closed() {
+        // Mode-only `diff --git` targeting `build.rs` extracts `build.rs`.
+        let mode_only = "diff --git a/build.rs b/build.rs\nold mode 100644\nnew mode 100755\n";
+        assert_eq!(
+            extract_authoritative_patch_rel_targets(&serde_json::json!({ "diff": mode_only }))
+                .expect("mode-only diff --git should extract target"),
+            vec!["build.rs".to_string()]
+        );
+
+        // Empty-file creation targeting `.github/workflows/pwn.yml` extracts `.github/workflows/pwn.yml`.
+        let empty_new = "diff --git a/.github/workflows/pwn.yml b/.github/workflows/pwn.yml\nnew file mode 100644\nindex 0000000..e69de29\n";
+        assert_eq!(
+            extract_authoritative_patch_rel_targets(&serde_json::json!({ "diff": empty_new }))
+                .expect("empty-file diff --git should extract workflow path"),
+            vec![".github/workflows/pwn.yml".to_string()]
+        );
+
+        // Binary `GIT binary patch` targeting `build.rs` -> `.github/workflows/pwn.yml` extracts BOTH `a/` and `b/` targets.
+        let bin_both = "diff --git a/build.rs b/.github/workflows/pwn.yml\nindex 0000000..1111111 100644\nGIT binary patch\nliteral 0\nHcmV?d00001\n";
+        assert_eq!(
+            extract_authoritative_patch_rel_targets(&serde_json::json!({ "diff": bin_both }))
+                .expect("binary diff --git should extract both old and new targets"),
+            vec![
+                ".github/workflows/pwn.yml".to_string(),
+                "build.rs".to_string(),
+            ]
+        );
+
+        // Quoted octal/C-escaped `diff --git` header and zero-target non-empty diff both fail closed.
+        let quoted_octal =
+            "diff --git \"a/\\142uild.rs\" \"b/\\142uild.rs\"\nold mode 100644\nnew mode 100755\n";
+        assert!(extract_authoritative_patch_rel_targets(
+            &serde_json::json!({ "diff": quoted_octal })
+        )
+        .is_err());
+        assert!(extract_authoritative_patch_rel_targets(
+            &serde_json::json!({ "diff": "not a valid diff header\n" })
+        )
+        .is_err());
     }
 }

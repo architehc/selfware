@@ -54,6 +54,63 @@ public enum SovereignBackgroundSchedulerTokens {
 
     /// Non-breaking zero-byte token (`U+00A0`) so compact layouts never split `0` and `B`.
     public static let zeroBytesCloudNbsp: String = "0\u{00A0}B Cloud"
+
+    /// Honest presentation label whenever no verified OS `BGTaskScheduler` registration receipt exists (`IO-3` / `#12`).
+    public static let manualForegroundOnlyLabel: String =
+        "Manual / Foreground Only (OS background scheduler not registered)"
+}
+
+/// Verified OS-level background scheduler registration & wake receipt (`IO-3` / `#12`, `AGENTS.md` Rule 3).
+/// UI and view-models MUST NOT display `"Armed"` or `"Executed"` unless `isOsRegistered == true`!
+public struct SovereignOsSchedulerRegistrationReceipt: Equatable, Hashable, Codable, Sendable {
+    public let isOsBackedDriver: Bool
+    public let registeredIdentifiers: [String]
+    public let submittedTaskIdentifiers: [String]
+    public let lastOsWakeExecutionReceiptId: String?
+
+    public init(
+        isOsBackedDriver: Bool,
+        registeredIdentifiers: [String] = [],
+        submittedTaskIdentifiers: [String] = [],
+        lastOsWakeExecutionReceiptId: String? = nil
+    ) {
+        self.isOsBackedDriver = isOsBackedDriver
+        self.registeredIdentifiers = registeredIdentifiers
+        self.submittedTaskIdentifiers = submittedTaskIdentifiers
+        self.lastOsWakeExecutionReceiptId = lastOsWakeExecutionReceiptId
+    }
+
+    public var isOsRegistered: Bool {
+        isOsBackedDriver && !registeredIdentifiers.isEmpty
+    }
+
+    public var hasSubmittedOsJob: Bool {
+        isOsRegistered && !submittedTaskIdentifiers.isEmpty
+    }
+
+    public var hasExecutedOsWake: Bool {
+        isOsRegistered && (lastOsWakeExecutionReceiptId?.isEmpty == false)
+    }
+
+    public var honestStatusLabel: String {
+        guard isOsRegistered else {
+            return SovereignBackgroundSchedulerTokens.manualForegroundOnlyLabel
+        }
+        if let receiptId = lastOsWakeExecutionReceiptId, !receiptId.isEmpty {
+            return "OS BGTaskScheduler Executed (receipt \(receiptId))"
+        }
+        if hasSubmittedOsJob {
+            return "OS BGTaskScheduler Armed (\(submittedTaskIdentifiers.count) job(s))"
+        }
+        return SovereignBackgroundSchedulerTokens.manualForegroundOnlyLabel
+    }
+
+    public static let unregisteredManualOnly = SovereignOsSchedulerRegistrationReceipt(
+        isOsBackedDriver: false,
+        registeredIdentifiers: [],
+        submittedTaskIdentifiers: [],
+        lastOsWakeExecutionReceiptId: nil
+    )
 }
 
 // MARK: - 1. Cross-Platform Enums (Bit-Exact Wire Parity with Kotlin)
@@ -1355,13 +1412,16 @@ public protocol SovereignBackgroundTaskDriver: Sendable {
     func submit(_ request: SovereignOsTaskRequest) throws
     func cancel(identifier: String)
     func cancelAll()
+    var isOsBackedDriver: Bool { get }
     var registeredIdentifiers: [String] { get }
     var submittedRequests: [SovereignOsTaskRequest] { get }
     var cancelledIdentifiersHistory: [String] { get }
 }
 
 /// Deterministic in-memory driver for macOS / iOS SwiftPM unit testing (zero OS daemon flakiness).
+/// Reports `isOsBackedDriver == false` honestly so UI never mistakes in-memory simulation for OS `BGTaskScheduler` registration (`IO-3`).
 public final class InMemoryBackgroundTaskDriver: SovereignBackgroundTaskDriver, @unchecked Sendable {
+    public var isOsBackedDriver: Bool { false }
     private let lock = NSLock()
     private var handlers: [String: @Sendable (SovereignBackgroundWakeContext) -> Void] = [:]
     private var activeRequestsById: [String: SovereignOsTaskRequest] = [:]
@@ -1438,12 +1498,22 @@ public final class InMemoryBackgroundTaskDriver: SovereignBackgroundTaskDriver, 
 
     private final class CompletionBox: @unchecked Sendable {
         private let lock = NSLock()
+        private var completed = false
         private var value = false
+        private var underlyingCompletionCalls = 0
 
-        func set(_ newValue: Bool) {
+        func tryCompleteOnce(_ newValue: Bool, onFirstComplete: () -> Void) -> Bool {
             lock.lock()
+            if completed {
+                lock.unlock()
+                return false
+            }
+            completed = true
             value = newValue
+            underlyingCompletionCalls += 1
             lock.unlock()
+            onFirstComplete()
+            return true
         }
 
         func get() -> Bool {
@@ -1451,13 +1521,28 @@ public final class InMemoryBackgroundTaskDriver: SovereignBackgroundTaskDriver, 
             defer { lock.unlock() }
             return value
         }
+
+        func invocationCount() -> Int {
+            lock.lock()
+            defer { lock.unlock() }
+            return underlyingCompletionCalls
+        }
     }
 
-    /// Simulates an OS background wake for deterministic end-to-end tests.
+    private var lastSimulatedWakeCompletionCalls: Int = 0
+
+    public var lastWakeUnderlyingCompletionCalls: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return lastSimulatedWakeCompletionCalls
+    }
+
+    /// Simulates an OS background wake (consuming the pending OS request as `BGTaskScheduler` does at wake time).
     @discardableResult
-    public func simulateOsWake(identifier: String) -> Bool {
+    public func simulateOsWake(identifier: String, simulateExpirationFirst: Bool = false) -> Bool {
         lock.lock()
         let handler = handlers[identifier]
+        let priorSubmitted = activeRequestsById.removeValue(forKey: identifier)
         lock.unlock()
         guard let handler else { return false }
         let kind: SovereignBackgroundTaskKind =
@@ -1465,23 +1550,95 @@ public final class InMemoryBackgroundTaskDriver: SovereignBackgroundTaskDriver, 
             ? .vaultMaintenance
             : .heartbeatRefresh
         let completionBox = CompletionBox()
+        if simulateExpirationFirst {
+            _ = completionBox.tryCompleteOnce(false) {
+                if let priorSubmitted {
+                    try? self.submit(priorSubmitted)
+                }
+            }
+        }
         let ctx = SovereignBackgroundWakeContext(identifier: identifier, taskKind: kind) { ok in
-            completionBox.set(ok)
+            _ = completionBox.tryCompleteOnce(ok) {
+                if let priorSubmitted {
+                    try? self.submit(priorSubmitted)
+                }
+            }
         }
         handler(ctx)
+        lock.lock()
+        lastSimulatedWakeCompletionCalls = completionBox.invocationCount()
+        lock.unlock()
         return completionBox.get()
     }
 }
 
+/// Thread-safe single-shot completion fence ensuring `BGTask.setTaskCompleted(success:)` is invoked
+/// at most once even if `task.expirationHandler` and the wake handler race (`Mobile P1 #9`).
+public final class SingleShotTaskCompletionGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var completed = false
+    private var underlyingCalls = 0
+
+    public init() {}
+
+    @discardableResult
+    public func completeOnce(_ action: () -> Void) -> Bool {
+        lock.lock()
+        if completed {
+            lock.unlock()
+            return false
+        }
+        completed = true
+        underlyingCalls += 1
+        lock.unlock()
+        action()
+        return true
+    }
+
+    public var completionCallCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return underlyingCalls
+    }
+}
+
 #if os(iOS) && canImport(BackgroundTasks)
-/// Production iOS 16+ `BGTaskScheduler` adapter enforcing `requiresNetworkConnectivity = false` ALWAYS.
+/// Production iOS 17+ `BGTaskScheduler` adapter enforcing `requiresNetworkConnectivity = false` ALWAYS.
 public final class AppleBGTaskSchedulerDriver: SovereignBackgroundTaskDriver, @unchecked Sendable {
+    public static let shared = AppleBGTaskSchedulerDriver()
+    public var isOsBackedDriver: Bool { true }
     private let lock = NSLock()
     private var registeredIds: Set<String> = []
     private var lastSubmittedById: [String: SovereignOsTaskRequest] = [:]
     private var cancelledHistory: [String] = []
 
     public init() {}
+
+    private func defaultResubmissionRequest(for identifier: String, taskKind: SovereignBackgroundTaskKind) -> SovereignOsTaskRequest {
+        lock.lock()
+        let existing = lastSubmittedById[identifier]
+        lock.unlock()
+        if let existing {
+            return existing
+        }
+        let starterPolicySha = SovereignBackgroundPolicyEngine.canonicalStarterSchedulePolicySha256()
+        return SovereignOsTaskRequest(
+            taskKind: taskKind,
+            iosTaskIdentifier: identifier,
+            iosRequestType: taskKind == .vaultMaintenance ? .processing : .appRefresh,
+            androidUniqueWorkName: taskKind == .vaultMaintenance ? "selfware_vault_maintenance" : "selfware_heartbeat_refresh",
+            androidWorkTag: taskKind.androidWorkTag,
+            androidNetworkType: .notRequired,
+            requiresNetworkConnectivity: false,
+            requiresCharging: taskKind == .vaultMaintenance,
+            requiresBatteryNotLow: true,
+            earliestBeginDelaySeconds: taskKind == .vaultMaintenance ? 3600 : 1800,
+            androidRepeatIntervalMinutes: taskKind == .vaultMaintenance ? 60 : 30,
+            androidFlexIntervalMinutes: 15,
+            blueprintIds: [],
+            policySha256: starterPolicySha
+        )
+    }
 
     @discardableResult
     public func register(
@@ -1495,12 +1652,22 @@ public final class AppleBGTaskSchedulerDriver: SovereignBackgroundTaskDriver, @u
             identifier == SovereignBackgroundSchedulerTokens.iosVaultMaintenanceIdentifier
             ? .vaultMaintenance
             : .heartbeatRefresh
-        let ok = BGTaskScheduler.shared.register(forTaskWithIdentifier: identifier, using: nil) { task in
+        let ok = BGTaskScheduler.shared.register(forTaskWithIdentifier: identifier, using: nil) { [weak self] task in
+            let gate = SingleShotTaskCompletionGate()
+            let finishOnce: @Sendable (Bool) -> Void = { [weak self] success in
+                _ = gate.completeOnce {
+                    if let self {
+                        let nextReq = self.defaultResubmissionRequest(for: identifier, taskKind: taskKind)
+                        try? self.submit(nextReq)
+                    }
+                    task.setTaskCompleted(success: success)
+                }
+            }
             task.expirationHandler = {
-                task.setTaskCompleted(success: false)
+                finishOnce(false)
             }
             let ctx = SovereignBackgroundWakeContext(identifier: identifier, taskKind: taskKind) { completed in
-                task.setTaskCompleted(success: completed)
+                finishOnce(completed)
             }
             handler(ctx)
         }
@@ -1589,11 +1756,54 @@ public final class AppleBGTaskSchedulerDriver: SovereignBackgroundTaskDriver, @u
 /// Permanent `SADG v1` native background scheduler managing OS task registration, fail-closed
 /// submission, deferred state preservation, and append-only `RUN_LEDGER.jsonl` accounting.
 public final class SovereignBackgroundScheduler: @unchecked Sendable {
+    public static let shared: SovereignBackgroundScheduler = {
+        #if os(iOS) && canImport(BackgroundTasks)
+        return SovereignBackgroundScheduler(driver: AppleBGTaskSchedulerDriver.shared)
+        #else
+        return SovereignBackgroundScheduler(driver: InMemoryBackgroundTaskDriver())
+        #endif
+    }()
+
+    private static let startupRegistrationLock = NSLock()
+    private static var hasRegisteredStartupTasks = false
+
+    /// Synchronously registers both permitted `BGTaskScheduler` identifiers once during app startup
+    /// (`App.init()` / `SubstrateAppCoordinator.init()`), satisfying Apple's launch-time registration requirement.
+    @discardableResult
+    public static func registerStartupTasksIfNeeded() -> Bool {
+        startupRegistrationLock.lock()
+        if hasRegisteredStartupTasks {
+            startupRegistrationLock.unlock()
+            return true
+        }
+        hasRegisteredStartupTasks = true
+        startupRegistrationLock.unlock()
+
+        let scheduler = Self.shared
+        let registered = scheduler.registerPermittedTasks { ctx in
+            let starterJobs = SovereignBackgroundPolicyEngine.canonicalStarterBlueprints()
+                .filter { $0.taskKind == ctx.taskKind }
+            let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
+            let snap = SovereignBackgroundDeviceSnapshot.nominalFlagship()
+            for job in starterJobs {
+                _ = try? scheduler.executeBackgroundWake(job: job, snapshot: snap, nowUnixMs: nowMs)
+            }
+            ctx.markCompleted(true)
+        }
+        _ = try? scheduler.reconcileAndSubmit(
+            blueprints: SovereignBackgroundPolicyEngine.canonicalStarterBlueprints(),
+            snapshot: .nominalFlagship()
+        )
+        return registered
+    }
+
     public let driver: SovereignBackgroundTaskDriver
     public let ledger: SovereignRunLedger
 
     private let lock = NSLock()
     private var deferredPendingIds: Set<String> = []
+    private var lastOsWakeRunId: String? = nil
+    private var lastReconciledRequestsById: [String: SovereignOsTaskRequest] = [:]
 
     public init(
         driver: SovereignBackgroundTaskDriver = InMemoryBackgroundTaskDriver(),
@@ -1603,6 +1813,35 @@ public final class SovereignBackgroundScheduler: @unchecked Sendable {
         self.ledger = ledger
     }
 
+    /// Honest OS scheduler registration receipt (`IO-3` / `#12`, `AGENTS.md` Rule 3).
+    /// Returns `"Manual / Foreground Only (OS background scheduler not registered)"` whenever `driver` is in-memory or unregistered.
+    public var currentOsRegistrationReceipt: SovereignOsSchedulerRegistrationReceipt {
+        lock.lock()
+        let wakeId = lastOsWakeRunId
+        lock.unlock()
+        return SovereignOsSchedulerRegistrationReceipt(
+            isOsBackedDriver: driver.isOsBackedDriver,
+            registeredIdentifiers: driver.registeredIdentifiers,
+            submittedTaskIdentifiers: driver.submittedRequests.map(\.iosTaskIdentifier),
+            lastOsWakeExecutionReceiptId: driver.isOsBackedDriver ? wakeId : nil
+        )
+    }
+
+    /// Live production OS `BGTaskScheduler` receipt probe (`IO-3`).
+    public static func probeLiveOsRegistrationReceipt() -> SovereignOsSchedulerRegistrationReceipt {
+        #if os(iOS) && canImport(BackgroundTasks)
+        let drv = AppleBGTaskSchedulerDriver.shared
+        return SovereignOsSchedulerRegistrationReceipt(
+            isOsBackedDriver: drv.isOsBackedDriver,
+            registeredIdentifiers: drv.registeredIdentifiers,
+            submittedTaskIdentifiers: drv.submittedRequests.map(\.iosTaskIdentifier),
+            lastOsWakeExecutionReceiptId: nil
+        )
+        #else
+        return .unregisteredManualOnly
+        #endif
+    }
+
     /// Blueprint IDs currently preserved in the deferred queue after battery or thermal deferral (zero data loss).
     public var pendingDeferredBlueprintIds: [String] {
         lock.lock()
@@ -1610,18 +1849,39 @@ public final class SovereignBackgroundScheduler: @unchecked Sendable {
         return deferredPendingIds.sorted()
     }
 
-    /// Registers both permitted `BGTaskScheduler` identifiers (`heartbeat.refresh` and `vault.maintenance`).
+    /// Registers both permitted `BGTaskScheduler` identifiers (`heartbeat.refresh` and `vault.maintenance`)
+    /// with single-shot idempotent completion fencing and automatic next-wake resubmission.
     @discardableResult
     public func registerPermittedTasks(
         onWake: @escaping @Sendable (SovereignBackgroundWakeContext) -> Void
     ) -> Bool {
+        let wrappedWake: @Sendable (SovereignBackgroundWakeContext) -> Void = { [weak self] ctx in
+            let gate = SingleShotTaskCompletionGate()
+            let fencedCtx = SovereignBackgroundWakeContext(
+                identifier: ctx.identifier,
+                taskKind: ctx.taskKind
+            ) { [weak self] ok in
+                _ = gate.completeOnce {
+                    if let self {
+                        self.lock.lock()
+                        let nextReq = self.lastReconciledRequestsById[ctx.identifier]
+                        self.lock.unlock()
+                        if let nextReq {
+                            try? self.driver.submit(nextReq)
+                        }
+                    }
+                    ctx.markCompleted(ok)
+                }
+            }
+            onWake(fencedCtx)
+        }
         let okHeartbeat = driver.register(
             identifier: SovereignBackgroundSchedulerTokens.iosHeartbeatRefreshIdentifier,
-            handler: onWake
+            handler: wrappedWake
         )
         let okVault = driver.register(
             identifier: SovereignBackgroundSchedulerTokens.iosVaultMaintenanceIdentifier,
-            handler: onWake
+            handler: wrappedWake
         )
         return okHeartbeat && okVault
     }
@@ -1642,14 +1902,23 @@ public final class SovereignBackgroundScheduler: @unchecked Sendable {
     ) throws -> SovereignScheduleBatchPlan {
         let batch = planSchedule(for: blueprints, snapshot: snapshot)
         if snapshot.globalKillSwitch {
+            lock.lock()
+            lastReconciledRequestsById.removeAll()
+            lock.unlock()
             driver.cancelAll()
             return batch
         }
         for cancelledId in batch.cancelledIdentifiers {
+            lock.lock()
+            lastReconciledRequestsById.removeValue(forKey: cancelledId)
+            lock.unlock()
             driver.cancel(identifier: cancelledId)
         }
         for request in batch.osRequests {
             try driver.submit(request)
+            lock.lock()
+            lastReconciledRequestsById[request.iosTaskIdentifier] = request
+            lock.unlock()
         }
         return batch
     }
@@ -1723,6 +1992,11 @@ public final class SovereignBackgroundScheduler: @unchecked Sendable {
             reason: plan.reason
         )
         try ledger.append(entry)
+        if driver.isOsBackedDriver && entry.decision == .executed {
+            lock.lock()
+            lastOsWakeRunId = entry.runId
+            lock.unlock()
+        }
         return entry
     }
 }

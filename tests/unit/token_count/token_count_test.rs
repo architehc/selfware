@@ -374,13 +374,24 @@ fn test_configured_model_slot_used_when_env_absent() {
 }
 
 #[test]
-fn test_env_var_beats_configured_model_slot() {
+fn test_configured_model_slot_beats_env_var_with_unset_env_fallback() {
+    // MD #13: Config::load already applies `SELFWARE_MODEL`, and CLI `--model`
+    // then overrides it via `set_configured_model`. Therefore `CONFIGURED_MODEL`
+    // must take precedence over `SELFWARE_MODEL`, while `SELFWARE_MODEL` serves
+    // as the fallback before any model has been registered.
     let _model_guard = ConfiguredModelGuard::hold();
     let _guard = crate::test_support::EnvGuard::clear_selfware_env();
-    set_configured_model("slot-model");
+    if let Ok(mut slot) = CONFIGURED_MODEL.write() {
+        *slot = None;
+    }
     std::env::set_var("SELFWARE_MODEL", "env-model");
     assert_eq!(configured_model_name().as_deref(), Some("env-model"));
-    // The guard re-clears SELFWARE_MODEL on drop.
+
+    set_configured_model("cli-override-model");
+    assert_eq!(
+        configured_model_name().as_deref(),
+        Some("cli-override-model")
+    );
 }
 
 // ---- Ported from tests/unit/tokens (wave-3 D1): estimate_messages_tokens ----

@@ -1116,16 +1116,16 @@ impl ApiClient {
         disable_environment_proxies: bool,
         single_physical_request: bool,
     ) -> Result<Self> {
-        // Validate programmatic cost-cap invariants (`None` / `0.0` = uncapped;
-        // negative or non-finite values fail closed at client construction).
-        crate::config::validate_cost_cap_usd(config.agent.max_cost_usd)
+        // Validate shared budget/timeout invariants (`None` / `0` / `0.0` = uncapped
+        // for optional `Option<...>` caps; zero required bounds and negative,
+        // non-finite, or overflow caps fail closed with `BudgetValidationError`).
+        config
+            .validate_budget_invariants()
             .map_err(anyhow::Error::new)?;
 
-        // Initialize the global BPE rank tables once at client construction so
-        // the first live `chat` / workflow wave call never absorbs ~1s of
-        // one-time debug-build base64 initialization latency.
-        let _ = crate::token_count::estimate_content_tokens("warmup");
-        let _ = crate::token_count::estimate_raw_content_tokens("warmup");
+        // Initialize the embedded local BPE rank tables once at client construction
+        // without triggering any Hugging Face filesystem or network lookup (`P1 #5b`).
+        crate::token_count::warmup_embedded_bpe();
 
         let force_no_proxy = disable_environment_proxies;
         let disable_environment_proxies =
@@ -1183,6 +1183,10 @@ impl ApiClient {
         }
 
         let mut normalized_config = config.clone();
+        normalized_config
+            .agent
+            .validate_and_normalize_optional_caps()
+            .map_err(anyhow::Error::new)?;
         crate::config::normalize_legacy_model_override(
             &normalized_config.endpoint,
             &mut normalized_config.model,
@@ -1295,6 +1299,28 @@ impl ApiClient {
     /// Return a reference to the underlying [`Config`](crate::config::Config).
     pub fn config(&self) -> &crate::config::Config {
         &self.config
+    }
+
+    /// Update optional run-level budget caps (`CT-3`): `None` means uncapped,
+    /// while explicit zero (`0` / `0.0` / `-0.0`), negative/non-finite
+    /// `max_cost_usd`, or overflow `max_wall_secs` (`> 30 days`) fail atomically
+    /// with [`crate::config::BudgetValidationError`].
+    pub fn set_budget_limits(
+        &mut self,
+        max_budget_tokens: Option<usize>,
+        max_wall_secs: Option<u64>,
+        max_cost_usd: Option<f64>,
+    ) -> Result<()> {
+        let validated_tokens = crate::config::validate_token_budget_cap(max_budget_tokens)
+            .map_err(anyhow::Error::new)?;
+        let validated_wall =
+            crate::config::validate_wall_cap_secs(max_wall_secs).map_err(anyhow::Error::new)?;
+        let validated_cost =
+            crate::config::validate_cost_cap_usd(max_cost_usd).map_err(anyhow::Error::new)?;
+        self.config.agent.max_budget_tokens = validated_tokens;
+        self.config.agent.max_wall_secs = validated_wall;
+        self.config.agent.max_cost_usd = validated_cost;
+        Ok(())
     }
 
     pub fn with_retry_config(mut self, retry_config: RetryConfig) -> Self {
@@ -2666,13 +2692,16 @@ impl ApiClient {
                             let status = response.status();
                             attempt_usage.status(status.as_u16());
                             if status.is_success() {
-                                let mut stream_chunk_timeout_secs =
-                                    self.config.agent.stream_stall_timeout_secs.unwrap_or_else(
-                                        || self.config.agent.step_timeout_secs.max(30),
-                                    );
-                                if let Some(wall) = self.config.agent.max_wall_secs {
-                                    stream_chunk_timeout_secs =
-                                        stream_chunk_timeout_secs.min(wall.max(1));
+                                let mut stream_chunk_timeout_secs = self
+                                    .config
+                                    .agent
+                                    .stream_stall_timeout_secs
+                                    .filter(|&s| s > 0)
+                                    .unwrap_or_else(|| self.config.agent.step_timeout_secs.max(30));
+                                if let Some(wall) =
+                                    self.config.agent.max_wall_secs.filter(|&s| s > 0)
+                                {
+                                    stream_chunk_timeout_secs = stream_chunk_timeout_secs.min(wall);
                                 }
                                 let request_max_tokens = body
                                     .get("max_tokens")
@@ -2710,10 +2739,7 @@ impl ApiClient {
                                     .with_call_cap(call_cap_secs)
                                     .with_run_deadline(
                                         deadline,
-                                        // Same `.max(1)` clamp run_wall_deadline
-                                        // applies, so the reported limit matches
-                                        // the deadline it came from.
-                                        self.config.agent.max_wall_secs.map(|s| s.max(1)),
+                                        self.config.agent.max_wall_secs.filter(|&s| s > 0),
                                     )
                                     .with_response_byte_limit(opts.response_byte_limit)
                                     .with_first_chunk_timeout(first_chunk_wait)
@@ -3012,7 +3038,8 @@ impl ApiClient {
             .config
             .agent
             .max_wall_secs
-            .map_or(elapsed_secs, |limit| elapsed_secs.min(limit.max(1)));
+            .filter(|&s| s > 0)
+            .map_or(elapsed_secs, |limit| elapsed_secs.min(limit));
         *self
             .wall_budget_start
             .lock()
@@ -4576,5 +4603,92 @@ mod offline_egress_tests {
             "unexpected error: {err:?}"
         );
         srv.await.unwrap();
+    }
+
+    #[test]
+    fn api_client_set_budget_limits_and_new_reject_zero_caps_and_accept_none() {
+        let cfg = crate::test_support::mock_agent_config("http://127.0.0.1:9999/v1");
+        let mut client = ApiClient::new(&cfg).expect("omitted optional caps (None) mean uncapped");
+        assert_eq!(client.config().agent.max_budget_tokens, None);
+        assert_eq!(client.config().agent.max_wall_secs, None);
+        assert_eq!(client.config().agent.max_cost_usd, None);
+        assert_eq!(client.config().agent.max_call_secs, None);
+        assert!(client.run_wall_deadline().is_none());
+        assert!(client.budget_stop().is_none());
+
+        for mutate in [
+            |c: &mut crate::config::Config| c.agent.max_budget_tokens = Some(0),
+            |c: &mut crate::config::Config| c.agent.max_wall_secs = Some(0),
+            |c: &mut crate::config::Config| c.agent.max_cost_usd = Some(0.0),
+            |c: &mut crate::config::Config| c.agent.max_call_secs = Some(0),
+        ] {
+            let mut bad = cfg.clone();
+            mutate(&mut bad);
+            let err = match ApiClient::new(&bad) {
+                Ok(_) => panic!("zero optional cap must fail ApiClient::new"),
+                Err(e) => e,
+            };
+            assert!(err
+                .downcast_ref::<crate::config::BudgetValidationError>()
+                .is_some());
+        }
+
+        client
+            .set_budget_limits(Some(1000), Some(120), Some(2.5))
+            .expect("positive caps succeed");
+        assert_eq!(client.config().agent.max_budget_tokens, Some(1000));
+        assert_eq!(client.config().agent.max_wall_secs, Some(120));
+        assert_eq!(client.config().agent.max_cost_usd, Some(2.5));
+
+        // Zero or overflow updates fail atomically and leave previously validated caps intact.
+        for (tok, wall, cost) in [
+            (Some(0), Some(120), Some(2.5)),
+            (Some(500), Some(0), Some(2.5)),
+            (Some(500), Some(120), Some(-0.0)),
+            (Some(500), Some(u64::MAX), Some(-1.0)),
+        ] {
+            let err = client
+                .set_budget_limits(tok, wall, cost)
+                .expect_err("zero/invalid cap must fail set_budget_limits");
+            assert!(err
+                .downcast_ref::<crate::config::BudgetValidationError>()
+                .is_some());
+            assert_eq!(client.config().agent.max_budget_tokens, Some(1000));
+            assert_eq!(client.config().agent.max_wall_secs, Some(120));
+            assert_eq!(client.config().agent.max_cost_usd, Some(2.5));
+        }
+
+        // Clearing caps back to `None` (uncapped) succeeds cleanly.
+        client
+            .set_budget_limits(None, None, None)
+            .expect("None resets caps to uncapped");
+        assert_eq!(client.config().agent.max_budget_tokens, None);
+        assert_eq!(client.config().agent.max_wall_secs, None);
+        assert_eq!(client.config().agent.max_cost_usd, None);
+
+        // Required strictly positive fields (`token_budget = 0`, `step_timeout_secs = 0`) fail closed.
+        let mut bad_token_budget = cfg.clone();
+        bad_token_budget.agent.token_budget = 0;
+        assert_eq!(
+            ApiClient::new(&bad_token_budget)
+                .err()
+                .unwrap()
+                .downcast_ref::<crate::config::BudgetValidationError>()
+                .unwrap()
+                .field,
+            "agent.token_budget"
+        );
+
+        let mut bad_step_timeout = cfg;
+        bad_step_timeout.agent.step_timeout_secs = 0;
+        assert_eq!(
+            ApiClient::new(&bad_step_timeout)
+                .err()
+                .unwrap()
+                .downcast_ref::<crate::config::BudgetValidationError>()
+                .unwrap()
+                .field,
+            "agent.step_timeout_secs"
+        );
     }
 }

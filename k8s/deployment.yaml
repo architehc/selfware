@@ -5,7 +5,7 @@ metadata:
   namespace: selfware
   labels:
     app.kubernetes.io/name: selfware
-    app.kubernetes.io/version: "0.9.22"
+    app.kubernetes.io/version: "0.9.23"
     app.kubernetes.io/component: toolbox
 spec:
   replicas: 1
@@ -16,7 +16,7 @@ spec:
     metadata:
       labels:
         app.kubernetes.io/name: selfware
-        app.kubernetes.io/version: "0.9.22"
+        app.kubernetes.io/version: "0.9.23"
         app.kubernetes.io/component: toolbox
     spec:
       automountServiceAccountToken: false
@@ -29,7 +29,13 @@ spec:
           type: RuntimeDefault
       containers:
         - name: selfware
-          image: ghcr.io/architehc/selfware:v0.9.22
+          # NOTE: GitHub Releases ship signed binary archives and SBOMs rather than an
+          # auto-published public container image. For local clusters (`kind`/`minikube`),
+          # build from the root `Dockerfile` and load `ghcr.io/architehc/selfware:v0.9.23`
+          # (`imagePullPolicy: IfNotPresent`). For production clusters, build and push to
+          # your registry and pin an immutable digest:
+          #   image: <registry>/selfware:v0.9.23@sha256:<digest>
+          image: ghcr.io/architehc/selfware:v0.9.23
           imagePullPolicy: IfNotPresent
           workingDir: /workspace
           # Keep the CLI toolbox pod running and exit cleanly on SIGTERM/SIGINT;

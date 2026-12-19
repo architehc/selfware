@@ -879,8 +879,9 @@ fun PrivacyLedgerScreen(
                 value = when {
                     isTelemetryInvalidBlocked -> PrivacyDecodeState.UnknownBlocked.BLOCKED_BADGE_LABEL
                     effectiveLedger.isFailClosedBlocked || !effectiveLedger.cloudBytesMeasured -> "UNKNOWN / BLOCKED"
-                    !ledgerMeasured -> "UNMEASURED"
-                    else -> formatBytes(effectiveLedger.cloudBytesSent)
+                    !ledgerMeasured -> "Unmeasured"
+                    effectiveLedger.cloudBytesSent == 0L -> "Measured 0 B"
+                    else -> "Measured ${formatBytes(effectiveLedger.cloudBytesSent)}"
                 },
                 valueColor = when {
                     isTelemetryInvalidBlocked || effectiveLedger.isFailClosedBlocked || !effectiveLedger.cloudBytesMeasured ->
@@ -1480,8 +1481,18 @@ fun PrivacyLedgerScreen(
                     modifier = Modifier.align(Alignment.CenterVertically)
                 )
                 HonestStatusBadge(
-                    "0 B CLOUD",
-                    HonestStatusLevel.VERIFIED,
+                    label = when {
+                        isTelemetryInvalidBlocked || effectiveLedger.isFailClosedBlocked -> "UNKNOWN / BLOCKED"
+                        !ledgerMeasured || !effectiveLedger.cloudBytesMeasured -> "UNMEASURED"
+                        effectiveLedger.cloudBytesSent == 0L -> "MEASURED 0 B"
+                        else -> "EGRESS · ${formatBytes(effectiveLedger.cloudBytesSent)}"
+                    },
+                    level = when {
+                        isTelemetryInvalidBlocked || effectiveLedger.isFailClosedBlocked || effectiveLedger.cloudBytesSent > 0L ->
+                            HonestStatusLevel.BLOCKED
+                        !ledgerMeasured || !effectiveLedger.cloudBytesMeasured -> HonestStatusLevel.PARTIAL
+                        else -> HonestStatusLevel.VERIFIED
+                    },
                     modifier = Modifier.align(Alignment.CenterVertically)
                 )
             }

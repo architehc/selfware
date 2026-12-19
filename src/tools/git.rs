@@ -1639,15 +1639,68 @@ impl Tool for GitPush {
             .collect();
         ensure_configured_remote(remote, &configured)?;
 
+        if crate::boot::offline_fallback::is_process_offline_mode() {
+            let ws_path = crate::tools::workspace_root::current().path();
+            let mut url_cmd = crate::safety::git_exec::git_command_async(
+                &ws_path,
+                crate::safety::git_exec::GitScope::UserOperation,
+            );
+            url_cmd
+                .in_workspace_root()
+                .args(["remote", "get-url", "--push", "--all", "--", remote]);
+            let mut url_out =
+                run_local_git_bounded(url_cmd, "Failed to inspect git remote push URL").await?;
+            if !url_out.status.success() {
+                let mut fallback_cmd = crate::safety::git_exec::git_command_async(
+                    &ws_path,
+                    crate::safety::git_exec::GitScope::UserOperation,
+                );
+                fallback_cmd
+                    .in_workspace_root()
+                    .args(["remote", "get-url", "--", remote]);
+                url_out =
+                    run_local_git_bounded(fallback_cmd, "Failed to inspect git remote URL").await?;
+            }
+            let push_urls: Vec<String> = if url_out.status.success() {
+                String::from_utf8_lossy(&url_out.stdout)
+                    .lines()
+                    .map(|l| l.trim().to_string())
+                    .filter(|l| !l.is_empty())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if push_urls.is_empty() {
+                return Err(crate::boot::offline_fallback::offline_egress_blocked_error(
+                    "git_push",
+                    remote,
+                    "unable to verify a local or loopback push URL for git remote while `--offline` mode is active",
+                ));
+            }
+            for push_url in &push_urls {
+                if !crate::tools::is_offline_local_or_loopback_git_remote(push_url) {
+                    return Err(
+                        crate::boot::offline_fallback::offline_egress_blocked_error(
+                            "git_push",
+                            crate::config::redact_endpoint(push_url),
+                            "only local filesystem paths, `file://`, or loopback HTTP(S) git remotes are permitted in `--offline` mode",
+                        ),
+                    );
+                }
+            }
+        }
+
         let mut cmd = crate::safety::git_exec::git_command_async(
             crate::tools::workspace_root::current().path(),
             crate::safety::git_exec::GitScope::UserOperation,
         );
         cmd.in_workspace_root();
         // Push goes over the network and may need the user's SSH agent;
-        // re-add it explicitly after the env clear.
-        if let Ok(v) = std::env::var("SSH_AUTH_SOCK") {
-            cmd.env("SSH_AUTH_SOCK", v);
+        // re-add it explicitly after the env clear (except in strict `--offline` mode).
+        if !crate::boot::offline_fallback::is_process_offline_mode() {
+            if let Ok(v) = std::env::var("SSH_AUTH_SOCK") {
+                cmd.env("SSH_AUTH_SOCK", v);
+            }
         }
         // Explicit refspec: the destination is exactly the validated branch
         // the protected-branch check above compared against.

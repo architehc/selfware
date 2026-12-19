@@ -9245,7 +9245,7 @@ async fn c24_mock_run_repeated_whole_reads_deliver_content_at_most_twice() {
         .await;
     let mut config = crate::test_support::mock_agent_config_with_limits(
         &format!("{}/v1", server.url()),
-        24_000,
+        23_000,
         8_192,
         20,
         30,
@@ -9675,7 +9675,7 @@ async fn headless_normal_recursive_read_of_a_denied_root_is_a_tool_error_not_a_s
         .await;
     let mut config = crate::test_support::mock_agent_config_with_limits(
         &format!("{}/v1", server.url()),
-        24_000,
+        23_000,
         8_192,
         20,
         30,

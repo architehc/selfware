@@ -2183,19 +2183,40 @@ pub async fn evolve(config: EvolutionConfig, repo_root: &Path) -> EvolutionResul
     let _run_lock = match RunLockGuard::acquire(repo_root, &run_id) {
         Ok(guard) => guard,
         Err(e) => {
-            log_error(&format!("Fatal: could not acquire run lock: {e}"));
-            return EvolutionResult {
+            let reason_str = format!("could not acquire run lock: {e}");
+            log_error(&format!("Fatal: {reason_str}"));
+            let evaluation_mode = if std::env::var("SELFWARE_EVOLVE_SAB").is_ok() {
+                "sab"
+            } else {
+                "compile_test"
+            };
+            let run_end_event = serde_json::json!({
+                "event": "run_end",
+                "kind": "run_end",
+                "timestamp": chrono_now(),
+                "run_id": &run_id,
+                "outcome": "aborted",
+                "reason": &reason_str,
+                "generations_run": 0,
+                "initial_sab_score": serde_json::Value::Null,
+                "final_sab_score": serde_json::Value::Null,
+                "sab_evaluated": false,
+                "evaluation_mode": evaluation_mode,
+                "duration_secs": start.elapsed().as_secs_f64(),
+            });
+            let result = EvolutionResult {
                 generations_run: 0,
                 improvements: Vec::new(),
                 final_sab_score: 0.0,
                 initial_sab_score: 0.0,
                 total_duration: start.elapsed(),
-                aborted: Some(format!("could not acquire run lock: {e}")),
+                aborted: Some(reason_str.clone()),
                 outcome: "aborted".to_string(),
-                stop_reason: None,
+                stop_reason: Some(reason_str),
                 sab_evaluated: false,
                 sab_scores_measured: false,
             };
+            return finalize_evolution_with_run_end(repo_root, &run_end_event, result);
         }
     };
 
@@ -6212,7 +6233,9 @@ async fn call_llm(
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
-        return Err(format!("LLM API returned {}: {}", status, body));
+        let safe_body =
+            crate::llm_doctor::format_redacted_http_error_body(&body, llm.api_key.as_deref());
+        return Err(format!("LLM API returned {}: {}", status, safe_body));
     }
 
     let json: serde_json::Value = resp
@@ -7459,8 +7482,90 @@ pub struct RunLockGuard {
     pub global_lock_file: Option<std::fs::File>,
 }
 
+fn is_valid_evolution_run_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+pub(crate) fn open_evolution_lock_file_nofollow(
+    path: &Path,
+    create: bool,
+) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true).create(create).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(nix::libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = opts.open(path)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        let meta = file.metadata()?;
+        if (meta.file_attributes()
+            & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT)
+            != 0
+            || !meta.is_file()
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing Windows reparse point or non-regular evolution lock file",
+            ));
+        }
+    }
+    Ok(file)
+}
+
+/// Acquire a non-blocking exclusive OS file-descriptor lock (`flock(LOCK_EX | LOCK_NB)`
+/// on Unix; `LockFileEx(LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY)` on Windows).
+pub(crate) fn try_lock_evolution_file_exclusive(
+    file: &std::fs::File,
+) -> std::result::Result<(), std::fs::TryLockError> {
+    file.try_lock()
+}
+
+/// Release an exclusive OS file-descriptor lock on `file`.
+pub(crate) fn unlock_evolution_file(file: &std::fs::File) {
+    let _ = file.unlock();
+}
+
+#[cfg(not(unix))]
+fn is_non_unix_lock_path_held(lock_path: &Path) -> bool {
+    match std::fs::symlink_metadata(lock_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(_) => return true,
+        Ok(pm) if pm.file_type().is_symlink() || !pm.is_file() => return true,
+        Ok(_) => {}
+    }
+    let Ok(probe_file) = open_evolution_lock_file_nofollow(lock_path, false) else {
+        return true;
+    };
+    match try_lock_evolution_file_exclusive(&probe_file) {
+        Ok(()) => {
+            unlock_evolution_file(&probe_file);
+            false
+        }
+        Err(_) => true,
+    }
+}
+
 impl RunLockGuard {
     pub fn acquire(repo_root: &Path, run_id: &str) -> Result<Self, String> {
+        if !is_valid_evolution_run_id(run_id) {
+            return Err(format!(
+                "Refusing invalid evolution run_id '{}': expected 1..=128 ASCII [A-Za-z0-9_-] characters",
+                run_id
+            ));
+        }
         let runs_dir = repo_root.join(".selfware").join("runs");
         std::fs::create_dir_all(&runs_dir).map_err(|e| {
             format!(
@@ -7471,33 +7576,59 @@ impl RunLockGuard {
 
         // 1. Acquire global repository lock to prevent concurrent evolution runs on the same repo
         let global_lock_path = runs_dir.join("active_evolution.lock");
-        let mut global_file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&global_lock_path)
-            .map_err(|e| {
+        let mut global_file =
+            open_evolution_lock_file_nofollow(&global_lock_path, true).map_err(|e| {
                 format!(
                     "Failed to open global evolution lock file '{}': {e}",
                     global_lock_path.display()
                 )
             })?;
 
+        if try_lock_evolution_file_exclusive(&global_file).is_err() {
+            return Err(format!(
+                "Failed to acquire exclusive lock on '{}': another evolution process is already running on this repository",
+                global_lock_path.display()
+            ));
+        }
+
         #[cfg(unix)]
         {
-            use std::os::fd::AsRawFd;
-            let rc = unsafe {
-                nix::libc::flock(
-                    global_file.as_raw_fd(),
-                    nix::libc::LOCK_EX | nix::libc::LOCK_NB,
-                )
-            };
-            if rc != 0 {
-                return Err(format!(
-                    "Failed to acquire exclusive lock on '{}': another evolution process is already running on this repository",
-                    global_lock_path.display()
-                ));
+            use std::os::unix::fs::MetadataExt;
+            match (
+                global_file.metadata(),
+                std::fs::symlink_metadata(&global_lock_path),
+            ) {
+                (Ok(fm), Ok(pm))
+                    if !pm.file_type().is_symlink()
+                        && fm.is_file()
+                        && pm.is_file()
+                        && fm.nlink() == 1
+                        && fm.dev() == pm.dev()
+                        && fm.ino() == pm.ino() => {}
+                _ => {
+                    unlock_evolution_file(&global_file);
+                    return Err(format!(
+                        "Refusing symlinked, hardlinked, non-regular, or swapped global evolution lock '{}'",
+                        global_lock_path.display()
+                    ));
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            match (
+                global_file.metadata(),
+                std::fs::symlink_metadata(&global_lock_path),
+            ) {
+                (Ok(fm), Ok(pm))
+                    if !pm.file_type().is_symlink() && fm.is_file() && pm.is_file() => {}
+                _ => {
+                    unlock_evolution_file(&global_file);
+                    return Err(format!(
+                        "Refusing symlinked, non-regular, or swapped global evolution lock '{}'",
+                        global_lock_path.display()
+                    ));
+                }
             }
         }
 
@@ -7509,49 +7640,42 @@ impl RunLockGuard {
 
         // 2. Acquire per-run lock file as liveness marker
         let lock_path = runs_dir.join(format!("{run_id}.lock"));
-        let mut open_opts = std::fs::OpenOptions::new();
-        open_opts
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            open_opts.custom_flags(nix::libc::O_NOFOLLOW);
+        let mut file = match open_evolution_lock_file_nofollow(&lock_path, true) {
+            Ok(f) => f,
+            Err(e) => {
+                unlock_evolution_file(&global_file);
+                return Err(format!(
+                    "Failed to open run lock file '{}': {e}",
+                    lock_path.display()
+                ));
+            }
+        };
+
+        if try_lock_evolution_file_exclusive(&file).is_err() {
+            unlock_evolution_file(&global_file);
+            return Err(format!(
+                "Failed to acquire exclusive advisory lock on run '{}' (another instance may be running)",
+                run_id
+            ));
         }
-        let mut file = open_opts.open(&lock_path).map_err(|e| {
-            format!(
-                "Failed to open run lock file '{}': {e}",
-                lock_path.display()
-            )
-        })?;
 
         #[cfg(unix)]
         let lock_dev_ino = {
-            use std::os::fd::AsRawFd;
             use std::os::unix::fs::MetadataExt;
-            let rc = unsafe {
-                nix::libc::flock(file.as_raw_fd(), nix::libc::LOCK_EX | nix::libc::LOCK_NB)
-            };
-            if rc != 0 {
-                return Err(format!(
-                    "Failed to acquire exclusive advisory lock on run '{}' (another instance may be running)",
-                    run_id
-                ));
-            }
             match (file.metadata(), std::fs::symlink_metadata(&lock_path)) {
                 (Ok(fm), Ok(pm))
                     if !pm.file_type().is_symlink()
+                        && fm.is_file()
+                        && pm.is_file()
+                        && fm.nlink() == 1
                         && fm.dev() == pm.dev()
                         && fm.ino() == pm.ino() =>
                 {
                     Some((fm.dev(), fm.ino()))
                 }
                 _ => {
-                    unsafe {
-                        nix::libc::flock(file.as_raw_fd(), nix::libc::LOCK_UN);
-                    }
+                    unlock_evolution_file(&file);
+                    unlock_evolution_file(&global_file);
                     return Err(format!(
                         "Run lock inode changed during lock acquisition for '{}'",
                         lock_path.display()
@@ -7559,6 +7683,21 @@ impl RunLockGuard {
                 }
             }
         };
+        #[cfg(not(unix))]
+        {
+            match (file.metadata(), std::fs::symlink_metadata(&lock_path)) {
+                (Ok(fm), Ok(pm))
+                    if !pm.file_type().is_symlink() && fm.is_file() && pm.is_file() => {}
+                _ => {
+                    unlock_evolution_file(&file);
+                    unlock_evolution_file(&global_file);
+                    return Err(format!(
+                        "Refusing symlinked or non-regular run lock '{}'",
+                        lock_path.display()
+                    ));
+                }
+            }
+        }
 
         let _ = file.set_len(0);
         let _ = file.seek(SeekFrom::Start(0));
@@ -7579,11 +7718,7 @@ impl RunLockGuard {
 impl Drop for RunLockGuard {
     fn drop(&mut self) {
         if let Some(file) = self.lock_file.take() {
-            #[cfg(unix)]
-            unsafe {
-                use std::os::fd::AsRawFd;
-                nix::libc::flock(file.as_raw_fd(), nix::libc::LOCK_UN);
-            }
+            unlock_evolution_file(&file);
             drop(file);
         }
         #[cfg(unix)]
@@ -7591,14 +7726,12 @@ impl Drop for RunLockGuard {
             let _ = fitness::unlink_if_same_unlocked_inode(&self.lock_path, dev, ino);
         }
         #[cfg(not(unix))]
-        let _ = std::fs::remove_file(&self.lock_path);
+        if !is_non_unix_lock_path_held(&self.lock_path) {
+            let _ = std::fs::remove_file(&self.lock_path);
+        }
 
         if let Some(global_file) = self.global_lock_file.take() {
-            #[cfg(unix)]
-            unsafe {
-                use std::os::fd::AsRawFd;
-                nix::libc::flock(global_file.as_raw_fd(), nix::libc::LOCK_UN);
-            }
+            unlock_evolution_file(&global_file);
             drop(global_file);
         }
         // Do NOT delete active_evolution.lock — retain it permanently on disk so concurrent
@@ -8367,69 +8500,238 @@ fn is_terminal_evolution_event(event: &serde_json::Value) -> bool {
 }
 
 /// Sanitize and crash-durably append a terminal evolution JSONL event (`run_end`) to
-/// `.evolution-log.jsonl` (`write_all` + `flush` + `sync_data`), propagating any
-/// open, write, flush, or disk-sync error (`P1 #8d`).
+/// `.evolution-log.jsonl` (`write_all` + `flush` + `sync_data`, plus parent directory
+/// `sync_all` when newly created), propagating any open, write, flush, or disk-sync
+/// error (`P1 #8d`, `P2 #6c`, `P2 #7a`).
 pub(crate) fn try_log_terminal_event(
     repo_root: &Path,
     event: &serde_json::Value,
 ) -> std::io::Result<()> {
-    try_log_terminal_event_with(repo_root, event, |file| file.sync_data())
+    try_log_terminal_event_with_syncs(
+        repo_root,
+        event,
+        |file| file.sync_data(),
+        |dir| dir.sync_all(),
+    )
 }
 
-fn try_log_terminal_event_with<FSync>(
+fn try_log_terminal_event_with_syncs<FSync, FDirSync>(
     repo_root: &Path,
     event: &serde_json::Value,
     sync_fn: FSync,
+    dir_sync_fn: FDirSync,
 ) -> std::io::Result<()>
 where
     FSync: FnOnce(&std::fs::File) -> std::io::Result<()>,
+    FDirSync: FnOnce(&std::fs::File) -> std::io::Result<()>,
+{
+    write_daemon_event_log_line_with(repo_root, event, sync_fn, dir_sync_fn)
+}
+
+/// Sanitize and append `event` to `<repo_root>/.evolution-log.jsonl` using a
+/// handle-relative `openat(O_NOFOLLOW | O_CLOEXEC)` anchored on an `O_DIRECTORY | O_NOFOLLOW`
+/// `repo_root` handle on Unix, and explicit `FILE_ATTRIBUTE_REPARSE_POINT` verification
+/// on Windows, propagating file and newly-created directory sync errors (`P2 #6c`, `#7a`).
+fn write_daemon_event_log_line_with<FSync, FDirSync>(
+    repo_root: &Path,
+    event: &serde_json::Value,
+    sync_fn: FSync,
+    dir_sync_fn: FDirSync,
+) -> std::io::Result<()>
+where
+    FSync: FnOnce(&std::fs::File) -> std::io::Result<()>,
+    FDirSync: FnOnce(&std::fs::File) -> std::io::Result<()>,
 {
     use std::io::Write;
 
     let log_path = repo_root.join(telemetry::EVOLUTION_EVENT_LOG_FILENAME);
     let sanitized = telemetry::sanitize_evolution_telemetry_event(event);
-
-    let created_new = match std::fs::symlink_metadata(&log_path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
-        Err(e) => return Err(e),
-        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!(
-                    "refusing symlink or non-regular evolution event log {}",
-                    log_path.display()
-                ),
-            ));
-        }
-        Ok(_) => false,
-    };
-
     let mut line = serde_json::to_vec(&sanitized)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     line.push(b'\n');
 
-    let mut opts = std::fs::OpenOptions::new();
-    opts.create(true).append(true);
     #[cfg(unix)]
     {
+        use std::ffi::CString;
+        use std::os::fd::{AsRawFd, FromRawFd};
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600)
-            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC);
+
+        let repo_dir = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC)
+            .open(repo_root)?;
+        let c_name = CString::new(telemetry::EVOLUTION_EVENT_LOG_FILENAME)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+
+        let euid = unsafe { nix::libc::geteuid() };
+        let mut st: nix::libc::stat = unsafe { std::mem::zeroed() };
+        let stat_rc = unsafe {
+            nix::libc::fstatat(
+                repo_dir.as_raw_fd(),
+                c_name.as_ptr(),
+                &mut st,
+                nix::libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        let created_new = if stat_rc == 0 {
+            if (st.st_mode & nix::libc::S_IFMT) != nix::libc::S_IFREG {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing symlink or non-regular evolution event log {}",
+                        log_path.display()
+                    ),
+                ));
+            }
+            if st.st_nlink != 1 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing hardlinked evolution event log {} (st_nlink={})",
+                        log_path.display(),
+                        st.st_nlink
+                    ),
+                ));
+            }
+            if st.st_uid != euid {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "refusing foreign-owned evolution event log {} (st_uid={}, euid={})",
+                        log_path.display(),
+                        st.st_uid,
+                        euid
+                    ),
+                ));
+            }
+            false
+        } else {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::NotFound {
+                true
+            } else {
+                return Err(err);
+            }
+        };
+
+        let flags = nix::libc::O_WRONLY
+            | nix::libc::O_CREAT
+            | nix::libc::O_APPEND
+            | nix::libc::O_NOFOLLOW
+            | nix::libc::O_CLOEXEC;
+        let fd = unsafe {
+            nix::libc::openat(
+                repo_dir.as_raw_fd(),
+                c_name.as_ptr(),
+                flags,
+                0o600 as nix::libc::c_uint,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+        let mut post_st: nix::libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { nix::libc::fstat(file.as_raw_fd(), &mut post_st) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if (post_st.st_mode & nix::libc::S_IFMT) != nix::libc::S_IFREG {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing non-regular evolution event log {}",
+                    log_path.display()
+                ),
+            ));
+        }
+        if post_st.st_nlink != 1 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing hardlinked evolution event log {} (post-open st_nlink={})",
+                    log_path.display(),
+                    post_st.st_nlink
+                ),
+            ));
+        }
+        if post_st.st_uid != euid {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing foreign-owned evolution event log {} (post-open st_uid={}, euid={})",
+                    log_path.display(),
+                    post_st.st_uid,
+                    euid
+                ),
+            ));
+        }
+        if !created_new && (post_st.st_dev != st.st_dev || post_st.st_ino != st.st_ino) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing swapped evolution event log inode for {}",
+                    log_path.display()
+                ),
+            ));
+        }
+
+        file.write_all(&line)?;
+        file.flush()?;
+        sync_fn(&file)?;
+
+        if created_new {
+            dir_sync_fn(&repo_dir)?;
+        }
+        Ok(())
     }
+
     #[cfg(windows)]
     {
-        use std::os::windows::fs::OpenOptionsExt;
-        opts.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    let mut file = opts.open(&log_path)?;
-    let file_meta = file.metadata()?;
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if file_meta.file_attributes()
-            & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
-            != 0
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+        };
+
+        let root_meta = std::fs::symlink_metadata(repo_root)?;
+        if root_meta.file_type().is_symlink()
+            || !root_meta.is_dir()
+            || (root_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
         {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing reparse-point or non-directory evolution repo root {}",
+                    repo_root.display()
+                ),
+            ));
+        }
+
+        match std::fs::symlink_metadata(&log_path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+            Ok(meta)
+                if meta.file_type().is_symlink()
+                    || !meta.is_file()
+                    || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 =>
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing symlink, reparse-point, or non-regular evolution event log {}",
+                        log_path.display()
+                    ),
+                ));
+            }
+            Ok(_) => {}
+        }
+
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true)
+            .append(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        let mut file = opts.open(&log_path)?;
+        let file_meta = file.metadata()?;
+        if (file_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 format!(
@@ -8438,66 +8740,118 @@ where
                 ),
             ));
         }
-    }
-    if !file_meta.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!(
-                "refusing non-regular evolution event log {}",
-                log_path.display()
-            ),
-        ));
-    }
-    file.write_all(&line)?;
-    file.flush()?;
-    sync_fn(&file)?;
-
-    #[cfg(unix)]
-    if created_new {
-        if let Ok(dir) = std::fs::OpenOptions::new().read(true).open(repo_root) {
-            let _ = dir.sync_all();
+        if !file_meta.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing non-regular evolution event log {}",
+                    log_path.display()
+                ),
+            ));
         }
+        file.write_all(&line)?;
+        file.flush()?;
+        sync_fn(&file)?;
+        let _ = dir_sync_fn;
+        Ok(())
     }
-    #[cfg(not(unix))]
-    let _ = created_new;
 
-    Ok(())
+    #[cfg(not(any(unix, windows)))]
+    {
+        match std::fs::symlink_metadata(&log_path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing symlink or non-regular evolution event log {}",
+                        log_path.display()
+                    ),
+                ));
+            }
+            Ok(_) => {}
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)?;
+        if !file.metadata()?.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing non-regular evolution event log {}",
+                    log_path.display()
+                ),
+            ));
+        }
+        file.write_all(&line)?;
+        file.flush()?;
+        sync_fn(&file)?;
+        let _ = dir_sync_fn;
+        Ok(())
+    }
 }
 
 /// Sanitize and durably append a structured JSONL event to `.evolution-log.jsonl`,
 /// returning any persistence error explicitly instead of swallowing it.
-/// Terminal events (`run_end`) are additionally synced to disk via `sync_data()`.
+/// Terminal events (`run_end`) are additionally synced to disk via `sync_data()`
+/// (plus parent-directory `sync_all()` on initial file creation).
 pub(crate) fn try_log_event(repo_root: &Path, event: &serde_json::Value) -> std::io::Result<()> {
     if is_terminal_evolution_event(event) {
         return try_log_terminal_event(repo_root, event);
     }
-    telemetry::append_evolution_event(repo_root, event).map(|_| ())
+    write_daemon_event_log_line_with(repo_root, event, |_| Ok(()), |_| Ok(()))
 }
 
 /// Persist the terminal `run_end` event durably to `.evolution-log.jsonl`.
 ///
-/// On persistence or `sync_data()` failure, downgrades `result` from clean completion
-/// (`"completed"` / `"policy_stopped"`) to `"failed"` with `aborted` populated
-/// and returns `Err((degraded_result, io_err))` so terminal durability failures
-/// never surface as clean completion (`AGENTS.md` Rule 3).
+/// On persistence, `sync_data()`, or newly-created parent directory `sync_all()`
+/// failure, downgrades `result` from clean completion (`"completed"` /
+/// `"policy_stopped"`) to `"failed"` with `aborted` populated and returns
+/// `Err((degraded_result, io_err))` so terminal durability failures never
+/// surface as clean completion (`AGENTS.md` Rule 3).
 pub(crate) fn persist_terminal_run_end(
     repo_root: &Path,
     run_end_event: &serde_json::Value,
     result: EvolutionResult,
 ) -> Result<EvolutionResult, Box<(EvolutionResult, std::io::Error)>> {
-    persist_terminal_run_end_with_sync(repo_root, run_end_event, result, |file| file.sync_data())
+    persist_terminal_run_end_with_syncs(
+        repo_root,
+        run_end_event,
+        result,
+        |file| file.sync_data(),
+        |dir| dir.sync_all(),
+    )
 }
 
+#[cfg(test)]
 fn persist_terminal_run_end_with_sync<FSync>(
     repo_root: &Path,
     run_end_event: &serde_json::Value,
-    mut result: EvolutionResult,
+    result: EvolutionResult,
     sync_fn: FSync,
 ) -> Result<EvolutionResult, Box<(EvolutionResult, std::io::Error)>>
 where
     FSync: FnOnce(&std::fs::File) -> std::io::Result<()>,
 {
-    match try_log_terminal_event_with(repo_root, run_end_event, sync_fn) {
+    persist_terminal_run_end_with_syncs(repo_root, run_end_event, result, sync_fn, |dir| {
+        dir.sync_all()
+    })
+}
+
+fn persist_terminal_run_end_with_syncs<FSync, FDirSync>(
+    repo_root: &Path,
+    run_end_event: &serde_json::Value,
+    mut result: EvolutionResult,
+    sync_fn: FSync,
+    dir_sync_fn: FDirSync,
+) -> Result<EvolutionResult, Box<(EvolutionResult, std::io::Error)>>
+where
+    FSync: FnOnce(&std::fs::File) -> std::io::Result<()>,
+    FDirSync: FnOnce(&std::fs::File) -> std::io::Result<()>,
+{
+    match try_log_terminal_event_with_syncs(repo_root, run_end_event, sync_fn, dir_sync_fn) {
         Ok(()) => Ok(result),
         Err(err) => {
             let log_path = repo_root.join(telemetry::EVOLUTION_EVENT_LOG_FILENAME);
@@ -8673,6 +9027,13 @@ pub fn sweep_orphaned_runs(repo_root: &Path) -> usize {
         if ended_runs.contains(&run_id) {
             continue;
         }
+        if !is_valid_evolution_run_id(&run_id) {
+            log_warning(&format!(
+                "Startup sweep: skipping malformed or path-traversal run_id '{run_id}'"
+            ));
+            let _ = run_progress.remove(&run_id);
+            continue;
+        }
 
         let mut progress = run_progress.remove(&run_id).unwrap_or_default();
         let lock_path = runs_dir.join(format!("{run_id}.lock"));
@@ -8692,7 +9053,7 @@ pub fn sweep_orphaned_runs(repo_root: &Path) -> usize {
             }
         }
 
-        // Check if the run is active via O_NOFOLLOW verified flock probe
+        // Check if the run is active via OS file-descriptor lock probe
         #[cfg(unix)]
         let (lock_is_held, probed_lock_dev_ino) =
             match fitness::probe_unheld_lock_dev_ino(&lock_path) {
@@ -8700,7 +9061,7 @@ pub fn sweep_orphaned_runs(repo_root: &Path) -> usize {
                 Err(()) => (true, None),
             };
         #[cfg(not(unix))]
-        let lock_is_held = false;
+        let lock_is_held = is_non_unix_lock_path_held(&lock_path);
 
         if lock_is_held {
             // Live concurrent run holding the lock! Do not sweep.
@@ -8801,7 +9162,9 @@ pub fn sweep_orphaned_runs(repo_root: &Path) -> usize {
             let _ = fitness::unlink_if_same_unlocked_inode(&lock_path, dev, ino);
         }
         #[cfg(not(unix))]
-        let _ = std::fs::remove_file(&lock_path);
+        if !is_non_unix_lock_path_held(&lock_path) {
+            let _ = std::fs::remove_file(&lock_path);
+        }
         closed_count += 1;
     }
 
@@ -9695,5 +10058,389 @@ mod unified_sab_score_tests {
             .stop_reason
             .as_deref()
             .is_some_and(|s| s.contains("injected disk sync_data EIO failure")));
+    }
+
+    #[tokio::test]
+    async fn run_lock_acquire_failure_emits_durable_terminal_run_end_and_surfaces_log_failure() {
+        // 1. Cross-platform lock failure (poisoned `active_evolution.lock` directory) emits a
+        //    durable `run_end` event with `outcome: "aborted"` and `could not acquire run lock`.
+        let dir = tempfile::tempdir().unwrap();
+        let repo_root = dir.path();
+        std::fs::create_dir_all(
+            repo_root
+                .join(".selfware")
+                .join("runs")
+                .join("active_evolution.lock"),
+        )
+        .unwrap();
+
+        let res = evolve(EvolutionConfig::default(), repo_root).await;
+        assert_eq!(res.outcome, "aborted");
+        assert_eq!(res.generations_run, 0);
+        assert!(!res.sab_evaluated);
+        assert!(!res.sab_scores_measured);
+        assert!(res
+            .aborted
+            .as_deref()
+            .is_some_and(|s| s.contains("could not acquire run lock")));
+
+        let log_path = repo_root.join(telemetry::EVOLUTION_EVENT_LOG_FILENAME);
+        let raw_log = std::fs::read_to_string(&log_path)
+            .expect("run-lock failure must durably write .evolution-log.jsonl");
+        let events: Vec<serde_json::Value> = raw_log
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["event"], "run_end");
+        assert_eq!(events[0]["kind"], "run_end");
+        assert_eq!(events[0]["outcome"], "aborted");
+        assert_eq!(events[0]["generations_run"], 0);
+        assert!(events[0]["initial_sab_score"].is_null());
+        assert!(events[0]["final_sab_score"].is_null());
+        assert!(events[0]["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("could not acquire run lock")));
+
+        // 2. On Unix, real `flock` contention against an active `RunLockGuard` also emits `run_end`.
+        #[cfg(unix)]
+        {
+            let flock_dir = tempfile::tempdir().unwrap();
+            let flock_root = flock_dir.path();
+            let _held = RunLockGuard::acquire(flock_root, "run_active_holder").unwrap();
+
+            let err = try_evolve(EvolutionConfig::default(), flock_root)
+                .await
+                .expect_err("contended run lock must fail try_evolve");
+            assert!(err.to_string().contains("could not acquire run lock"));
+
+            let flock_log =
+                std::fs::read_to_string(flock_root.join(telemetry::EVOLUTION_EVENT_LOG_FILENAME))
+                    .expect("flock contention must emit run_end event");
+            let v: serde_json::Value =
+                serde_json::from_str(flock_log.lines().next().unwrap()).unwrap();
+            assert_eq!(v["event"], "run_end");
+            assert_eq!(v["outcome"], "aborted");
+            assert!(v["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("could not acquire run lock")));
+        }
+
+        // 3. If persisting `run_end` ALSO fails on run-lock failure, `outcome` downgrades to `"failed"`
+        //    and retains both the run-lock error and the terminal persistence error.
+        let broken_dir = tempfile::tempdir().unwrap();
+        let broken_root = broken_dir.path();
+        std::fs::create_dir_all(
+            broken_root
+                .join(".selfware")
+                .join("runs")
+                .join("active_evolution.lock"),
+        )
+        .unwrap();
+        std::fs::create_dir(broken_root.join(telemetry::EVOLUTION_EVENT_LOG_FILENAME)).unwrap();
+        let broken_res = evolve(EvolutionConfig::default(), broken_root).await;
+        assert_eq!(broken_res.outcome, "failed");
+        let combined = broken_res.aborted.unwrap_or_default();
+        assert!(
+            combined.contains("could not acquire run lock")
+                && combined.contains("failed to persist terminal run_end event"),
+            "expected combined lock + durability failure, got: {combined}"
+        );
+    }
+
+    #[test]
+    fn terminal_run_end_propagates_dir_sync_failure_and_refuses_symlinks_via_openat() {
+        let run_end = serde_json::json!({
+            "event": "run_end",
+            "kind": "run_end",
+            "timestamp": "1700000123.000",
+            "run_id": "run_dir_fsync_check",
+            "outcome": "completed",
+            "generations_run": 1,
+        });
+        let candidate = EvolutionResult {
+            generations_run: 1,
+            improvements: Vec::new(),
+            final_sab_score: 96.0,
+            initial_sab_score: 95.0,
+            total_duration: std::time::Duration::from_secs(4),
+            aborted: None,
+            outcome: "completed".to_string(),
+            stop_reason: None,
+            sab_evaluated: false,
+            sab_scores_measured: true,
+        };
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            // 1. Newly-created `.evolution-log.jsonl` propagates `dir.sync_all()` failure (`Err`)
+            //    and downgrades `outcome` to `"failed"`.
+            let dir = tempfile::tempdir().unwrap();
+            let dir_sync_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let dir_sync_probe = std::sync::Arc::clone(&dir_sync_calls);
+            let (degraded, dir_err) = *persist_terminal_run_end_with_syncs(
+                dir.path(),
+                &run_end,
+                candidate.clone(),
+                |file| file.sync_data(),
+                move |_dir_fd| {
+                    dir_sync_probe.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Err(std::io::Error::other(
+                        "injected directory sync_all EIO failure",
+                    ))
+                },
+            )
+            .expect_err("parent directory sync_all failure on newly-created log must propagate");
+            assert_eq!(
+                dir_sync_calls.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "directory sync callback must run when .evolution-log.jsonl is created new"
+            );
+            assert!(dir_err
+                .to_string()
+                .contains("injected directory sync_all EIO failure"));
+            assert_eq!(degraded.outcome, "failed");
+            assert!(degraded
+                .aborted
+                .as_deref()
+                .is_some_and(|s| s.contains("injected directory sync_all EIO failure")));
+
+            // 2. Appending to an already-existing `.evolution-log.jsonl` does NOT re-trigger
+            //    initial-creation directory sync, and succeeds cleanly.
+            let ok_res = persist_terminal_run_end_with_syncs(
+                dir.path(),
+                &run_end,
+                candidate.clone(),
+                |file| file.sync_data(),
+                |_dir_fd| {
+                    Err(std::io::Error::other(
+                        "unexpected dir sync on pre-existing log",
+                    ))
+                },
+            )
+            .expect("append to pre-existing log must not require created_new dir sync");
+            assert_eq!(ok_res.outcome, "completed");
+
+            // 3. Handle-relative `openat(O_NOFOLLOW)` refuses both a symlinked `.evolution-log.jsonl`
+            //    AND a symlinked `repo_root` (`O_DIRECTORY | O_NOFOLLOW`) without writing target.
+            let sym_sandbox = tempfile::tempdir().unwrap();
+            let victim = sym_sandbox.path().join("victim.txt");
+            std::fs::write(&victim, "untouched").unwrap();
+
+            let real_repo = sym_sandbox.path().join("real_repo");
+            std::fs::create_dir(&real_repo).unwrap();
+            symlink(
+                &victim,
+                real_repo.join(telemetry::EVOLUTION_EVENT_LOG_FILENAME),
+            )
+            .unwrap();
+            assert!(
+                persist_terminal_run_end(&real_repo, &run_end, candidate.clone()).is_err(),
+                "symlinked .evolution-log.jsonl must be refused"
+            );
+            assert!(
+                try_log_event(&real_repo, &serde_json::json!({"event": "start"})).is_err(),
+                "non-terminal try_log_event must also refuse symlinked .evolution-log.jsonl"
+            );
+            assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched");
+
+            let clean_repo = sym_sandbox.path().join("clean_repo");
+            std::fs::create_dir(&clean_repo).unwrap();
+            let repo_link = sym_sandbox.path().join("repo_symlink");
+            symlink(&clean_repo, &repo_link).unwrap();
+            assert!(
+                persist_terminal_run_end(&repo_link, &run_end, candidate).is_err(),
+                "symlinked repo_root must be refused by O_DIRECTORY | O_NOFOLLOW"
+            );
+            assert!(!clean_repo
+                .join(telemetry::EVOLUTION_EVENT_LOG_FILENAME)
+                .exists());
+        }
+        #[cfg(not(unix))]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let ok_res = persist_terminal_run_end(dir.path(), &run_end, candidate).unwrap();
+            assert_eq!(ok_res.outcome, "completed");
+        }
+    }
+
+    #[test]
+    fn global_lock_nofollow_hardlinked_event_log_and_traversal_run_id_refused_fail_closed() {
+        // 1. OR-3: `sweep_orphaned_runs` and `RunLockGuard::acquire` refuse malformed /
+        //    path-traversal `run_id` values without touching files outside `.selfware/runs`.
+        let dir = tempfile::tempdir().unwrap();
+        let outside_lock = dir.path().join(".selfware").join("victim.lock");
+        std::fs::create_dir_all(dir.path().join(".selfware").join("runs")).unwrap();
+        std::fs::write(&outside_lock, "999999999\n").unwrap();
+
+        for bad_id in ["", "../victim", "foo/bar", "foo..bar", &"a".repeat(129)] {
+            assert!(
+                RunLockGuard::acquire(dir.path(), bad_id).is_err(),
+                "RunLockGuard::acquire must refuse invalid run_id {bad_id:?}"
+            );
+        }
+
+        // Write a poisoned `.evolution-log.jsonl` containing a traversal `run_id`:
+        // `sweep_orphaned_runs` must refuse it without deleting `.selfware/victim.lock`
+        // or writing a recovered `run_end` for `../victim`!
+        let log_file = dir.path().join(telemetry::EVOLUTION_EVENT_LOG_FILENAME);
+        std::fs::write(
+            &log_file,
+            "{\"event\":\"run_start\",\"run_id\":\"../victim\",\"timestamp\":\"2026-12-18T00:00:00Z\"}\n",
+        )
+        .unwrap();
+        let closed = sweep_orphaned_runs(dir.path());
+        assert_eq!(closed, 0, "traversal run_id must never be swept");
+        assert!(
+            outside_lock.exists(),
+            "outside victim.lock must remain untouched when run_id contains '../'"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            // 2. OR-2: Symlinked and hardlinked `active_evolution.lock` are refused fail-closed.
+            let lock_sandbox = tempfile::tempdir().unwrap();
+            let runs_dir = lock_sandbox.path().join(".selfware").join("runs");
+            std::fs::create_dir_all(&runs_dir).unwrap();
+            let victim = lock_sandbox.path().join("victim_global.txt");
+            std::fs::write(&victim, "keep_me_intact").unwrap();
+
+            let global_lock = runs_dir.join("active_evolution.lock");
+            symlink(&victim, &global_lock).unwrap();
+            assert!(
+                RunLockGuard::acquire(lock_sandbox.path(), "run_ok_1").is_err(),
+                "symlinked active_evolution.lock must be refused by O_NOFOLLOW"
+            );
+            assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep_me_intact");
+            std::fs::remove_file(&global_lock).unwrap();
+
+            // Hardlinked `active_evolution.lock` (`st_nlink == 2`) is also refused before truncation!
+            std::fs::hard_link(&victim, &global_lock).unwrap();
+            assert!(
+                RunLockGuard::acquire(lock_sandbox.path(), "run_ok_2").is_err(),
+                "hardlinked active_evolution.lock (nlink=2) must be refused before truncation"
+            );
+            assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep_me_intact");
+            std::fs::remove_file(&global_lock).unwrap();
+
+            // Clean regular file succeeds.
+            let valid_guard =
+                RunLockGuard::acquire(lock_sandbox.path(), "run_ok_3").expect("valid lock acquire");
+            drop(valid_guard);
+
+            // 3. MD #29: Hardlinked `.evolution-log.jsonl` (`st_nlink != 1`) is refused fail-closed.
+            let log_sandbox = tempfile::tempdir().unwrap();
+            let log_victim = log_sandbox.path().join("hardlink_target.jsonl");
+            std::fs::write(&log_victim, "original\n").unwrap();
+            let repo_dir = log_sandbox.path().join("repo");
+            std::fs::create_dir(&repo_dir).unwrap();
+            std::fs::hard_link(
+                &log_victim,
+                repo_dir.join(telemetry::EVOLUTION_EVENT_LOG_FILENAME),
+            )
+            .unwrap();
+            let append_res = try_log_event(&repo_dir, &serde_json::json!({"event": "probe"}));
+            assert!(
+                append_res.is_err(),
+                "hardlinked .evolution-log.jsonl must be refused fail-closed"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&log_victim).unwrap(),
+                "original\n",
+                "hardlinked target file must not receive appended telemetry"
+            );
+        }
+    }
+
+    #[test]
+    fn cross_platform_os_file_lock_and_run_lock_guard_enforce_cross_handle_exclusivity() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Direct cross-handle OS file-descriptor lock contention (`std::fs::File::try_lock`,
+        //    backed by `flock(LOCK_EX | LOCK_NB)` on Unix and `LockFileEx` on Windows).
+        let raw_lock_path = dir.path().join("cross_handle.lock");
+        let handle1 = open_evolution_lock_file_nofollow(&raw_lock_path, true).unwrap();
+        let handle2 = open_evolution_lock_file_nofollow(&raw_lock_path, false).unwrap();
+
+        try_lock_evolution_file_exclusive(&handle1)
+            .expect("first OS handle must acquire exclusive lock");
+        assert!(
+            matches!(
+                try_lock_evolution_file_exclusive(&handle2),
+                Err(std::fs::TryLockError::WouldBlock)
+            ),
+            "second OS handle on the same path must fail closed with WouldBlock while handle1 holds lock"
+        );
+
+        unlock_evolution_file(&handle1);
+        try_lock_evolution_file_exclusive(&handle2).expect(
+            "second OS handle must acquire exclusive lock immediately after handle1 unlocks",
+        );
+        unlock_evolution_file(&handle2);
+
+        // 2. `RunLockGuard::acquire` enforces cross-handle exclusivity across concurrent
+        //    evolution runs on the same repository, protects active runs from `sweep_orphaned_runs`,
+        //    and releases cleanly on drop.
+        let repo_dir = dir.path().join("evo_repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+
+        let guard_a = RunLockGuard::acquire(&repo_dir, "run_alpha")
+            .expect("initial RunLockGuard::acquire must succeed");
+        assert!(guard_a.global_lock_path.is_file());
+        assert!(guard_a.lock_path.is_file());
+
+        let contend_different_id = match RunLockGuard::acquire(&repo_dir, "run_beta") {
+            Ok(_) => panic!("concurrent RunLockGuard::acquire on same repo must fail closed"),
+            Err(err) => err,
+        };
+        assert!(
+            contend_different_id.contains("another evolution process is already running"),
+            "expected global lock contention error, got: {contend_different_id}"
+        );
+
+        let contend_same_id = match RunLockGuard::acquire(&repo_dir, "run_alpha") {
+            Ok(_) => panic!("duplicate RunLockGuard::acquire for active run_id must fail closed"),
+            Err(err) => err,
+        };
+        assert!(
+            contend_same_id.contains("Failed to acquire exclusive"),
+            "expected exclusive lock contention error, got: {contend_same_id}"
+        );
+
+        // Record a `run_start` without `run_end`: while `guard_a` holds the OS lock,
+        // `sweep_orphaned_runs` must NEVER sweep the live active run!
+        try_log_event(
+            &repo_dir,
+            &serde_json::json!({
+                "event": "run_start",
+                "kind": "run_start",
+                "timestamp": "2026-12-19T00:00:00Z",
+                "run_id": "run_alpha",
+                "pid": std::process::id(),
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            sweep_orphaned_runs(&repo_dir),
+            0,
+            "sweep_orphaned_runs must not sweep a live run holding its OS lock"
+        );
+        assert!(guard_a.lock_path.is_file());
+
+        // Once `guard_a` drops, the per-run lock file is removed and a new run acquires cleanly.
+        let old_run_lock = guard_a.lock_path.clone();
+        drop(guard_a);
+        assert!(
+            !old_run_lock.exists(),
+            "dropping RunLockGuard must remove per-run lock file"
+        );
+
+        let guard_b = RunLockGuard::acquire(&repo_dir, "run_beta")
+            .expect("RunLockGuard::acquire must succeed after prior guard drops");
+        drop(guard_b);
     }
 }

@@ -75,7 +75,9 @@ pub struct WorkflowCheckpoint {
     /// True once any LLM call in any segment had missing or incomplete provider token accounting.
     #[serde(default)]
     pub unmetered_tokens_latched: bool,
-    /// Cumulative tool-step invocations across all segments of this run.
+    /// Cumulative tool-step invocations across all segments of this run
+    /// (enforced against [`super::WorkflowBudget::max_tool_calls`] on fresh runs
+    /// and `--resume`).
     #[serde(default)]
     pub cumulative_tool_calls: usize,
     /// Cumulative wall-clock elapsed milliseconds across all segments of this run.
@@ -90,6 +92,10 @@ pub struct WorkflowCheckpoint {
     /// Telemetry of the most recent invocation of this run.
     #[serde(default)]
     pub telemetry: WorkflowTelemetry,
+    /// Monotonic session taint state persisted across segments so `--resume`
+    /// preserves active `ML-04` exfiltration and privilege airlock drops.
+    #[serde(default)]
+    pub session_taint: crate::safety::taint_airlock::SessionTaintState,
     /// RFC 3339 time of the write.
     pub updated_at: String,
 }
@@ -728,7 +734,8 @@ fn resolved_step_effective_inputs(
             }
             serde_json::json!({
                 "type": "sub_workflow",
-                "workflow": workflow_name,
+                "workflow_template": workflow_name,
+                "workflow": context.substitute(workflow_name),
                 "inputs": serde_json::Value::Object(resolved_inputs),
             })
         }
@@ -760,8 +767,83 @@ fn resolved_step_effective_inputs(
     }
 }
 
+fn sub_workflow_digest_for_step(
+    step: &WorkflowStep,
+    workflows: &HashMap<String, Workflow>,
+    context: &super::WorkflowContext,
+) -> Option<String> {
+    match &step.step_type {
+        StepType::SubWorkflow { workflow_name, .. } => {
+            let resolved_workflow_name = context.substitute(workflow_name);
+            let mut visited = HashSet::new();
+            Some(canonical_value_sha256(&sub_workflow_tree_digest(
+                &resolved_workflow_name,
+                workflows,
+                &mut visited,
+            )))
+        }
+        _ => None,
+    }
+}
+
+fn collect_composite_children_digests(
+    step: &WorkflowStep,
+    all_steps: &[WorkflowStep],
+    workflows: &HashMap<String, Workflow>,
+    context: &super::WorkflowContext,
+    visited: &mut BTreeSet<String>,
+    out: &mut Vec<serde_json::Value>,
+) {
+    visited.insert(step.id.clone());
+    let child_ids: Vec<(&'static str, &String)> = match &step.step_type {
+        StepType::Condition {
+            then_steps,
+            else_steps,
+            ..
+        } => {
+            let mut ids: Vec<(&'static str, &String)> =
+                then_steps.iter().map(|id| ("then", id)).collect();
+            if let Some(else_ids) = else_steps {
+                ids.extend(else_ids.iter().map(|id| ("else", id)));
+            }
+            ids
+        }
+        StepType::Loop { do_steps, .. } => do_steps.iter().map(|id| ("do", id)).collect(),
+        StepType::Until { do_steps, .. } => do_steps.iter().map(|id| ("do", id)).collect(),
+        _ => Vec::new(),
+    };
+
+    for (slot, child_id) in child_ids {
+        if !visited.insert(child_id.clone()) {
+            out.push(serde_json::json!({
+                "slot": slot,
+                "child_id": child_id,
+                "already_visited": true,
+            }));
+            continue;
+        }
+        if let Some(child) = all_steps.iter().find(|s| &s.id == child_id) {
+            out.push(serde_json::json!({
+                "slot": slot,
+                "child_id": child.id,
+                "step_fp": step_fingerprint(child),
+                "sub_workflow_fp": sub_workflow_digest_for_step(child, workflows, context),
+                "resolved_step": resolved_step_effective_inputs(child, context),
+            }));
+            collect_composite_children_digests(child, all_steps, workflows, context, visited, out);
+        } else {
+            out.push(serde_json::json!({
+                "slot": slot,
+                "child_id": child_id,
+                "missing": true,
+            }));
+        }
+    }
+}
+
 /// Compute the per-step effective resume fingerprint binding:
-/// `(step_fingerprint(step), canonical_effective_step_inputs_and_referenced_vars,
+/// `(step_fingerprint(step), composite_children_digests,
+/// canonical_effective_step_inputs_and_referenced_vars,
 /// ordered_upstream_depends_on_step_ids_and_output_hashes)`.
 pub(super) fn step_effective_resume_fingerprint(
     step: &WorkflowStep,
@@ -773,17 +855,18 @@ pub(super) fn step_effective_resume_fingerprint(
     active_resume_fingerprints: &BTreeMap<String, String>,
 ) -> String {
     let base_fp = step_fingerprint(step);
-    let sub_wf_digest = match &step.step_type {
-        StepType::SubWorkflow { workflow_name, .. } => {
-            let mut visited = HashSet::new();
-            Some(canonical_value_sha256(&sub_workflow_tree_digest(
-                workflow_name,
-                workflows,
-                &mut visited,
-            )))
-        }
-        _ => None,
-    };
+    let sub_wf_digest = sub_workflow_digest_for_step(step, workflows, context);
+
+    let mut visited_children = BTreeSet::new();
+    let mut composite_children = Vec::new();
+    collect_composite_children_digests(
+        step,
+        all_steps,
+        workflows,
+        context,
+        &mut visited_children,
+        &mut composite_children,
+    );
 
     let (referenced_vars, ordered_upstream_ids) =
         collect_step_refs_and_upstream_ids(step, all_steps, known_var_names);
@@ -805,16 +888,26 @@ pub(super) fn step_effective_resume_fingerprint(
     let upstream_digests: Vec<serde_json::Value> = ordered_upstream_ids
         .iter()
         .map(|dep_id| {
+            let dep_step_fp = all_steps
+                .iter()
+                .find(|s| &s.id == dep_id)
+                .map(step_fingerprint);
             let dep_res = context.step_results.get(dep_id);
             let output_hash = dep_res.map(|res| match &res.output {
                 Some(v) => canonical_value_sha256(&var_value_to_canonical_json(v)),
                 None => canonical_value_sha256(&serde_json::Value::Null),
             });
+            let error_hash = dep_res.map(|res| match &res.error {
+                Some(err) => canonical_value_sha256(&serde_json::Value::String(err.clone())),
+                None => canonical_value_sha256(&serde_json::Value::Null),
+            });
             serde_json::json!({
                 "step_id": dep_id,
+                "upstream_step_fp": dep_step_fp,
                 "upstream_resume_fp": active_resume_fingerprints.get(dep_id),
                 "status": dep_res.map(|r| r.status),
                 "output_sha256": output_hash,
+                "error_sha256": error_hash,
             })
         })
         .collect();
@@ -822,6 +915,7 @@ pub(super) fn step_effective_resume_fingerprint(
     canonical_value_sha256(&serde_json::json!({
         "step_fp": base_fp,
         "sub_workflow_fp": sub_wf_digest,
+        "composite_children": composite_children,
         "workflow_inputs_digest": effective_inputs_digest,
         "effective_step_inputs_and_vars": {
             "referenced_vars": serde_json::Value::Object(ref_vars_obj),
@@ -945,6 +1039,7 @@ pub(super) fn save_progress(
         absolute_deadline_unix_ms: context.absolute_deadline_unix_ms,
         stop_reason: context.stop_reason.clone(),
         telemetry: context.telemetry.clone(),
+        session_taint: context.session_taint_snapshot(),
         updated_at: chrono::Utc::now().to_rfc3339(),
     };
     if let Err(err) = run.store.save(&checkpoint) {

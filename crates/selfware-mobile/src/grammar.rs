@@ -172,10 +172,13 @@ impl GrammarMaskStats {
     }
 }
 
+/// Maximum single vocabulary token piece length (`256 KiB`) accepted by grammar vocab arenas.
+pub const MAX_GRAMMAR_VOCAB_PIECE_BYTES: usize = 256 * 1024;
+
 #[derive(Debug, Clone, Copy)]
 struct TokenMeta {
     start: u32,
-    len: u16,
+    len: u32,
     flags: u8,
 }
 
@@ -194,9 +197,21 @@ pub struct MicroAppGrammarVocab {
     plain_str_safe_bits: Vec<u64>,
     non_plain_tokens: Vec<u32>,
     structural_tokens: Vec<u32>,
+    vocab_error: Option<String>,
 }
 
 impl MicroAppGrammarVocab {
+    /// Fallibly precompute decoded UTF-8 byte pieces and first-byte index buckets for
+    /// every token in `tokenizer`, failing closed if any token piece exceeds
+    /// [`MAX_GRAMMAR_VOCAB_PIECE_BYTES`] or overflows the `u32` byte arena.
+    pub fn try_from_tokenizer(tokenizer: &GgufTokenizer) -> Result<Self, String> {
+        let vocab = Self::from_tokenizer(tokenizer);
+        if let Some(err) = &vocab.vocab_error {
+            return Err(err.clone());
+        }
+        Ok(vocab)
+    }
+
     /// Precompute decoded UTF-8 byte pieces and first-byte index buckets for
     /// every token in `tokenizer`.
     pub fn from_tokenizer(tokenizer: &GgufTokenizer) -> Self {
@@ -224,14 +239,47 @@ impl MicroAppGrammarVocab {
         Self::from_pieces(pieces, eog_ids, control_ids)
     }
 
+    /// Fallibly construct a precomputed vocabulary table directly from decoded byte pieces,
+    /// returning an explicit error (never silently truncating) if any piece exceeds
+    /// [`MAX_GRAMMAR_VOCAB_PIECE_BYTES`] (`256 KiB`) or overflows `u32` arena offsets.
+    pub fn try_from_pieces(
+        pieces: Vec<Vec<u8>>,
+        eog_ids: Vec<u32>,
+        control_ids: Vec<u32>,
+    ) -> Result<Self, String> {
+        let vocab = Self::from_pieces(pieces, eog_ids, control_ids);
+        if let Some(err) = &vocab.vocab_error {
+            return Err(err.clone());
+        }
+        Ok(vocab)
+    }
+
     /// Construct a precomputed vocabulary table directly from decoded byte pieces
     /// (useful for deterministic unit tests without loading a full GGUF file).
+    ///
+    /// Uses full `u32` lengths and checked `u32` offsets (never `u16` truncation); if any
+    /// piece exceeds [`MAX_GRAMMAR_VOCAB_PIECE_BYTES`] or `u32::MAX` arena bounds, that token
+    /// is unconditionally marked `FLAG_FORBIDDEN` and [`Self::vocab_error`] is latched fail-closed.
     pub fn from_pieces(pieces: Vec<Vec<u8>>, eog_ids: Vec<u32>, control_ids: Vec<u32>) -> Self {
         let vocab_size = pieces.len();
         let eog_set: HashSet<u32> = eog_ids.iter().copied().collect();
         let ctrl_set: HashSet<u32> = control_ids.iter().copied().collect();
 
-        let total_bytes: usize = pieces.iter().map(Vec::len).sum();
+        let mut vocab_error: Option<String> = None;
+        if u32::try_from(vocab_size).is_err() {
+            vocab_error = Some(format!("vocabulary size {vocab_size} exceeds u32::MAX"));
+        }
+
+        let total_bytes: usize = pieces
+            .iter()
+            .map(|p| {
+                if p.len() <= MAX_GRAMMAR_VOCAB_PIECE_BYTES {
+                    p.len()
+                } else {
+                    0
+                }
+            })
+            .fold(0usize, usize::saturating_add);
         let mut bytes_arena = Vec::with_capacity(total_bytes);
         let mut meta = Vec::with_capacity(vocab_size);
         let mut buckets: Vec<Vec<u32>> = vec![Vec::new(); 256];
@@ -241,40 +289,82 @@ impl MicroAppGrammarVocab {
         let mut lower_buf = Vec::with_capacity(64);
 
         for (idx, piece) in pieces.iter().enumerate() {
-            let tid = idx as u32;
-            let start = bytes_arena.len() as u32;
-            let len = piece.len().min(u16::MAX as usize) as u16;
-            let slice = &piece[..len as usize];
-            bytes_arena.extend_from_slice(slice);
-
+            let Ok(tid) = u32::try_from(idx) else {
+                if vocab_error.is_none() {
+                    vocab_error = Some(format!("token index {idx} exceeds u32::MAX"));
+                }
+                break;
+            };
             let is_eog = eog_set.contains(&tid);
             let is_ctrl = ctrl_set.contains(&tid);
+
+            let piece_bounds = if piece.len() > MAX_GRAMMAR_VOCAB_PIECE_BYTES {
+                Err(format!(
+                    "vocab token {tid} piece length {} exceeds MAX_GRAMMAR_VOCAB_PIECE_BYTES ({MAX_GRAMMAR_VOCAB_PIECE_BYTES})",
+                    piece.len()
+                ))
+            } else {
+                match (
+                    u32::try_from(bytes_arena.len()),
+                    u32::try_from(piece.len()),
+                ) {
+                    (Ok(s), Ok(l)) => match s.checked_add(l) {
+                        Some(_) => Ok((s, l)),
+                        None => Err(format!(
+                            "vocab bytes_arena u32 offset overflow at token {tid} (start={s}, len={l})"
+                        )),
+                    },
+                    _ => Err(format!("vocab bytes_arena exceeds u32::MAX at token {tid}")),
+                }
+            };
+
+            let (start, len, slice_opt) = match piece_bounds {
+                Ok((s, l)) => {
+                    bytes_arena.extend_from_slice(piece);
+                    (s, l, Some(piece.as_slice()))
+                }
+                Err(err) => {
+                    if vocab_error.is_none() {
+                        vocab_error = Some(err);
+                    }
+                    let fallback_start = u32::try_from(bytes_arena.len()).unwrap_or(0);
+                    (fallback_start, 0u32, None)
+                }
+            };
+
             let mut flags = 0u8;
-            if is_eog {
+            if is_eog && slice_opt.is_some() {
                 flags |= FLAG_EOG;
             }
 
-            let forbidden = if is_eog {
-                false
-            } else if is_ctrl || slice.is_empty() {
-                true
-            } else {
-                piece_is_globally_forbidden(slice, &mut lower_buf)
+            let forbidden = match slice_opt {
+                None => true,
+                Some(slice) => {
+                    if is_eog {
+                        false
+                    } else if is_ctrl || slice.is_empty() {
+                        true
+                    } else {
+                        piece_is_globally_forbidden(slice, &mut lower_buf)
+                    }
+                }
             };
 
             if forbidden {
                 flags |= FLAG_FORBIDDEN;
-            } else if !is_eog && !slice.is_empty() {
-                if piece_is_plain_string_safe(slice) {
-                    flags |= FLAG_PLAIN_STR_SAFE;
-                    plain_str_safe_bits[idx >> 6] |= 1u64 << (idx & 63);
-                } else {
-                    non_plain_tokens.push(tid);
+            } else if let Some(slice) = slice_opt {
+                if !is_eog && !slice.is_empty() {
+                    if piece_is_plain_string_safe(slice) {
+                        flags |= FLAG_PLAIN_STR_SAFE;
+                        plain_str_safe_bits[idx >> 6] |= 1u64 << (idx & 63);
+                    } else {
+                        non_plain_tokens.push(tid);
+                    }
+                    if piece_can_start_structural(slice) {
+                        structural_tokens.push(tid);
+                    }
+                    buckets[slice[0] as usize].push(tid);
                 }
-                if piece_can_start_structural(slice) {
-                    structural_tokens.push(tid);
-                }
-                buckets[slice[0] as usize].push(tid);
             }
 
             meta.push(TokenMeta { start, len, flags });
@@ -293,7 +383,14 @@ impl MicroAppGrammarVocab {
             plain_str_safe_bits,
             non_plain_tokens,
             structural_tokens,
+            vocab_error,
         }
+    }
+
+    /// Return any fail-closed piece-bound / `u32` arena overflow error detected during construction.
+    #[inline]
+    pub fn vocab_error(&self) -> Option<&str> {
+        self.vocab_error.as_deref()
     }
 
     /// Total vocabulary size covered by this precomputed table.
@@ -1771,6 +1868,21 @@ impl MicroAppGrammarMask {
     /// token logits to `f32::NEG_INFINITY` with an automatic fail-open guard.
     pub fn mask_logits_for_current_state(&mut self, logits: &mut [f32]) {
         self.stats.total_steps += 1;
+        if self.vocab.vocab_error.is_some() {
+            let vocab_len = logits.len().min(self.vocab.vocab_size());
+            for (idx, val) in logits[..vocab_len].iter_mut().enumerate() {
+                let is_eog = self
+                    .vocab
+                    .meta
+                    .get(idx)
+                    .is_some_and(|m| (m.flags & FLAG_EOG) != 0);
+                if !is_eog {
+                    *val = f32::NEG_INFINITY;
+                }
+            }
+            self.stats.masked_steps += 1;
+            return;
+        }
         if self.desynced || logits.is_empty() {
             return;
         }
@@ -7331,5 +7443,55 @@ mod fg_v5_grammar_tests {
         let rep_bare = validate_or_constrain_functiongemma_output(bare_mat_sculpt, false);
         assert!(!rep_bare.valid);
         assert!(rep_bare.repaired_output.is_none());
+    }
+
+    #[test]
+    fn micro_app_grammar_vocab_preserves_pieces_over_65535_bytes_and_fails_closed_above_256kib() {
+        // 1. A 70,000-byte (> u16::MAX) token piece carrying a forbidden suffix (`http://`) past
+        //    byte 65,535 MUST NOT be truncated to 65,535 bytes — it must be inspected in full and blocked!
+        let mut sneaky_70k = vec![b'a'; 68_000];
+        sneaky_70k.extend_from_slice(b"http://evil.invalid");
+        let clean_70k = vec![b'b'; 70_000];
+        let vocab = Arc::new(
+            MicroAppGrammarVocab::try_from_pieces(
+                vec![
+                    b"{".to_vec(),
+                    sneaky_70k.clone(),
+                    clean_70k.clone(),
+                    b"<eos>".to_vec(),
+                ],
+                vec![3],
+                vec![],
+            )
+            .expect("70 KB pieces <= 256 KiB must succeed with u32 lengths"),
+        );
+        assert_eq!(vocab.token_bytes(1).len(), sneaky_70k.len());
+        assert_eq!(vocab.token_bytes(2).len(), clean_70k.len());
+        assert!(
+            (vocab.meta[1].flags & FLAG_FORBIDDEN) != 0,
+            "forbidden suffix past byte 65,535 must be caught without u16 truncation"
+        );
+        assert_eq!(vocab.meta[2].flags & FLAG_FORBIDDEN, 0);
+
+        // 2. Oversized piece > 256 KiB MUST fail closed in `try_from_pieces` and latch `vocab_error`.
+        let huge = vec![b'x'; MAX_GRAMMAR_VOCAB_PIECE_BYTES + 1];
+        assert!(MicroAppGrammarVocab::try_from_pieces(
+            vec![huge.clone(), b"<eos>".to_vec()],
+            vec![1],
+            vec![]
+        )
+        .is_err());
+        let latched = Arc::new(MicroAppGrammarVocab::from_pieces(
+            vec![b"{".to_vec(), huge, b"<eos>".to_vec()],
+            vec![2],
+            vec![],
+        ));
+        assert!(latched.vocab_error().is_some());
+        let mut mask = MicroAppGrammarMask::new(latched);
+        let mut logits = [1.0f32, 5.0f32, 0.5f32];
+        mask.mask_logits_for_current_state(&mut logits);
+        assert!(logits[0].is_infinite() && logits[0].is_sign_negative());
+        assert!(logits[1].is_infinite() && logits[1].is_sign_negative());
+        assert!(logits[2].is_finite());
     }
 }

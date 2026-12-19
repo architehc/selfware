@@ -138,10 +138,26 @@ impl LongRunningConfig {
         self
     }
 
-    /// Validate the configuration.
+    /// Validate the configuration (enforcing `--offline` loopback-only policy).
     pub fn validate(&self) -> Result<(), String> {
+        self.validate_with_offline(false)
+    }
+
+    /// Validate against both `self` and an application [`crate::config::Config`] (`agent.offline_mode`).
+    pub fn validate_for_config(&self, app_config: &crate::config::Config) -> Result<(), String> {
+        self.validate_with_offline(crate::boot::offline_fallback::is_offline_forced(app_config))
+    }
+
+    /// Validate with an explicit `config_offline` flag (`A-P2-21`).
+    pub fn validate_with_offline(&self, config_offline: bool) -> Result<(), String> {
         if self.endpoint.is_empty() {
             return Err("endpoint must not be empty".into());
+        }
+        if let Err(e) = crate::boot::offline_fallback::ensure_endpoint_allowed_for_offline_state(
+            &self.endpoint,
+            config_offline,
+        ) {
+            return Err(e.to_string());
         }
         if self.model.is_empty() {
             return Err("model must not be empty".into());
@@ -163,6 +179,11 @@ impl LongRunningConfig {
 
     /// Generate a selfware.toml config string for this configuration.
     pub fn to_selfware_toml(&self) -> String {
+        let offline_line = if crate::boot::offline_fallback::is_process_offline_mode() {
+            "offline_mode = true\n"
+        } else {
+            ""
+        };
         format!(
             r#"endpoint = "{endpoint}"
 model = "{model}"
@@ -174,7 +195,7 @@ temperature = {temperature}
 allowed_paths = ["./**", "/tmp/**"]
 
 [agent]
-max_iterations = {max_iterations}
+{offline_line}max_iterations = {max_iterations}
 step_timeout_secs = {step_timeout}
 native_function_calling = false
 streaming = true
@@ -198,6 +219,7 @@ max_delay_ms = 30000
             max_tokens = self.max_tokens,
             context_length = self.context_length,
             temperature = self.temperature,
+            offline_line = offline_line,
             max_iterations = self.max_iterations,
             step_timeout = self.timeout_per_project_secs,
             require_verification = self.require_verification,
@@ -231,3 +253,37 @@ max_delay_ms = 30000
 #[cfg(test)]
 #[path = "../../../tests/unit/bench_harness/long_running/config/config_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod a_p2_21_offline_long_running_config_tests {
+    use super::*;
+
+    #[test]
+    fn long_running_config_refuses_remote_endpoint_and_emits_offline_toml_in_offline_mode() {
+        let tmp = tempfile::tempdir().unwrap();
+        let remote = LongRunningConfig::new("https://api.example.com/v1", "test-model")
+            .with_templates_dir(tmp.path());
+        let local = LongRunningConfig::new("http://127.0.0.1:8000/v1", "test-model")
+            .with_templates_dir(tmp.path());
+
+        {
+            let _offline = crate::boot::offline_fallback::ScopedProcessOfflineMode::enter(true);
+            let err = remote
+                .validate()
+                .expect_err("offline long_running config must reject remote endpoint");
+            assert!(err.contains("offline_egress_blocked"), "{err}");
+            local.validate().expect("loopback allowed");
+            assert!(local.to_selfware_toml().contains("offline_mode = true"));
+        }
+
+        {
+            let _offline = crate::boot::offline_fallback::ScopedProcessOfflineMode::enter(false);
+            let mut app_cfg = crate::config::Config::default();
+            app_cfg.agent.offline_mode = true;
+            let err = remote
+                .validate_for_config(&app_cfg)
+                .expect_err("config offline_mode must reject remote endpoint");
+            assert!(err.contains("offline_egress_blocked"), "{err}");
+        }
+    }
+}

@@ -370,6 +370,7 @@ fn query_macos_iogpu_wired_limit_mb() -> Option<u64> {
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn probe_apple_silicon_with_limits(
     os: &str,
     arch: &str,
@@ -553,6 +554,23 @@ pub fn assess_medgemma_e4b_capability(
             reason: format!(
                 "MedGemma 2 E4B paused: device thermal state is Critical (total={} MiB, avail={} MiB)",
                 total_ram_mb, available_ram_mb
+            ),
+        };
+    }
+
+    if !ram_available_measured {
+        return MedGemmaE4bCapability {
+            supported: false,
+            tier: MedGemmaE4bResidencyTier::UnsupportedInsufficientRam,
+            total_ram_mb,
+            available_ram_mb,
+            ram_available_measured: false,
+            recommended_context: 0,
+            kv_precision: KvPrecision::RotatedQ4_0,
+            allow_multimodal_encoders: false,
+            requires_single_resident_swap: false,
+            reason: format!(
+                "MedGemma 2 E4B unsupported: available RAM headroom is unmeasured (total={total_ram_mb} MiB, reported_avail={available_ram_mb} MiB); direct OS RAM measurement is required"
             ),
         };
     }
@@ -946,6 +964,35 @@ mod tests {
             MedGemmaE4bResidencyTier::UnsupportedThermalCritical
         );
         assert_eq!(critical.recommended_context, 0);
+
+        // Unmeasured available RAM (`ram_available_measured == false`) MUST fail closed even
+        // when nominal/estimated RAM numbers look like 8 GB, 12 GB, or 16 GB flagships.
+        for (total, avail, thermal) in [
+            (8_192, 5_000, MobileThermalLevel::Nominal),
+            (12_288, 8_000, MobileThermalLevel::Fair),
+            (16_384, 12_000, MobileThermalLevel::Serious),
+        ] {
+            let unmeasured = assess_medgemma_e4b_capability(total, avail, false, thermal);
+            assert!(
+                !unmeasured.supported,
+                "unmeasured RAM must never report medgemma_e4b supported: ({total}, {avail})"
+            );
+            assert!(!unmeasured.ram_available_measured);
+            assert_eq!(
+                unmeasured.tier,
+                MedGemmaE4bResidencyTier::UnsupportedInsufficientRam
+            );
+            assert_eq!(unmeasured.recommended_context, 0);
+            assert!(!unmeasured.allow_multimodal_encoders);
+
+            let mut unmeasured_profile = profile(total, avail, thermal);
+            unmeasured_profile.ram_available_measured = false;
+            assert!(!probe_medgemma_e4b_capability(&unmeasured_profile).supported);
+            assert!(!medgemma_e4b_fits_budget(
+                1_500 * 1024 * 1024,
+                &unmeasured_profile
+            ));
+        }
     }
 
     #[test]

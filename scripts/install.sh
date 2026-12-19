@@ -8,10 +8,23 @@ DEFAULT_REPO="architehc/selfware"
 DEFAULT_API_URL="https://api.github.com"
 DEFAULT_COSIGN_OIDC_ISSUER="https://token.actions.githubusercontent.com"
 
+INSTALLER_SCRIPT_PATH="${0:-}"
 REPO="${SELFWARE_GITHUB_REPO:-${SELFWARE_REPO:-$DEFAULT_REPO}}"
 VERSION="${SELFWARE_VERSION:-latest}"
+VERSION_EXPLICIT=0
+if [ -n "${SELFWARE_VERSION:-}" ]; then
+  VERSION_EXPLICIT=1
+fi
 INSTALL_DIR="${SELFWARE_INSTALL_DIR:-$HOME/.local/share/selfware}"
+INSTALL_DIR_EXPLICIT=0
+if [ -n "${SELFWARE_INSTALL_DIR:-}" ]; then
+  INSTALL_DIR_EXPLICIT=1
+fi
 BIN_DIR="${SELFWARE_BIN_DIR:-$HOME/.local/bin}"
+BIN_DIR_EXPLICIT=0
+if [ -n "${SELFWARE_BIN_DIR:-}" ]; then
+  BIN_DIR_EXPLICIT=1
+fi
 CHECKSUMS_URL="${SELFWARE_CHECKSUMS_URL:-}"
 EXPECTED_SHA256="${SELFWARE_SHA256:-}"
 CALLER_PINNED_SHA256=0
@@ -87,7 +100,13 @@ warn() {
 }
 
 to_lower() {
-  printf '%s' "$1" | tr '[:upper:]' '[:lower:]'
+  if command -v tr >/dev/null 2>&1; then
+    printf '%s' "$1" | tr '[:upper:]' '[:lower:]'
+  elif [ -x /usr/bin/tr ]; then
+    printf '%s' "$1" | /usr/bin/tr '[:upper:]' '[:lower:]'
+  else
+    printf '%s' "$1"
+  fi
 }
 
 strip_trailing_slash() {
@@ -99,9 +118,107 @@ strip_trailing_slash() {
 }
 
 is_valid_sha256() {
-  local val
-  val="$(to_lower "$1")"
-  printf '%s' "$val" | grep -Eq '^[0-9a-f]{64}$'
+  local val="$1"
+  if [ "${#val}" -ne 64 ]; then
+    return 1
+  fi
+  case "$val" in
+    *[!0-9a-fA-F]*) return 1 ;;
+  esac
+  return 0
+}
+
+is_valid_repo_slug() {
+  local slug="$1"
+  local owner="${slug%%/*}"
+  local rest="${slug#*/}"
+  if [ "$owner" = "$slug" ] || [ -z "$owner" ] || [ -z "$rest" ]; then
+    return 1
+  fi
+  case "$rest" in
+    */*) return 1 ;;
+  esac
+  case "${owner}${rest}" in
+    *[!A-Za-z0-9_.-]*) return 1 ;;
+  esac
+  return 0
+}
+
+escape_dots_for_regex() {
+  local rest="$1"
+  local out=""
+  local chunk=""
+  while :; do
+    case "$rest" in
+      *.*)
+        chunk="${rest%%.*}"
+        rest="${rest#*.}"
+        out="${out}${chunk}\\."
+        ;;
+      *)
+        out="${out}${rest}"
+        break
+        ;;
+    esac
+  done
+  printf '%s' "$out"
+}
+
+parent_dir_of() {
+  local p="$1"
+  while [ "$p" != "/" ] && [ "${p%/}" != "$p" ]; do
+    p="${p%/}"
+  done
+  case "$p" in
+    /)
+      printf '/'
+      ;;
+    */*)
+      local par="${p%/*}"
+      if [ -z "$par" ]; then
+        printf '/'
+      else
+        printf '%s' "$par"
+      fi
+      ;;
+    *)
+      printf '.'
+      ;;
+  esac
+}
+
+basename_of() {
+  local p="$1"
+  while [ "$p" != "/" ] && [ "${p%/}" != "$p" ]; do
+    p="${p%/}"
+  done
+  printf '%s' "${p##*/}"
+}
+
+run_uname() {
+  if command -v uname >/dev/null 2>&1; then
+    uname "$1"
+  elif [ -x /usr/bin/uname ]; then
+    /usr/bin/uname "$1"
+  elif [ -x /bin/uname ]; then
+    /bin/uname "$1"
+  else
+    err "Cannot detect OS/architecture: 'uname' not found in PATH, /usr/bin/uname, or /bin/uname."
+    exit 1
+  fi
+}
+
+is_root_user() {
+  if [ "${EUID:-}" = "0" ]; then
+    return 0
+  fi
+  if command -v id >/dev/null 2>&1 && [ "$(id -u 2>/dev/null || printf '1')" = "0" ]; then
+    return 0
+  fi
+  if [ -x /usr/bin/id ] && [ "$(/usr/bin/id -u 2>/dev/null || printf '1')" = "0" ]; then
+    return 0
+  fi
+  return 1
 }
 
 require_cmd() {
@@ -117,8 +234,10 @@ compute_sha256() {
     sha256sum "$file" | awk '{print $1}' | tr '[:upper:]' '[:lower:]'
   elif command -v shasum >/dev/null 2>&1; then
     shasum -a 256 "$file" | awk '{print $1}' | tr '[:upper:]' '[:lower:]'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 "$file" | awk '{print $NF}' | tr '[:upper:]' '[:lower:]'
   else
-    err "Neither 'sha256sum' nor 'shasum' is available to verify SHA-256 checksums."
+    err "No SHA-256 tool is available (expected 'sha256sum', 'shasum', or 'openssl')."
     exit 1
   fi
 }
@@ -144,7 +263,7 @@ parse_checksum_file() {
     line_count=$((line_count + 1))
 
     # Standard format: <64-hex>  <filename> or <64-hex> *<filename>
-    if printf '%s' "$line" | grep -Eq '^[0-9A-Fa-f]{64}[[:space:]]+'; then
+    if printf '%s\n' "$line" | grep -E '^[0-9A-Fa-f]{64}[[:space:]]+' >/dev/null 2>&1; then
       hash="$(printf '%s' "$line" | awk '{print $1}')"
       fname="$(printf '%s' "$line" | sed -E 's/^[0-9A-Fa-f]{64}[[:space:]]+\*?//')"
       base_fname="${fname##*/}"
@@ -152,7 +271,7 @@ parse_checksum_file() {
         to_lower "$hash"
         return 0
       fi
-    elif printf '%s' "$line" | grep -Eq '^[[:space:]]*[0-9A-Fa-f]{64}[[:space:]]*$'; then
+    elif printf '%s\n' "$line" | grep -E '^[[:space:]]*[0-9A-Fa-f]{64}[[:space:]]*$' >/dev/null 2>&1; then
       bare_hash="$(printf '%s' "$line" | tr -d '[:space:]')"
     fi
   done < "$checksum_file"
@@ -383,7 +502,470 @@ PY
 }
 
 sh_single_quote() {
-  printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+  local rest="$1"
+  local out="'"
+  local prefix=""
+  while :; do
+    case "$rest" in
+      *"'"*)
+        prefix="${rest%%\'*}"
+        rest="${rest#*\'}"
+        out="${out}${prefix}'\\''"
+        ;;
+      *)
+        out="${out}${rest}'"
+        break
+        ;;
+    esac
+  done
+  printf '%s' "$out"
+}
+
+sh_quote_arg() {
+  local val="$1"
+  if [ -z "$val" ]; then
+    printf "''"
+    return 0
+  fi
+  case "$val" in
+    *[!A-Za-z0-9_./:@=-]*)
+      sh_single_quote "$val"
+      ;;
+    *)
+      printf '%s' "$val"
+      ;;
+  esac
+}
+
+detect_package_manager() {
+  local candidate=""
+  if [ "${TARGET_OS:-}" = "macos" ]; then
+    for candidate in brew pkg apt-get dnf yum pacman apk zypper; do
+      if command -v "$candidate" >/dev/null 2>&1; then
+        printf '%s' "$candidate"
+        return 0
+      fi
+    done
+    printf 'brew'
+    return 0
+  fi
+
+  for candidate in apt-get dnf yum pacman apk zypper pkg brew; do
+    if command -v "$candidate" >/dev/null 2>&1; then
+      printf '%s' "$candidate"
+      return 0
+    fi
+  done
+
+  if [ -r /etc/os-release ]; then
+    local os_line="" os_id="" os_like="" k="" v=""
+    while IFS= read -r os_line || [ -n "$os_line" ]; do
+      case "$os_line" in
+        ID=*|ID_LIKE=*)
+          k="${os_line%%=*}"
+          v="${os_line#*=}"
+          v="${v#\"}"
+          v="${v%\"}"
+          v="${v#\'}"
+          v="${v%\'}"
+          if [ "$k" = "ID" ]; then
+            os_id="$v"
+          else
+            os_like="$v"
+          fi
+          ;;
+      esac
+    done < /etc/os-release
+    case " ${os_id} ${os_like} " in
+      *debian*|*ubuntu*)
+        printf 'apt-get'
+        return 0
+        ;;
+      *fedora*|*rhel*|*centos*|*rocky*|*almalinux*|*amzn*)
+        if [ -x /usr/bin/dnf ]; then
+          printf 'dnf'
+        elif [ -x /usr/bin/yum ]; then
+          printf 'yum'
+        else
+          printf 'dnf'
+        fi
+        return 0
+        ;;
+      *arch*|*manjaro*)
+        printf 'pacman'
+        return 0
+        ;;
+      *alpine*)
+        printf 'apk'
+        return 0
+        ;;
+      *suse*|*sles*)
+        printf 'zypper'
+        return 0
+        ;;
+      *freebsd*)
+        printf 'pkg'
+        return 0
+        ;;
+    esac
+  fi
+
+  if [ -x /usr/bin/apt-get ]; then
+    printf 'apt-get'
+  elif [ -x /usr/bin/dnf ]; then
+    printf 'dnf'
+  elif [ -x /usr/bin/yum ]; then
+    printf 'yum'
+  elif [ -x /usr/bin/pacman ]; then
+    printf 'pacman'
+  elif [ -x /sbin/apk ] || [ -x /usr/bin/apk ]; then
+    printf 'apk'
+  elif [ -x /usr/bin/zypper ]; then
+    printf 'zypper'
+  elif [ -x /usr/sbin/pkg ] || [ -x /usr/bin/pkg ]; then
+    printf 'pkg'
+  else
+    printf ''
+  fi
+}
+
+is_dir_target_writable() {
+  local raw_dir="$1"
+  local norm="$raw_dir"
+  local ancestor=""
+  local parent=""
+  if [ -z "$norm" ]; then
+    return 1
+  fi
+  while [ "$norm" != "/" ] && [ "${norm%/}" != "$norm" ]; do
+    norm="${norm%/}"
+  done
+  if [ -L "$norm" ]; then
+    return 1
+  fi
+  if [ -e "$norm" ] && [ ! -d "$norm" ]; then
+    return 1
+  fi
+  ancestor="$norm"
+  while [ ! -e "$ancestor" ] && [ ! -L "$ancestor" ]; do
+    parent="$(parent_dir_of "$ancestor")"
+    if [ "$parent" = "$ancestor" ]; then
+      break
+    fi
+    ancestor="$parent"
+  done
+  if [ -L "$ancestor" ] && [ ! -e "$ancestor" ]; then
+    return 1
+  fi
+  [ -d "$ancestor" ] && [ -w "$ancestor" ] && [ -x "$ancestor" ]
+}
+
+build_rerun_command() {
+  local mode="${1:-full}"
+  local cmd=""
+  local remote_installer_url=""
+  if [ -n "$INSTALLER_SCRIPT_PATH" ] && [ -f "$INSTALLER_SCRIPT_PATH" ]; then
+    cmd="bash $(sh_quote_arg "$INSTALLER_SCRIPT_PATH")"
+  else
+    if [ -n "${RESOLVED_TAG:-}" ]; then
+      remote_installer_url="https://github.com/${REPO}/releases/download/${RESOLVED_TAG}/install.sh"
+    elif [ "$VERSION" != "latest" ]; then
+      remote_installer_url="https://github.com/${REPO}/releases/download/${VERSION}/install.sh"
+    else
+      remote_installer_url="https://github.com/${REPO}/releases/latest/download/install.sh"
+    fi
+    cmd="curl -fsSL $(sh_quote_arg "$remote_installer_url") | bash -s --"
+  fi
+
+  if [ "$VERSION_EXPLICIT" -eq 1 ] || [ "$VERSION" != "latest" ]; then
+    cmd="${cmd} --version $(sh_quote_arg "$VERSION")"
+  fi
+  if [ -n "$FROM_ARCHIVE" ]; then
+    cmd="${cmd} --from-archive $(sh_quote_arg "$FROM_ARCHIVE")"
+  fi
+  if [ -n "$BASE_URL" ]; then
+    cmd="${cmd} --base-url $(sh_quote_arg "$BASE_URL")"
+  fi
+  if [ "$API_URL_EXPLICIT" -eq 1 ]; then
+    cmd="${cmd} --api-url $(sh_quote_arg "$API_URL")"
+  fi
+  if [ -n "$CHECKSUMS_URL" ]; then
+    cmd="${cmd} --checksums-url $(sh_quote_arg "$CHECKSUMS_URL")"
+  fi
+  if [ "$CALLER_PINNED_SHA256" -eq 1 ] && [ "$mode" != "without-sha" ]; then
+    cmd="${cmd} --sha256 $(sh_quote_arg "$EXPECTED_SHA256")"
+  fi
+  if [ "$mode" = "user-local" ]; then
+    cmd="${cmd} --install-dir \"\$HOME/.local/bin\""
+    if [ "$BIN_DIR_EXPLICIT" -eq 1 ]; then
+      if is_dir_target_writable "$BIN_DIR"; then
+        cmd="${cmd} --bin-dir $(sh_quote_arg "$BIN_DIR")"
+      else
+        cmd="${cmd} --bin-dir \"\$HOME/.local/bin\""
+      fi
+    fi
+  else
+    if [ "$INSTALL_DIR_EXPLICIT" -eq 1 ]; then
+      cmd="${cmd} --install-dir $(sh_quote_arg "$INSTALL_DIR")"
+    fi
+    if [ "$BIN_DIR_EXPLICIT" -eq 1 ]; then
+      cmd="${cmd} --bin-dir $(sh_quote_arg "$BIN_DIR")"
+    fi
+  fi
+  if [ "$NO_MODIFY_PATH" -eq 1 ]; then
+    cmd="${cmd} --no-modify-path"
+  fi
+  if [ "$ALLOW_UNVERIFIED" -eq 1 ]; then
+    cmd="${cmd} --allow-unverified"
+  fi
+  if [ "$ALLOW_UNVERIFIED_COSIGN" -eq 1 ] && [ "$mode" != "without-sha" ]; then
+    cmd="${cmd} --allow-unverified-cosign"
+  fi
+  printf '%s' "$cmd"
+}
+
+append_unique_word() {
+  local list="$1"
+  local word="$2"
+  case " ${list} " in
+    *" ${word} "*)
+      printf '%s' "$list"
+      ;;
+    *)
+      if [ -z "$list" ]; then
+        printf '%s' "$word"
+      else
+        printf '%s %s' "$list" "$word"
+      fi
+      ;;
+  esac
+}
+
+check_required_cli_tools() {
+  local need_curl=0 need_tar=0 need_gzip=0 need_unzip=0 need_sha256=0
+  local missing_tools=""
+
+  if [ -z "$FROM_ARCHIVE" ] || [ -n "$CHECKSUMS_URL" ]; then
+    if ! command -v curl >/dev/null 2>&1; then
+      need_curl=1
+      missing_tools="$(append_unique_word "$missing_tools" "curl")"
+    fi
+  fi
+
+  if [ "$ARCHIVE_EXT" = "tar.gz" ]; then
+    if ! command -v tar >/dev/null 2>&1; then
+      need_tar=1
+      missing_tools="$(append_unique_word "$missing_tools" "tar")"
+    fi
+    if ! command -v gzip >/dev/null 2>&1; then
+      need_gzip=1
+      missing_tools="$(append_unique_word "$missing_tools" "gzip")"
+    fi
+  else
+    if ! command -v unzip >/dev/null 2>&1; then
+      need_unzip=1
+      missing_tools="$(append_unique_word "$missing_tools" "unzip")"
+    fi
+  fi
+
+  if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1 && ! command -v openssl >/dev/null 2>&1; then
+    need_sha256=1
+    if [ -z "$missing_tools" ]; then
+      missing_tools="sha256sum (or shasum/openssl)"
+    else
+      missing_tools="${missing_tools}, sha256sum (or shasum/openssl)"
+    fi
+  fi
+
+  if [ "$need_curl" -eq 0 ] && [ "$need_tar" -eq 0 ] && [ "$need_gzip" -eq 0 ] && [ "$need_unzip" -eq 0 ] && [ "$need_sha256" -eq 0 ]; then
+    return 0
+  fi
+
+  local pm="" sudo_prefix="" pkgs="" rerun_cmd=""
+  pm="$(detect_package_manager)"
+  if ! is_root_user; then
+    sudo_prefix="sudo "
+  fi
+
+  if [ "$need_curl" -eq 1 ]; then
+    pkgs="$(append_unique_word "$pkgs" "curl")"
+  fi
+  if [ "$need_tar" -eq 1 ]; then
+    case "$pm" in
+      brew) pkgs="$(append_unique_word "$pkgs" "gnu-tar")" ;;
+      pkg) pkgs="$(append_unique_word "$pkgs" "gtar")" ;;
+      *) pkgs="$(append_unique_word "$pkgs" "tar")" ;;
+    esac
+  fi
+  if [ "$need_gzip" -eq 1 ]; then
+    pkgs="$(append_unique_word "$pkgs" "gzip")"
+  fi
+  if [ "$need_unzip" -eq 1 ]; then
+    pkgs="$(append_unique_word "$pkgs" "unzip")"
+  fi
+  if [ "$need_sha256" -eq 1 ]; then
+    pkgs="$(append_unique_word "$pkgs" "coreutils")"
+  fi
+
+  rerun_cmd="$(build_rerun_command "full")"
+
+  err "Missing required installer prerequisite tool(s): ${missing_tools}."
+  printf 'No files were downloaded and no system changes were made.\n\n' >&2
+  printf 'Install the missing prerequisite(s) and re-run:\n' >&2
+  case "$pm" in
+    brew)
+      printf '  brew install %s\n' "$pkgs" >&2
+      ;;
+    apt-get)
+      printf '  %sapt-get update && %sapt-get install -y %s\n' "$sudo_prefix" "$sudo_prefix" "$pkgs" >&2
+      ;;
+    dnf)
+      printf '  %sdnf install -y %s\n' "$sudo_prefix" "$pkgs" >&2
+      ;;
+    yum)
+      printf '  %syum install -y %s\n' "$sudo_prefix" "$pkgs" >&2
+      ;;
+    pacman)
+      printf '  %spacman -Sy --needed %s\n' "$sudo_prefix" "$pkgs" >&2
+      ;;
+    apk)
+      printf '  %sapk add --no-cache %s\n' "$sudo_prefix" "$pkgs" >&2
+      ;;
+    zypper)
+      printf '  %szypper install -y %s\n' "$sudo_prefix" "$pkgs" >&2
+      ;;
+    pkg)
+      printf '  %spkg install -y %s\n' "$sudo_prefix" "$pkgs" >&2
+      ;;
+    *)
+      printf '  # Debian / Ubuntu:\n' >&2
+      printf '  %sapt-get update && %sapt-get install -y %s\n' "$sudo_prefix" "$sudo_prefix" "$pkgs" >&2
+      printf '  # Fedora / RHEL:\n' >&2
+      printf '  %sdnf install -y %s\n' "$sudo_prefix" "$pkgs" >&2
+      printf '  # Alpine:\n' >&2
+      printf '  %sapk add --no-cache %s\n' "$sudo_prefix" "$pkgs" >&2
+      ;;
+  esac
+  printf '  %s\n' "$rerun_cmd" >&2
+  exit 1
+}
+
+check_install_dir_writable() {
+  local target="$INSTALL_DIR"
+  local ancestor=""
+  local parent=""
+  local reason=""
+  local user_local_cmd=""
+  local full_cmd=""
+
+  if [ -z "$target" ]; then
+    err "--install-dir must not be empty."
+    exit 1
+  fi
+  while [ "$target" != "/" ] && [ "${target%/}" != "$target" ]; do
+    target="${target%/}"
+  done
+
+  if [ -L "$target" ]; then
+    err "Refusing to install into symbolic link destination: $INSTALL_DIR"
+    exit 1
+  fi
+
+  if [ -e "$target" ] && [ ! -d "$target" ]; then
+    reason="'${target}' exists and is not a directory"
+    ancestor="$target"
+  else
+    ancestor="$target"
+    while [ ! -e "$ancestor" ] && [ ! -L "$ancestor" ]; do
+      parent="$(parent_dir_of "$ancestor")"
+      if [ "$parent" = "$ancestor" ]; then
+        break
+      fi
+      ancestor="$parent"
+    done
+
+    if [ -L "$ancestor" ] && [ ! -e "$ancestor" ]; then
+      reason="ancestor '${ancestor}' is a broken symbolic link"
+    elif [ ! -d "$ancestor" ]; then
+      reason="ancestor '${ancestor}' exists and is not a directory"
+    elif [ ! -w "$ancestor" ] || [ ! -x "$ancestor" ]; then
+      reason="current user does not have write permission on '${ancestor}'"
+    fi
+  fi
+
+  if [ -z "$reason" ]; then
+    return 0
+  fi
+
+  user_local_cmd="$(build_rerun_command "user-local")"
+  full_cmd="$(build_rerun_command "full")"
+
+  err "Install directory '${INSTALL_DIR}' is not writable (${reason})."
+  printf 'No files were downloaded and no system changes were made.\n\n' >&2
+  printf 'Choose one of these copyable recovery options:\n\n' >&2
+  printf '  1. User-local install (Recommended — no sudo required):\n' >&2
+  printf '     %s\n' "$user_local_cmd" >&2
+  printf '     export PATH="%s/.local/bin:%s"\n\n' "\$HOME" "\$PATH" >&2
+  printf '  2. System-wide install with elevated privileges:\n' >&2
+  printf '     sudo %s\n' "$full_cmd" >&2
+  exit 1
+}
+
+print_missing_cosign_recovery() {
+  local pm="" sudo_prefix="" cosign_arch="amd64" full_cmd="" pinned_base_cmd="" release_page=""
+  pm="$(detect_package_manager)"
+  if ! is_root_user; then
+    sudo_prefix="sudo "
+  fi
+  if [ "$TARGET_ARCH" = "aarch64" ]; then
+    cosign_arch="arm64"
+  fi
+  full_cmd="$(build_rerun_command "full")"
+  pinned_base_cmd="$(build_rerun_command "without-sha")"
+  if [ -n "${RESOLVED_TAG:-}" ]; then
+    release_page="https://github.com/${REPO}/releases/tag/${RESOLVED_TAG}"
+  elif [ "$VERSION" = "latest" ]; then
+    release_page="https://github.com/${REPO}/releases/latest"
+  else
+    release_page="https://github.com/${REPO}/releases/tag/${VERSION}"
+  fi
+
+  err "Cannot cryptographically verify remote release archive '${ASSET}': '${COSIGN_BIN}' is not installed and no explicit --sha256 <64-hex> pin was supplied."
+  printf 'Stopped before downloading %s (0 archive bytes transferred).\n\n' "$ASSET" >&2
+  printf 'Choose one of these copyable recovery options:\n\n' >&2
+  printf '  1. Install Sigstore cosign (Recommended) and re-run:\n' >&2
+  if [ "$TARGET_OS" = "macos" ]; then
+    printf '     brew install cosign\n' >&2
+  else
+    case "$pm" in
+      pacman)
+        printf '     %spacman -Sy --needed cosign\n' "$sudo_prefix" >&2
+        ;;
+      apk)
+        printf '     %sapk add --no-cache cosign\n' "$sudo_prefix" >&2
+        ;;
+      zypper)
+        printf '     %szypper install -y cosign\n' "$sudo_prefix" >&2
+        ;;
+      brew)
+        printf '     brew install cosign\n' >&2
+        ;;
+      *)
+        if command -v go >/dev/null 2>&1; then
+          printf '     go install github.com/sigstore/cosign/v2/cmd/cosign@latest\n' >&2
+        else
+          printf '     curl -fsSLO "https://github.com/sigstore/cosign/releases/latest/download/cosign-linux-%s" && chmod +x "cosign-linux-%s" && %smv "cosign-linux-%s" /usr/local/bin/cosign\n' "$cosign_arch" "$cosign_arch" "$sudo_prefix" "$cosign_arch" >&2
+        fi
+        ;;
+    esac
+  fi
+  printf '     %s\n\n' "$full_cmd" >&2
+  printf '  2. Or verify the SHA-256 checksum out-of-band (%s) and pin it explicitly:\n' "$release_page" >&2
+  if [ -n "$EXPECTED_SHA256" ]; then
+    printf '     Observed digest from %s:\n' "${CHECKSUM_SOURCE:-remote manifest}" >&2
+    printf '       %s (unauthenticated remote digest — verify out-of-band before pinning)\n' "$EXPECTED_SHA256" >&2
+  fi
+  printf '     %s --sha256 <64-hex> --allow-unverified-cosign\n' "$pinned_base_cmd" >&2
 }
 
 while [ "$#" -gt 0 ]; do
@@ -391,28 +973,34 @@ while [ "$#" -gt 0 ]; do
     --version)
       [ "$#" -ge 2 ] || { err "--version requires a value"; exit 1; }
       VERSION="$2"
+      VERSION_EXPLICIT=1
       shift 2
       ;;
     --version=*)
       VERSION="${1#*=}"
+      VERSION_EXPLICIT=1
       shift
       ;;
     --install-dir)
       [ "$#" -ge 2 ] || { err "--install-dir requires a value"; exit 1; }
       INSTALL_DIR="$2"
+      INSTALL_DIR_EXPLICIT=1
       shift 2
       ;;
     --install-dir=*)
       INSTALL_DIR="${1#*=}"
+      INSTALL_DIR_EXPLICIT=1
       shift
       ;;
     --bin-dir)
       [ "$#" -ge 2 ] || { err "--bin-dir requires a value"; exit 1; }
       BIN_DIR="$2"
+      BIN_DIR_EXPLICIT=1
       shift 2
       ;;
     --bin-dir=*)
       BIN_DIR="${1#*=}"
+      BIN_DIR_EXPLICIT=1
       shift
       ;;
     --checksums-url|--checksum-url)
@@ -435,12 +1023,12 @@ while [ "$#" -gt 0 ]; do
       CALLER_PINNED_SHA256=1
       shift
       ;;
-    --from-archive)
-      [ "$#" -ge 2 ] || { err "--from-archive requires a value"; exit 1; }
+    --from-archive|--offline-archive)
+      [ "$#" -ge 2 ] || { err "$1 requires a value"; exit 1; }
       FROM_ARCHIVE="$2"
       shift 2
       ;;
-    --from-archive=*)
+    --from-archive=*|--offline-archive=*)
       FROM_ARCHIVE="${1#*=}"
       shift
       ;;
@@ -495,11 +1083,11 @@ done
 BASE_URL="$(strip_trailing_slash "$BASE_URL")"
 API_URL="$(strip_trailing_slash "$API_URL")"
 
-if ! printf '%s' "$REPO" | grep -Eq '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$'; then
+if ! is_valid_repo_slug "$REPO"; then
   err "Invalid GitHub repository slug '${REPO}' (expected <owner>/<repo>)."
   exit 1
 fi
-ESCAPED_REPO="$(printf '%s' "$REPO" | sed 's/\./\\./g')"
+ESCAPED_REPO="$(escape_dots_for_regex "$REPO")"
 if [ -n "$COSIGN_IDENTITY_REGEXP_OVERRIDE" ]; then
   COSIGN_IDENTITY_REGEXP="$COSIGN_IDENTITY_REGEXP_OVERRIDE"
 else
@@ -521,8 +1109,8 @@ if [ "$ALLOW_UNVERIFIED_COSIGN" -eq 1 ] && [ "$CALLER_PINNED_SHA256" -ne 1 ]; th
   exit 1
 fi
 
-RAW_OS="$(uname -s)"
-RAW_ARCH="$(uname -m)"
+RAW_OS="$(run_uname -s)"
+RAW_ARCH="$(run_uname -m)"
 
 case "${RAW_OS}:${RAW_ARCH}" in
   Linux:x86_64|Linux:amd64)
@@ -556,7 +1144,7 @@ case "${RAW_OS}:${RAW_ARCH}" in
 esac
 
 if [ -n "$FROM_ARCHIVE" ]; then
-  ASSET="$(basename "$FROM_ARCHIVE")"
+  ASSET="$(basename_of "$FROM_ARCHIVE")"
   case "$ASSET" in
     *.tar.gz|*.tgz) ARCHIVE_EXT="tar.gz" ;;
     *.zip) ARCHIVE_EXT="zip" ;;
@@ -600,18 +1188,8 @@ if [ "$DRY_RUN" -eq 1 ]; then
   exit 0
 fi
 
-if [ -z "$FROM_ARCHIVE" ] || [ -n "$CHECKSUMS_URL" ]; then
-  require_cmd curl
-fi
-if [ "$ARCHIVE_EXT" = "tar.gz" ]; then
-  require_cmd tar
-else
-  require_cmd unzip
-fi
-if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1; then
-  err "Neither 'sha256sum' nor 'shasum' is available; cannot verify archive SHA-256."
-  exit 1
-fi
+check_required_cli_tools
+check_install_dir_writable
 
 TMP_DIR="$(mktemp -d)"
 BACKUP_DIR=""
@@ -885,7 +1463,7 @@ restore_file_or_same_hardlink() {
   if [ -f "$dst" ] && [ ! -L "$dst" ]; then
     chmod u+w "$dst" 2>/dev/null || true
   fi
-  if mv_err="$(LC_ALL=C mv "$src" "$dst" </dev/null 2>&1)"; then
+  if mv_err="$(LC_ALL=C mv -f "$src" "$dst" 2>&1)"; then
     return 0
   fi
   case "$mv_err" in
@@ -1110,6 +1688,279 @@ fetch_release_api() {
   return 1
 }
 
+HARD_MAX_ARCHIVE_BYTES=536870912
+HARD_MAX_UNCOMPRESSED_BYTES=1610612736
+HARD_MAX_ARCHIVE_ENTRIES=256
+
+resolve_bounded_limit() {
+  local raw="$1"
+  local hard_max="$2"
+  case "$raw" in
+    ''|*[!0-9]*)
+      printf '%s\n' "$hard_max"
+      return 0
+      ;;
+  esac
+  if [ "$raw" -le 0 ] || [ "$raw" -gt "$hard_max" ]; then
+    printf '%s\n' "$hard_max"
+  else
+    printf '%s\n' "$raw"
+  fi
+}
+
+MAX_ARCHIVE_BYTES="$(resolve_bounded_limit "${SELFWARE_MAX_ARCHIVE_BYTES:-}" "$HARD_MAX_ARCHIVE_BYTES")"
+MAX_UNCOMPRESSED_BYTES="$(resolve_bounded_limit "${SELFWARE_MAX_UNCOMPRESSED_BYTES:-}" "$HARD_MAX_UNCOMPRESSED_BYTES")"
+MAX_ARCHIVE_ENTRIES="$(resolve_bounded_limit "${SELFWARE_MAX_ARCHIVE_ENTRIES:-}" "$HARD_MAX_ARCHIVE_ENTRIES")"
+
+assert_compressed_archive_size() {
+  local archive_file="$1"
+  local label="$2"
+  local size_bytes=""
+  if [ ! -f "$archive_file" ]; then
+    err "Archive file does not exist or is not a regular file: ${label}"
+    exit 1
+  fi
+  size_bytes="$(wc -c < "$archive_file" | tr -d '[:space:]')"
+  case "$size_bytes" in
+    ''|*[!0-9]*)
+      err "Could not measure compressed archive size for '${label}'."
+      exit 1
+      ;;
+  esac
+  if [ "$size_bytes" -le 0 ]; then
+    err "Refusing empty archive '${label}' (0 bytes)."
+    exit 1
+  fi
+  if [ "$size_bytes" -gt "$MAX_ARCHIVE_BYTES" ]; then
+    err "Refusing archive '${label}': compressed archive size (${size_bytes} bytes) exceeds ${MAX_ARCHIVE_BYTES}-byte safety limit."
+    exit 1
+  fi
+}
+
+verify_archive_extraction_bounds() {
+  local archive_file="$1"
+  local archive_ext="$2"
+  local label="$3"
+
+  assert_compressed_archive_size "$archive_file" "$label"
+
+  if command -v python3 >/dev/null 2>&1; then
+    if ! python3 - "$archive_file" "$archive_ext" "$label" "$MAX_ARCHIVE_ENTRIES" "$MAX_UNCOMPRESSED_BYTES" <<'PY'
+import stat
+import sys
+import tarfile
+import zipfile
+
+archive_file, archive_ext, label = sys.argv[1], sys.argv[2], sys.argv[3]
+max_entries = int(sys.argv[4])
+max_uncompressed = int(sys.argv[5])
+
+def check_member_path(raw_name: str) -> None:
+    norm = raw_name.replace("\\", "/")
+    if not norm or norm.startswith("/") or ":" in norm.split("/")[0]:
+        raise ValueError(f"Refusing archive '{label}': unsafe rooted or drive-qualified path '{raw_name}'.")
+    parts = [p for p in norm.split("/") if p not in ("", ".")]
+    if any(p == ".." for p in parts):
+        raise ValueError(f"Refusing archive '{label}': path traversal entry '{raw_name}' is not allowed.")
+
+try:
+    entries = 0
+    declared_total = 0
+    actual_total = 0
+    if archive_ext == "tar.gz":
+        with tarfile.open(archive_file, mode="r:gz") as tf:
+            while True:
+                member = tf.next()
+                if member is None:
+                    break
+                entries += 1
+                if entries > max_entries:
+                    raise ValueError(
+                        f"Refusing archive '{label}': entry count exceeds {max_entries}-entry safety limit."
+                    )
+                check_member_path(member.name)
+                if member.issym():
+                    raise ValueError(
+                        f"Refusing archive '{label}': unsafe symbolic link entry '{member.name}' -> '{member.linkname}'."
+                    )
+                if member.islnk():
+                    raise ValueError(
+                        f"Refusing archive '{label}': unsafe hard link entry '{member.name}' -> '{member.linkname}'."
+                    )
+                if member.isdev() or member.ischr() or member.isblk() or member.isfifo():
+                    raise ValueError(f"Refusing archive '{label}': special device/FIFO entry '{member.name}'.")
+                if not (member.isfile() or member.isdir()):
+                    raise ValueError(
+                        f"Refusing archive '{label}': unsupported non-regular entry '{member.name}'."
+                    )
+                if member.size < 0 or member.size > max_uncompressed:
+                    raise ValueError(
+                        f"Refusing archive '{label}': uncompressed payload exceeds {max_uncompressed}-byte safety limit."
+                    )
+                declared_total += member.size
+                if declared_total > max_uncompressed:
+                    raise ValueError(
+                        f"Refusing archive '{label}': uncompressed payload ({declared_total} bytes) exceeds {max_uncompressed}-byte safety limit."
+                    )
+                if member.isfile():
+                    fobj = tf.extractfile(member)
+                    if fobj is not None:
+                        while True:
+                            chunk = fobj.read(65536)
+                            if not chunk:
+                                break
+                            actual_total += len(chunk)
+                            if actual_total > max_uncompressed:
+                                raise ValueError(
+                                    f"Refusing archive '{label}': decompressed stream exceeds {max_uncompressed}-byte safety limit."
+                                )
+    else:
+        with zipfile.ZipFile(archive_file, mode="r") as zf:
+            infos = zf.infolist()
+            entries = len(infos)
+            if entries > max_entries:
+                raise ValueError(
+                    f"Refusing archive '{label}': entry count ({entries}) exceeds {max_entries}-entry safety limit."
+                )
+            for info in infos:
+                check_member_path(info.filename)
+                unix_mode = (info.external_attr >> 16) & 0xF000
+                if unix_mode == stat.S_IFLNK:
+                    raise ValueError(
+                        f"Refusing archive '{label}': unsafe symbolic link entry '{info.filename}'."
+                    )
+                if unix_mode not in (0, stat.S_IFREG, stat.S_IFDIR):
+                    raise ValueError(
+                        f"Refusing archive '{label}': special non-regular entry '{info.filename}'."
+                    )
+                if info.file_size < 0 or info.file_size > max_uncompressed:
+                    raise ValueError(
+                        f"Refusing archive '{label}': uncompressed payload exceeds {max_uncompressed}-byte safety limit."
+                    )
+                declared_total += info.file_size
+                if declared_total > max_uncompressed:
+                    raise ValueError(
+                        f"Refusing archive '{label}': uncompressed payload ({declared_total} bytes) exceeds {max_uncompressed}-byte safety limit."
+                    )
+                if not info.is_dir():
+                    with zf.open(info, mode="r") as fobj:
+                        while True:
+                            chunk = fobj.read(65536)
+                            if not chunk:
+                                break
+                            actual_total += len(chunk)
+                            if actual_total > max_uncompressed:
+                                raise ValueError(
+                                    f"Refusing archive '{label}': decompressed stream exceeds {max_uncompressed}-byte safety limit."
+                                )
+    if entries <= 0:
+        raise ValueError(f"Refusing archive '{label}': archive contains 0 entries.")
+except Exception as exc:
+    sys.stderr.write(f"error: {exc}\n")
+    sys.exit(1)
+PY
+    then
+      exit 1
+    fi
+    return 0
+  fi
+
+  # POSIX no-python fallback: enforce entry-count, symlink/hardlink rejection, path-traversal, and streamed uncompressed byte caps before extracting.
+  local entry_list="" entry_count=0 entry_line="" stream_cap=0 stream_bytes="" verbose_list="" verbose_line=""
+  stream_cap=$((MAX_UNCOMPRESSED_BYTES + 1))
+  if [ "$archive_ext" = "tar.gz" ]; then
+    stream_bytes="$( (gzip -dc "$archive_file" 2>/dev/null || true) | head -c "$stream_cap" | wc -c | tr -d '[:space:]' )"
+    if [ -z "$stream_bytes" ] || [ "$stream_bytes" -le 0 ]; then
+      err "Refusing archive '${label}': invalid or empty gzip stream."
+      exit 1
+    fi
+    if [ "$stream_bytes" -gt "$MAX_UNCOMPRESSED_BYTES" ]; then
+      err "Refusing archive '${label}': decompressed tar stream exceeds ${MAX_UNCOMPRESSED_BYTES}-byte safety limit."
+      exit 1
+    fi
+    if ! entry_list="$(tar -tzf "$archive_file" 2>/dev/null)"; then
+      err "Refusing archive '${label}': failed to list tar.gz entries."
+      exit 1
+    fi
+    if ! verbose_list="$(LC_ALL=C tar -tvzf "$archive_file" 2>/dev/null)"; then
+      err "Refusing archive '${label}': failed to inspect tar.gz entry metadata."
+      exit 1
+    fi
+    while IFS= read -r verbose_line; do
+      [ -n "$verbose_line" ] || continue
+      case "$verbose_line" in
+        l*)
+          err "Refusing archive '${label}': unsafe symbolic link entry in tar.gz (${verbose_line})."
+          exit 1
+          ;;
+        h*)
+          err "Refusing archive '${label}': unsafe hard link entry in tar.gz (${verbose_line})."
+          exit 1
+          ;;
+        -*|d*)
+          ;;
+        *)
+          err "Refusing archive '${label}': unsupported special or non-regular entry in tar.gz (${verbose_line})."
+          exit 1
+          ;;
+      esac
+    done <<EOF_TAR_VERBOSE
+$verbose_list
+EOF_TAR_VERBOSE
+  else
+    if ! entry_list="$(unzip -Z -1 "$archive_file" 2>/dev/null)"; then
+      err "Refusing archive '${label}': failed to list zip entries."
+      exit 1
+    fi
+    if ! verbose_list="$(LC_ALL=C unzip -Z "$archive_file" 2>/dev/null)"; then
+      err "Refusing archive '${label}': failed to inspect zip entry metadata."
+      exit 1
+    fi
+    while IFS= read -r verbose_line; do
+      [ -n "$verbose_line" ] || continue
+      case "$verbose_line" in
+        l[-rwxstST][-rwxstST][-rwxstST][-rwxstST][-rwxstST][-rwxstST][-rwxstST][-rwxstST][-rwxstST][[:space:]]*)
+          err "Refusing archive '${label}': unsafe symbolic link entry in zip (${verbose_line})."
+          exit 1
+          ;;
+        [cbps][-rwxstST][-rwxstST][-rwxstST][-rwxstST][-rwxstST][-rwxstST][-rwxstST][-rwxstST][-rwxstST][[:space:]]*)
+          err "Refusing archive '${label}': special device/FIFO/socket entry in zip (${verbose_line})."
+          exit 1
+          ;;
+      esac
+    done <<EOF_ZIP_VERBOSE
+$verbose_list
+EOF_ZIP_VERBOSE
+    stream_bytes="$( (unzip -p "$archive_file" 2>/dev/null || true) | head -c "$stream_cap" | wc -c | tr -d '[:space:]' )"
+    if [ -n "$stream_bytes" ] && [ "$stream_bytes" -gt "$MAX_UNCOMPRESSED_BYTES" ]; then
+      err "Refusing archive '${label}': decompressed zip stream exceeds ${MAX_UNCOMPRESSED_BYTES}-byte safety limit."
+      exit 1
+    fi
+  fi
+
+  while IFS= read -r entry_line; do
+    [ -n "$entry_line" ] || continue
+    entry_count=$((entry_count + 1))
+    if [ "$entry_count" -gt "$MAX_ARCHIVE_ENTRIES" ]; then
+      err "Refusing archive '${label}': entry count exceeds ${MAX_ARCHIVE_ENTRIES}-entry safety limit."
+      exit 1
+    fi
+    case "$entry_line" in
+      /*|\\*|../*|*/../*|*/..|..|*:*)
+        err "Refusing archive '${label}': unsafe path traversal or rooted entry '${entry_line}'."
+        exit 1
+        ;;
+    esac
+  done <<EOF_ENTRIES
+$entry_list
+EOF_ENTRIES
+
+  if [ "$entry_count" -le 0 ]; then
+    err "Refusing archive '${label}': archive contains 0 entries."
+    exit 1
+  fi
+}
+
 # If installing from a local offline --from-archive file, require an explicit caller trust pin
 # (--sha256 or --checksums-url), a cryptographically verified local cosign bundle (.sig + .pem),
 # or explicit --allow-unverified (SELFWARE_ALLOW_UNVERIFIED=1).
@@ -1122,6 +1973,7 @@ if [ -n "$FROM_ARCHIVE" ]; then
     err "--from-archive file does not exist or is not a regular file: $FROM_ARCHIVE"
     exit 1
   fi
+  assert_compressed_archive_size "$FROM_ARCHIVE" "$FROM_ARCHIVE"
   CALLER_TRUST_PIN=0
   LOCAL_SIDECAR_PRESENT=0
   CHECKSUM_SOURCE=""
@@ -1276,17 +2128,23 @@ else
     if [ "$ALLOW_UNVERIFIED" -eq 1 ]; then
       warn "No SHA-256 checksum source found for ${ASSET}; proceeding only because --allow-unverified was passed."
     else
-      err "No SHA-256 checksum found for ${ASSET} (checked --sha256, --checksums-url, sidecar/SHA256SUMS, and GitHub API digest). Refusing to install unverified archive; pass --sha256, --checksums-url, or --allow-unverified."
+      err "No SHA-256 checksum found for ${ASSET} (checked --sha256, --checksums-url, sidecar/SHA256SUMS, and GitHub API digest). Refusing to install unverified archive; pass --sha256 <64-hex> (or --checksums-url <URL> when cosign is installed), or --allow-unverified."
       exit 1
     fi
   fi
 
-  ARCHIVE_PATH="$TMP_DIR/${ASSET}"
-  printf 'Downloading %s...\n' "$ASSET_URL"
-  if ! curl -fsSL "$ASSET_URL" -o "$ARCHIVE_PATH"; then
-    err "Failed to download archive from: $ASSET_URL"
+  if [ "$ALLOW_UNVERIFIED_COSIGN" -eq 0 ] && [ "$CALLER_PINNED_SHA256" -eq 0 ] && [ "$ALLOW_UNVERIFIED" -eq 0 ] && ! command -v "$COSIGN_BIN" >/dev/null 2>&1; then
+    print_missing_cosign_recovery
     exit 1
   fi
+
+  ARCHIVE_PATH="$TMP_DIR/${ASSET}"
+  printf 'Downloading %s...\n' "$ASSET_URL"
+  if ! curl -fsSL --max-filesize "$MAX_ARCHIVE_BYTES" "$ASSET_URL" -o "$ARCHIVE_PATH"; then
+    err "Failed to download archive from: $ASSET_URL (or archive exceeded ${MAX_ARCHIVE_BYTES}-byte safety limit)"
+    exit 1
+  fi
+  assert_compressed_archive_size "$ARCHIVE_PATH" "$ASSET"
 
   ACTUAL_SHA256="$(compute_sha256 "$ARCHIVE_PATH")"
   if [ -n "$EXPECTED_SHA256" ]; then
@@ -1327,12 +2185,15 @@ else
     printf 'Verified cosign keyless signature (%s)\n' "$REPO"
   elif [ "$CALLER_PINNED_SHA256" -eq 1 ]; then
     warn "'${COSIGN_BIN}' is not installed; relying on explicit caller-pinned --sha256 (${EXPECTED_SHA256}). Install sigstore cosign for keyless OIDC signature verification."
+  elif [ "$ALLOW_UNVERIFIED" -eq 1 ]; then
+    warn "'${COSIGN_BIN}' is not installed; proceeding without cosign signature verification only because --allow-unverified was passed."
   else
-    err "Cannot cryptographically verify remote release archive '${ASSET}': '${COSIGN_BIN}' is not installed and no explicit --sha256 <64-hex> pin was supplied."
-    err "Remediation: install sigstore cosign (https://docs.sigstore.dev/cosign/system_config/installation/) or pass an explicit --sha256 <64-hex> digest."
+    print_missing_cosign_recovery
     exit 1
   fi
 fi
+
+verify_archive_extraction_bounds "$ARCHIVE_PATH" "$ARCHIVE_EXT" "$ASSET"
 
 STAGE_DIR="$TMP_DIR/stage"
 mkdir -p "$STAGE_DIR"
@@ -1342,8 +2203,8 @@ else
   unzip -q "$ARCHIVE_PATH" -d "$STAGE_DIR"
 fi
 
-if [ -L "$STAGE_DIR/selfware" ] || [ -L "$STAGE_DIR/bin" ] || [ -L "$STAGE_DIR/bin/llama-server" ] || [ -n "$(find "$STAGE_DIR" -type l 2>/dev/null)" ]; then
-  err "Extracted archive contains an unsafe symbolic link."
+if [ -L "$STAGE_DIR/selfware" ] || [ -L "$STAGE_DIR/bin" ] || [ -L "$STAGE_DIR/bin/llama-server" ] || [ -n "$(find "$STAGE_DIR" -type l 2>/dev/null)" ] || [ -n "$(find "$STAGE_DIR" -type f -links +1 2>/dev/null)" ]; then
+  err "Extracted archive contains an unsafe symbolic or hard link."
   exit 1
 fi
 

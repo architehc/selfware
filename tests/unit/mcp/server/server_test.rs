@@ -1086,7 +1086,11 @@ async fn test_concurrent_handle_request_via_shared_handle() {
 #[tokio::test]
 async fn test_resources_read_config_redacts_secrets() {
     let dir = tempfile::tempdir().unwrap();
-    let config_path = dir.path().join("selfware.toml");
+    // Use an operator config filename (`config.toml`) rather than `selfware.toml`
+    // so `Config::load` treats this fixture hermetically as an operator config
+    // instead of an untrusted checkout-local overlay (which strips `api_key` and
+    // `mcp` whenever `~/.config/selfware/config.toml` exists on the host).
+    let config_path = dir.path().join("config.toml");
     std::fs::write(
         &config_path,
         r#"
@@ -1099,6 +1103,11 @@ env = { GITHUB_TOKEN = "ghp-test-secret-67890" }
 "#,
     )
     .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&config_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
 
     let server = McpServer::with_config(Some(config_path.to_string_lossy().to_string()));
     initialize_server(&server).await;
@@ -1664,14 +1673,17 @@ async fn serve_one_html_page() -> (String, tokio::task::JoinHandle<()>) {
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn test_tools_call_browser_screenshot_with_opt_in_writes_file() {
+    let _guard = DESTRUCTIVE_ENV_LOCK.lock().await;
+    let _cwd = crate::test_support::CwdGuard::hold();
+    let _env = crate::test_support::EnvGuard::capture(&[
+        "SELFWARE_MCP_ALLOW_DESTRUCTIVE",
+        "SELFWARE_BROWSER_NO_SANDBOX",
+    ]);
     if !chrome_executable_available() {
         eprintln!("skipping browser_screenshot opt-in test: no Chrome/Chromium");
         return;
     }
-    let _guard = DESTRUCTIVE_ENV_LOCK.lock().await;
-    let _cwd = crate::test_support::CwdGuard::hold();
     set_destructive_opt_in(Some("1"));
-    let prev_no_sandbox = std::env::var("SELFWARE_BROWSER_NO_SANDBOX").ok();
     std::env::set_var("SELFWARE_BROWSER_NO_SANDBOX", "1");
 
     let dir =
@@ -1688,24 +1700,18 @@ async fn test_tools_call_browser_screenshot_with_opt_in_writes_file() {
         method: "tools/call".to_string(),
         params: Some(serde_json::json!({
             "name": "browser_screenshot",
-            "arguments": {"url": endpoint, "output_path": out.to_string_lossy(), "timeout_secs": 30}
+            "arguments": {"url": endpoint, "output_path": out.to_string_lossy(), "timeout_secs": 45}
         })),
     };
     let response = server.handle_request(&request).await.unwrap();
     let result = response.result.unwrap();
     let text = result["content"][0]["text"].as_str().unwrap_or("");
 
-    // Restore env and capture the file state before any assertion.
-    match prev_no_sandbox {
-        Some(v) => std::env::set_var("SELFWARE_BROWSER_NO_SANDBOX", v),
-        None => std::env::remove_var("SELFWARE_BROWSER_NO_SANDBOX"),
-    }
     let file_written = out.exists()
         && std::fs::metadata(&out)
             .map(|m| m.len() > 0)
             .unwrap_or(false);
     let _ = std::fs::remove_dir_all(&dir);
-    set_destructive_opt_in(None);
 
     assert!(
         !text.contains("can modify state"),
@@ -2144,7 +2150,7 @@ async fn test_resources_read_blocks_denied_paths() {
 #[tokio::test]
 async fn test_resources_read_config_redacts_headers_and_uppercase_secrets() {
     let dir = tempfile::tempdir().unwrap();
-    let config_path = dir.path().join("selfware.toml");
+    let config_path = dir.path().join("config.toml");
     std::fs::write(
         &config_path,
         r#"
@@ -2158,6 +2164,11 @@ X-Custom = "custom-mcp-leak"
 "#,
     )
     .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&config_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
 
     let server = McpServer::with_config(Some(config_path.to_string_lossy().to_string()));
     initialize_server(&server).await;

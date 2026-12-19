@@ -37,6 +37,7 @@ pub(crate) fn sanitize_process_summary(
 ) -> crate::process_manager::ProcessSummary {
     summary.command = crate::api::usage::redact_and_bound_preview(&summary.command, 200);
     summary.args = crate::api::usage::redact_command_args_for_log(&summary.args);
+    crate::safety::redact::redact_multiline_pem_log_lines(&mut summary.recent_logs);
     for line in &mut summary.recent_logs {
         line.content = crate::api::usage::redact_and_bound_preview(&line.content, 1024);
     }
@@ -159,15 +160,29 @@ impl Tool for ProcessStart {
             anyhow::bail!("Blocked forbidden metacharacter in process command.");
         }
 
-        let args_list: Vec<String> = args
-            .get("args")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let args_list: Vec<String> = match args.get("args") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(arr)) => {
+                let mut out = Vec::with_capacity(arr.len());
+                for (idx, item) in arr.iter().enumerate() {
+                    let Some(s) = item.as_str() else {
+                        anyhow::bail!(
+                            "Invalid parameter `args[{}]` for process_start: expected string, got {}",
+                            idx,
+                            super::json_value_type_label(item)
+                        );
+                    };
+                    out.push(s.to_string());
+                }
+                out
+            }
+            Some(other) => {
+                anyhow::bail!(
+                    "Invalid parameter `args` for process_start: expected array of strings, got {}",
+                    super::json_value_type_label(other)
+                );
+            }
+        };
 
         // Defense-in-depth: validate each argument for shell metacharacters.
         // Although args are passed via Command::args() (not through a shell),
@@ -203,15 +218,29 @@ impl Tool for ProcessStart {
             None => crate::tools::workspace_root::current().command_dir(),
         };
 
-        let env: HashMap<String, String> = args
-            .get("env")
-            .and_then(|v| v.as_object())
-            .map(|obj| {
-                obj.iter()
-                    .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let mut env: HashMap<String, String> = match args.get("env") {
+            None | Some(Value::Null) => HashMap::new(),
+            Some(Value::Object(obj)) => {
+                let mut out = HashMap::with_capacity(obj.len());
+                for (k, v) in obj {
+                    let Some(s) = v.as_str() else {
+                        anyhow::bail!(
+                            "Invalid parameter `env.{}` for process_start: expected string, got {}",
+                            crate::api::usage::redact_and_bound_preview(k, 120),
+                            super::json_value_type_label(v)
+                        );
+                    };
+                    out.insert(k.clone(), s.to_string());
+                }
+                out
+            }
+            Some(other) => {
+                anyhow::bail!(
+                    "Invalid parameter `env` for process_start: expected JSON object of strings, got {}",
+                    super::json_value_type_label(other)
+                );
+            }
+        };
 
         for (name, value) in &env {
             let safe_name = crate::api::usage::redact_and_bound_preview(name, 120);
@@ -270,6 +299,15 @@ impl Tool for ProcessStart {
             .get("max_restart_attempts")
             .and_then(|v| v.as_u64())
             .unwrap_or(3) as u32;
+
+        super::enforce_offline_process_command(
+            &command,
+            &args_list,
+            &env,
+            cwd.as_deref(),
+            "process_start",
+        )?;
+        super::apply_offline_env_map(&mut env);
 
         let config = ProcessConfig {
             id,
@@ -466,6 +504,7 @@ impl Tool for ProcessLogs {
                 crate::api::usage::redact_and_bound_preview(&format!("{e:#}"), 512)
             )
         })?;
+        crate::safety::redact::redact_multiline_pem_log_lines(&mut snapshot.logs);
         for line in &mut snapshot.logs {
             line.content = crate::api::usage::redact_and_bound_preview(&line.content, 1024);
         }
@@ -521,6 +560,17 @@ impl Tool for ProcessRestart {
             .context("Missing required parameter: id")?;
 
         let manager = PROCESS_MANAGER.read().await;
+        if crate::boot::offline_fallback::is_process_offline_mode() {
+            if let Ok(existing) = manager.get(id).await {
+                super::enforce_offline_process_command(
+                    &existing.command,
+                    &existing.args,
+                    &HashMap::new(),
+                    None,
+                    "process_restart",
+                )?;
+            }
+        }
         let summary = manager.restart_tracked(id).await.map_err(|e| {
             anyhow::anyhow!(
                 "{}",
@@ -862,5 +912,67 @@ mod process_redaction_tests {
             !meta_err.to_string().contains("meta_secret_888"),
             "metachar error leaked secret: {meta_err}"
         );
+    }
+
+    #[test]
+    fn p1_2_process_summary_redacts_multiline_pem_pgp_and_age_across_log_lines() {
+        use crate::process_manager::{LogLine, LogStream, ProcessStatus, ProcessSummary};
+        use chrono::Utc;
+
+        let mk = |stream: LogStream, s: &str| LogLine {
+            timestamp: Utc::now(),
+            stream,
+            content: s.to_string(),
+        };
+        let summary = ProcessSummary {
+            id: "pem-worker".to_string(),
+            command: "worker".to_string(),
+            args: vec![],
+            status: ProcessStatus::Running,
+            pid: Some(42),
+            started_at: Some(Utc::now()),
+            uptime_secs: Some(1),
+            health_matched: true,
+            restart_count: 0,
+            expected_port: None,
+            recent_logs: vec![
+                mk(LogStream::Stdout, "-----BEGIN OPENSSH PRIVATE KEY-----"),
+                mk(LogStream::Stderr, "[info] unrelated interleaved stderr"),
+                mk(
+                    LogStream::Stdout,
+                    "b3BlbnNzaC1rZXktdjEAAAAASuperSecretOpenSshBodyLine1111==",
+                ),
+                mk(LogStream::Stdout, "-----END OPENSSH PRIVATE KEY-----"),
+                mk(LogStream::Stderr, "-----BEGIN PGP PRIVATE KEY BLOCK-----"),
+                mk(LogStream::Stderr, "Comment: prod-signing"),
+                mk(LogStream::Stderr, ""),
+                mk(LogStream::Stderr, "lQdGBGZSuperSecretPgpBodyLine2222=="),
+                mk(LogStream::Stderr, "-----END PGP PRIVATE KEY BLOCK-----"),
+                mk(LogStream::Stdout, "-----BEGIN AGE-SECRET-KEY-----"),
+                mk(
+                    LogStream::Stdout,
+                    "AGE-SECRET-KEY-1QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ",
+                ),
+                mk(LogStream::Stdout, "-----END AGE-SECRET-KEY-----"),
+                mk(LogStream::Stdout, "healthy ready"),
+            ],
+        };
+        let clean = sanitize_process_summary(summary);
+        let serialized = serde_json::to_string(&clean).unwrap();
+        assert!(
+            serialized.contains("unrelated interleaved stderr"),
+            "{serialized}"
+        );
+        assert!(serialized.contains("healthy ready"), "{serialized}");
+        for secret_body in [
+            "SuperSecretOpenSshBodyLine1111",
+            "SuperSecretPgpBodyLine2222",
+            "AGE-SECRET-KEY-1QQQQQQ",
+        ] {
+            assert!(
+                !serialized.contains(secret_body),
+                "multi-line key body `{secret_body}` leaked across LogLine entries: {serialized}"
+            );
+        }
     }
 }

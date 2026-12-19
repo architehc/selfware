@@ -199,8 +199,10 @@ fn lookup_esc_pause_cancel_token(
     }
 }
 
+#[cfg(unix)]
 struct ReaderAbortOnDrop(std::sync::Arc<std::sync::atomic::AtomicBool>);
 
+#[cfg(unix)]
 impl Drop for ReaderAbortOnDrop {
     fn drop(&mut self) {
         self.0.store(true, std::sync::atomic::Ordering::Release);
@@ -289,6 +291,7 @@ impl std::io::Read for CancellableStdinReader {
     }
 }
 
+#[cfg(unix)]
 async fn read_line_pausing_esc_cancellable_with_abort<R, F>(
     reader_factory: F,
     esc_paused: &std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -394,13 +397,443 @@ where
     }
 }
 
-/// Race a channel-backed background OS line-reader thread against `answer_timeout`,
+/// Maximum bytes buffered from a single interactive console confirmation line.
+#[cfg_attr(all(unix, not(test)), allow(dead_code))]
+const MAX_CONSOLE_PROMPT_LINE_BYTES: usize = 64 * 1024;
+
+/// Maximum concurrent OS worker threads permitted in the generic channel-backed
+/// line-reader fallback pool so repeated cancellations on wedged streams never
+/// leak unbounded detached OS threads.
+const MAX_CHANNEL_LINE_WORKERS: usize = 8;
+
+/// Process-wide serializer ensuring polled interactive console prompts never
+/// contend concurrently on terminal events.
+#[cfg_attr(all(unix, not(test)), allow(dead_code))]
+static CONSOLE_PROMPT_READ_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg_attr(all(unix, not(test)), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ConsolePromptAction {
+    Continue,
+    Cancel,
+    Submit(String),
+}
+
+/// Pure, platform-independent `crossterm::event::Event` line editor for interactive
+/// console confirmation prompts (`#[cfg(not(unix))]` TTYs and cross-platform tests).
+/// Handles `KeyCode::Char`, `Backspace`, `Enter`, `Esc`, `Ctrl+C`, and `Event::Paste`
+/// without locking `std::io::stdin()` or issuing a blocking `ReadFile(STD_INPUT_HANDLE)`.
+#[cfg_attr(all(unix, not(test)), allow(dead_code))]
+fn handle_console_prompt_event(
+    event: crossterm::event::Event,
+    buf: &mut String,
+    out: &mut impl std::io::Write,
+) -> std::io::Result<ConsolePromptAction> {
+    use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
+
+    match event {
+        Event::Key(key) if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
+            if key.code == KeyCode::Esc
+                || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
+            {
+                write!(out, "\r\n")?;
+                out.flush()?;
+                return Ok(ConsolePromptAction::Cancel);
+            }
+            match key.code {
+                KeyCode::Enter => {
+                    write!(out, "\r\n")?;
+                    out.flush()?;
+                    let mut submitted = std::mem::take(buf);
+                    submitted.push('\n');
+                    Ok(ConsolePromptAction::Submit(submitted))
+                }
+                KeyCode::Backspace => {
+                    if let Some(ch) = buf.pop() {
+                        let cols = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+                        if cols > 0 {
+                            let bs = "\x08".repeat(cols);
+                            let sp = " ".repeat(cols);
+                            write!(out, "{bs}{sp}{bs}")?;
+                            out.flush()?;
+                        }
+                    }
+                    Ok(ConsolePromptAction::Continue)
+                }
+                KeyCode::Char(ch)
+                    if !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                        && buf.len() + ch.len_utf8() <= MAX_CONSOLE_PROMPT_LINE_BYTES =>
+                {
+                    buf.push(ch);
+                    write!(out, "{ch}")?;
+                    out.flush()?;
+                    Ok(ConsolePromptAction::Continue)
+                }
+                _ => Ok(ConsolePromptAction::Continue),
+            }
+        }
+        Event::Paste(pasted) => {
+            let normalized = crate::input::paste::normalize_paste_payload(&pasted);
+            if normalized.is_empty() {
+                return Ok(ConsolePromptAction::Continue);
+            }
+            let single_line = normalized.replace('\n', " ");
+            let remaining = MAX_CONSOLE_PROMPT_LINE_BYTES.saturating_sub(buf.len());
+            if remaining == 0 {
+                return Ok(ConsolePromptAction::Continue);
+            }
+            let mut end = remaining.min(single_line.len());
+            while end > 0 && !single_line.is_char_boundary(end) {
+                end -= 1;
+            }
+            let slice = &single_line[..end];
+            if !slice.is_empty() {
+                buf.push_str(slice);
+                write!(out, "{slice}")?;
+                out.flush()?;
+            }
+            Ok(ConsolePromptAction::Continue)
+        }
+        _ => Ok(ConsolePromptAction::Continue),
+    }
+}
+
+/// RAII join guard that signals `abort = true` and joins the polled console reader
+/// worker thread BEFORE [`EscPauseGuard`] drops and unpauses the ESC listener.
+#[cfg_attr(all(unix, not(test)), allow(dead_code))]
+struct StdinPolledJoinGuard {
+    abort: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg_attr(all(unix, not(test)), allow(dead_code))]
+impl StdinPolledJoinGuard {
+    fn new(
+        abort: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        handle: std::thread::JoinHandle<()>,
+    ) -> Self {
+        Self {
+            abort,
+            handle: Some(handle),
+        }
+    }
+
+    async fn shutdown_and_join(&mut self) {
+        self.abort.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(handle) = self.handle.take() {
+            while !handle.is_finished() {
+                tokio::time::sleep(tokio::time::Duration::from_millis(5)).await;
+            }
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for StdinPolledJoinGuard {
+    fn drop(&mut self) {
+        self.abort.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Poll an event source in 25ms slices without locking `std::io::stdin()`,
+/// checking `abort` and `is_shutdown_requested()` before and after each poll.
+#[cfg_attr(all(unix, not(test)), allow(dead_code))]
+fn read_line_polled_console_with_source<P, W>(
+    abort: &std::sync::atomic::AtomicBool,
+    mut poll_next: P,
+    out: &mut W,
+) -> std::io::Result<Option<String>>
+where
+    P: FnMut(
+        std::time::Duration,
+        &std::sync::atomic::AtomicBool,
+    ) -> std::io::Result<Option<crossterm::event::Event>>,
+    W: std::io::Write,
+{
+    use std::sync::atomic::Ordering;
+
+    let mut buf = String::new();
+    loop {
+        if abort.load(Ordering::Acquire) || crate::is_shutdown_requested() {
+            return Ok(None);
+        }
+        let Some(event) = poll_next(std::time::Duration::from_millis(25), abort)? else {
+            continue;
+        };
+        match handle_console_prompt_event(event, &mut buf, out)? {
+            ConsolePromptAction::Continue => {}
+            ConsolePromptAction::Cancel => return Ok(None),
+            ConsolePromptAction::Submit(line) => return Ok(Some(line)),
+        }
+    }
+}
+
+#[cfg_attr(unix, allow(dead_code))]
+fn read_line_polled_crossterm_console(
+    abort: &std::sync::atomic::AtomicBool,
+) -> std::io::Result<Option<String>> {
+    use std::io::IsTerminal;
+    use std::sync::atomic::Ordering;
+
+    struct LocalConsoleRawGuard {
+        bracketed_paste: bool,
+    }
+    impl Drop for LocalConsoleRawGuard {
+        fn drop(&mut self) {
+            if self.bracketed_paste {
+                let mut stdout = std::io::stdout();
+                let _ = crossterm::execute!(stdout, crossterm::event::DisableBracketedPaste);
+            }
+            let _ = crossterm::terminal::disable_raw_mode();
+        }
+    }
+
+    let _ = crossterm::terminal::enable_raw_mode();
+    crate::agent::interactive::keep_tty_output_newlines();
+    let bracketed_paste = if std::io::stdout().is_terminal() {
+        let mut stdout = std::io::stdout();
+        crossterm::execute!(stdout, crossterm::event::EnableBracketedPaste).is_ok()
+    } else {
+        false
+    };
+    let _raw_guard = LocalConsoleRawGuard { bracketed_paste };
+    let mut stderr = std::io::stderr();
+
+    read_line_polled_console_with_source(
+        abort,
+        |slice, abort_flag| {
+            if !crossterm::event::poll(slice)? {
+                return Ok(None);
+            }
+            if abort_flag.load(Ordering::Acquire) || crate::is_shutdown_requested() {
+                return Ok(None);
+            }
+            crossterm::event::read().map(Some)
+        },
+        &mut stderr,
+    )
+}
+
+/// Pause the ESC listener, run a non-blocking 25ms-polled console reader thread,
+/// and guarantee that the worker thread is signalled and **joined while `esc_paused`
+/// is still `true`** (before [`EscPauseGuard`] drops and unpauses the ESC listener).
+#[cfg_attr(all(unix, not(test)), allow(dead_code))]
+async fn read_line_pausing_esc_polled_console<F>(
+    esc_paused: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    esc_pause_ack: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    esc_deadline: tokio::time::Duration,
+    answer_timeout: Option<tokio::time::Duration>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    worker_fn: F,
+) -> std::io::Result<Option<String>>
+where
+    F: FnOnce(&std::sync::atomic::AtomicBool) -> std::io::Result<Option<String>> + Send + 'static,
+{
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // Declared FIRST so `_pause_guard` drops LAST — strictly AFTER `join_guard`
+    // signals `reader_abort` and joins the polled reader thread (`P1 #5a`).
+    let _pause_guard = EscPauseGuard::enter(esc_paused, esc_pause_ack);
+    let registered_cancel = lookup_esc_pause_cancel_token(esc_paused);
+    let is_cancelled = || {
+        cancel.is_some_and(|c| c.load(Ordering::Acquire))
+            || registered_cancel
+                .as_ref()
+                .is_some_and(|c| c.load(Ordering::Acquire))
+            || crate::is_shutdown_requested()
+    };
+
+    if is_cancelled() {
+        return Ok(None);
+    }
+
+    let deadline = tokio::time::Instant::now() + esc_deadline;
+    while !esc_pause_ack.load(Ordering::Acquire) && tokio::time::Instant::now() < deadline {
+        if is_cancelled() {
+            return Ok(None);
+        }
+        tokio::time::sleep(tokio::time::Duration::from_millis(2)).await;
+    }
+    if is_cancelled() {
+        return Ok(None);
+    }
+
+    let _ = crossterm::terminal::disable_raw_mode();
+
+    let reader_abort = std::sync::Arc::new(AtomicBool::new(false));
+    let worker_abort = std::sync::Arc::clone(&reader_abort);
+    let (tx, mut rx) = tokio::sync::oneshot::channel::<std::io::Result<Option<String>>>();
+    let handle = std::thread::Builder::new()
+        .name("selfware-polled-console-reader".to_string())
+        .spawn(move || {
+            let _serial = CONSOLE_PROMPT_READ_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let res = worker_fn(&worker_abort);
+            let _ = tx.send(res);
+        })
+        .map_err(std::io::Error::other)?;
+    let mut join_guard = StdinPolledJoinGuard::new(reader_abort, handle);
+
+    let timeout_deadline = answer_timeout.map(|limit| tokio::time::Instant::now() + limit);
+    let outcome = loop {
+        if is_cancelled() {
+            break Ok(None);
+        }
+        tokio::select! {
+            biased;
+            recv_res = &mut rx => {
+                if is_cancelled() {
+                    break Ok(None);
+                }
+                break match recv_res {
+                    Ok(res) => res,
+                    Err(_closed) => Ok(None),
+                };
+            }
+            _ = async {
+                match timeout_deadline {
+                    Some(dl) => tokio::time::sleep_until(dl).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                break Ok(None);
+            }
+            _ = tokio::time::sleep(tokio::time::Duration::from_millis(5)) => {
+                if is_cancelled() {
+                    break Ok(None);
+                }
+            }
+        }
+    };
+
+    join_guard.shutdown_and_join().await;
+    outcome
+}
+
+type BoxedChannelLineJob = Box<dyn FnOnce() + Send + 'static>;
+
+struct BoundedChannelReaderPool {
+    job_tx: std::sync::mpsc::Sender<(
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        BoxedChannelLineJob,
+    )>,
+    job_rx: std::sync::Arc<
+        std::sync::Mutex<
+            std::sync::mpsc::Receiver<(
+                std::sync::Arc<std::sync::atomic::AtomicBool>,
+                BoxedChannelLineJob,
+            )>,
+        >,
+    >,
+    live_workers: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    busy_workers: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl BoundedChannelReaderPool {
+    fn global() -> &'static Self {
+        static POOL: std::sync::OnceLock<BoundedChannelReaderPool> = std::sync::OnceLock::new();
+        POOL.get_or_init(|| {
+            let (job_tx, job_rx) = std::sync::mpsc::channel();
+            Self {
+                job_tx,
+                job_rx: std::sync::Arc::new(std::sync::Mutex::new(job_rx)),
+                live_workers: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                busy_workers: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            }
+        })
+    }
+
+    #[cfg(test)]
+    fn live_worker_count(&self) -> usize {
+        self.live_workers.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn ensure_worker_capacity(&self) -> std::io::Result<()> {
+        use std::sync::atomic::Ordering;
+
+        let live = self.live_workers.load(Ordering::Acquire);
+        let busy = self.busy_workers.load(Ordering::Acquire);
+        if live > busy || live >= MAX_CHANNEL_LINE_WORKERS {
+            return Ok(());
+        }
+        if self
+            .live_workers
+            .compare_exchange(live, live + 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Ok(());
+        }
+
+        let rx = std::sync::Arc::clone(&self.job_rx);
+        let live_workers = std::sync::Arc::clone(&self.live_workers);
+        let busy_workers = std::sync::Arc::clone(&self.busy_workers);
+
+        struct WorkerCountGuard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+        impl Drop for WorkerCountGuard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+            }
+        }
+
+        if let Err(err) = std::thread::Builder::new()
+            .name("selfware-cancellable-line-reader".to_string())
+            .spawn(move || {
+                let _live_guard = WorkerCountGuard(live_workers);
+                loop {
+                    let next_job = {
+                        let guard = rx.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.recv()
+                    };
+                    let Ok((job_aborted, job)) = next_job else {
+                        break;
+                    };
+                    if job_aborted.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    struct BusyGuard<'a>(&'a std::sync::atomic::AtomicUsize);
+                    impl Drop for BusyGuard<'_> {
+                        fn drop(&mut self) {
+                            self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                        }
+                    }
+                    busy_workers.fetch_add(1, Ordering::AcqRel);
+                    let _busy = BusyGuard(&busy_workers);
+                    job();
+                }
+            })
+        {
+            self.live_workers.fetch_sub(1, Ordering::AcqRel);
+            return Err(std::io::Error::other(err));
+        }
+        Ok(())
+    }
+
+    fn submit(
+        &self,
+        job_aborted: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        job: BoxedChannelLineJob,
+    ) -> std::io::Result<()> {
+        self.ensure_worker_capacity()?;
+        self.job_tx
+            .send((job_aborted, job))
+            .map_err(|e| std::io::Error::other(format!("channel reader pool closed: {e}")))
+    }
+}
+
+/// Race a bounded channel-backed background OS line-reader against `answer_timeout`,
 /// explicit `cancel`, `registered_cancel`, and global [`crate::is_shutdown_requested`].
 ///
-/// Uses a dedicated OS thread + `tokio::sync::oneshot` rather than `spawn_blocking`
-/// so a non-Unix blocking `Read` (e.g. Windows `stdin().read(...)` or a never-returning
-/// reader mock) never pins a Tokio blocking-pool worker and returns
-/// `Err(io::ErrorKind::TimedOut)` immediately (`< 50ms`) when cancelled or timed out.
+/// Routes `std::io::Stdin` readers through the singleton unbuffered-outer
+/// [`stdin_channel_dispatcher`] (preventing 8 KiB `BufReader` line-slurping and
+/// thread proliferation) and executes generic `BufRead` streams on a bounded
+/// reusable worker pool ([`MAX_CHANNEL_LINE_WORKERS`]) so repeated cancellations
+/// never leak unbounded detached OS threads.
 pub(crate) async fn read_line_channel_cancellable<R, F>(
     reader_factory: F,
     answer_timeout: Option<tokio::time::Duration>,
@@ -411,7 +844,7 @@ where
     R: std::io::BufRead + Send + 'static,
     F: FnOnce() -> R + Send + 'static,
 {
-    use std::sync::atomic::Ordering;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     let is_cancelled = || {
         cancel.is_some_and(|c| c.load(Ordering::Acquire))
@@ -426,16 +859,38 @@ where
         ));
     }
 
+    if std::any::TypeId::of::<R>() == std::any::TypeId::of::<std::io::BufReader<std::io::Stdin>>()
+        || std::any::TypeId::of::<R>() == std::any::TypeId::of::<std::io::StdinLock<'static>>()
+    {
+        drop(reader_factory);
+        return stdin_channel_dispatcher()?
+            .read_line_cancellable(answer_timeout, cancel, registered_cancel)
+            .await;
+    }
+
     let (tx, rx) = tokio::sync::oneshot::channel::<std::io::Result<String>>();
-    std::thread::Builder::new()
-        .name("selfware-cancellable-line-reader".to_string())
-        .spawn(move || {
+    let job_aborted = std::sync::Arc::new(AtomicBool::new(false));
+    struct MarkJobAbortedOnDrop(std::sync::Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for MarkJobAbortedOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+    let _job_guard = MarkJobAbortedOnDrop(std::sync::Arc::clone(&job_aborted));
+    let worker_aborted = std::sync::Arc::clone(&job_aborted);
+
+    BoundedChannelReaderPool::global().submit(
+        job_aborted,
+        Box::new(move || {
+            if worker_aborted.load(Ordering::Acquire) {
+                return;
+            }
             let mut reader = reader_factory();
             let mut line = String::new();
             let res = reader.read_line(&mut line).map(|_| line);
             let _ = tx.send(res);
-        })
-        .map_err(std::io::Error::other)?;
+        }),
+    )?;
 
     await_line_receiver_cancellable(rx, answer_timeout, cancel, registered_cancel).await
 }
@@ -510,25 +965,43 @@ async fn await_line_receiver_cancellable(
 /// to cancel/timeout immediately via `tokio::select!` without waiting for `\n`/EOF,
 /// and discards any late line completed for an already-cancelled request ID so stale
 /// input never answers a later confirmation prompt.
-#[cfg_attr(all(unix, not(test)), allow(dead_code))]
 type ChannelDispatcherSlot = (
     u64,
     Option<tokio::sync::oneshot::Sender<std::io::Result<String>>>,
 );
 
-#[cfg_attr(all(unix, not(test)), allow(dead_code))]
 struct ChannelLineDispatcher {
     active_slot: std::sync::Arc<std::sync::Mutex<ChannelDispatcherSlot>>,
     wake_tx: std::sync::mpsc::Sender<u64>,
     next_id: std::sync::atomic::AtomicU64,
 }
 
-#[cfg_attr(all(unix, not(test)), allow(dead_code))]
 impl ChannelLineDispatcher {
+    #[cfg(test)]
     fn spawn<R, F>(reader_factory: F) -> std::io::Result<Self>
     where
         R: std::io::BufRead + Send + 'static,
         F: FnOnce() -> R + Send + 'static,
+    {
+        let mut reader_opt: Option<R> = None;
+        let mut factory_opt = Some(reader_factory);
+        Self::spawn_line_fn(move |line| {
+            let reader = match &mut reader_opt {
+                Some(r) => r,
+                None => {
+                    let init = factory_opt
+                        .take()
+                        .expect("ChannelLineDispatcher reader_factory initialized once");
+                    reader_opt.insert(init())
+                }
+            };
+            reader.read_line(line)
+        })
+    }
+
+    fn spawn_line_fn<G>(mut read_line_fn: G) -> std::io::Result<Self>
+    where
+        G: FnMut(&mut String) -> std::io::Result<usize> + Send + 'static,
     {
         let active_slot =
             std::sync::Arc::new(std::sync::Mutex::<ChannelDispatcherSlot>::new((0u64, None)));
@@ -537,7 +1010,6 @@ impl ChannelLineDispatcher {
         std::thread::Builder::new()
             .name("selfware-stdin-channel-dispatcher".to_string())
             .spawn(move || {
-                let mut reader = reader_factory();
                 while let Ok(mut req_id) = wake_rx.recv() {
                     while let Ok(newer_id) = wake_rx.try_recv() {
                         req_id = newer_id;
@@ -549,7 +1021,7 @@ impl ChannelLineDispatcher {
                         }
                     }
                     let mut line = String::new();
-                    let res = reader.read_line(&mut line).map(|_| line);
+                    let res = read_line_fn(&mut line).map(|_| line);
                     let mut guard = slot_worker.lock().unwrap_or_else(|e| e.into_inner());
                     if guard.0 == req_id {
                         if let Some(tx) = guard.1.take() {
@@ -604,12 +1076,15 @@ impl ChannelLineDispatcher {
     }
 }
 
-#[cfg(not(unix))]
-fn non_unix_stdin_dispatcher() -> std::io::Result<&'static ChannelLineDispatcher> {
+/// Singleton line-by-line `std::io::stdin().read_line(...)` dispatcher for non-TTY
+/// stdin pipes. Deliberately avoids wrapping `std::io::stdin()` in an outer 8 KiB
+/// `BufReader::new(std::io::stdin())` so subsequent lines remain in `std::io::Stdin`'s
+/// shared buffer instead of being slurped into a private buffer.
+fn stdin_channel_dispatcher() -> std::io::Result<&'static ChannelLineDispatcher> {
     static DISPATCHER: std::sync::OnceLock<Result<ChannelLineDispatcher, String>> =
         std::sync::OnceLock::new();
     match DISPATCHER.get_or_init(|| {
-        ChannelLineDispatcher::spawn(|| std::io::BufReader::new(std::io::stdin()))
+        ChannelLineDispatcher::spawn_line_fn(|line| std::io::stdin().read_line(line))
             .map_err(|e| e.to_string())
     }) {
         Ok(d) => Ok(d),
@@ -705,7 +1180,20 @@ pub(crate) async fn read_line_pausing_esc_bounded(
     }
     #[cfg(not(unix))]
     {
+        use std::io::IsTerminal;
         use std::sync::atomic::Ordering;
+
+        if std::io::stdin().is_terminal() {
+            return read_line_pausing_esc_polled_console(
+                esc_paused,
+                esc_pause_ack,
+                esc_deadline,
+                answer_timeout,
+                None,
+                read_line_polled_crossterm_console,
+            )
+            .await;
+        }
 
         let _pause_guard = EscPauseGuard::enter(esc_paused, esc_pause_ack);
         let registered_cancel = lookup_esc_pause_cancel_token(esc_paused);
@@ -731,7 +1219,7 @@ pub(crate) async fn read_line_pausing_esc_bounded(
         }
 
         let _ = crossterm::terminal::disable_raw_mode();
-        let dispatcher = non_unix_stdin_dispatcher()?;
+        let dispatcher = stdin_channel_dispatcher()?;
         match dispatcher
             .read_line_cancellable(answer_timeout, None, registered_cancel.as_deref())
             .await
@@ -1211,13 +1699,10 @@ impl Agent {
         // Reconstruct a minimal response_body from what we have. Streaming
         // never gives us back the original JSON — we build a faithful shape
         // that includes the assembled assistant message + reasoning_content
-        // + parsed tool calls + reconciled usage so the artifact mirrors the on-the-wire format.
-        let total_tokens = match (meta.prompt_tokens, meta.completion_tokens) {
-            (Some(p), Some(c)) => Some(p.saturating_add(c)),
-            (Some(p), None) => Some(p),
-            (None, Some(c)) => Some(c),
-            (None, None) => None,
-        };
+        // + parsed tool calls + reported wire usage. Never fabricate a
+        // positive `total_tokens` from `prompt_tokens + completion_tokens`
+        // when the provider omitted `total_tokens` or reported 0 (`AGENTS.md` Rules 3 & 4).
+        let total_tokens = meta.total_tokens.filter(|&t| t > 0);
         let response_body = serde_json::json!({
             "choices": [{
                 "index": 0,
@@ -4084,6 +4569,264 @@ mod esc_pause_guard_cancel_tests {
         assert!(
             disp_elapsed < Duration::from_millis(50),
             "ChannelLineDispatcher cancellation must return within < 50ms, took {disp_elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn polled_console_reader_handles_events_joins_before_esc_unpause_and_prevents_next_turn_theft(
+    ) {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        use std::collections::VecDeque;
+
+        // 1. Verify `handle_console_prompt_event` & `read_line_polled_console_with_source`
+        //    handle Char, Backspace, Event::Paste, Enter, Esc, and Ctrl+C cleanly.
+        let events = std::sync::Mutex::new(VecDeque::from(vec![
+            Event::Key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE)),
+            Event::Key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)),
+            Event::Key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE)),
+            Event::Paste("es\r\nnow".to_string()),
+            Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        ]));
+        let abort_never = AtomicBool::new(false);
+        let mut echoed = Vec::new();
+        let line = read_line_polled_console_with_source(
+            &abort_never,
+            |_, _| Ok(events.lock().unwrap().pop_front()),
+            &mut echoed,
+        )
+        .expect("polled console line read succeeds");
+        assert_eq!(line.as_deref(), Some("yes now\n"));
+
+        // Esc and Ctrl+C return `Ok(None)` without locking `std::io::stdin()`.
+        for cancel_ev in [
+            Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+        ] {
+            let mut sink = Vec::new();
+            let res = read_line_polled_console_with_source(
+                &abort_never,
+                |_, _| Ok(Some(cancel_ev.clone())),
+                &mut sink,
+            )
+            .unwrap();
+            assert_eq!(res, None);
+        }
+
+        // 2. `P1 #5a`: On cancellation/timeout, `read_line_pausing_esc_polled_console` MUST
+        //    signal `abort` and join the worker thread WHILE `esc_paused` is still `true`
+        //    (BEFORE `EscPauseGuard` drops and resets `esc_paused = false`), AND must leave
+        //    post-cancel queued events unconsumed (zero next-turn stdin theft!).
+        let esc_paused = Arc::new(AtomicBool::new(false));
+        let esc_pause_ack = Arc::new(AtomicBool::new(true));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let esc_paused_when_worker_exited = Arc::new(AtomicBool::new(false));
+        let worker_exited = Arc::new(AtomicBool::new(false));
+        let next_turn_queue = Arc::new(std::sync::Mutex::new(VecDeque::from(vec![Event::Key(
+            KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE),
+        )])));
+
+        let paused_for_worker = Arc::clone(&esc_paused);
+        let paused_at_exit_cl = Arc::clone(&esc_paused_when_worker_exited);
+        let worker_exited_cl = Arc::clone(&worker_exited);
+        let _queue_for_worker = Arc::clone(&next_turn_queue);
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let entered_cell = std::sync::Mutex::new(Some(entered_tx));
+
+        let cancel_cl = Arc::clone(&cancel);
+        let paused_cl = Arc::clone(&esc_paused);
+        let ack_cl = Arc::clone(&esc_pause_ack);
+
+        let reader_task = tokio::spawn(async move {
+            read_line_pausing_esc_polled_console(
+                &paused_cl,
+                &ack_cl,
+                Duration::from_millis(10),
+                Some(Duration::from_secs(10)),
+                Some(&cancel_cl),
+                move |abort_flag| {
+                    struct WorkerExitProbe {
+                        esc_paused: Arc<AtomicBool>,
+                        paused_at_exit: Arc<AtomicBool>,
+                        worker_exited: Arc<AtomicBool>,
+                    }
+                    impl Drop for WorkerExitProbe {
+                        fn drop(&mut self) {
+                            self.paused_at_exit
+                                .store(self.esc_paused.load(Ordering::Acquire), Ordering::Release);
+                            self.worker_exited.store(true, Ordering::Release);
+                        }
+                    }
+                    let _probe = WorkerExitProbe {
+                        esc_paused: paused_for_worker,
+                        paused_at_exit: paused_at_exit_cl,
+                        worker_exited: worker_exited_cl,
+                    };
+                    let mut sink = Vec::new();
+                    read_line_polled_console_with_source(
+                        abort_flag,
+                        |slice, ab| {
+                            if let Some(tx) = entered_cell.lock().unwrap().take() {
+                                let _ = tx.send(());
+                            }
+                            std::thread::sleep(slice.min(std::time::Duration::from_millis(10)));
+                            if ab.load(Ordering::Acquire) {
+                                return Ok(None);
+                            }
+                            // Only pop if not aborted; while waiting for user, nothing typed yet
+                            // until after cancellation fires.
+                            Ok(None)
+                        },
+                        &mut sink,
+                    )
+                },
+            )
+            .await
+        });
+
+        entered_rx.await.expect("polled worker entered poll loop");
+        assert!(esc_paused.load(Ordering::Acquire));
+
+        // Cancel prompt right before next-turn input arrives; worker must exit while
+        // `esc_paused == true` and leave `next_turn_queue` untouched.
+        cancel.store(true, Ordering::Release);
+        let outcome = reader_task.await.unwrap().unwrap();
+        assert_eq!(outcome, None);
+        assert!(
+            worker_exited.load(Ordering::Acquire),
+            "polled worker thread must have joined before read_line_pausing_esc_polled_console returned"
+        );
+        assert!(
+            esc_paused_when_worker_exited.load(Ordering::Acquire),
+            "worker thread MUST exit and join while esc_paused is STILL true (before EscPauseGuard drops)"
+        );
+        assert!(
+            !esc_paused.load(Ordering::Acquire),
+            "EscPauseGuard must reset esc_paused to false after worker join"
+        );
+        assert_eq!(
+            next_turn_queue.lock().unwrap().len(),
+            1,
+            "next-turn keystroke must remain untouched after prompt cancellation"
+        );
+    }
+
+    #[tokio::test]
+    async fn channel_line_dispatcher_avoids_outer_bufreader_slurp_and_pool_caps_workers() {
+        // 1. `ChannelLineDispatcher::spawn_line_fn` reads one line per prompt without slurping
+        //    subsequent lines into a private 8 KiB outer `BufReader`.
+        let shared_lines: Arc<std::sync::Mutex<std::collections::VecDeque<String>>> =
+            Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from(
+                vec!["y\n".to_string(), "next-repl-turn-command\n".to_string()],
+            )));
+        let lines_for_disp = Arc::clone(&shared_lines);
+        let disp = ChannelLineDispatcher::spawn_line_fn(move |out| {
+            let popped: Option<String> = lines_for_disp.lock().unwrap().pop_front();
+            match popped {
+                Some(s) => {
+                    out.push_str(&s);
+                    Ok(s.len())
+                }
+                None => Ok(0),
+            }
+        })
+        .expect("spawn_line_fn");
+
+        let prompt_answer = disp
+            .read_line_cancellable(Some(Duration::from_secs(1)), None, None)
+            .await
+            .expect("first line");
+        assert_eq!(prompt_answer, "y\n");
+        assert_eq!(
+            shared_lines.lock().unwrap().front().map(String::as_str),
+            Some("next-repl-turn-command\n"),
+            "subsequent REPL turn line must remain in shared input queue, never slurped"
+        );
+
+        // 2. Repeated cancellations on `read_line_channel_cancellable` never spawn more than
+        //    `MAX_CHANNEL_LINE_WORKERS` OS threads.
+        let gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        struct ReleaseGate(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+        impl Drop for ReleaseGate {
+            fn drop(&mut self) {
+                let (l, c) = &*self.0;
+                *l.lock().unwrap() = true;
+                c.notify_all();
+            }
+        }
+        struct BlockedRead(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+        impl std::io::Read for BlockedRead {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                let (l, c) = &*self.0;
+                let mut done = l.lock().unwrap();
+                while !*done {
+                    done = c.wait(done).unwrap();
+                }
+                Ok(0)
+            }
+        }
+        let _release = ReleaseGate(Arc::clone(&gate));
+        for _ in 0..(MAX_CHANNEL_LINE_WORKERS * 3) {
+            let g = Arc::clone(&gate);
+            let res = read_line_channel_cancellable(
+                move || std::io::BufReader::new(BlockedRead(g)),
+                Some(Duration::from_millis(3)),
+                None,
+                None,
+            )
+            .await;
+            assert!(res.is_err());
+        }
+        let live = BoundedChannelReaderPool::global().live_worker_count();
+        assert!(
+            live <= MAX_CHANNEL_LINE_WORKERS,
+            "BoundedChannelReaderPool must cap OS threads at <= {MAX_CHANNEL_LINE_WORKERS}, got {live}"
+        );
+    }
+
+    #[tokio::test]
+    async fn write_turn_artifact_serializes_unreported_total_tokens_as_null() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = crate::tools::workspace_root::WorkspaceRoot::fixed(tmp.path());
+        let mut cfg = Config {
+            endpoint: "http://127.0.0.1:9/v1".to_string(),
+            ..Config::default()
+        };
+        cfg.agent.disable_turn_artifacts = false;
+        cfg.safety.allowed_paths = vec!["./**".to_string()];
+        let mut agent = Agent::new(cfg).await.unwrap();
+
+        let meta_missing_total = crate::api::types::ChatMetadata {
+            request_body: serde_json::json!({"model": "test-model", "messages": []}),
+            prompt_tokens: Some(120),
+            completion_tokens: Some(30),
+            total_tokens: None,
+            finish_reason: Some("stop".to_string()),
+            ..Default::default()
+        };
+        crate::tools::workspace_root::scope(root, async {
+            agent
+                .write_turn_artifact(
+                    1,
+                    Some(&meta_missing_total),
+                    &[],
+                    super::turn_artifacts::AgentDecision::FinalAnswer {
+                        text: "done".to_string(),
+                    },
+                    "done",
+                    None,
+                )
+                .await;
+        })
+        .await;
+
+        let artifact_path = tmp.path().join(".selfware/turns/turn_0001.json");
+        let raw = std::fs::read_to_string(&artifact_path).expect("turn artifact written");
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed["response_body"]["usage"]["prompt_tokens"], 120);
+        assert_eq!(parsed["response_body"]["usage"]["completion_tokens"], 30);
+        assert!(
+            parsed["response_body"]["usage"]["total_tokens"].is_null(),
+            "unreported wire total_tokens must serialize as null rather than fabricating 150: {parsed}"
         );
     }
 }

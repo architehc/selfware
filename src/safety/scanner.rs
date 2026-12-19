@@ -329,12 +329,12 @@ impl SecretScanner {
             ),
             SecretPattern::new(
                 "Password in Code",
-                r#"(?i)(password|passwd|pwd|_pass)['"]?\s*[:=]\s*['"][^'"]{8,}['"]"#,
+                r#"(?i)[a-z0-9_.-]*(password|passwd|pwd|_pass)['"]?\s*[:=]\s*['"][^'"]{8,}['"]"#,
                 SecuritySeverity::High,
             ),
             SecretPattern::new(
                 "Bearer Token",
-                r"(?i)bearer\s+[a-zA-Z0-9_\-\.]+",
+                r"(?i)(?:\\[nrt]|\b)bearer\s+[a-zA-Z0-9_\-\.]+",
                 SecuritySeverity::High,
             ),
             SecretPattern::new(
@@ -1347,3 +1347,99 @@ pub struct ScannerStats {
 #[cfg(test)]
 #[path = "../../tests/unit/safety/scanner/scanner_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod s2_scanner_vocab_tests {
+    use super::*;
+
+    #[test]
+    fn scanner_and_redactors_cover_s2_pass_and_passphrase_assignments() {
+        let mut scanner = SecretScanner::new();
+        for scanner_sample in [
+            r#"DB_PASS = "Sup3rDbPass99!""#,
+            r#"REDIS_PASS: "RedisSecret[Pass123""#,
+            r#"SMTP_PASS = 'SmtpSecretPass456'"#,
+            r#"db_pass = "supersecret123""#,
+            r#"PGPASSWORD = 'MySuperSecretDBPass'"#,
+            r#"MasterUserPassword: "P@ssw0rd321_#ComplexCluster""#,
+            r#"basicAuthPassword: "Pr0m3th3us#Secure_2024!""#,
+            r#"searchOnlyApiKey: "0123456789abcdef0123456789abcdef""#,
+            r#"DDApiKey = "d8e4f1a2b3c4d5e6f7a8b9c0d1e2f3a4""#,
+            r#"--aws-meta: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY""#,
+            r#"aws_sec = 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY'"#,
+        ] {
+            let findings = scanner.scan_content(scanner_sample, None);
+            assert!(
+                !findings.is_empty(),
+                "SecretScanner missed `{scanner_sample}`"
+            );
+        }
+
+        for (redactor_sample, secret_val) in [
+            (r#"DB_PASS = "Sup3rDbPass99!""#, "Sup3rDbPass99!"),
+            (r#"DB_PASS=Sup3rDbPass99!"#, "Sup3rDbPass99!"),
+            (
+                r#"REDIS_PASS: "RedisSecret[Pass123""#,
+                "RedisSecret[Pass123",
+            ),
+            (r#"SMTP_PASS = 'SmtpSecretPass456'"#, "SmtpSecretPass456"),
+            (r#"PASS = "BarePassSecret789!""#, "BarePassSecret789!"),
+            (
+                r#"SSH_PASSPHRASE = "MySshKeyPassphrase99""#,
+                "MySshKeyPassphrase99",
+            ),
+            (
+                r#"SSH_PASSPHRASE=MySshKeyPassphrase99"#,
+                "MySshKeyPassphrase99",
+            ),
+            (
+                r#"PGP_PASSPHRASE = "correct horse battery staple""#,
+                "correct horse battery staple",
+            ),
+            (
+                r#"passphrase: "yamlPassphraseValue99""#,
+                "yamlPassphraseValue99",
+            ),
+            (r#"pass = "supersecret123""#, "supersecret123"),
+            (r#"db_pass = "supersecret123""#, "supersecret123"),
+            (r#"userPass = "supersecret123""#, "supersecret123"),
+            (r#"PASS_TOKEN = "supersecret123""#, "supersecret123"),
+            (r#"PGPASSWORD=MySuperSecretDBPass"#, "MySuperSecretDBPass"),
+        ] {
+            let log_redacted = crate::safety::redact::redact_secrets(redactor_sample);
+            assert!(
+                !log_redacted.contains(secret_val),
+                "redact_secrets leaked `{secret_val}` in `{redactor_sample}` -> `{log_redacted}`"
+            );
+            let model_redacted = crate::safety::redact::redact_for_model(
+                redactor_sample,
+                crate::safety::redact::RedactionContext::Generic,
+            );
+            assert!(
+                !model_redacted.content.contains(secret_val),
+                "redact_for_model leaked `{secret_val}` in `{redactor_sample}` -> `{}`",
+                model_redacted.content
+            );
+        }
+
+        for benign in [
+            r#"bypass = "enabled_mode_long_12345""#,
+            r#"compass = "north_by_northwest_123""#,
+            r#"surpass = "threshold_exceeded_123""#,
+            r#"multipass = "ubuntu_vm_instance_01""#,
+            r#"pass_count = "1234567890""#,
+        ] {
+            let findings = scanner.scan_content(benign, None);
+            assert!(
+                findings.is_empty(),
+                "SecretScanner false-matched benign `{benign}`: {findings:?}"
+            );
+            assert_eq!(crate::safety::redact::redact_secrets(benign), benign);
+        }
+        let render_benign = r#"render_pass = "opaque_shadow_geometry""#;
+        assert_eq!(
+            crate::safety::redact::redact_secrets(render_benign),
+            render_benign
+        );
+    }
+}

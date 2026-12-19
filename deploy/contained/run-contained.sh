@@ -255,15 +255,21 @@ resolve_work_mount_args() {
       ;;
   esac
   case "/${real_dir}/" in
-    *"/.ssh/"*|*"/.aws/"*|*"/.gnupg/"*|*"/.kube/"*|*"/.git/"*)
+    *"/.ssh/"*|*"/.aws/"*|*"/.gnupg/"*|*"/.kube/"*|*"/.git/"*|*"/.docker/"*|*"/.cargo/"*)
       echo "error: refusing sensitive credential or .git directory '$real_dir' for SELFWARE_CONTAINED_WORKDIR" >&2
       exit 1
       ;;
   esac
   if [ -e "$real_dir/.ssh" ] || [ -L "$real_dir/.ssh" ] || \
      [ -e "$real_dir/.aws" ] || [ -L "$real_dir/.aws" ] || \
-     [ -e "$real_dir/.gnupg" ] || [ -L "$real_dir/.gnupg" ]; then
-    echo "error: refusing directory containing sensitive credential dot-directories (.ssh/.aws/.gnupg): '$real_dir'" >&2
+     [ -e "$real_dir/.gnupg" ] || [ -L "$real_dir/.gnupg" ] || \
+     [ -e "$real_dir/.kube" ] || [ -L "$real_dir/.kube" ] || \
+     [ -e "$real_dir/.git" ] || [ -L "$real_dir/.git" ] || \
+     [ -e "$real_dir/.docker" ] || [ -L "$real_dir/.docker" ] || \
+     [ -e "$real_dir/.cargo/credentials" ] || [ -L "$real_dir/.cargo/credentials" ] || \
+     [ -e "$real_dir/.cargo/credentials.toml" ] || [ -L "$real_dir/.cargo/credentials.toml" ] || \
+     compgen -G "$real_dir/.cargo/credentials*" >/dev/null 2>&1; then
+    echo "error: refusing directory containing sensitive credential or VCS dot-directories (.ssh/.aws/.gnupg/.kube/.git/.docker/.cargo/credentials*): '$real_dir'" >&2
     exit 1
   fi
   if [ -n "${HOME:-}" ]; then
@@ -1250,12 +1256,49 @@ case "${1:-}" in
   build)
     unset SUDO_PW
     CONTAINER_RUNTIME="$(detect_container_runtime)"
-    cp "$SELFWARE_BIN" "$HERE/selfware-bullseye"
+    if [ ! -f "$SELFWARE_BIN" ]; then
+      echo "error: SELFWARE_BINARY '$SELFWARE_BIN' does not exist or is not a regular file" >&2
+      exit 1
+    fi
+    if [ -L "$HERE/selfware-bullseye" ]; then
+      rm -f "$HERE/selfware-bullseye"
+    fi
+    if [ ! -e "$HERE/selfware-bullseye" ] || [ ! "$SELFWARE_BIN" -ef "$HERE/selfware-bullseye" ]; then
+      cp "$SELFWARE_BIN" "$HERE/selfware-bullseye"
+    fi
+    if command -v sha256sum >/dev/null 2>&1; then
+      MEASURED_BIN_SHA256="$(sha256sum "$HERE/selfware-bullseye" | awk '{print tolower($1)}')"
+    elif command -v shasum >/dev/null 2>&1; then
+      MEASURED_BIN_SHA256="$(shasum -a 256 "$HERE/selfware-bullseye" | awk '{print tolower($1)}')"
+    else
+      echo "error: neither sha256sum nor shasum found to compute SELFWARE_BIN_SHA256" >&2
+      exit 1
+    fi
+    if [[ ! "$MEASURED_BIN_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+      echo "error: failed to compute 64-hex SHA-256 for '$HERE/selfware-bullseye'" >&2
+      exit 1
+    fi
+    if [ -n "${SELFWARE_BIN_SHA256:-}" ]; then
+      EXPECTED_BIN_SHA256="$(printf '%s' "$SELFWARE_BIN_SHA256" | tr '[:upper:]' '[:lower:]')"
+      if [[ ! "$EXPECTED_BIN_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+        echo "error: SELFWARE_BIN_SHA256 must be a 64-character hex SHA-256 digest" >&2
+        exit 1
+      fi
+      if [ "$EXPECTED_BIN_SHA256" != "$MEASURED_BIN_SHA256" ]; then
+        echo "error: staged binary SHA-256 ($MEASURED_BIN_SHA256) does not match SELFWARE_BIN_SHA256 ($EXPECTED_BIN_SHA256)" >&2
+        exit 1
+      fi
+      BIN_SHA256="$EXPECTED_BIN_SHA256"
+    else
+      BIN_SHA256="$MEASURED_BIN_SHA256"
+    fi
     FORMAT_ARGS=()
     if container_is_podman "$CONTAINER_RUNTIME"; then
       FORMAT_ARGS=("--format" "docker")
     fi
-    "$CONTAINER_RUNTIME" build "${FORMAT_ARGS[@]+"${FORMAT_ARGS[@]}"}" -t "$IMAGE" "$HERE"
+    "$CONTAINER_RUNTIME" build "${FORMAT_ARGS[@]+"${FORMAT_ARGS[@]}"}" \
+      --build-arg "SELFWARE_BIN_SHA256=${BIN_SHA256}" \
+      -t "$IMAGE" "$HERE"
     ;;
   lockdown)
     CONTAINER_RUNTIME="$(detect_container_runtime)"
@@ -1280,21 +1323,82 @@ case "${1:-}" in
     if ! "$CONTAINER_RUNTIME" network inspect "$NET_NAME" >/dev/null 2>&1; then
       "$CONTAINER_RUNTIME" network create --subnet "$NET_SUBNET" "$NET_NAME" >/dev/null
     fi
+    if ! inspect_containment_network "$CONTAINER_RUNTIME"; then
+      unset SUDO_PW
+      exit 1
+    fi
+    LOCKDOWN_IPV4_SUBNET="${ACTUAL_IPV4_SUBNET:-$NET_SUBNET}"
+
+    # Purge any pre-existing $COMMENT_TAG rules from iptables and ip6tables DOCKER-USER
+    # first so endpoint IP rotation or subnet updates do not leave stale ACCEPT/DROP rules.
+    if prev_v4_rules="$(run_sudo iptables -S DOCKER-USER 2>/dev/null)"; then
+      PREV_V4_TAGGED=()
+      while IFS= read -r v4_line; do
+        [ -n "$v4_line" ] || continue
+        match_rc=0
+        docker_user_rule_matches_tag "$v4_line" || match_rc=$?
+        if [ "$match_rc" -eq 2 ]; then
+          unset SUDO_PW
+          exit 1
+        elif [ "$match_rc" -eq 0 ]; then
+          PREV_V4_TAGGED+=("$v4_line")
+        fi
+      done <<< "$prev_v4_rules"
+      for v4_line in "${PREV_V4_TAGGED[@]+"${PREV_V4_TAGGED[@]}"}"; do
+        if ! tokenize_iptables_rule "$v4_line"; then
+          unset SUDO_PW
+          echo "error: malformed DOCKER-USER rule during lockdown refresh: $v4_line" >&2
+          exit 1
+        fi
+        rule_tokens=("${RULE_TOKENS[@]}")
+        run_iptables -D DOCKER-USER "${rule_tokens[@]:2}"
+      done
+    fi
+
+    if prev_v6_rules="$(run_sudo ip6tables -S DOCKER-USER 2>/dev/null)"; then
+      PREV_V6_TAGGED=()
+      while IFS= read -r v6_line; do
+        [ -n "$v6_line" ] || continue
+        match_rc=0
+        docker_user_rule_matches_tag "$v6_line" || match_rc=$?
+        if [ "$match_rc" -eq 2 ]; then
+          unset SUDO_PW
+          exit 1
+        elif [ "$match_rc" -eq 0 ]; then
+          PREV_V6_TAGGED+=("$v6_line")
+        fi
+      done <<< "$prev_v6_rules"
+      for v6_line in "${PREV_V6_TAGGED[@]+"${PREV_V6_TAGGED[@]}"}"; do
+        if ! tokenize_iptables_rule "$v6_line"; then
+          unset SUDO_PW
+          echo "error: malformed ip6tables DOCKER-USER rule during lockdown refresh: $v6_line" >&2
+          exit 1
+        fi
+        rule_tokens=("${RULE_TOKENS[@]}")
+        run_ip6tables -D DOCKER-USER "${rule_tokens[@]:2}"
+      done
+    elif [ "$NET_IPV6_ENABLED" = "true" ]; then
+      unset SUDO_PW
+      echo "error: network '$NET_NAME' has IPv6 enabled and ip6tables DOCKER-USER could not be inspected during lockdown" >&2
+      exit 1
+    fi
+
     echo "allowing TCP/$TARGET_PORT egress to: ${TARGET_IPS[*]}"
     # Insert subnet DROP ahead of Docker's default trailing RETURN rule first, then
     # insert port-scoped target ACCEPT rules at the top of DOCKER-USER ahead of DROP.
-    run_sudo iptables -C DOCKER-USER -s "$NET_SUBNET" -m comment --comment "$COMMENT_TAG" -j DROP 2>/dev/null || \
-      run_sudo iptables -I DOCKER-USER -s "$NET_SUBNET" -m comment --comment "$COMMENT_TAG" -j DROP
+    run_sudo iptables -I DOCKER-USER -s "$LOCKDOWN_IPV4_SUBNET" -m comment --comment "$COMMENT_TAG" -j DROP
     for ip in "${TARGET_IPS[@]}"; do
-      run_sudo iptables -C DOCKER-USER -s "$NET_SUBNET" -d "${ip}/32" -p tcp --dport "$TARGET_PORT" -m comment --comment "$COMMENT_TAG" -j ACCEPT 2>/dev/null || \
-        run_sudo iptables -I DOCKER-USER -s "$NET_SUBNET" -d "${ip}/32" -p tcp --dport "$TARGET_PORT" -m comment --comment "$COMMENT_TAG" -j ACCEPT
+      run_sudo iptables -I DOCKER-USER -s "$LOCKDOWN_IPV4_SUBNET" -d "${ip}/32" -p tcp --dport "$TARGET_PORT" -m comment --comment "$COMMENT_TAG" -j ACCEPT
     done
+    if [ "$NET_IPV6_ENABLED" = "true" ]; then
+      run_sudo ip6tables -I DOCKER-USER -s "$ACTUAL_IPV6_SUBNET" -m comment --comment "$COMMENT_TAG" -j DROP
+    fi
     if ! verify_lockdown_active "$CONTAINER_RUNTIME"; then
       unset SUDO_PW
       exit 1
     fi
     unset SUDO_PW
-    echo "egress locked to $TARGET_HOST:$TARGET_PORT (tcp) for $NET_SUBNET [$COMMENT_TAG]"
+    echo "egress locked to $TARGET_HOST:$TARGET_PORT (tcp) for $LOCKDOWN_IPV4_SUBNET [$COMMENT_TAG]"
     ;;
   unlock)
     rules="$(run_sudo iptables-save)"
@@ -1431,7 +1535,8 @@ case "${1:-}" in
     resolve_work_mount_args
     ENV_ARGS=(-e "SELFWARE_ENDPOINT=$SELFWARE_ENDPOINT")
     if [ "${SELFWARE_FORWARD_API_KEY:-0}" = "1" ] && [ -n "${SELFWARE_API_KEY:-}" ]; then
-      ENV_ARGS+=(-e "SELFWARE_API_KEY=$SELFWARE_API_KEY")
+      export SELFWARE_API_KEY
+      ENV_ARGS+=(-e SELFWARE_API_KEY)
     else
       ENV_ARGS+=(-e "SELFWARE_API_KEY=unused")
     fi

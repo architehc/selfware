@@ -98,16 +98,22 @@ private final class HangingTransferUrlProtocol: URLProtocol {
 
 final class ControlPlaneP0P1SecurityTests: XCTestCase {
     private let testSessionSecret = Data("selfware-paired-lan-secret-32byt".utf8)
-    private let testDesktopPubkeyHex = String(repeating: "ab", count: 32)
+    private let testDesktopKey = Curve25519.Signing.PrivateKey()
+    private let testHubId = "hub-test-desktop-v1"
+    private var testDesktopPubkeyHex: String {
+        MeshHexCodec.encodeHex(testDesktopKey.publicKey.rawRepresentation)
+    }
 
     private func makeVerifiedDecideAckData(
         for approval: MobilePendingApproval,
         decision: String = "once",
         toctouVerified: Bool = true,
         decidedAtMs: UInt64? = nil,
+        deviceId: String = "ios-selfware-mobile",
         cloudBytesSent: UInt64 = 0
     ) throws -> Data {
-        let ack = MeshDecideAckEnvelope(
+        let commitMs = decidedAtMs ?? UInt64(Date().timeIntervalSince1970 * 1000)
+        let ack = try MeshDecideAckEnvelope(
             status: "decided",
             approvalId: approval.approvalId,
             decision: decision,
@@ -117,8 +123,14 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
             biometricKeySignatureValid: true,
             hardwareAttestationVerified: true,
             biometricVerified: true,
-            decidedAtUnixMs: decidedAtMs ?? UInt64(Date().timeIntervalSince1970 * 1000),
+            decidedAtUnixMs: commitMs,
             cloudBytesSent: cloudBytesSent
+        ).signedByDesktopHub(
+            hubId: approval.hubId ?? testHubId,
+            deviceId: deviceId,
+            biometricChallengeNonce: approval.biometricChallengeNonce,
+            serverCommitTimestampMs: commitMs,
+            desktopPrivateKey: testDesktopKey
         )
         return try JSONEncoder().encode(ack)
     }
@@ -162,7 +174,7 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
         diff: String = "+ cargo test --lib",
         nonce: String = "9f8e7d6c5b4a39281726354455667788"
     ) -> MobilePendingApproval {
-        MobilePendingApproval(
+        let base = MobilePendingApproval(
             approvalId: id,
             toolName: toolName,
             riskLabel: "[executes command]",
@@ -175,6 +187,10 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
             serverNonce: nonce,
             isLocalPreview: false
         )
+        return (try? base.signedByDesktopHub(
+            hubId: testHubId,
+            desktopPrivateKey: testDesktopKey
+        )) ?? base
     }
 
     private func makeAuthenticatedHttpResponse(

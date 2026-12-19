@@ -24,7 +24,10 @@ pub use dashboard_widgets::{
     render_permission_overlay, render_status_bar, ActiveTool, DashboardState, LogEntry, LogLevel,
     SharedDashboardState, TuiEvent,
 };
-pub use garden_view::{render_garden_view, GardenAction, GardenFocus, GardenItem, GardenView};
+pub use garden_view::{
+    render_garden_view, render_garden_view_with_profile, GardenAction, GardenFocus, GardenItem,
+    GardenView,
+};
 pub use layout::{LayoutEngine, LayoutNode, LayoutPreset, Pane, PaneId, PaneType, SplitDirection};
 pub use markdown::MarkdownRenderer;
 pub use multichat::{handle_key as handle_multichat_key, MultiChatKeyAction, MultiChatTuiState};
@@ -83,19 +86,97 @@ pub fn signal_received() -> bool {
     SIGNAL_RECEIVED.load(Ordering::Relaxed) || crate::is_shutdown_requested()
 }
 
+/// True when explicit TUI `NO_COLOR` mode is active (`NO_COLOR` env var, `TERM=dumb`,
+/// or [`crate::ui::theme::set_no_color_enabled`]).
+pub fn is_tui_no_color_active() -> bool {
+    std::env::var_os("NO_COLOR").is_some()
+        || std::env::var("TERM")
+            .ok()
+            .is_some_and(|t| t.trim().eq_ignore_ascii_case("dumb"))
+        || crate::ui::theme::is_no_color_enabled()
+}
+
+/// True when TUI mouse capture (`EnableMouseCapture` / `DisableMouseCapture`)
+/// is permitted; `false` when `SELFWARE_KEYBOARD_ONLY=1`, `TERM=dumb`, or
+/// [`crate::ui::theme::set_keyboard_only_enabled`] is active so terminal
+/// screen readers and native text selection work unimpeded.
+pub fn should_enable_tui_mouse_capture() -> bool {
+    !crate::ui::theme::is_keyboard_only_mouse_disabled()
+}
+
+/// Pure deterministic predicate for testing `SELFWARE_KEYBOARD_ONLY=1` / `TERM=dumb`
+/// TUI mouse-capture bypass without mutating process-wide environment variables.
+pub fn should_enable_tui_mouse_capture_with<F>(env_lookup: F, global_latch: bool) -> bool
+where
+    F: Fn(&str) -> Option<String>,
+{
+    !(global_latch || crate::ui::theme::is_keyboard_only_env_requested(env_lookup))
+}
+
+/// Detect the active [`crate::ui::theme::TerminalAccessibilityProfile`] for TUI rendering,
+/// using `area_cols` (when provided) as the measured frame width.
+pub fn detect_tui_accessibility_profile(
+    area_cols: Option<u16>,
+) -> crate::ui::theme::TerminalAccessibilityProfile {
+    let mut profile = crate::ui::theme::TerminalAccessibilityProfile::detect();
+    profile.no_color = is_tui_no_color_active();
+    if let Some(cols) = area_cols.filter(|&w| w > 0) {
+        profile.columns = (cols as usize).clamp(
+            crate::ui::theme::TerminalAccessibilityProfile::MIN_COLUMNS,
+            crate::ui::theme::TerminalAccessibilityProfile::MAX_COLUMNS,
+        );
+    }
+    profile
+}
+
+/// Pure 7-bit ASCII border set (`+`, `-`, `|`) for `SELFWARE_ASCII=1` / `TERM=dumb`.
+pub const ASCII_BORDER_SET: ratatui::symbols::border::Set<'static> =
+    ratatui::symbols::border::Set {
+        top_left: "+",
+        top_right: "+",
+        bottom_left: "+",
+        bottom_right: "+",
+        vertical_left: "|",
+        vertical_right: "|",
+        horizontal_top: "-",
+        horizontal_bottom: "-",
+    };
+
+/// Select `ASCII_BORDER_SET` (`+ - |`) when `profile.ascii_only` is active,
+/// or `ratatui::symbols::border::PLAIN` otherwise.
+pub fn tui_border_set(
+    profile: &crate::ui::theme::TerminalAccessibilityProfile,
+) -> ratatui::symbols::border::Set<'static> {
+    if profile.ascii_only {
+        ASCII_BORDER_SET
+    } else {
+        ratatui::symbols::border::PLAIN
+    }
+}
+
 /// Restore terminal to its normal state.
 /// This is the same logic used in the panic hook and TuiTerminal::restore().
 /// Exposed as a standalone function so signal handlers can call it.
 pub fn restore_terminal_state() {
     let _ = disable_raw_mode();
-    let _ = execute!(
-        io::stdout(),
-        EndSynchronizedUpdate,
-        LeaveAlternateScreen,
-        DisableMouseCapture,
-        DisableBracketedPaste,
-        ShowCursor
-    );
+    if should_enable_tui_mouse_capture() {
+        let _ = execute!(
+            io::stdout(),
+            EndSynchronizedUpdate,
+            LeaveAlternateScreen,
+            DisableMouseCapture,
+            DisableBracketedPaste,
+            ShowCursor
+        );
+    } else {
+        let _ = execute!(
+            io::stdout(),
+            EndSynchronizedUpdate,
+            LeaveAlternateScreen,
+            DisableBracketedPaste,
+            ShowCursor
+        );
+    }
     crate::output::set_tui_active(false);
 }
 
@@ -132,7 +213,7 @@ impl TuiPalette {
     pub const WILT: Color = Color::Rgb(188, 108, 37);
     pub const FROST: Color = Color::Rgb(100, 100, 120);
 
-    /// Convert a colored::CustomColor to a ratatui Color
+    /// Convert a colored::CustomColor to a ratatui Color.
     fn to_ratatui_color(c: colored::CustomColor) -> Color {
         Color::Rgb(c.r, c.g, c.b)
     }
@@ -192,32 +273,62 @@ impl TuiPalette {
             .add_modifier(Modifier::BOLD)
     }
 
-    /// Style for selected items
+    /// Style for selected items (uses monochrome `REVERSED | BOLD` under `NO_COLOR`).
     pub fn selected_style() -> Style {
-        Style::default()
-            .bg(Self::success())
-            .fg(Self::PARCHMENT)
-            .add_modifier(Modifier::BOLD)
+        if is_tui_no_color_active() {
+            Style::default()
+                .fg(Color::Reset)
+                .add_modifier(Modifier::BOLD | Modifier::REVERSED)
+        } else {
+            Style::default()
+                .bg(Self::success())
+                .fg(Self::PARCHMENT)
+                .add_modifier(Modifier::BOLD)
+        }
     }
 
     /// Style for success messages
     pub fn success_style() -> Style {
-        Style::default().fg(Self::success())
+        if is_tui_no_color_active() {
+            Style::default()
+                .fg(Color::Reset)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Self::success())
+        }
     }
 
     /// Style for warning messages
     pub fn warning_style() -> Style {
-        Style::default().fg(Self::warning())
+        if is_tui_no_color_active() {
+            Style::default()
+                .fg(Color::Reset)
+                .add_modifier(Modifier::UNDERLINED)
+        } else {
+            Style::default().fg(Self::warning())
+        }
     }
 
     /// Style for error messages
     pub fn error_style() -> Style {
-        Style::default().fg(Self::error())
+        if is_tui_no_color_active() {
+            Style::default()
+                .fg(Color::Reset)
+                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+        } else {
+            Style::default().fg(Self::error())
+        }
     }
 
     /// Style for muted text
     pub fn muted_style() -> Style {
-        Style::default().fg(Self::muted())
+        if is_tui_no_color_active() {
+            Style::default()
+                .fg(Color::Reset)
+                .add_modifier(Modifier::DIM)
+        } else {
+            Style::default().fg(Self::muted())
+        }
     }
 
     /// Style for paths
@@ -259,6 +370,7 @@ impl io::Write for SyncBufferedStdout {
 pub struct TuiTerminal {
     terminal: Terminal<CrosstermBackend<SyncBufferedStdout>>,
     defer_flush: std::sync::Arc<AtomicBool>,
+    mouse_capture_active: bool,
 }
 
 impl TuiTerminal {
@@ -266,13 +378,24 @@ impl TuiTerminal {
     pub fn new() -> Result<Self> {
         enable_raw_mode()?;
         let mut stdout = io::stdout();
-        if let Err(e) = execute!(
-            stdout,
-            EnterAlternateScreen,
-            EnableMouseCapture,
-            EnableBracketedPaste,
-            HideCursor
-        ) {
+        let enable_mouse = should_enable_tui_mouse_capture();
+        let init_res = if enable_mouse {
+            execute!(
+                stdout,
+                EnterAlternateScreen,
+                EnableMouseCapture,
+                EnableBracketedPaste,
+                HideCursor
+            )
+        } else {
+            execute!(
+                stdout,
+                EnterAlternateScreen,
+                EnableBracketedPaste,
+                HideCursor
+            )
+        };
+        if let Err(e) = init_res {
             let _ = disable_raw_mode();
             return Err(e.into());
         }
@@ -309,6 +432,7 @@ impl TuiTerminal {
         Ok(Self {
             terminal,
             defer_flush,
+            mouse_capture_active: enable_mouse,
         })
     }
 
@@ -354,14 +478,20 @@ impl TuiTerminal {
     }
 
     /// Enable or disable TUI mouse capture at runtime (`Ctrl+M` / `/mouse`).
-    /// When disabled (`false`), the user can natively drag-select and copy text
-    /// anywhere on screen using their terminal's mouse cursor.
+    /// When disabled (`false`) or bypassed via `SELFWARE_KEYBOARD_ONLY=1`,
+    /// the user can natively drag-select and copy text anywhere on screen.
     pub fn set_mouse_capture(&mut self, enabled: bool) -> Result<()> {
         self.defer_flush.store(false, Ordering::Relaxed);
+        if !should_enable_tui_mouse_capture() {
+            self.mouse_capture_active = false;
+            return Ok(());
+        }
         if enabled {
             execute!(self.terminal.backend_mut(), EnableMouseCapture)?;
+            self.mouse_capture_active = true;
         } else {
             execute!(self.terminal.backend_mut(), DisableMouseCapture)?;
+            self.mouse_capture_active = false;
         }
         Ok(())
     }
@@ -371,13 +501,23 @@ impl TuiTerminal {
         crate::output::set_tui_active(false);
         self.defer_flush.store(false, Ordering::Relaxed);
         disable_raw_mode()?;
-        execute!(
-            self.terminal.backend_mut(),
-            EndSynchronizedUpdate,
-            LeaveAlternateScreen,
-            DisableMouseCapture,
-            DisableBracketedPaste
-        )?;
+        if self.mouse_capture_active && should_enable_tui_mouse_capture() {
+            execute!(
+                self.terminal.backend_mut(),
+                EndSynchronizedUpdate,
+                LeaveAlternateScreen,
+                DisableMouseCapture,
+                DisableBracketedPaste
+            )?;
+        } else {
+            execute!(
+                self.terminal.backend_mut(),
+                EndSynchronizedUpdate,
+                LeaveAlternateScreen,
+                DisableBracketedPaste
+            )?;
+        }
+        self.mouse_capture_active = false;
         self.terminal.show_cursor()?;
         self.terminal.backend_mut().flush()?;
         Ok(())
@@ -403,17 +543,320 @@ pub fn standard_layout(area: Rect) -> Vec<Rect> {
         .to_vec()
 }
 
-/// Create a split layout for chat and file explorer
+/// Create a split layout for chat and file explorer (saturating at `100%` so `left_percent > 100`
+/// never underflows `u16`).
 pub fn split_layout(area: Rect, left_percent: u16) -> (Rect, Rect) {
+    let clamped_left = left_percent.min(100);
     let chunks = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([
-            Constraint::Percentage(left_percent),
-            Constraint::Percentage(100 - left_percent),
+            Constraint::Percentage(clamped_left),
+            Constraint::Percentage(100u16.saturating_sub(clamped_left)),
         ])
         .split(area);
 
     (chunks[0], chunks[1])
+}
+
+/// Calculate narrow-safe pane rectangles for `area`.
+///
+/// When `area.width < 80` or `area.height < 14` (and not already zoomed), collapses
+/// multi-column sidebars into a clean single-column layout showing the focused
+/// interactive pane (with a compact `StatusBar` header when `area.height >= 11`)
+/// so prompts and chat input never clip or underflow `u16` down to `36x10` / `40x12`.
+/// Pressing `Tab` / `Shift+Tab` cycles which pane occupies the single column!
+pub fn calculate_accessible_pane_layouts(
+    layout_engine: &LayoutEngine,
+    area: Rect,
+) -> Vec<(PaneId, Rect)> {
+    if area.width == 0 || area.height == 0 {
+        return Vec::new();
+    }
+
+    if !layout_engine.is_zoomed() && (area.width < 80 || area.height < 14) {
+        let all_ids = layout_engine.pane_ids();
+        let status_id = all_ids.iter().copied().find(|id| {
+            layout_engine
+                .get_pane(*id)
+                .is_some_and(|p| p.visible && p.pane_type == PaneType::StatusBar)
+        });
+        let focused_interactive = layout_engine.focused().filter(|id| {
+            layout_engine
+                .get_pane(*id)
+                .is_some_and(|p| p.visible && p.pane_type != PaneType::StatusBar)
+        });
+        let active_id = focused_interactive
+            .or_else(|| {
+                all_ids.iter().copied().find(|id| {
+                    layout_engine
+                        .get_pane(*id)
+                        .is_some_and(|p| p.visible && p.pane_type == PaneType::Chat)
+                })
+            })
+            .or_else(|| layout_engine.focusable_pane_ids().into_iter().next());
+
+        let mut out = Vec::with_capacity(2);
+        match (status_id, active_id) {
+            (Some(sid), Some(aid)) if sid != aid && area.height >= 11 => {
+                let status_h = 3u16;
+                out.push((sid, Rect::new(area.x, area.y, area.width, status_h)));
+                out.push((
+                    aid,
+                    Rect::new(
+                        area.x,
+                        area.y.saturating_add(status_h),
+                        area.width,
+                        area.height.saturating_sub(status_h),
+                    ),
+                ));
+            }
+            (_, Some(aid)) => {
+                out.push((aid, area));
+            }
+            (Some(sid), None) => {
+                out.push((sid, area));
+            }
+            (None, None) => {}
+        }
+        return out;
+    }
+
+    let raw = layout_engine.calculate_layout(area);
+    let mut ordered = Vec::with_capacity(raw.len());
+    for id in layout_engine.pane_ids() {
+        if let Some(&rect) = raw.get(&id) {
+            if rect.width > 0 && rect.height > 0 {
+                ordered.push((id, rect));
+            }
+        }
+    }
+    ordered
+}
+
+/// Hit-test `(col, row)` against [`calculate_accessible_pane_layouts`] so mouse focus/scroll
+/// matches narrow-terminal single-column collapse as well as wide multi-pane layouts.
+pub fn pane_at_accessible(
+    layout_engine: &LayoutEngine,
+    area: Rect,
+    col: u16,
+    row: u16,
+) -> Option<(PaneId, Rect)> {
+    for (id, rect) in calculate_accessible_pane_layouts(layout_engine, area) {
+        if col >= rect.x
+            && col < rect.x.saturating_add(rect.width)
+            && row >= rect.y
+            && row < rect.y.saturating_add(rect.height)
+        {
+            return Some((id, rect));
+        }
+    }
+    None
+}
+
+fn ascii_chrome_single_cell_fallback(ch: char) -> Option<&'static str> {
+    Some(match ch {
+        '─' | '━' | '╌' | '╍' | '┄' | '┅' | '┈' | '┉' | '—' | '–' | '−' => {
+            "-"
+        }
+        '═' | '▒' => "=",
+        '│' | '┃' | '╎' | '╏' | '┆' | '┇' | '┊' | '┋' | '▌' => "|",
+        '┌' | '┐' | '└' | '┘' | '├' | '┤' | '┬' | '┴' | '┼' | '╭' | '╮' | '╰' | '╯' | '┏' | '┓'
+        | '┗' | '┛' | '┣' | '┫' | '┳' | '┻' | '╋' | '╞' | '╡' | '╟' | '╢' | '╠' | '╣' | '╤'
+        | '╥' | '╦' | '╧' | '╨' | '╩' | '╪' | '╫' | '╬' | '✓' | '✔' => "+",
+        '█' | '▓' | '▉' | '▊' | '▋' | '▁'..='▇' => "#",
+        '░' | '▍' | '▎' | '▏' | '…' => ".",
+        '·'
+        | '•'
+        | '▪'
+        | '▫'
+        | '◦'
+        | '∙'
+        | '●'
+        | '✦'
+        | '✧'
+        | '⋆'
+        | '∗'
+        | '\u{2800}'..='\u{28FF}' => "*",
+        '○' | '◌' | '◯' | '◐' | '◑' | '◓' | '◔' | '◕' => "o",
+        '▸' | '▶' | '►' | '▹' | '▷' | '❯' | '»' | '›' | '→' | '⟶' | '⇒' | '➔' | '➜' | '↪' => {
+            ">"
+        }
+        '◂' | '◀' | '◄' | '❮' | '«' | '‹' | '←' | '⟵' | '⇐' => "<",
+        '↑' | '⇡' | '▲' | '△' | '▴' | '▵' => "^",
+        '↓' | '⇣' | '▼' | '▽' | '▾' | '▿' => "v",
+        '◆' | '◇' | '◈' | '■' | '□' | '✿' | '❄' | '☀' | '♥' | '✨' => "*",
+        '✗' | '✘' | '✕' | '⚠' => "!",
+        'ℹ' => "i",
+        '‿' => "_",
+        '↳' => ">",
+        '◷' | '⏱' => "T",
+        '✎' => "E",
+        '⏪' => "<",
+        'φ' | 'Φ' => "P",
+        'λ' | 'Λ' => "L",
+        'Δ' | 'δ' => "D",
+        'μ' => "u",
+        'π' => "p",
+        '±' => "+",
+        '×' => "x",
+        '÷' => "/",
+        '°' => "o",
+        _ => return None,
+    })
+}
+
+fn ascii_chrome_wide_cell_fallback(ch: char) -> Option<(&'static str, &'static str)> {
+    Some(match ch {
+        '🦊' => ("s", "w"),
+        '💬' => (">", ">"),
+        '🌱' | '🌿' | '🍃' | '🌳' | '🌾' | '🌸' | '🌲' | '🌺' | '🍂' | '🥀' | '🍎' | '🥕'
+        | '🥬' => ("*", "*"),
+        '🔧' | '🛠' | '🔨' | '⚙' | '🎛' | '🔌' => (":", ":"),
+        '📋' | '📜' | '📝' | '📚' | '📊' | '📐' => ("[", "]"),
+        '✅' | '🟢' => ("O", "K"),
+        '❌' | '🚫' | '🔴' => ("E", "R"),
+        '🟡' | '⚡' | '💡' | '✨' => ("!", "!"),
+        '🔍' | '❓' | '🧭' => ("?", "?"),
+        '📦' | '💾' | '🧱' | '🧠' => ("#", "#"),
+        '⏳' | '⏱' => (".", "."),
+        '⏹' => ("|", "|"),
+        '📁' => ("D", "/"),
+        '📄' | '🖼' => ("F", ":"),
+        '🔗' => ("@", ">"),
+        '👑' | '🏅' | '🎯' | '🐝' | '🤖' | '🛡' => ("*", "*"),
+        '📨' | '📥' | '📡' => ("Q", ":"),
+        '🔁' | '🔄' => ("~", "~"),
+        '⏪' => ("<", "<"),
+        '🖥' | '🖱' => ("U", "I"),
+        '🗑' | '🧹' => ("X", "X"),
+        _ => return None,
+    })
+}
+
+/// Subtract `occluder` from a single `rect`, returning up to 4 non-overlapping sub-rectangles.
+fn subtract_single_rect(rect: Rect, occluder: Rect) -> Vec<Rect> {
+    let r_right = rect.x.saturating_add(rect.width);
+    let r_bottom = rect.y.saturating_add(rect.height);
+    let o_right = occluder.x.saturating_add(occluder.width);
+    let o_bottom = occluder.y.saturating_add(occluder.height);
+
+    let ix0 = rect.x.max(occluder.x);
+    let iy0 = rect.y.max(occluder.y);
+    let ix1 = r_right.min(o_right);
+    let iy1 = r_bottom.min(o_bottom);
+
+    if ix0 >= ix1 || iy0 >= iy1 {
+        return vec![rect];
+    }
+
+    let mut out = Vec::with_capacity(4);
+    if iy0 > rect.y {
+        out.push(Rect::new(rect.x, rect.y, rect.width, iy0 - rect.y));
+    }
+    if iy1 < r_bottom {
+        out.push(Rect::new(rect.x, iy1, rect.width, r_bottom - iy1));
+    }
+    if ix0 > rect.x {
+        out.push(Rect::new(rect.x, iy0, ix0 - rect.x, iy1 - iy0));
+    }
+    if ix1 < r_right {
+        out.push(Rect::new(ix1, iy0, r_right - ix1, iy1 - iy0));
+    }
+    out
+}
+
+fn subtract_rect_from_list(rects: &mut Vec<Rect>, occluder: Rect) {
+    if occluder.width == 0 || occluder.height == 0 || rects.is_empty() {
+        return;
+    }
+    let prev = std::mem::take(rects);
+    for r in prev {
+        for sub in subtract_single_rect(r, occluder) {
+            if sub.width > 0 && sub.height > 0 {
+                rects.push(sub);
+            }
+        }
+    }
+}
+
+/// Apply `NO_COLOR` monochrome normalization across all cells and `ascii_only`
+/// 7-bit UI-chrome sanitization (preserving UTF-8 user/model/workspace content byte-for-byte).
+pub fn apply_accessibility_to_buffer(
+    buf: &mut ratatui::buffer::Buffer,
+    profile: &crate::ui::theme::TerminalAccessibilityProfile,
+) {
+    apply_accessibility_to_buffer_preserving_content(buf, profile, &[]);
+}
+
+fn apply_accessibility_to_buffer_preserving_content(
+    buf: &mut ratatui::buffer::Buffer,
+    profile: &crate::ui::theme::TerminalAccessibilityProfile,
+    content_rects: &[Rect],
+) {
+    if !profile.no_color && !profile.ascii_only {
+        return;
+    }
+    let rect = buf.area;
+    for y in rect.y..rect.y.saturating_add(rect.height) {
+        let mut x = rect.x;
+        let max_x = rect.x.saturating_add(rect.width);
+        while x < max_x {
+            if profile.no_color {
+                let bg_highlighted = !matches!(buf[(x, y)].bg, Color::Reset | Color::Black);
+                buf[(x, y)].fg = Color::Reset;
+                buf[(x, y)].bg = Color::Reset;
+                if bg_highlighted {
+                    buf[(x, y)].modifier.insert(Modifier::REVERSED);
+                }
+            }
+
+            let in_content_rect = content_rects.iter().any(|r| {
+                x >= r.x
+                    && x < r.x.saturating_add(r.width)
+                    && y >= r.y
+                    && y < r.y.saturating_add(r.height)
+            });
+
+            if profile.ascii_only && !in_content_rect {
+                let sym = buf[(x, y)].symbol();
+                if !sym.is_ascii() {
+                    if let Some(first_ch) = sym.chars().next() {
+                        let disp_w = unicode_width::UnicodeWidthStr::width(sym);
+                        if disp_w >= 2 && x + 1 < max_x {
+                            if let Some((c0, c1)) = ascii_chrome_wide_cell_fallback(first_ch) {
+                                let style = buf[(x, y)].style();
+                                buf[(x, y)].set_symbol(c0);
+                                buf[(x + 1, y)] = ratatui::buffer::Cell::default();
+                                buf[(x + 1, y)].set_symbol(c1).set_style(style);
+                                if profile.no_color {
+                                    buf[(x + 1, y)].fg = Color::Reset;
+                                    buf[(x + 1, y)].bg = Color::Reset;
+                                }
+                                x += 2;
+                                continue;
+                            }
+                            // Non-chrome wide UTF-8 character (e.g. CJK filename/filter):
+                            // preserve byte-for-byte instead of replacing with `??`!
+                            if profile.no_color {
+                                for dx in 1..(disp_w as u16) {
+                                    if x + dx < max_x {
+                                        buf[(x + dx, y)].fg = Color::Reset;
+                                        buf[(x + dx, y)].bg = Color::Reset;
+                                    }
+                                }
+                            }
+                            x = x.saturating_add(disp_w.max(1) as u16);
+                            continue;
+                        } else if let Some(c0) = ascii_chrome_single_cell_fallback(first_ch) {
+                            buf[(x, y)].set_symbol(c0);
+                        }
+                        // Unknown single-cell UTF-8 content (e.g. `é`, `≤`, Cyrillic) is preserved byte-for-byte!
+                    }
+                }
+            }
+            x += 1;
+        }
+    }
 }
 
 /// True for high-frequency terminal events that carry no actionable state in TUI
@@ -551,6 +994,83 @@ fn truncate_for_display(input: &str, max_chars: usize) -> String {
     input.chars().take(max_chars).collect()
 }
 
+/// Truthful endpoint/event-stream connection state rendered in TUI status & tools panes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionState {
+    /// Initial idle state before any model response has arrived.
+    Idle,
+    /// Endpoint and agent event stream are actively connected.
+    Connected,
+    /// Endpoint error or agent event channel disconnected unexpectedly.
+    Disconnected,
+}
+
+/// Derive truthful [`ConnectionState`] from [`DashboardState`].
+pub fn connection_state_for_dashboard(state: &DashboardState) -> ConnectionState {
+    if state.connected {
+        ConnectionState::Connected
+    } else if state
+        .status_message
+        .to_ascii_lowercase()
+        .contains("disconnected")
+    {
+        ConnectionState::Disconnected
+    } else {
+        ConnectionState::Idle
+    }
+}
+
+/// Commit any non-empty visible partial assistant stream into the chat transcript
+/// with an explicit interruption marker (`marker`, e.g. `"[interrupted by error]"`),
+/// preserving `app.connected = false` so partial output is never silently lost.
+pub(crate) fn flush_partial_stream_on_interruption(app: &mut App, marker: &str) -> bool {
+    let has_visible_partial = app.streaming_assistant.as_deref().is_some_and(|raw| {
+        let trimmed = raw.trim();
+        !trimmed.is_empty() && !crate::agent::visible_response_text(trimmed).is_empty()
+    });
+    if has_visible_partial {
+        app.append_streaming(&format!("\n{marker}"));
+        app.commit_streaming();
+    } else {
+        app.clear_streaming();
+    }
+    app.connected = false;
+    app.refresh_status_line();
+    has_visible_partial
+}
+
+/// Transition both `App` and `SharedDashboardState` out of `"Endpoint Connected"`
+/// immediately when the agent event channel disconnects unexpectedly (`TryRecvError::Disconnected`).
+/// Idempotent across subsequent frame ticks via `already_disconnected` so logs never flood.
+pub(crate) fn handle_event_channel_disconnect(
+    app: &mut App,
+    pending_permission: &mut Option<crate::safety::confirm_view::PermissionPrompt>,
+    permission_body_scroll: &mut usize,
+    shared_state: &SharedDashboardState,
+    already_disconnected: &mut bool,
+) -> bool {
+    if *already_disconnected {
+        return false;
+    }
+    *already_disconnected = true;
+    flush_partial_stream_on_interruption(app, "[interrupted by disconnect]");
+    app.clear_progress();
+    app.status = "Disconnected".to_string();
+    app.refresh_status_line();
+    *pending_permission = None;
+    *permission_body_scroll = 0;
+    with_dashboard_state(shared_state, |state| {
+        state.connected = false;
+        state.active_tools.clear();
+        state.status_message = "Disconnected".to_string();
+        state.log(
+            LogLevel::Warning,
+            "Disconnected: agent event channel closed",
+        );
+    });
+    true
+}
+
 /// Apply one agent event to the chat/progress view (`app`).
 ///
 /// Extracted from the event loop so events HELD while the display is paused
@@ -581,7 +1101,7 @@ fn apply_agent_event(
             *pending_permission = None;
         }
         TuiEvent::AgentError { message } => {
-            app.clear_streaming();
+            flush_partial_stream_on_interruption(app, "[interrupted by error]");
             app.add_system_message(&format!("Error: {}", message));
             app.clear_progress();
             *pending_permission = None;
@@ -708,6 +1228,46 @@ pub(crate) fn permission_view_key(
         }
         KeyCode::End if view.open => {
             view.scroll_by(isize::MAX);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Scroll/view keys for the permission modal across BOTH `full_view` (`v`) and
+/// compact-terminal (`80x24`) overflowing approval bodies (`body_scroll`), so long
+/// proposed commands, paths, or diffs never clip unreachably when `full_view` is `None` or closed.
+pub(crate) fn permission_modal_scroll_key(
+    prompt: &mut crate::safety::confirm_view::PermissionPrompt,
+    body_scroll: &mut usize,
+    code: KeyCode,
+) -> bool {
+    if permission_view_key(prompt, code) {
+        return true;
+    }
+    match code {
+        KeyCode::Up | KeyCode::Char('k') => {
+            *body_scroll = body_scroll.saturating_sub(1);
+            true
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            *body_scroll = body_scroll.saturating_add(1);
+            true
+        }
+        KeyCode::PageUp => {
+            *body_scroll = body_scroll.saturating_sub(8);
+            true
+        }
+        KeyCode::PageDown => {
+            *body_scroll = body_scroll.saturating_add(8);
+            true
+        }
+        KeyCode::Home => {
+            *body_scroll = 0;
+            true
+        }
+        KeyCode::End => {
+            *body_scroll = usize::MAX;
             true
         }
         _ => false,
@@ -1389,6 +1949,7 @@ pub(crate) fn resolve_forgiving_slash_command(cmd: &str) -> (&str, Option<&'stat
         "/save" | "/dump" | "/out" => ("/export", Some("/export")),
         "/load" | "/ingest" | "/in" | "/attach" => ("/import", Some("/import")),
         "/select" | "/selection" | "/cursor" => ("/mouse", Some("/mouse")),
+        "/walkthrough" => ("/tour", Some("/tour")),
         "/orch" => ("/orchestrate", Some("/orchestrate")),
         "/subagents" => ("/subagent", Some("/subagent")),
         _ => (cmd, None),
@@ -1753,8 +2314,11 @@ pub fn run_tui_dashboard_with_events_and_supervisor(
     // y/n answer. While this is `Some`, normal key handling is suspended
     // and a modal is rendered instead (see the permission-modal block below).
     let mut pending_permission: Option<crate::safety::confirm_view::PermissionPrompt> = None;
+    let mut permission_body_scroll: usize = 0;
+    let mut event_channel_disconnected = false;
     let mut show_help = false;
     let mut help_scroll: usize = 0;
+    let mut aux_pane_scroll: usize = 0;
     let mut paused = false;
     // Display events received while `paused` are held here and replayed on
     // resume (permission prompts are never held — see the drain loop).
@@ -1809,6 +2373,9 @@ pub fn run_tui_dashboard_with_events_and_supervisor(
     with_dashboard_state(&shared_state, |state| {
         state.refresh_memory_stats();
         state.sandbox_enabled = task_control.is_sandbox_enabled();
+        if !should_enable_tui_mouse_capture() {
+            state.mouse_capture_enabled = false;
+        }
         state.log(LogLevel::Info, "Dashboard initialized");
         // Honest status: state the configured model rather than asserting a live
         // connection — no request has been sent yet, so "Connected" would be a lie.
@@ -1933,7 +2500,9 @@ pub fn run_tui_dashboard_with_events_and_supervisor(
                 .lock()
                 .map(|s| !s.active_tools.is_empty())
                 .unwrap_or(false);
+            let anim_profile = detect_tui_accessibility_profile(None);
             let animate = !paused
+                && !anim_profile.reduced_motion
                 && (app.state == AppState::RunningTask
                     || app.streaming_assistant.is_some()
                     || has_active_tools
@@ -1985,17 +2554,40 @@ pub fn run_tui_dashboard_with_events_and_supervisor(
                         held_events.push(event);
                         continue;
                     }
+                    if matches!(
+                        event,
+                        TuiEvent::PermissionRequested { .. }
+                            | TuiEvent::PermissionDismissed
+                            | TuiEvent::AgentCompleted { .. }
+                            | TuiEvent::AgentCompletedWithCaveat { .. }
+                            | TuiEvent::AgentError { .. }
+                            | TuiEvent::RunOutcome { .. }
+                    ) {
+                        permission_body_scroll = 0;
+                    }
+                    event_channel_disconnected = false;
                     apply_agent_event(&mut app, &mut pending_permission, &event);
                     with_dashboard_state(&shared_state, |state| state.process_event(event));
                     needs_redraw = true;
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    // Sender dropped, log and continue
-                    with_dashboard_state(&shared_state, |state| {
-                        state.log(LogLevel::Warning, "Event channel disconnected");
-                    });
-                    needs_redraw = true;
+                    if paused && !held_events.is_empty() {
+                        paused = false;
+                        for held in held_events.drain(..) {
+                            apply_agent_event(&mut app, &mut pending_permission, &held);
+                            with_dashboard_state(&shared_state, |state| state.process_event(held));
+                        }
+                    }
+                    if handle_event_channel_disconnect(
+                        &mut app,
+                        &mut pending_permission,
+                        &mut permission_body_scroll,
+                        &shared_state,
+                        &mut event_channel_disconnected,
+                    ) {
+                        needs_redraw = true;
+                    }
                     break;
                 }
             }
@@ -2011,13 +2603,14 @@ pub fn run_tui_dashboard_with_events_and_supervisor(
         {
             app.clear_progress();
             pending_permission = None;
+            permission_body_scroll = 0;
             needs_redraw = true;
         }
 
         // Only redraw if enough time has passed and something changed
         if needs_redraw && last_draw.elapsed() >= min_draw_interval {
             if let Ok(term_rect) = terminal.size() {
-                let layouts = layout_engine.calculate_layout(term_rect);
+                let layouts = calculate_accessible_pane_layouts(&layout_engine, term_rect);
                 if let Some(logs_h) = layouts.iter().find_map(|(id, r)| {
                     layout_engine
                         .get_pane(*id)
@@ -2038,19 +2631,8 @@ pub fn run_tui_dashboard_with_events_and_supervisor(
                     let chat_inner = ratatui::widgets::Block::default()
                         .borders(ratatui::widgets::Borders::ALL)
                         .inner(chat_rect);
-                    let in_h = app::multiline_input_box_height(
-                        &app.input,
-                        chat_inner.width,
-                        chat_inner.height,
-                    );
-                    let chat_chunks = Layout::default()
-                        .direction(Direction::Vertical)
-                        .constraints([Constraint::Min(3), Constraint::Length(in_h)])
-                        .split(chat_inner);
-                    app.sync_chat_viewport(
-                        chat_chunks[0].width as usize,
-                        chat_chunks[0].height as usize,
-                    );
+                    let (msg_rect, _) = compute_chat_inner_regions(&app.input, chat_inner);
+                    app.sync_chat_viewport(msg_rect.width as usize, msg_rect.height as usize);
                 }
             }
             // Get a copy of the dashboard state for rendering
@@ -2058,121 +2640,33 @@ pub fn run_tui_dashboard_with_events_and_supervisor(
 
             // Render the dashboard atomically with synchronized output
             let modal_blocks_chat_cursor = app.state == AppState::Palette
+                || matches!(app.state, AppState::Confirming(_))
                 || show_help
                 || pending_permission.is_some()
                 || tasks_pane.is_some()
                 || phi_arena_pane.is_some();
             terminal.draw_synchronized(|frame| {
-                let area = frame.area();
-                let pane_layouts = layout_engine.calculate_layout(area);
-
-                for (pane_id, pane_area) in &pane_layouts {
-                    if let Some(pane) = layout_engine.get_pane(*pane_id) {
-                        match pane.pane_type {
-                            PaneType::StatusBar => {
-                                render_status_bar(frame, *pane_area, &dashboard_state);
-                            }
-                            PaneType::Chat => {
-                                render_chat_pane(
-                                    frame,
-                                    *pane_area,
-                                    &app,
-                                    pane.focused && !modal_blocks_chat_cursor,
-                                );
-                            }
-                            PaneType::GardenHealth => {
-                                render_garden_health_pane(
-                                    frame,
-                                    *pane_area,
-                                    &dashboard_state,
-                                    pane.focused,
-                                );
-                            }
-                            PaneType::ActiveTools => {
-                                render_active_tools_pane(
-                                    frame,
-                                    *pane_area,
-                                    &dashboard_state,
-                                    pane.focused,
-                                );
-                            }
-                            PaneType::Logs => {
-                                render_logs_pane(frame, *pane_area, &dashboard_state, pane.focused);
-                            }
-                            PaneType::GardenView => {
-                                render_garden_view(
-                                    frame,
-                                    *pane_area,
-                                    &mut garden_view,
-                                    pane.focused,
-                                );
-                            }
-                            PaneType::PhiArena => {
-                                let inline_arena = inline_arena_pane.get_or_insert_with(|| {
-                                    phi_arena::PhiArenaPane::new(cwd.clone())
-                                });
-                                phi_arena::render_phi_arena(
-                                    frame,
-                                    *pane_area,
-                                    inline_arena,
-                                    pane.focused,
-                                );
-                            }
-                            PaneType::Editor => {
-                                render_editor_pane(frame, *pane_area, pane);
-                            }
-                            PaneType::Terminal => {
-                                render_terminal_pane(frame, *pane_area, pane, &dashboard_state);
-                            }
-                            PaneType::Explorer => {
-                                render_explorer_pane(frame, *pane_area, pane);
-                            }
-                            PaneType::Diff => {
-                                render_diff_pane(frame, *pane_area, pane, &dashboard_state);
-                            }
-                            PaneType::Debug => {
-                                render_debug_pane(frame, *pane_area, pane, &dashboard_state);
-                            }
-                            PaneType::Help => {
-                                render_help_pane(frame, *pane_area, pane);
-                            }
-                        }
-                    }
-                }
-
-                if app.state == AppState::Palette {
-                    app.render_palette(frame, area);
-                }
-
-                if show_help {
-                    render_help_overlay_scrolled(frame, area, help_scroll);
-                }
-
-                if paused {
-                    render_pause_indicator(frame, area);
-                }
-
-                if let Some(pane) = tasks_pane.as_mut() {
-                    let view = tasks_view::build_view(&tasks_inputs, &pane.nav);
-                    pane.sync_viewport(area, &view);
-                    let mut synced_view = tasks_view::build_view(&tasks_inputs, &pane.nav);
-                    synced_view.log_warning = pane.log_warning.clone();
-                    tasks_view::render(
-                        frame,
-                        area,
-                        &synced_view,
-                        pane.editor.as_ref(),
-                        pane.status.as_deref(),
-                    );
-                }
-
-                if let Some(pane) = phi_arena_pane.as_mut() {
-                    phi_arena::render_phi_arena_modal(frame, area, pane);
-                }
-
-                if let Some(prompt) = &pending_permission {
-                    render_permission_overlay(frame, area, prompt);
-                }
+                let profile = detect_tui_accessibility_profile(Some(frame.area().width));
+                render_dashboard_frame_with_profile_and_perm_scroll(
+                    frame,
+                    &layout_engine,
+                    &app,
+                    &dashboard_state,
+                    &mut garden_view,
+                    &cwd,
+                    &mut inline_arena_pane,
+                    modal_blocks_chat_cursor,
+                    show_help,
+                    help_scroll,
+                    aux_pane_scroll,
+                    paused,
+                    tasks_pane.as_mut(),
+                    &tasks_inputs,
+                    phi_arena_pane.as_mut(),
+                    pending_permission.as_ref(),
+                    permission_body_scroll,
+                    &profile,
+                );
             })?;
             last_draw = Instant::now();
             needs_redraw = false;
@@ -2207,13 +2701,15 @@ pub fn run_tui_dashboard_with_events_and_supervisor(
             continue;
         }
         if let Some(Event::Mouse(mouse)) = next_event {
-            if should_accept_dashboard_mouse_event(
-                show_help,
-                pending_permission.is_some(),
-                tasks_pane.is_some(),
-                phi_arena_pane.is_some(),
-                &app.state,
-            ) {
+            if should_enable_tui_mouse_capture()
+                && should_accept_dashboard_mouse_event(
+                    show_help,
+                    pending_permission.is_some(),
+                    tasks_pane.is_some(),
+                    phi_arena_pane.is_some(),
+                    &app.state,
+                )
+            {
                 let term_area = terminal.size().unwrap_or_else(|_| Rect::new(0, 0, 120, 40));
                 if handle_dashboard_mouse_event_with_gen(
                     mouse,
@@ -2231,10 +2727,171 @@ pub fn run_tui_dashboard_with_events_and_supervisor(
             continue;
         }
         if let Some(Event::Key(key)) = next_event {
-            if key.kind == crossterm::event::KeyEventKind::Release {
-                continue;
+            let term_area = terminal.size().unwrap_or_else(|_| Rect::new(0, 0, 120, 40));
+            let key_env = TuiKeyEnv {
+                cwd: &cwd,
+                shared_state: &shared_state,
+                user_input_tx: &user_input_tx,
+                permission_response_tx: &permission_response_tx,
+                reap_tx: &reap_tx,
+                git_cmd_tx: &git_cmd_tx,
+                subagent_cmd_tx: &subagent_cmd_tx,
+                cancel_token: &cancel_token,
+                task_control: &task_control,
+                supervisor_handle: &supervisor_handle,
+            };
+            let session = TuiKeySession {
+                app,
+                layout_engine,
+                garden_view,
+                garden_scan_gen,
+                pending_permission,
+                permission_body_scroll,
+                show_help,
+                help_scroll,
+                aux_pane_scroll,
+                paused,
+                held_events,
+                quit_armed_at,
+                tasks_pane,
+                tasks_inputs,
+                tasks_refreshed,
+                phi_arena_pane,
+                inline_arena_pane,
+                phi_arena_refreshed,
+            };
+            let (next_session, outcome) =
+                session.dispatch_key_owned(key, term_area, &key_env, |en| {
+                    let _ = terminal.set_mouse_capture(en);
+                });
+            TuiKeySession {
+                app,
+                layout_engine,
+                garden_view,
+                garden_scan_gen,
+                pending_permission,
+                permission_body_scroll,
+                show_help,
+                help_scroll,
+                aux_pane_scroll,
+                paused,
+                held_events,
+                quit_armed_at,
+                tasks_pane,
+                tasks_inputs,
+                tasks_refreshed,
+                phi_arena_pane,
+                inline_arena_pane,
+                phi_arena_refreshed,
+            } = next_session;
+            match outcome {
+                ProductionKeyDispatchOutcome::Ignored => continue,
+                ProductionKeyDispatchOutcome::Handled => {
+                    needs_redraw = true;
+                }
+                ProductionKeyDispatchOutcome::Exit => break,
             }
-            needs_redraw = true;
+        }
+    }
+
+    cancel_token.store(true, Ordering::Relaxed);
+    task_control.set_tui_clarification_enabled(false);
+    terminal.restore()?;
+    Ok(())
+}
+
+/// Result of dispatching one key event through the production TUI key loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProductionKeyDispatchOutcome {
+    /// Key event was ignored (e.g. `KeyEventKind::Release`).
+    Ignored,
+    /// Key event was processed; frame should redraw.
+    Handled,
+    /// Session requested clean shutdown (`Ctrl+C`, confirmed quit, `/quit`).
+    Exit,
+}
+
+/// Shared channels and environment handles borrowed by [`TuiKeySession::dispatch_key_owned`].
+pub(crate) struct TuiKeyEnv<'a> {
+    pub cwd: &'a std::path::PathBuf,
+    pub shared_state: &'a SharedDashboardState,
+    pub user_input_tx: &'a std::sync::mpsc::Sender<String>,
+    pub permission_response_tx:
+        &'a std::sync::mpsc::Sender<crate::safety::confirm_view::PermissionAnswer>,
+    pub reap_tx: &'a std::sync::mpsc::Sender<String>,
+    pub git_cmd_tx: &'a std::sync::mpsc::Sender<String>,
+    pub subagent_cmd_tx: &'a std::sync::mpsc::Sender<String>,
+    pub cancel_token: &'a std::sync::Arc<AtomicBool>,
+    pub task_control: &'a crate::lifecycle::control::TaskControl,
+    pub supervisor_handle: &'a Option<TuiSupervisorHandle>,
+}
+
+/// Mutable UI state owned across turns of the production TUI dashboard key loop.
+pub(crate) struct TuiKeySession {
+    pub app: App,
+    pub layout_engine: LayoutEngine,
+    pub garden_view: garden_view::GardenView,
+    pub garden_scan_gen: u64,
+    pub pending_permission: Option<crate::safety::confirm_view::PermissionPrompt>,
+    pub permission_body_scroll: usize,
+    pub show_help: bool,
+    pub help_scroll: usize,
+    pub aux_pane_scroll: usize,
+    pub paused: bool,
+    pub held_events: Vec<TuiEvent>,
+    pub quit_armed_at: Option<Instant>,
+    pub tasks_pane: Option<tasks_view::TasksPane>,
+    pub tasks_inputs: tasks_view::TasksInputs,
+    pub tasks_refreshed: Instant,
+    pub phi_arena_pane: Option<phi_arena::PhiArenaPane>,
+    pub inline_arena_pane: Option<phi_arena::PhiArenaPane>,
+    pub phi_arena_refreshed: Instant,
+}
+
+impl TuiKeySession {
+    /// Dispatch a single [`crossterm::event::KeyEvent`] through the production TUI key loop.
+    pub(crate) fn dispatch_key_owned(
+        self,
+        key: crossterm::event::KeyEvent,
+        term_area: Rect,
+        env: &TuiKeyEnv<'_>,
+        mut set_mouse_capture: impl FnMut(bool),
+    ) -> (Self, ProductionKeyDispatchOutcome) {
+        let Self {
+            mut app,
+            mut layout_engine,
+            mut garden_view,
+            mut garden_scan_gen,
+            mut pending_permission,
+            mut permission_body_scroll,
+            mut show_help,
+            mut help_scroll,
+            mut aux_pane_scroll,
+            mut paused,
+            mut held_events,
+            mut quit_armed_at,
+            mut tasks_pane,
+            mut tasks_inputs,
+            mut tasks_refreshed,
+            mut phi_arena_pane,
+            mut inline_arena_pane,
+            mut phi_arena_refreshed,
+        } = self;
+        let cwd = env.cwd.clone();
+        let shared_state = env.shared_state.clone();
+        let user_input_tx = env.user_input_tx.clone();
+        let permission_response_tx = env.permission_response_tx.clone();
+        let reap_tx = env.reap_tx.clone();
+        let git_cmd_tx = env.git_cmd_tx.clone();
+        let subagent_cmd_tx = env.subagent_cmd_tx.clone();
+        let cancel_token = env.cancel_token.clone();
+        let task_control = env.task_control.clone();
+        let supervisor_handle = env.supervisor_handle.clone();
+
+        let outcome = 'key_dispatch: {
+            if key.kind == crossterm::event::KeyEventKind::Release {
+                break 'key_dispatch ProductionKeyDispatchOutcome::Ignored;
+            }
 
             // Top-level exit confirmation modal (`AppState::Confirming`) takes precedence
             // over ALL overlays, global shortcuts (`Ctrl+F`, `Ctrl+T`, `?`, ` `, `q`),
@@ -2246,22 +2903,24 @@ pub fn run_tui_dashboard_with_events_and_supervisor(
                     with_dashboard_state(&shared_state, |state| {
                         state.log(LogLevel::Info, "Shutting down...");
                     });
-                    break;
+                    break 'key_dispatch ProductionKeyDispatchOutcome::Exit;
                 }
-                continue;
+                break 'key_dispatch ProductionKeyDispatchOutcome::Handled;
             }
 
             // A permission modal takes over all key input until answered --
             // it must never fall through to chat input, quit handling, etc.
             if let Some(mut prompt) = pending_permission.take() {
                 use crate::safety::confirm_view::PermissionAnswer;
-                // Paging the full diff keeps the modal open, unanswered.
-                if permission_view_key(&mut prompt, key.code) {
+                // Paging the full diff or scrolling overflowing compact-terminal body rows
+                // keeps the modal open, unanswered.
+                if permission_modal_scroll_key(&mut prompt, &mut permission_body_scroll, key.code) {
                     pending_permission = Some(prompt);
-                    continue;
+                    break 'key_dispatch ProductionKeyDispatchOutcome::Handled;
                 }
                 match permission_key_answer(&prompt, key.code) {
                     Some(answer) => {
+                        permission_body_scroll = 0;
                         let _ = permission_response_tx.send(answer);
                         let (level, verb) = match answer {
                             PermissionAnswer::Deny => (LogLevel::Warning, "Denied"),
@@ -2290,7 +2949,7 @@ pub fn run_tui_dashboard_with_events_and_supervisor(
                         pending_permission = Some(prompt);
                     }
                 }
-                continue;
+                break 'key_dispatch ProductionKeyDispatchOutcome::Handled;
             }
 
             // Ctrl+F opens / closes the Phi Fox Arena & Debt Slayer modal.
@@ -2299,7 +2958,7 @@ pub fn run_tui_dashboard_with_events_and_supervisor(
                     phi_arena_refreshed = Instant::now();
                     phi_arena_pane = Some(phi_arena::PhiArenaPane::new(cwd.clone()));
                 }
-                continue;
+                break 'key_dispatch ProductionKeyDispatchOutcome::Handled;
             }
             if let Some(pane) = phi_arena_pane.as_mut() {
                 let ctrl_c =
@@ -2376,7 +3035,7 @@ pub fn run_tui_dashboard_with_events_and_supervisor(
                         }
                         None => {}
                     }
-                    continue;
+                    break 'key_dispatch ProductionKeyDispatchOutcome::Handled;
                 }
             }
 
@@ -2389,7 +3048,7 @@ pub fn run_tui_dashboard_with_events_and_supervisor(
                     pane.log_warning = warn;
                     tasks_pane = Some(pane);
                 }
-                continue;
+                break 'key_dispatch ProductionKeyDispatchOutcome::Handled;
             }
             // While the Tasks pane is open it owns the keyboard (Ctrl+C
             // still quits).
@@ -2412,7 +3071,7 @@ pub fn run_tui_dashboard_with_events_and_supervisor(
                             }
                             Ok(None) => {}
                         }
-                        continue;
+                        break 'key_dispatch ProductionKeyDispatchOutcome::Handled;
                     }
                     match pane.on_key(key, &tasks_inputs, &task_control) {
                         Some(tasks_view::PaneAction::Close) => tasks_pane = None,
@@ -2433,7 +3092,7 @@ pub fn run_tui_dashboard_with_events_and_supervisor(
                     }
                     // A request may have changed what the pane shows.
                     tasks_refreshed = Instant::now() - Duration::from_secs(5);
-                    continue;
+                    break 'key_dispatch ProductionKeyDispatchOutcome::Handled;
                 }
             }
 
@@ -2442,7 +3101,7 @@ pub fn run_tui_dashboard_with_events_and_supervisor(
             if show_help {
                 if key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL {
                     cancel_token.store(true, Ordering::Relaxed);
-                    break;
+                    break 'key_dispatch ProductionKeyDispatchOutcome::Exit;
                 }
                 match key.code {
                     KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') => {
@@ -2466,7 +3125,7 @@ pub fn run_tui_dashboard_with_events_and_supervisor(
                     }
                     _ => {}
                 }
-                continue;
+                break 'key_dispatch ProductionKeyDispatchOutcome::Handled;
             }
 
             let focused_pane_type = layout_engine
@@ -2494,7 +3153,7 @@ pub fn run_tui_dashboard_with_events_and_supervisor(
                     with_dashboard_state(&shared_state, |state| {
                         state.log(LogLevel::Info, "Shutting down...");
                     });
-                    break;
+                    break 'key_dispatch ProductionKeyDispatchOutcome::Exit;
                 }
                 QuitDecision::Armed => {
                     with_dashboard_state(&shared_state, |state| {
@@ -2503,7 +3162,7 @@ pub fn run_tui_dashboard_with_events_and_supervisor(
                             "Press q again within 2s to quit (or Ctrl+C to force quit).",
                         )
                     });
-                    continue;
+                    break 'key_dispatch ProductionKeyDispatchOutcome::Handled;
                 }
                 QuitDecision::None => {}
             }
@@ -2533,7 +3192,7 @@ pub fn run_tui_dashboard_with_events_and_supervisor(
                         &mut app,
                         &shared_state,
                     );
-                    continue;
+                    break 'key_dispatch ProductionKeyDispatchOutcome::Handled;
                 }
                 if !matches!(
                     key.code,
@@ -2545,7 +3204,7 @@ pub fn run_tui_dashboard_with_events_and_supervisor(
                         | KeyCode::Char('-')
                         | KeyCode::Char('_')
                 ) {
-                    continue;
+                    break 'key_dispatch ProductionKeyDispatchOutcome::Handled;
                 }
             }
 
@@ -2636,39 +3295,60 @@ pub fn run_tui_dashboard_with_events_and_supervisor(
                                 );
                             }
                         }
-                        continue;
+                        break 'key_dispatch ProductionKeyDispatchOutcome::Handled;
                     }
                 }
                 match key.code {
                     KeyCode::Up | KeyCode::Char('k') | KeyCode::Char('K') => {
                         if matches!(focused_pane_type, Some(PaneType::Logs | PaneType::Terminal)) {
                             with_dashboard_state(&shared_state, |state| state.scroll_logs_up(1));
+                        } else {
+                            aux_pane_scroll = aux_pane_scroll.saturating_sub(1);
                         }
-                        continue;
+                        break 'key_dispatch ProductionKeyDispatchOutcome::Handled;
                     }
                     KeyCode::Down | KeyCode::Char('j') | KeyCode::Char('J') => {
                         if matches!(focused_pane_type, Some(PaneType::Logs | PaneType::Terminal)) {
                             with_dashboard_state(&shared_state, |state| state.scroll_logs_down(1));
+                        } else {
+                            aux_pane_scroll = aux_pane_scroll.saturating_add(1);
                         }
-                        continue;
+                        break 'key_dispatch ProductionKeyDispatchOutcome::Handled;
                     }
                     KeyCode::PageUp => {
                         if matches!(focused_pane_type, Some(PaneType::Logs | PaneType::Terminal)) {
                             with_dashboard_state(&shared_state, |state| state.scroll_logs_up(8));
+                        } else {
+                            aux_pane_scroll = aux_pane_scroll.saturating_sub(8);
                         }
-                        continue;
+                        break 'key_dispatch ProductionKeyDispatchOutcome::Handled;
                     }
                     KeyCode::PageDown => {
                         if matches!(focused_pane_type, Some(PaneType::Logs | PaneType::Terminal)) {
                             with_dashboard_state(&shared_state, |state| state.scroll_logs_down(8));
+                        } else {
+                            aux_pane_scroll = aux_pane_scroll.saturating_add(8);
                         }
-                        continue;
+                        break 'key_dispatch ProductionKeyDispatchOutcome::Handled;
                     }
                     KeyCode::Home => {
                         if matches!(focused_pane_type, Some(PaneType::Logs | PaneType::Terminal)) {
                             with_dashboard_state(&shared_state, |state| state.log_scroll = 0);
+                        } else {
+                            aux_pane_scroll = 0;
                         }
-                        continue;
+                        break 'key_dispatch ProductionKeyDispatchOutcome::Handled;
+                    }
+                    KeyCode::End | KeyCode::Char('G') => {
+                        if matches!(focused_pane_type, Some(PaneType::Logs | PaneType::Terminal)) {
+                            with_dashboard_state(&shared_state, |state| {
+                                let max_s = state.max_log_scroll(state.log_viewport_height);
+                                state.log_scroll = max_s;
+                            });
+                        } else {
+                            aux_pane_scroll = aux_pane_scroll.saturating_add(64);
+                        }
+                        break 'key_dispatch ProductionKeyDispatchOutcome::Handled;
                     }
                     KeyCode::Enter => {
                         if focused_pane_type == Some(PaneType::ActiveTools) {
@@ -2677,7 +3357,7 @@ pub fn run_tui_dashboard_with_events_and_supervisor(
                         } else {
                             layout_engine.toggle_zoom();
                         }
-                        continue;
+                        break 'key_dispatch ProductionKeyDispatchOutcome::Handled;
                     }
                     KeyCode::Char('c')
                     | KeyCode::Char('C')
@@ -2692,18 +3372,29 @@ pub fn run_tui_dashboard_with_events_and_supervisor(
                                 &shared_state,
                             );
                         }
-                        continue;
+                        break 'key_dispatch ProductionKeyDispatchOutcome::Handled;
                     }
                     KeyCode::Char('z') | KeyCode::Char('Z') => {
                         layout_engine.toggle_zoom();
-                        continue;
+                        break 'key_dispatch ProductionKeyDispatchOutcome::Handled;
                     }
-                    KeyCode::Char('i') | KeyCode::Char('I') | KeyCode::Esc => {
+                    KeyCode::Char('i') | KeyCode::Char('I') => {
                         focus_chat_pane(&mut layout_engine);
                         with_dashboard_state(&shared_state, |state| {
                             state.status_message = "Ready".to_string();
                         });
-                        continue;
+                        break 'key_dispatch ProductionKeyDispatchOutcome::Handled;
+                    }
+                    KeyCode::Esc => {
+                        if layout_engine.is_zoomed() {
+                            layout_engine.toggle_zoom();
+                        } else {
+                            focus_chat_pane(&mut layout_engine);
+                            with_dashboard_state(&shared_state, |state| {
+                                state.status_message = "Ready".to_string();
+                            });
+                        }
+                        break 'key_dispatch ProductionKeyDispatchOutcome::Handled;
                     }
                     KeyCode::Tab
                     | KeyCode::BackTab
@@ -2714,7 +3405,7 @@ pub fn run_tui_dashboard_with_events_and_supervisor(
                     | KeyCode::Char('-')
                     | KeyCode::Char('_') => {}
                     _ => {
-                        continue;
+                        break 'key_dispatch ProductionKeyDispatchOutcome::Handled;
                     }
                 }
             }
@@ -2744,11 +3435,17 @@ pub fn run_tui_dashboard_with_events_and_supervisor(
                     copy_target_to_clipboard(target, &cwd, &mut app, &garden_view, &shared_state);
                 }
                 KeyCode::Char('m') if key.modifiers == KeyModifiers::CONTROL => {
+                    if !should_enable_tui_mouse_capture() {
+                        app.add_system_message(
+                            "[INFO] Keyboard-only mode (`SELFWARE_KEYBOARD_ONLY=1` / `TERM=dumb`) is active: TUI mouse capture stays disabled so screen readers and native text selection work unimpeded.",
+                        );
+                        break 'key_dispatch ProductionKeyDispatchOutcome::Handled;
+                    }
                     let next_capture = with_dashboard_state(&shared_state, |state| {
                         state.mouse_capture_enabled = !state.mouse_capture_enabled;
                         state.mouse_capture_enabled
                     });
-                    let _ = terminal.set_mouse_capture(next_capture);
+                    set_mouse_capture(next_capture);
                     let msg = if next_capture {
                         "🖱️ Mouse mode: **INTERACTIVE UI (`MouseCapture ON`)** — Left-click focuses panes & Garden items, scroll wheel scrolls, **Right-click copies any pane's text to clipboard**. Press `Ctrl+M` (or `/mouse select`) for native mouse drag-selection."
                     } else {
@@ -2944,7 +3641,6 @@ pub fn run_tui_dashboard_with_events_and_supervisor(
                             apply_agent_event(&mut app, &mut pending_permission, &event);
                             with_dashboard_state(&shared_state, |state| state.process_event(event));
                         }
-                        needs_redraw = true;
                         with_dashboard_state(&shared_state, |state| {
                             state.log(LogLevel::Info, "Display resumed");
                         });
@@ -2968,12 +3664,22 @@ pub fn run_tui_dashboard_with_events_and_supervisor(
                     });
                 }
                 KeyCode::Tab => {
-                    layout_engine.focus_next();
-                    on_pane_focus_changed(&layout_engine, &mut garden_view, &shared_state);
+                    if app.state == AppState::Palette {
+                        app.on_down();
+                    } else {
+                        aux_pane_scroll = 0;
+                        layout_engine.focus_next();
+                        on_pane_focus_changed(&layout_engine, &mut garden_view, &shared_state);
+                    }
                 }
                 KeyCode::BackTab => {
-                    layout_engine.focus_prev();
-                    on_pane_focus_changed(&layout_engine, &mut garden_view, &shared_state);
+                    if app.state == AppState::Palette {
+                        app.on_up();
+                    } else {
+                        aux_pane_scroll = 0;
+                        layout_engine.focus_prev();
+                        on_pane_focus_changed(&layout_engine, &mut garden_view, &shared_state);
+                    }
                 }
                 KeyCode::Char('1') if key.modifiers == KeyModifiers::ALT => {
                     layout_engine.apply_preset(LayoutPreset::Focus);
@@ -3039,7 +3745,7 @@ pub fn run_tui_dashboard_with_events_and_supervisor(
                         with_dashboard_state(&shared_state, |state| {
                             state.log(LogLevel::Info, "Shutting down...");
                         });
-                        break;
+                        break 'key_dispatch ProductionKeyDispatchOutcome::Exit;
                     }
                     if let Some(input) = submitted {
                         let treat_as_slash = should_treat_tui_input_as_slash(
@@ -3061,7 +3767,7 @@ pub fn run_tui_dashboard_with_events_and_supervisor(
                                         ),
                                     );
                                 });
-                                continue;
+                                break 'key_dispatch ProductionKeyDispatchOutcome::Handled;
                             }
                         }
                         if treat_as_slash {
@@ -3096,6 +3802,29 @@ pub fn run_tui_dashboard_with_events_and_supervisor(
                                     app.add_system_message(&guide);
                                     with_dashboard_state(&shared_state, |state| {
                                         state.log(LogLevel::Info, "Displayed Tips & Tricks guide");
+                                    });
+                                }
+                                "/tour" => {
+                                    let step_filter = if arg.trim().is_empty() {
+                                        None
+                                    } else {
+                                        arg.trim().parse::<usize>().ok()
+                                    };
+                                    let term_cols = (term_area.width > 0)
+                                        .then(|| term_area.width.saturating_sub(6));
+                                    let tour_profile = detect_tui_accessibility_profile(term_cols);
+                                    let tour_text =
+                                        crate::cli::tour_cmd::format_walkthrough_text_with_profile(
+                                            step_filter,
+                                            &cwd,
+                                            &tour_profile,
+                                        );
+                                    app.add_system_message(&tour_text);
+                                    with_dashboard_state(&shared_state, |state| {
+                                        state.log(
+                                            LogLevel::Info,
+                                            "Displayed 6-step interactive walkthrough",
+                                        );
                                     });
                                 }
                                 "/copy" => {
@@ -3136,6 +3865,12 @@ pub fn run_tui_dashboard_with_events_and_supervisor(
                                     import_data_into_chat(arg, &cwd, &mut app, &shared_state);
                                 }
                                 "/mouse" => {
+                                    if !should_enable_tui_mouse_capture() {
+                                        app.add_system_message(
+                                            "[INFO] Keyboard-only mode (`SELFWARE_KEYBOARD_ONLY=1` / `TERM=dumb`) is active: TUI mouse capture stays disabled so screen readers and native text selection work unimpeded.",
+                                        );
+                                        break 'key_dispatch ProductionKeyDispatchOutcome::Handled;
+                                    }
                                     let next_capture =
                                         with_dashboard_state(&shared_state, |state| {
                                             let next = next_mouse_capture_for_command(
@@ -3146,7 +3881,7 @@ pub fn run_tui_dashboard_with_events_and_supervisor(
                                             state.mouse_capture_enabled = next;
                                             next
                                         });
-                                    let _ = terminal.set_mouse_capture(next_capture);
+                                    set_mouse_capture(next_capture);
                                     let msg = if next_capture {
                                         "🖱️ Mouse mode: **INTERACTIVE UI (`MouseCapture ON`)** — Left-click focuses panes & Garden items, scroll wheel scrolls, **Right-click copies any pane's text to clipboard**. Press `Ctrl+M` or `/mouse select` for native mouse text selection."
                                     } else {
@@ -3256,7 +3991,7 @@ pub fn run_tui_dashboard_with_events_and_supervisor(
                                         state.log(LogLevel::Info, "Quit requested via command");
                                     });
                                     let _ = user_input_tx.send("quit".to_string());
-                                    break;
+                                    break 'key_dispatch ProductionKeyDispatchOutcome::Exit;
                                 }
                                 "/help" => {
                                     app.add_system_message(
@@ -4380,7 +5115,7 @@ pub fn run_tui_dashboard_with_events_and_supervisor(
                                                 "Displayed cross-platform provider harness guide",
                                             );
                                         });
-                                        continue;
+                                        break 'key_dispatch ProductionKeyDispatchOutcome::Handled;
                                     }
                                     let _ = user_input_tx.send(forwarded_input.clone());
                                     if cmd == "/endpoint" {
@@ -4552,16 +5287,30 @@ pub fn run_tui_dashboard_with_events_and_supervisor(
                 {
                     app.on_down();
                 }
+                KeyCode::PageUp
+                    if should_route_key_to_chat_input(chat_focused, &app.state, show_help) =>
+                {
+                    for _ in 0..8 {
+                        app.on_up();
+                    }
+                }
+                KeyCode::PageDown
+                    if should_route_key_to_chat_input(chat_focused, &app.state, show_help) =>
+                {
+                    for _ in 0..8 {
+                        app.on_down();
+                    }
+                }
                 KeyCode::Esc => {
                     if show_help {
                         show_help = false;
                         help_scroll = 0;
-                    } else if matches!(app.state, AppState::Confirming(_)) {
+                    } else if matches!(app.state, AppState::Confirming(_) | AppState::Palette) {
                         quit_armed_at = None;
                         app.on_escape();
                     } else if layout_engine.is_zoomed() {
                         layout_engine.toggle_zoom();
-                    } else if !chat_focused && app.state != AppState::Palette {
+                    } else if !chat_focused {
                         focus_chat_pane(&mut layout_engine);
                         with_dashboard_state(&shared_state, |state| {
                             state.status_message = "Ready".to_string();
@@ -4595,13 +5344,33 @@ pub fn run_tui_dashboard_with_events_and_supervisor(
                 }
                 _ => {}
             }
-        }
-    }
+            ProductionKeyDispatchOutcome::Handled
+        };
 
-    cancel_token.store(true, Ordering::Relaxed);
-    task_control.set_tui_clarification_enabled(false);
-    terminal.restore()?;
-    Ok(())
+        (
+            Self {
+                app,
+                layout_engine,
+                garden_view,
+                garden_scan_gen,
+                pending_permission,
+                permission_body_scroll,
+                show_help,
+                help_scroll,
+                aux_pane_scroll,
+                paused,
+                held_events,
+                quit_armed_at,
+                tasks_pane,
+                tasks_inputs,
+                tasks_refreshed,
+                phi_arena_pane,
+                inline_arena_pane,
+                phi_arena_refreshed,
+            },
+            outcome,
+        )
+    }
 }
 
 /// Whether a background workspace garden scan result for `scan_gen` is still current
@@ -4636,6 +5405,7 @@ pub(crate) fn is_known_tui_slash_command(
     if matches!(
         canon,
         "/tips"
+            | "/tour"
             | "/copy"
             | "/paste"
             | "/export"
@@ -5820,7 +6590,7 @@ pub(crate) fn handle_dashboard_mouse_event_with_gen(
         return false;
     }
 
-    let target = layout_engine.pane_at(term_area, mouse.column, mouse.row);
+    let target = pane_at_accessible(layout_engine, term_area, mouse.column, mouse.row);
     match mouse.kind {
         MouseEventKind::Down(MouseButton::Left) => {
             if let Some((pane_id, pane_rect)) = target {
@@ -6262,21 +7032,87 @@ pub(crate) fn chat_rows_chronological_scrolled<T: Clone>(
     all_rows[start..end].to_vec()
 }
 
+/// Compute narrow-safe `(messages_rect, input_rect)` inside `chat_inner` so the
+/// input prompt box always keeps at least `3` rows (top border + 1 editable row +
+/// bottom border) whenever `chat_inner.height >= 3`, never underflowing `u16`
+/// even on `36x10` or `40x12` terminals.
+pub(crate) fn compute_chat_inner_regions(input: &str, inner: Rect) -> (Rect, Rect) {
+    if inner.width == 0 || inner.height == 0 {
+        let zero = Rect::new(inner.x, inner.y, 0, 0);
+        return (zero, zero);
+    }
+    let desired_input = app::multiline_input_box_height(input, inner.width, inner.height);
+    let input_h = if inner.height >= 5 {
+        desired_input.min(inner.height.saturating_sub(2)).max(3)
+    } else if inner.height >= 3 {
+        3
+    } else {
+        inner.height
+    };
+    let msg_h = inner.height.saturating_sub(input_h);
+    let msg_rect = Rect::new(inner.x, inner.y, inner.width, msg_h);
+    let input_rect = Rect::new(inner.x, inner.y.saturating_add(msg_h), inner.width, input_h);
+    (msg_rect, input_rect)
+}
+
 /// Chat entries `(prefix, content, style)` of `app` in chronological order,
 /// including any in-progress streaming assistant turn with a unified 9-column
 /// `"HH:MM 🦊 "` prefix so committing a turn never shifts columns or re-wraps.
 pub(crate) fn chat_entries(app: &App) -> Vec<(String, String, Style)> {
-    let mut entries: Vec<(String, String, Style)> = app
-        .messages
-        .iter()
-        .map(|msg| {
-            let style = match msg.role {
+    let profile = detect_tui_accessibility_profile(None);
+    chat_entries_for_profile(app, &profile)
+}
+
+/// Profile-aware chat entries preserving text role prefixes (`You`, `AI`, `--`, `::`)
+/// and monochrome styles when `profile.no_color` or `profile.ascii_only` is active.
+pub(crate) fn chat_entries_for_profile(
+    app: &App,
+    profile: &crate::ui::theme::TerminalAccessibilityProfile,
+) -> Vec<(String, String, Style)> {
+    let role_prefix_for = |role: &MessageRole| -> &'static str {
+        if profile.ascii_only || profile.no_color || crate::ui::style::is_ascii_mode() {
+            match role {
+                MessageRole::User => "You",
+                MessageRole::Assistant => "AI",
+                MessageRole::System => "--",
+                MessageRole::Tool => "::",
+            }
+        } else {
+            App::role_prefix(role)
+        }
+    };
+    let role_style_for = |role: &MessageRole| -> Style {
+        if profile.no_color {
+            match role {
+                MessageRole::User => Style::default()
+                    .fg(Color::Reset)
+                    .add_modifier(Modifier::BOLD),
+                MessageRole::Assistant => Style::default().fg(Color::Reset),
+                MessageRole::System => Style::default()
+                    .fg(Color::Reset)
+                    .add_modifier(Modifier::DIM),
+                MessageRole::Tool => Style::default()
+                    .fg(Color::Reset)
+                    .add_modifier(Modifier::ITALIC),
+            }
+        } else {
+            match role {
                 MessageRole::User => Style::default().fg(TuiPalette::AMBER),
                 MessageRole::Assistant => Style::default().fg(TuiPalette::GARDEN_GREEN),
                 MessageRole::System => TuiPalette::muted_style(),
                 MessageRole::Tool => Style::default().fg(TuiPalette::COPPER),
-            };
-            let prefix = App::role_prefix(&msg.role);
+            }
+        }
+    };
+
+    let mut entries: Vec<(String, String, Style)> = app
+        .messages
+        .iter()
+        .map(|msg| {
+            let style = role_style_for(&msg.role);
+            let prefix = role_prefix_for(&msg.role);
+            // Preserve user and model-authored UTF-8 content verbatim (`CT-1`);
+            // only UI chrome (`prefix`, borders, cursor glyph) adapts to `ascii_only`.
             (
                 format!("{} {} ", msg.timestamp, prefix),
                 msg.content.clone(),
@@ -6289,94 +7125,1435 @@ pub(crate) fn chat_entries(app: &App) -> Vec<(String, String, Style)> {
             .streaming_started_at
             .clone()
             .unwrap_or_else(|| chrono::Local::now().format("%H:%M").to_string());
-        let prefix = App::role_prefix(&MessageRole::Assistant);
+        let prefix = role_prefix_for(&MessageRole::Assistant);
+        let cursor_glyph = if profile.ascii_only { "|" } else { "▌" };
         entries.push((
             format!("{ts} {prefix} "),
-            format!("{live}▌"),
-            Style::default().fg(TuiPalette::GARDEN_GREEN),
+            format!("{live}{cursor_glyph}"),
+            role_style_for(&MessageRole::Assistant),
         ));
     }
     entries
 }
 
-/// Render a chat pane
-fn render_chat_pane(frame: &mut Frame, area: Rect, app: &App, focused: bool) {
-    use ratatui::text::{Line, Span};
-    use ratatui::widgets::{Block, Borders, Clear, List, ListItem};
+fn focus_badge_suffix(
+    focused: bool,
+    width: u16,
+    profile: &crate::ui::theme::TerminalAccessibilityProfile,
+) -> &'static str {
+    if !focused || !profile.no_color {
+        ""
+    } else if width >= 44 {
+        " [FOCUS]"
+    } else {
+        " [*]"
+    }
+}
 
-    // Wipe the pane area first so stale cells from a previous frame (e.g. a
-    // taller streaming line that has since committed/shrunk) cannot ghost
-    // through — otherwise old text bleeds onto continuation lines and the border.
-    frame.render_widget(Clear, area);
-
-    let border_style = if focused {
+fn pane_border_style_for_profile(
+    focused: bool,
+    profile: &crate::ui::theme::TerminalAccessibilityProfile,
+) -> Style {
+    if profile.no_color {
+        if focused {
+            Style::default()
+                .fg(Color::Reset)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::Reset)
+        }
+    } else if focused {
         TuiPalette::title_style()
     } else {
         TuiPalette::border_style()
+    }
+}
+
+fn pane_title_style_for_profile(profile: &crate::ui::theme::TerminalAccessibilityProfile) -> Style {
+    if profile.no_color {
+        Style::default()
+            .fg(Color::Reset)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        TuiPalette::title_style()
+    }
+}
+
+fn pane_muted_style_for_profile(profile: &crate::ui::theme::TerminalAccessibilityProfile) -> Style {
+    if profile.no_color {
+        Style::default().fg(Color::Reset)
+    } else {
+        TuiPalette::muted_style()
+    }
+}
+
+/// Render a full TUI dashboard frame with an explicit [`crate::ui::theme::TerminalAccessibilityProfile`],
+/// applying narrow-terminal single-column collapse, `ASCII_BORDER_SET` (`+ - |`), `NO_COLOR`
+/// monochrome text tags, and buffer-wide accessibility normalization.
+#[allow(clippy::too_many_arguments)]
+pub fn render_dashboard_frame_with_profile(
+    frame: &mut Frame,
+    layout_engine: &LayoutEngine,
+    app: &App,
+    dashboard_state: &DashboardState,
+    garden_view: &mut GardenView,
+    cwd: &std::path::Path,
+    inline_arena_pane: &mut Option<phi_arena::PhiArenaPane>,
+    modal_blocks_chat_cursor: bool,
+    show_help: bool,
+    help_scroll: usize,
+    aux_pane_scroll: usize,
+    paused: bool,
+    tasks_pane: Option<&mut tasks_view::TasksPane>,
+    tasks_inputs: &tasks_view::TasksInputs,
+    phi_arena_pane: Option<&mut phi_arena::PhiArenaPane>,
+    pending_permission: Option<&crate::safety::confirm_view::PermissionPrompt>,
+    profile: &crate::ui::theme::TerminalAccessibilityProfile,
+) {
+    render_dashboard_frame_with_profile_and_perm_scroll(
+        frame,
+        layout_engine,
+        app,
+        dashboard_state,
+        garden_view,
+        cwd,
+        inline_arena_pane,
+        modal_blocks_chat_cursor,
+        show_help,
+        help_scroll,
+        aux_pane_scroll,
+        paused,
+        tasks_pane,
+        tasks_inputs,
+        phi_arena_pane,
+        pending_permission,
+        0,
+        profile,
+    );
+}
+
+/// Render a full TUI dashboard frame with explicit `permission_body_scroll` for compact
+/// terminals (`80x24`) and byte-for-byte UTF-8 content preservation across all panes and modals.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_dashboard_frame_with_profile_and_perm_scroll(
+    frame: &mut Frame,
+    layout_engine: &LayoutEngine,
+    app: &App,
+    dashboard_state: &DashboardState,
+    garden_view: &mut GardenView,
+    cwd: &std::path::Path,
+    inline_arena_pane: &mut Option<phi_arena::PhiArenaPane>,
+    modal_blocks_chat_cursor: bool,
+    show_help: bool,
+    help_scroll: usize,
+    aux_pane_scroll: usize,
+    paused: bool,
+    tasks_pane: Option<&mut tasks_view::TasksPane>,
+    tasks_inputs: &tasks_view::TasksInputs,
+    phi_arena_pane: Option<&mut phi_arena::PhiArenaPane>,
+    pending_permission: Option<&crate::safety::confirm_view::PermissionPrompt>,
+    permission_body_scroll: usize,
+    profile: &crate::ui::theme::TerminalAccessibilityProfile,
+) {
+    let area = frame.area();
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let pane_layouts = calculate_accessible_pane_layouts(layout_engine, area);
+    let mut protected_content_rects: Vec<Rect> = Vec::new();
+
+    for (pane_id, pane_area) in &pane_layouts {
+        if let Some(pane) = layout_engine.get_pane(*pane_id) {
+            let pane_inner = ratatui::widgets::Block::default()
+                .borders(ratatui::widgets::Borders::ALL)
+                .inner(*pane_area);
+            match pane.pane_type {
+                PaneType::StatusBar => {
+                    render_status_bar_with_profile(frame, *pane_area, dashboard_state, profile);
+                }
+                PaneType::Chat => {
+                    if pane_inner.width > 0 && pane_inner.height > 0 {
+                        let (msg_area, input_area) =
+                            compute_chat_inner_regions(&app.input, pane_inner);
+                        if msg_area.width > 0 && msg_area.height > 0 {
+                            protected_content_rects.push(msg_area);
+                        }
+                        let input_inner = ratatui::widgets::Block::default()
+                            .borders(ratatui::widgets::Borders::ALL)
+                            .inner(input_area);
+                        if input_inner.width > 2 && input_inner.height > 0 {
+                            // Protect user text columns while allowing the 2-cell `"❯ "` prompt
+                            // prefix at `input_inner.x` and the input border to map to ASCII `>` / `+ - |`.
+                            protected_content_rects.push(Rect::new(
+                                input_inner.x.saturating_add(2),
+                                input_inner.y,
+                                input_inner.width.saturating_sub(2),
+                                input_inner.height,
+                            ));
+                        }
+                    }
+                    render_chat_pane_with_profile(
+                        frame,
+                        *pane_area,
+                        app,
+                        pane.focused && !modal_blocks_chat_cursor,
+                        profile,
+                    );
+                }
+                PaneType::GardenHealth => {
+                    render_garden_health_pane_with_profile(
+                        frame,
+                        *pane_area,
+                        dashboard_state,
+                        pane.focused,
+                        profile,
+                    );
+                }
+                PaneType::ActiveTools => {
+                    if pane_inner.width > 0 && pane_inner.height > 0 {
+                        protected_content_rects.push(pane_inner);
+                    }
+                    render_active_tools_pane_with_profile(
+                        frame,
+                        *pane_area,
+                        dashboard_state,
+                        pane.focused,
+                        profile,
+                    );
+                }
+                PaneType::Logs => {
+                    if pane_inner.width > 0 && pane_inner.height > 0 {
+                        protected_content_rects.push(pane_inner);
+                    }
+                    render_logs_pane_with_profile(
+                        frame,
+                        *pane_area,
+                        dashboard_state,
+                        pane.focused,
+                        profile,
+                    );
+                }
+                PaneType::GardenView => {
+                    if pane_inner.width > 1 && pane_inner.height > 0 {
+                        // Exclude rightmost 1-column scrollbar track while protecting all filenames.
+                        protected_content_rects.push(Rect::new(
+                            pane_inner.x,
+                            pane_inner.y,
+                            pane_inner.width.saturating_sub(1),
+                            pane_inner.height,
+                        ));
+                    }
+                    render_garden_view_with_profile(
+                        frame,
+                        *pane_area,
+                        garden_view,
+                        pane.focused,
+                        profile,
+                    );
+                }
+                PaneType::PhiArena => {
+                    let inline_arena = inline_arena_pane
+                        .get_or_insert_with(|| phi_arena::PhiArenaPane::new(cwd.to_path_buf()));
+                    phi_arena::render_phi_arena(frame, *pane_area, inline_arena, pane.focused);
+                }
+                PaneType::Editor => {
+                    if pane_inner.width > 0 && pane_inner.height > 0 {
+                        protected_content_rects.push(pane_inner);
+                    }
+                    render_editor_pane_with_profile(
+                        frame,
+                        *pane_area,
+                        pane,
+                        aux_pane_scroll,
+                        profile,
+                    );
+                }
+                PaneType::Terminal => {
+                    if pane_inner.width > 0 && pane_inner.height > 0 {
+                        protected_content_rects.push(pane_inner);
+                    }
+                    render_terminal_pane_with_profile(
+                        frame,
+                        *pane_area,
+                        pane,
+                        dashboard_state,
+                        profile,
+                    );
+                }
+                PaneType::Explorer => {
+                    if pane_inner.width > 0 && pane_inner.height > 0 {
+                        protected_content_rects.push(pane_inner);
+                    }
+                    render_explorer_pane_with_profile(
+                        frame,
+                        *pane_area,
+                        pane,
+                        aux_pane_scroll,
+                        profile,
+                    );
+                }
+                PaneType::Diff => {
+                    if pane_inner.width > 0 && pane_inner.height > 0 {
+                        protected_content_rects.push(pane_inner);
+                    }
+                    render_diff_pane_with_profile(
+                        frame,
+                        *pane_area,
+                        pane,
+                        dashboard_state,
+                        aux_pane_scroll,
+                        profile,
+                    );
+                }
+                PaneType::Debug => {
+                    if pane_inner.width > 0 && pane_inner.height > 0 {
+                        protected_content_rects.push(pane_inner);
+                    }
+                    render_debug_pane_with_profile(
+                        frame,
+                        *pane_area,
+                        pane,
+                        dashboard_state,
+                        aux_pane_scroll,
+                        profile,
+                    );
+                }
+                PaneType::Help => {
+                    render_help_pane_with_profile(
+                        frame,
+                        *pane_area,
+                        pane,
+                        aux_pane_scroll,
+                        profile,
+                    );
+                }
+            }
+        }
+    }
+
+    if app.state == AppState::Palette {
+        let palette_width = 60.min(area.width.saturating_sub(4));
+        let palette_height = 15.min(area.height.saturating_sub(4));
+        let px = area.width.saturating_sub(palette_width) / 2;
+        let py = area.height.saturating_sub(palette_height) / 3;
+        subtract_rect_from_list(
+            &mut protected_content_rects,
+            Rect::new(px, py, palette_width, palette_height),
+        );
+        app.render_palette(frame, area);
+    }
+
+    if show_help {
+        subtract_rect_from_list(&mut protected_content_rects, area);
+        render_help_overlay_scrolled(frame, area, help_scroll);
+    }
+
+    if paused {
+        let pw = 20u16.min(area.width);
+        let ph = 3u16.min(area.height);
+        let px = area.x + area.width.saturating_sub(pw) / 2;
+        let py = area
+            .y
+            .saturating_add(area.height.saturating_sub(ph).saturating_sub(2));
+        subtract_rect_from_list(&mut protected_content_rects, Rect::new(px, py, pw, ph));
+        render_pause_indicator_with_profile(frame, area, profile);
+    }
+
+    if let Some(pane) = tasks_pane {
+        subtract_rect_from_list(&mut protected_content_rects, area);
+        let view = tasks_view::build_view(tasks_inputs, &pane.nav);
+        pane.sync_viewport(area, &view);
+        let mut synced_view = tasks_view::build_view(tasks_inputs, &pane.nav);
+        synced_view.log_warning = pane.log_warning.clone();
+        tasks_view::render(
+            frame,
+            area,
+            &synced_view,
+            pane.editor.as_ref(),
+            pane.status.as_deref(),
+        );
+    }
+
+    if let Some(pane) = phi_arena_pane {
+        subtract_rect_from_list(&mut protected_content_rects, area);
+        phi_arena::render_phi_arena_modal(frame, area, pane);
+    }
+
+    if let Some(prompt) = pending_permission {
+        let (modal_area, content_areas) = render_permission_overlay_with_profile(
+            frame,
+            area,
+            prompt,
+            permission_body_scroll,
+            profile,
+        );
+        subtract_rect_from_list(&mut protected_content_rects, modal_area);
+        for rect in content_areas {
+            if rect.width > 0 && rect.height > 0 {
+                protected_content_rects.push(rect);
+            }
+        }
+    }
+
+    if let AppState::Confirming(ref msg) = app.state {
+        let (modal_area, content_area) =
+            render_confirming_overlay_with_profile(frame, area, msg, profile);
+        subtract_rect_from_list(&mut protected_content_rects, modal_area);
+        if content_area.width > 0 && content_area.height > 0 {
+            protected_content_rects.push(content_area);
+        }
+    }
+
+    apply_accessibility_to_buffer_preserving_content(
+        frame.buffer_mut(),
+        profile,
+        &protected_content_rects,
+    );
+}
+
+fn render_status_bar_with_profile(
+    frame: &mut Frame,
+    area: Rect,
+    state: &DashboardState,
+    profile: &crate::ui::theme::TerminalAccessibilityProfile,
+) {
+    use ratatui::text::{Line, Span};
+    use ratatui::widgets::{Block, Borders, Paragraph};
+
+    let ascii = profile.ascii_only || crate::ui::style::is_ascii_mode();
+    let conn_state = connection_state_for_dashboard(state);
+    let connection_icon = if ascii {
+        match conn_state {
+            ConnectionState::Connected => "*",
+            ConnectionState::Disconnected => "!",
+            ConnectionState::Idle => "o",
+        }
+    } else {
+        match conn_state {
+            ConnectionState::Connected => "●",
+            ConnectionState::Disconnected => "✕",
+            ConnectionState::Idle => "○",
+        }
+    };
+    let connection_style = match conn_state {
+        ConnectionState::Connected => TuiPalette::success_style(),
+        ConnectionState::Disconnected => TuiPalette::error_style(),
+        ConnectionState::Idle => TuiPalette::muted_style(),
+    };
+    let tokens_display = if state.tokens_used >= 1000 {
+        format!("{}K", state.tokens_used / 1000)
+    } else {
+        state.tokens_used.to_string()
+    };
+    let sep = if ascii { " | " } else { " │ " };
+    let coordinator_spans = if state.coordinator_status.is_active {
+        let phase = crate::ui::components::tui_safe_text(&state.coordinator_status.current_phase);
+        let workers = format!("{} workers", state.coordinator_status.active_workers);
+        vec![
+            Span::styled(sep, TuiPalette::muted_style()),
+            Span::styled(
+                if ascii { "[C] " } else { "👑 " },
+                Style::default().fg(TuiPalette::AMBER),
+            ),
+            Span::styled(
+                format!("Coordinator [{} | {}]", phase, workers),
+                Style::default()
+                    .fg(TuiPalette::AMBER)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]
+    } else {
+        vec![]
+    };
+    let (mode_badge, mode_style) = match state.execution_mode {
+        crate::config::ExecutionMode::Normal => (
+            if ascii { "[NORMAL]" } else { "🟢 NORMAL" },
+            Style::default().fg(TuiPalette::BLOOM),
+        ),
+        crate::config::ExecutionMode::AutoEdit => (
+            if ascii {
+                "[AUTO-EDIT]"
+            } else {
+                "✎ AUTO-EDIT"
+            },
+            Style::default()
+                .fg(TuiPalette::AMBER)
+                .add_modifier(Modifier::BOLD),
+        ),
+        crate::config::ExecutionMode::Yolo => (
+            if ascii { "[YOLO]" } else { "⚡ YOLO" },
+            Style::default()
+                .fg(TuiPalette::WILT)
+                .add_modifier(Modifier::BOLD),
+        ),
+        crate::config::ExecutionMode::Daemon => (
+            if ascii { "[DAEMON]" } else { "🔄 DAEMON" },
+            Style::default()
+                .fg(TuiPalette::WILT)
+                .add_modifier(Modifier::BOLD),
+        ),
     };
 
-    let chat_title = if crate::ui::style::is_ascii_mode() {
-        " [>] Chat "
+    let status_lower = state.status_message.to_ascii_lowercase();
+    let is_disconnected = conn_state == ConnectionState::Disconnected;
+    let fox_emotion = if is_disconnected
+        || status_lower.contains("error")
+        || state
+            .logs
+            .last()
+            .is_some_and(|entry| entry.level == LogLevel::Error)
+    {
+        "error"
+    } else if status_lower.contains("degraded") || status_lower.contains("incomplete") {
+        "degraded"
+    } else if status_lower.contains("warn")
+        || (state.active_tools.is_empty()
+            && state.logs.iter().any(|e| e.level == LogLevel::Warning))
+    {
+        "warning"
+    } else if !state.active_tools.is_empty()
+        || status_lower.contains("running")
+        || status_lower.contains("working")
+    {
+        "working"
     } else {
-        " 💬 Chat "
+        "curious"
+    };
+    let fox_badge = if ascii {
+        match fox_emotion {
+            "error" => "[fox:err]".to_string(),
+            "degraded" => "[fox:deg]".to_string(),
+            "warning" => "[fox:warn]".to_string(),
+            _ => "[fox]".to_string(),
+        }
+    } else {
+        let tick = if profile.reduced_motion {
+            0
+        } else {
+            state.fox_tick
+        };
+        phi_arena::compact_fox_status_badge(fox_emotion, tick)
+    };
+    let inner_w = if area.height >= 3 {
+        area.width.saturating_sub(2)
+    } else {
+        area.width
+    };
+    let is_narrow = inner_w < 100;
+    let model_label = if is_narrow {
+        crate::ui::components::truncate_to_display_width(
+            &crate::ui::components::tui_safe_text(&state.model),
+            16,
+        )
+    } else {
+        crate::ui::components::tui_safe_text(&state.model)
+    };
+    let status_slot_cols = if is_narrow { 20usize } else { 32usize };
+    let status_trimmed = crate::ui::components::truncate_to_display_width(
+        &crate::ui::components::tui_safe_text(&state.status_message),
+        status_slot_cols,
+    );
+    let status_pad = status_slot_cols.saturating_sub(unicode_width::UnicodeWidthStr::width(
+        status_trimmed.as_str(),
+    ));
+    let status_label = format!("{status_trimmed}{}", " ".repeat(status_pad));
+    let status_style = if is_disconnected || fox_emotion == "error" || fox_emotion == "degraded" {
+        TuiPalette::error_style()
+    } else if fox_emotion == "warning" {
+        TuiPalette::warning_style()
+    } else {
+        pane_muted_style_for_profile(profile)
+    };
+    let fox_style = match fox_emotion {
+        "error" | "degraded" => TuiPalette::error_style(),
+        "warning" => TuiPalette::warning_style(),
+        _ => Style::default()
+            .fg(TuiPalette::AMBER)
+            .add_modifier(Modifier::BOLD),
+    };
+
+    let mut spans = vec![
+        Span::styled(format!(" {} ", connection_icon), connection_style),
+        Span::styled(
+            if is_narrow {
+                if ascii {
+                    match fox_emotion {
+                        "error" => "[f!] ".to_string(),
+                        "degraded" => "[f~] ".to_string(),
+                        "warning" => "[f?] ".to_string(),
+                        _ => "[f] ".to_string(),
+                    }
+                } else {
+                    "🦊 ".to_string()
+                }
+            } else {
+                format!("{fox_badge} ")
+            },
+            fox_style,
+        ),
+        Span::styled(
+            format!("{model_label} "),
+            Style::default()
+                .fg(TuiPalette::AMBER)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(sep, pane_muted_style_for_profile(profile)),
+        Span::styled(mode_badge, mode_style),
+        Span::styled(sep, pane_muted_style_for_profile(profile)),
+        Span::styled(status_label, status_style),
+    ];
+
+    if !state.mouse_capture_enabled {
+        spans.push(Span::styled(sep, pane_muted_style_for_profile(profile)));
+        spans.push(Span::styled(
+            if ascii {
+                "SELECT (Ctrl+M)"
+            } else {
+                "✦ SELECT (Ctrl+M)"
+            },
+            Style::default()
+                .fg(TuiPalette::AMBER)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    if state.queued_count > 0 {
+        spans.push(Span::styled(sep, pane_muted_style_for_profile(profile)));
+        spans.push(Span::styled(
+            if ascii {
+                format!("[Q:{}]", state.queued_count)
+            } else {
+                format!("📨 {} queued", state.queued_count)
+            },
+            Style::default()
+                .fg(TuiPalette::AMBER)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    if state.sandbox_enabled {
+        spans.push(Span::styled(sep, pane_muted_style_for_profile(profile)));
+        spans.push(Span::styled(
+            if ascii { "[SANDBOX]" } else { "📦 SANDBOX" },
+            Style::default()
+                .fg(TuiPalette::BLOOM)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    spans.extend(coordinator_spans);
+    if !is_narrow {
+        spans.push(Span::styled(sep, pane_muted_style_for_profile(profile)));
+        spans.push(Span::styled(
+            "Tokens: ",
+            pane_muted_style_for_profile(profile),
+        ));
+        spans.push(Span::styled(
+            tokens_display,
+            Style::default().fg(TuiPalette::COPPER),
+        ));
+        spans.push(Span::styled(sep, pane_muted_style_for_profile(profile)));
+        spans.push(Span::styled(
+            if ascii { "T " } else { "◷ " },
+            pane_muted_style_for_profile(profile),
+        ));
+        spans.push(Span::styled(
+            state.elapsed_formatted(),
+            Style::default().fg(TuiPalette::SAGE),
+        ));
+    } else if state.tokens_used > 0 {
+        spans.push(Span::styled(sep, pane_muted_style_for_profile(profile)));
+        spans.push(Span::styled(
+            format!("Tok:{tokens_display}"),
+            Style::default().fg(TuiPalette::COPPER),
+        ));
+    }
+
+    let paragraph = Paragraph::new(Line::from(spans));
+    if area.height < 3 {
+        frame.render_widget(paragraph, area);
+        return;
+    }
+
+    let bar_icon = if ascii { "[f]" } else { "🦊" };
+    let dot = if ascii { "*" } else { "·" };
+    let bar_title = if area.width >= 84 {
+        format!(
+            " {bar_icon} Selfware Dashboard (Ctrl+P Palette {dot} /tips Guide {dot} Ctrl+G Garden {dot} ? Keys) "
+        )
+    } else if area.width >= 58 {
+        format!(" {bar_icon} Selfware Dashboard (Ctrl+P {dot} Ctrl+G {dot} ? Keys) ")
+    } else {
+        format!(" {bar_icon} Selfware ")
     };
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(border_style)
-        .title(Span::styled(chat_title, TuiPalette::title_style()));
+        .border_set(tui_border_set(profile))
+        .border_style(pane_border_style_for_profile(false, profile))
+        .title(Span::styled(
+            bar_title,
+            pane_title_style_for_profile(profile),
+        ));
+
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    frame.render_widget(paragraph, inner);
+}
+
+fn render_garden_health_pane_with_profile(
+    frame: &mut Frame,
+    area: Rect,
+    state: &DashboardState,
+    focused: bool,
+    profile: &crate::ui::theme::TerminalAccessibilityProfile,
+) {
+    use ratatui::text::Span;
+    use ratatui::widgets::{Block, Borders, Gauge, Paragraph};
+
+    let ascii = profile.ascii_only || crate::ui::style::is_ascii_mode();
+    let g_icon = if ascii { "[G]" } else { "🌱" };
+    let focus_tag = focus_badge_suffix(focused, area.width, profile);
+    let title = crate::ui::components::truncate_to_display_width(
+        &if area.width >= 24 {
+            format!(" {g_icon} Garden Health{focus_tag} ")
+        } else {
+            format!(" {g_icon} Garden{focus_tag} ")
+        },
+        area.width.saturating_sub(2) as usize,
+    );
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_set(tui_border_set(profile))
+        .border_style(pane_border_style_for_profile(focused, profile))
+        .title(Span::styled(title, pane_title_style_for_profile(profile)));
 
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    // Split inner area for messages and dynamic multiline input
-    let input_height = app::multiline_input_box_height(&app.input, inner.width, inner.height);
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Min(3),               // Messages
-            Constraint::Length(input_height), // Input
-        ])
-        .split(inner);
+    if !state.garden_health_measured {
+        let empty = Paragraph::new("  not measured (no files scanned)")
+            .style(pane_muted_style_for_profile(profile));
+        frame.render_widget(empty, inner);
+        return;
+    }
 
-    // Render messages with line wrapping — one ListItem per wrapped ROW (see
-    // chat_rows_chronological_scrolled): `app.scroll` offsets wrapped rows from
-    // the bottom rather than dropping whole messages.
-    let msg_width = chunks[0].width as usize;
-    let msg_height = chunks[0].height as usize;
+    let (stage, icon) = match (state.garden_health * 100.0) as u8 {
+        0..=25 => ("Wilting", if ascii { "[!]" } else { "🥀" }),
+        26..=50 => ("Recovering", if ascii { "[~]" } else { "🌿" }),
+        51..=75 => ("Growing", if ascii { "[+]" } else { "🌳" }),
+        76..=90 => ("Flourishing", if ascii { "[*]" } else { "🌲" }),
+        _ => ("Thriving", if ascii { "[o]" } else { "🌸" }),
+    };
+    let health_color = if state.garden_health > 0.75 {
+        TuiPalette::BLOOM
+    } else if state.garden_health > 0.5 {
+        TuiPalette::GARDEN_GREEN
+    } else if state.garden_health > 0.25 {
+        TuiPalette::WILT
+    } else {
+        TuiPalette::FROST
+    };
+    let dash = if ascii { "--" } else { "—" };
+    let gauge = Gauge::default()
+        .gauge_style(Style::default().fg(health_color))
+        .ratio(state.garden_health)
+        .label(format!(
+            "{} {} {} {:.0}% of files changed in the last 90 days",
+            icon,
+            stage,
+            dash,
+            state.garden_health * 100.0
+        ));
+    frame.render_widget(gauge, inner);
+}
+
+fn render_active_tools_pane_with_profile(
+    frame: &mut Frame,
+    area: Rect,
+    state: &DashboardState,
+    focused: bool,
+    profile: &crate::ui::theme::TerminalAccessibilityProfile,
+) {
+    use ratatui::text::{Line, Span};
+    use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph};
+
+    let ascii = profile.ascii_only || crate::ui::style::is_ascii_mode();
+    let t_icon = if ascii { "[T]" } else { "🔧" };
+    let focus_tag = focus_badge_suffix(focused, area.width, profile);
+    let title = crate::ui::components::truncate_to_display_width(
+        &if area.width >= 22 {
+            format!(" {t_icon} Active Tools{focus_tag} ")
+        } else {
+            format!(" {t_icon} Tools{focus_tag} ")
+        },
+        area.width.saturating_sub(2) as usize,
+    );
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_set(tui_border_set(profile))
+        .border_style(pane_border_style_for_profile(focused, profile))
+        .title(Span::styled(title, pane_title_style_for_profile(profile)));
+
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    if state.active_tools.is_empty() {
+        let conn_state = connection_state_for_dashboard(state);
+        let fox_badge = if ascii {
+            match conn_state {
+                ConnectionState::Disconnected => "[fox:err]".to_string(),
+                _ => "[fox]".to_string(),
+            }
+        } else {
+            let emotion = if conn_state == ConnectionState::Disconnected {
+                "error"
+            } else {
+                "curious"
+            };
+            let tick = if profile.reduced_motion {
+                0
+            } else {
+                state.fox_tick
+            };
+            phi_arena::compact_fox_status_badge(emotion, tick)
+        };
+        let (idle_copy, copy_style) = match conn_state {
+            ConnectionState::Connected => (
+                if ascii {
+                    "Endpoint Connected -- /fox * /survey * /endpoint * /guardrails"
+                } else {
+                    "Endpoint Connected — /fox · /survey · /endpoint · /guardrails"
+                },
+                pane_muted_style_for_profile(profile),
+            ),
+            ConnectionState::Disconnected => (
+                if ascii {
+                    "Disconnected -- agent event channel closed"
+                } else {
+                    "Disconnected — agent event channel closed"
+                },
+                if profile.no_color {
+                    pane_title_style_for_profile(profile)
+                } else {
+                    TuiPalette::error_style()
+                },
+            ),
+            ConnectionState::Idle => (
+                if ascii {
+                    "Idle -- /fox * /survey * /endpoint * /guardrails"
+                } else {
+                    "Idle — /fox · /survey · /endpoint · /guardrails"
+                },
+                pane_muted_style_for_profile(profile),
+            ),
+        };
+        let lines = vec![
+            Line::from(Span::styled(
+                "  No active tools",
+                pane_muted_style_for_profile(profile),
+            )),
+            Line::from(vec![
+                Span::styled(
+                    format!("  {fox_badge} "),
+                    if conn_state == ConnectionState::Disconnected && !profile.no_color {
+                        TuiPalette::error_style()
+                    } else {
+                        pane_title_style_for_profile(profile)
+                    },
+                ),
+                Span::styled(idle_copy, copy_style),
+            ]),
+        ];
+        frame.render_widget(Paragraph::new(lines), inner);
+        return;
+    }
+
+    let items: Vec<ListItem> = state
+        .active_tools
+        .iter()
+        .take(inner.height as usize)
+        .map(|tool| {
+            let filled = (tool.progress * 5.0) as usize;
+            let empty = 5usize.saturating_sub(filled);
+            let progress_dots = if ascii {
+                format!("{}{}", "*".repeat(filled), ".".repeat(empty))
+            } else {
+                format!("{}{}", "●".repeat(filled), "○".repeat(empty))
+            };
+            let elapsed = tool.elapsed().as_secs();
+            let time_str = if elapsed >= 60 {
+                format!("{}m{}s", elapsed / 60, elapsed % 60)
+            } else {
+                format!("{}s", elapsed)
+            };
+            let safe_tool_name = crate::ui::components::tui_safe_text(&tool.name);
+            ListItem::new(Line::from(vec![
+                Span::styled(
+                    format!("  {t_icon} "),
+                    Style::default().fg(TuiPalette::COPPER),
+                ),
+                Span::styled(safe_tool_name, pane_title_style_for_profile(profile)),
+                Span::raw(" "),
+                Span::styled(progress_dots, Style::default().fg(TuiPalette::GARDEN_GREEN)),
+                Span::styled(
+                    format!(" {}", time_str),
+                    pane_muted_style_for_profile(profile),
+                ),
+            ]))
+        })
+        .collect();
+
+    frame.render_widget(List::new(items), inner);
+}
+
+fn render_logs_pane_with_profile(
+    frame: &mut Frame,
+    area: Rect,
+    state: &DashboardState,
+    focused: bool,
+    profile: &crate::ui::theme::TerminalAccessibilityProfile,
+) {
+    use ratatui::text::{Line, Span};
+    use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph};
+
+    let ascii = profile.ascii_only || crate::ui::style::is_ascii_mode();
+    let l_icon = if ascii { "[L]" } else { "📜" };
+    let probe_inner = Block::default().borders(Borders::ALL).inner(area);
+    let max_logs = probe_inner.height as usize;
+    let skip = state.log_scroll.min(state.max_log_scroll(max_logs));
+    let focus_tag = focus_badge_suffix(focused, area.width, profile);
+    let raw_title = if skip > 0 {
+        format!(" {l_icon} Logs (+{skip}){focus_tag} ")
+    } else {
+        format!(" {l_icon} Logs{focus_tag} ")
+    };
+    let title = crate::ui::components::truncate_to_display_width(
+        &raw_title,
+        area.width.saturating_sub(2) as usize,
+    );
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_set(tui_border_set(profile))
+        .border_style(pane_border_style_for_profile(focused, profile))
+        .title(Span::styled(title, pane_title_style_for_profile(profile)));
+
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    if state.logs.is_empty() {
+        let empty = Paragraph::new("  No logs yet").style(pane_muted_style_for_profile(profile));
+        frame.render_widget(empty, inner);
+        return;
+    }
+
+    let items: Vec<ListItem> = state
+        .logs
+        .iter()
+        .rev()
+        .skip(skip)
+        .take(max_logs)
+        .map(|entry| {
+            let (icon_span, msg_style) = if ascii || profile.no_color {
+                (
+                    Span::styled(
+                        format!(" {} ", log_level_text_tag(entry.level)),
+                        pane_title_style_for_profile(profile),
+                    ),
+                    pane_muted_style_for_profile(profile),
+                )
+            } else {
+                (
+                    Span::styled(
+                        format!(" {} ", entry.level.render_icon()),
+                        entry.level.style(),
+                    ),
+                    entry.level.style(),
+                )
+            };
+            let time_span = Span::styled(
+                format!("{} ", entry.timestamp),
+                pane_muted_style_for_profile(profile),
+            );
+            let safe_msg = crate::ui::components::tui_safe_text(&entry.message);
+            ListItem::new(Line::from(vec![
+                icon_span,
+                time_span,
+                Span::styled(safe_msg, msg_style),
+            ]))
+        })
+        .collect();
+
+    frame.render_widget(List::new(items), inner);
+}
+
+fn wrap_modal_text_to_width(text: &str, width: u16) -> Vec<String> {
+    use unicode_width::UnicodeWidthChar;
+    let width = usize::from(width.max(1));
+    let mut rows = Vec::new();
+    let mut row = String::new();
+    let mut used = 0usize;
+    for ch in text.chars() {
+        let w = ch.width().unwrap_or(0);
+        if used + w > width && !row.is_empty() {
+            rows.push(std::mem::take(&mut row));
+            used = 0;
+        }
+        row.push(ch);
+        used += w;
+    }
+    rows.push(row);
+    rows
+}
+
+fn permission_modal_rows_for_profile(
+    prompt: &crate::safety::confirm_view::PermissionPrompt,
+    width: u16,
+    profile: &crate::ui::theme::TerminalAccessibilityProfile,
+) -> (
+    Vec<ratatui::text::Line<'static>>,
+    Vec<ratatui::text::Line<'static>>,
+) {
+    use crate::safety::confirm_view::{LineKind, RiskTag};
+    use ratatui::text::{Line, Span};
+
+    let ascii = profile.ascii_only || crate::ui::style::is_ascii_mode();
+    let key_style = pane_title_style_for_profile(profile);
+    let muted = pane_muted_style_for_profile(profile);
+    let risk_col = match prompt.risk {
+        RiskTag::Reads => TuiPalette::BLOOM,
+        RiskTag::RunsCommand | RiskTag::WritesWorkspace => TuiPalette::AMBER,
+        _ => TuiPalette::WILT,
+    };
+    let risk_st = if profile.no_color {
+        key_style
+    } else {
+        Style::default().fg(risk_col).add_modifier(Modifier::BOLD)
+    };
+    let line_st = |kind: LineKind| -> Style {
+        if profile.no_color {
+            return muted;
+        }
+        match kind {
+            LineKind::Header => Style::default()
+                .fg(TuiPalette::PARCHMENT)
+                .add_modifier(Modifier::BOLD),
+            LineKind::Hunk => Style::default().fg(TuiPalette::SAGE),
+            LineKind::Added => Style::default().fg(TuiPalette::BLOOM),
+            LineKind::Removed => Style::default().fg(TuiPalette::WILT),
+            LineKind::Context => TuiPalette::muted_style(),
+            LineKind::Field => Style::default().fg(TuiPalette::PARCHMENT),
+            LineKind::Note => TuiPalette::muted_style().add_modifier(Modifier::ITALIC),
+        }
+    };
+
+    let mut top: Vec<Line<'static>> = Vec::new();
+    let safe_tool_name = crate::ui::components::tui_safe_text(&prompt.tool_name);
+    top.push(Line::from(vec![
+        Span::styled("Tool: ", muted),
+        Span::styled(safe_tool_name.clone(), key_style),
+        Span::raw("  "),
+        Span::styled(prompt.risk.label(), risk_st),
+    ]));
+    if let Some(why) = &prompt.reason {
+        let why = crate::safety::confirm_view::sanitize_line(why, 600);
+        for (i, row) in wrap_modal_text_to_width(&format!("Why: {}", why), width)
+            .into_iter()
+            .enumerate()
+        {
+            if i == 0 {
+                let rest = row.strip_prefix("Why: ").unwrap_or(&row).to_string();
+                top.push(Line::from(vec![
+                    Span::styled("Why: ", key_style),
+                    Span::styled(rest, muted),
+                ]));
+            } else {
+                top.push(Line::from(Span::styled(row, muted)));
+            }
+        }
+    }
+
+    let open_view = prompt.full_view.as_ref().filter(|v| v.open);
+    let body: &[crate::safety::confirm_view::ConfirmLine] = match open_view {
+        Some(view) => &view.lines[view.scroll.min(view.lines.len())..],
+        None => &prompt.body,
+    };
+    if let Some(view) = open_view {
+        top.push(Line::from(""));
+        let sep = if ascii { "--" } else { "—" };
+        top.push(Line::from(Span::styled(
+            format!(
+                "Full diff {sep} line {} of {}",
+                (view.scroll + 1).min(view.lines.len()),
+                view.lines.len()
+            ),
+            muted,
+        )));
+    }
+    if !body.is_empty() {
+        top.push(Line::from(""));
+        for line in body {
+            for row in wrap_modal_text_to_width(&line.text, width) {
+                top.push(Line::from(Span::styled(row, line_st(line.kind))));
+            }
+        }
+    }
+
+    let mut footer: Vec<Line<'static>> = Vec::new();
+    let scroll_hint = if ascii {
+        "[^v PgUp PgDn]"
+    } else {
+        "[↑↓ PgUp PgDn]"
+    };
+    match prompt.full_view.as_ref() {
+        Some(view) if view.open => footer.push(Line::from(vec![
+            Span::styled("[v/Esc]", key_style),
+            Span::raw(" back   "),
+            Span::styled(scroll_hint, key_style),
+            Span::raw(" scroll"),
+        ])),
+        Some(_) => footer.push(Line::from(vec![
+            Span::styled("[v]", key_style),
+            Span::raw(" view full diff"),
+        ])),
+        None => {}
+    }
+    if prompt.allow_always {
+        let text = format!(" always allow {safe_tool_name} (session)   ");
+        footer.push(Line::from(vec![
+            Span::styled("[a]", key_style),
+            Span::raw(text),
+            Span::styled("[!]", key_style),
+            Span::raw(" yolo (session)"),
+        ]));
+    }
+    if let Some(rule) = &prompt.shell_rule {
+        for (i, row) in
+            wrap_modal_text_to_width(&format!("[p] always allow {} (session)", rule), width)
+                .into_iter()
+                .enumerate()
+        {
+            if i == 0 {
+                let rest = row.strip_prefix("[p]").unwrap_or(&row).to_string();
+                footer.push(Line::from(vec![
+                    Span::styled("[p]", key_style),
+                    Span::raw(rest),
+                ]));
+            } else {
+                footer.push(Line::from(row));
+            }
+        }
+    }
+    let deny_keys = if open_view.is_some() {
+        "[n]"
+    } else {
+        "[n/Esc]"
+    };
+    footer.push(Line::from(vec![
+        Span::styled("[y]", key_style),
+        Span::raw(" allow   "),
+        Span::styled(deny_keys, key_style),
+        Span::raw(" deny"),
+    ]));
+    (top, footer)
+}
+
+fn render_permission_overlay_with_profile(
+    frame: &mut Frame,
+    area: Rect,
+    prompt: &crate::safety::confirm_view::PermissionPrompt,
+    body_scroll: usize,
+    profile: &crate::ui::theme::TerminalAccessibilityProfile,
+) -> (Rect, Vec<Rect>) {
+    use ratatui::text::Span;
+    use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+
+    let max_width = area.width.saturating_sub(2);
+    let max_height = area.height.saturating_sub(2);
+    if max_width < 4 || max_height < 4 {
+        return (Rect::default(), Vec::new());
+    }
+
+    let (nat_top, nat_footer) = permission_modal_rows_for_profile(prompt, u16::MAX, profile);
+    let natural = nat_top
+        .iter()
+        .chain(nat_footer.iter())
+        .map(|line| {
+            line.spans
+                .iter()
+                .map(|span| unicode_width::UnicodeWidthStr::width(span.content.as_ref()))
+                .sum::<usize>()
+        })
+        .max()
+        .unwrap_or(0)
+        .saturating_add(2);
+    let natural = u16::try_from(natural).unwrap_or(u16::MAX);
+    let width = natural.clamp(40.min(max_width), 120.min(max_width));
+
+    let inner_width = width.saturating_sub(2).max(1);
+    let (top, mut footer) = permission_modal_rows_for_profile(prompt, inner_width, profile);
+    let rows = top.len() + 1 + footer.len() + 2;
+    let height = u16::try_from(rows)
+        .unwrap_or(u16::MAX)
+        .clamp(6.min(max_height), max_height);
+
+    let modal_area = Rect::new(
+        area.x + area.width.saturating_sub(width) / 2,
+        area.y + area.height.saturating_sub(height) / 2,
+        width,
+        height,
+    );
+
+    let block_bg = if profile.no_color {
+        Style::default().fg(Color::Reset).bg(Color::Reset)
+    } else {
+        Style::default().bg(TuiPalette::INK)
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_set(tui_border_set(profile))
+        .border_style(pane_title_style_for_profile(profile))
+        .style(block_bg)
+        .title(Span::styled(
+            " Permission Required ",
+            pane_title_style_for_profile(profile),
+        ));
+
+    let inner = block.inner(modal_area);
+    frame.render_widget(Clear, modal_area);
+    frame.render_widget(block, modal_area);
+
+    if inner.height < 3 || inner.width == 0 {
+        return (modal_area, Vec::new());
+    }
+
+    let footer_h = (footer.len() as u16).min(inner.height);
+    let footer_area = Rect::new(
+        inner.x,
+        inner.y + inner.height - footer_h,
+        inner.width,
+        footer_h,
+    );
+    let top_h = inner.height.saturating_sub(footer_h + 1);
+    let top_area = Rect::new(inner.x, inner.y, inner.width, top_h);
+
+    let open_view = prompt.full_view.as_ref().is_some_and(|v| v.open);
+    let max_body_scroll = top.len().saturating_sub(top_h as usize);
+    let effective_scroll = if open_view {
+        0
+    } else {
+        body_scroll.min(max_body_scroll)
+    };
+    if max_body_scroll > 0 && !open_view {
+        if let Some(last) = footer.last_mut() {
+            let ascii = profile.ascii_only || crate::ui::style::is_ascii_mode();
+            let hint = if ascii {
+                format!("   [^v] +{effective_scroll}/{max_body_scroll}")
+            } else {
+                format!("   [↑↓] +{effective_scroll}/{max_body_scroll}")
+            };
+            last.spans
+                .push(Span::styled(hint, pane_muted_style_for_profile(profile)));
+        }
+    }
+    let visible_top: Vec<_> = top
+        .into_iter()
+        .skip(effective_scroll)
+        .take(top_h as usize)
+        .collect();
+
+    frame.render_widget(Paragraph::new(visible_top), top_area);
+    frame.render_widget(Paragraph::new(footer), footer_area);
+
+    (modal_area, vec![top_area, footer_area])
+}
+
+fn render_confirming_overlay_with_profile(
+    frame: &mut Frame,
+    area: Rect,
+    message: &str,
+    profile: &crate::ui::theme::TerminalAccessibilityProfile,
+) -> (Rect, Rect) {
+    use ratatui::text::{Line, Span};
+    use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+
+    let max_w = area.width.saturating_sub(2);
+    let max_h = area.height.saturating_sub(2);
+    if max_w < 10 || max_h < 4 {
+        return (Rect::default(), Rect::default());
+    }
+    let safe_msg = crate::ui::components::tui_safe_text(message);
+    let width = (unicode_width::UnicodeWidthStr::width(safe_msg.as_str()) as u16 + 6)
+        .clamp(36.min(max_w), 76.min(max_w));
+    let inner_w = width.saturating_sub(2).max(1);
+    let wrapped = wrap_modal_text_to_width(&safe_msg, inner_w);
+    let height = ((wrapped.len() as u16) + 4).clamp(5.min(max_h), max_h);
+    let modal_area = Rect::new(
+        area.x + area.width.saturating_sub(width) / 2,
+        area.y + area.height.saturating_sub(height) / 2,
+        width,
+        height,
+    );
+
+    let block_bg = if profile.no_color {
+        Style::default().fg(Color::Reset).bg(Color::Reset)
+    } else {
+        Style::default().bg(TuiPalette::INK)
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_set(tui_border_set(profile))
+        .border_style(pane_title_style_for_profile(profile))
+        .style(block_bg)
+        .title(Span::styled(
+            " Confirm Exit ",
+            pane_title_style_for_profile(profile),
+        ));
+    let inner = block.inner(modal_area);
+    frame.render_widget(Clear, modal_area);
+    frame.render_widget(block, modal_area);
+
+    let mut lines: Vec<Line<'static>> = wrapped
+        .into_iter()
+        .map(|r| Line::from(Span::styled(r, pane_muted_style_for_profile(profile))))
+        .collect();
+    lines.push(Line::from(""));
+    lines.push(Line::from(vec![
+        Span::styled("[y/Enter]", pane_title_style_for_profile(profile)),
+        Span::raw(" confirm   "),
+        Span::styled("[n/Esc]", pane_title_style_for_profile(profile)),
+        Span::raw(" cancel"),
+    ]));
+    frame.render_widget(Paragraph::new(lines), inner);
+    (modal_area, inner)
+}
+
+/// Render a chat pane
+#[allow(dead_code)]
+fn render_chat_pane(frame: &mut Frame, area: Rect, app: &App, focused: bool) {
+    let profile = detect_tui_accessibility_profile(Some(area.width));
+    render_chat_pane_with_profile(frame, area, app, focused, &profile);
+}
+
+fn render_chat_pane_with_profile(
+    frame: &mut Frame,
+    area: Rect,
+    app: &App,
+    focused: bool,
+    profile: &crate::ui::theme::TerminalAccessibilityProfile,
+) {
+    use ratatui::text::{Line, Span};
+    use ratatui::widgets::{Block, Borders, Clear, List, ListItem};
+
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+
+    // Wipe the pane area first so stale cells from a previous frame cannot ghost through.
+    frame.render_widget(Clear, area);
+
+    let border_style = pane_border_style_for_profile(focused, profile);
+    let title_style = pane_title_style_for_profile(profile);
+    let focus_tag = focus_badge_suffix(focused, area.width, profile);
+    let base_chat = if profile.ascii_only || crate::ui::style::is_ascii_mode() {
+        if area.width < 80 && area.width >= 28 {
+            format!(" [>] Chat (Tab:panes){focus_tag} ")
+        } else {
+            format!(" [>] Chat{focus_tag} ")
+        }
+    } else if area.width < 80 && area.width >= 28 {
+        format!(" 💬 Chat (Tab:panes){focus_tag} ")
+    } else {
+        format!(" 💬 Chat{focus_tag} ")
+    };
+    let chat_title = crate::ui::components::truncate_to_display_width(
+        &base_chat,
+        area.width.saturating_sub(2) as usize,
+    );
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_set(tui_border_set(profile))
+        .border_style(border_style)
+        .title(Span::styled(chat_title, title_style));
+
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let (msg_area, input_area) = compute_chat_inner_regions(&app.input, inner);
+
+    let msg_width = msg_area.width as usize;
+    let msg_height = msg_area.height as usize;
     if msg_width > 0 {
         app.chat_wrap_width.set(msg_width);
     }
     if msg_height > 0 {
         app.chat_viewport_height.set(msg_height);
     }
-    let items: Vec<ListItem> =
-        chat_rows_chronological_scrolled(&chat_entries(app), msg_width, msg_height, app.scroll)
-            .into_iter()
-            .map(|(row, style)| ListItem::new(Line::from(Span::styled(row, style))))
-            .collect();
+    if msg_height > 0 && msg_width > 0 {
+        let items: Vec<ListItem> = chat_rows_chronological_scrolled(
+            &chat_entries_for_profile(app, profile),
+            msg_width,
+            msg_height,
+            app.scroll,
+        )
+        .into_iter()
+        .map(|(row, style)| ListItem::new(Line::from(Span::styled(row, style))))
+        .collect();
 
-    let messages = List::new(items);
-    frame.render_widget(messages, chunks[0]);
+        let messages = List::new(items);
+        frame.render_widget(messages, msg_area);
+    }
 
-    // Render input — remains editable while RunningTask so the user can type,
-    // paste, run slash commands, or queue follow-up requests at any time.
-    let input_title = if app.state == AppState::RunningTask {
-        " Input (⏳ Running — Enter to queue, Shift+Enter/Ctrl+J newline, Ctrl+V paste, Esc cancel) "
-    } else {
+    if input_area.height == 0 || input_area.width == 0 {
+        return;
+    }
+
+    let raw_input_title = if app.state == AppState::RunningTask {
+        if input_area.width >= 96 {
+            if profile.ascii_only {
+                " Input ([..] Running -- Enter queue, Shift+Enter/Ctrl+J newline, Ctrl+V paste, Esc cancel) "
+            } else {
+                " Input (⏳ Running — Enter to queue, Shift+Enter/Ctrl+J newline, Ctrl+V paste, Esc cancel) "
+            }
+        } else if input_area.width >= 44 {
+            " Input ([RUN] Enter=queue Esc=cancel) "
+        } else if input_area.width >= 22 {
+            " Input [RUN] "
+        } else {
+            " Input "
+        }
+    } else if input_area.width >= 94 {
         " Input (Enter send, Shift+Enter/Ctrl+J newline, /tips Guide, Ctrl+G Garden, Ctrl+P Palette) "
-    };
-    let input_border = if focused && app.is_input_editable() {
-        TuiPalette::title_style()
+    } else if input_area.width >= 44 {
+        " Input (Enter=send Tab=panes ?=help) "
+    } else if input_area.width >= 24 {
+        " Input (Enter/?/Tab) "
     } else {
-        TuiPalette::muted_style()
+        " Input "
+    };
+    let input_title = crate::ui::components::truncate_to_display_width(
+        raw_input_title,
+        input_area.width.saturating_sub(2) as usize,
+    );
+    let input_border = if focused && app.is_input_editable() {
+        title_style
+    } else {
+        pane_muted_style_for_profile(profile)
     };
     app::render_multiline_input_box(
         frame,
-        chunks[1],
+        input_area,
         &app.input,
         app.cursor,
         &app.paste_store,
-        input_title,
+        &input_title,
         input_border,
         focused,
         app.is_input_editable(),
@@ -6386,8 +8563,11 @@ fn render_chat_pane(frame: &mut Frame, area: Rect, app: &App, focused: bool) {
 
 /// Render-boundary icon for `PaneType` (preserves `PaneType::icon()` test contract
 /// while stripping width-ambiguous `U+FE0F` on Linux and honoring `--ascii`).
-fn pane_render_icon(pane_type: PaneType) -> String {
-    if crate::ui::style::is_ascii_mode() {
+fn pane_render_icon_for_profile(
+    pane_type: PaneType,
+    profile: &crate::ui::theme::TerminalAccessibilityProfile,
+) -> String {
+    if profile.ascii_only || crate::ui::style::is_ascii_mode() {
         return match pane_type {
             PaneType::Chat => ">",
             PaneType::Editor => "E",
@@ -6408,64 +8588,139 @@ fn pane_render_icon(pane_type: PaneType) -> String {
     crate::ui::components::tui_safe_text(pane_type.icon())
 }
 
+fn log_level_text_tag(level: LogLevel) -> &'static str {
+    match level {
+        LogLevel::Info => "[INFO]",
+        LogLevel::Success => "[OK]",
+        LogLevel::Warning => "[WARN]",
+        LogLevel::Error => "[ERR]",
+        LogLevel::Debug => "[DBG]",
+    }
+}
+
+fn render_scrollable_lines_in_pane(
+    frame: &mut Frame,
+    inner: Rect,
+    lines: &[String],
+    scroll: usize,
+    style: Style,
+) {
+    use ratatui::widgets::Paragraph;
+
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let max_scroll = lines.len().saturating_sub(inner.height as usize);
+    let skip = scroll.min(max_scroll);
+    let visible = lines
+        .iter()
+        .skip(skip)
+        .take(inner.height as usize)
+        .map(|l| crate::ui::components::truncate_to_display_width(l, inner.width as usize))
+        .collect::<Vec<_>>()
+        .join("\n");
+    frame.render_widget(Paragraph::new(visible).style(style), inner);
+}
+
+#[allow(dead_code)]
 fn render_editor_pane(frame: &mut Frame, area: Rect, pane: &Pane) {
+    let profile = detect_tui_accessibility_profile(Some(area.width));
+    render_editor_pane_with_profile(frame, area, pane, 0, &profile);
+}
+
+fn render_editor_pane_with_profile(
+    frame: &mut Frame,
+    area: Rect,
+    pane: &Pane,
+    scroll: usize,
+    profile: &crate::ui::theme::TerminalAccessibilityProfile,
+) {
     use ratatui::text::Span;
-    use ratatui::widgets::{Block, Borders, Paragraph};
+    use ratatui::widgets::{Block, Borders};
 
-    let border_style = if pane.focused {
-        TuiPalette::title_style()
-    } else {
-        TuiPalette::border_style()
-    };
-
+    let focus_tag = focus_badge_suffix(pane.focused, area.width, profile);
+    let title = crate::ui::components::truncate_to_display_width(
+        &format!(
+            " {} {}{} ",
+            pane_render_icon_for_profile(pane.pane_type, profile),
+            pane.title(),
+            focus_tag
+        ),
+        area.width.saturating_sub(2) as usize,
+    );
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(border_style)
-        .title(Span::styled(
-            format!(" {} {} ", pane_render_icon(pane.pane_type), pane.title()),
-            TuiPalette::title_style(),
-        ));
+        .border_set(tui_border_set(profile))
+        .border_style(pane_border_style_for_profile(pane.focused, profile))
+        .title(Span::styled(title, pane_title_style_for_profile(profile)));
 
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let content = Paragraph::new(
-        "  No file open\n\n  Use /analyze <path> to inspect code\n  Use Alt+2 for coding layout",
-    )
-    .style(TuiPalette::muted_style());
-    frame.render_widget(content, inner);
+    let lines = vec![
+        "  No file open".to_string(),
+        String::new(),
+        "  Use /analyze <path> to inspect code".to_string(),
+        "  Use Alt+2 for coding layout (Tab cycles panes)".to_string(),
+    ];
+    render_scrollable_lines_in_pane(
+        frame,
+        inner,
+        &lines,
+        scroll,
+        pane_muted_style_for_profile(profile),
+    );
 }
 
+#[allow(dead_code)]
 fn render_terminal_pane(frame: &mut Frame, area: Rect, pane: &Pane, state: &DashboardState) {
+    let profile = detect_tui_accessibility_profile(Some(area.width));
+    render_terminal_pane_with_profile(frame, area, pane, state, &profile);
+}
+
+fn render_terminal_pane_with_profile(
+    frame: &mut Frame,
+    area: Rect,
+    pane: &Pane,
+    state: &DashboardState,
+    profile: &crate::ui::theme::TerminalAccessibilityProfile,
+) {
     use ratatui::text::{Line, Span};
     use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph};
-
-    let border_style = if pane.focused {
-        TuiPalette::title_style()
-    } else {
-        TuiPalette::border_style()
-    };
 
     let probe_inner = Block::default().borders(Borders::ALL).inner(area);
     let max_logs = probe_inner.height as usize;
     let skip = state.log_scroll.min(state.max_log_scroll(max_logs));
 
-    let icon = pane_render_icon(pane.pane_type);
-    let title_str = if skip > 0 {
-        format!(" {} {} (+{} scrolled) ", icon, pane.title(), skip)
+    let icon = pane_render_icon_for_profile(pane.pane_type, profile);
+    let focus_tag = focus_badge_suffix(pane.focused, area.width, profile);
+    let raw_title = if skip > 0 {
+        format!(" {} {} (+{}){focus_tag} ", icon, pane.title(), skip)
     } else {
-        format!(" {} {} ", icon, pane.title())
+        format!(" {} {}{focus_tag} ", icon, pane.title())
     };
+    let title_str = crate::ui::components::truncate_to_display_width(
+        &raw_title,
+        area.width.saturating_sub(2) as usize,
+    );
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(border_style)
-        .title(Span::styled(title_str, TuiPalette::title_style()));
+        .border_set(tui_border_set(profile))
+        .border_style(pane_border_style_for_profile(pane.focused, profile))
+        .title(Span::styled(
+            title_str,
+            pane_title_style_for_profile(profile),
+        ));
 
     let inner = block.inner(area);
     frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
 
     if state.logs.is_empty() {
-        let empty = Paragraph::new("  No terminal output yet").style(TuiPalette::muted_style());
+        let empty =
+            Paragraph::new("  No terminal output yet").style(pane_muted_style_for_profile(profile));
         frame.render_widget(empty, inner);
         return;
     }
@@ -6478,12 +8733,20 @@ fn render_terminal_pane(frame: &mut Frame, area: Rect, pane: &Pane, state: &Dash
         .take(max_logs)
         .map(|entry| {
             let safe_msg = crate::ui::components::tui_safe_text(&entry.message);
-            ListItem::new(Line::from(vec![
-                Span::styled(
+            let (badge, badge_style) = if profile.no_color || profile.ascii_only {
+                (
+                    format!("{} ", log_level_text_tag(entry.level)),
+                    pane_title_style_for_profile(profile),
+                )
+            } else {
+                (
                     format!("{} ", entry.level.render_icon()),
                     entry.level.style(),
-                ),
-                Span::styled(safe_msg, TuiPalette::muted_style()),
+                )
+            };
+            ListItem::new(Line::from(vec![
+                Span::styled(badge, badge_style),
+                Span::styled(safe_msg, pane_muted_style_for_profile(profile)),
             ]))
         })
         .collect();
@@ -6492,21 +8755,20 @@ fn render_terminal_pane(frame: &mut Frame, area: Rect, pane: &Pane, state: &Dash
 }
 
 /// Cached directory listing to avoid blocking read_dir on every frame.
-fn cached_dir_entries() -> Vec<String> {
+fn cached_dir_entries(ascii: bool) -> Vec<String> {
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
-    static CACHE: Mutex<Option<(Vec<String>, Instant)>> = Mutex::new(None);
+    static CACHE: Mutex<Option<(bool, Vec<String>, Instant)>> = Mutex::new(None);
     const CACHE_TTL: Duration = Duration::from_secs(2);
 
     let mut guard = CACHE.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some((ref entries, ref ts)) = *guard {
-        if ts.elapsed() < CACHE_TTL {
+    if let Some((cached_ascii, ref entries, ref ts)) = *guard {
+        if cached_ascii == ascii && ts.elapsed() < CACHE_TTL {
             return entries.clone();
         }
     }
 
-    let ascii = crate::ui::style::is_ascii_mode();
     let mut entries = Vec::new();
     if let Ok(read_dir) = std::fs::read_dir(".") {
         for entry in read_dir.flatten() {
@@ -6530,150 +8792,268 @@ fn cached_dir_entries() -> Vec<String> {
         }
     }
     entries.sort();
-    *guard = Some((entries.clone(), Instant::now()));
+    *guard = Some((ascii, entries.clone(), Instant::now()));
     entries
 }
 
+#[allow(dead_code)]
 fn render_explorer_pane(frame: &mut Frame, area: Rect, pane: &Pane) {
+    let profile = detect_tui_accessibility_profile(Some(area.width));
+    render_explorer_pane_with_profile(frame, area, pane, 0, &profile);
+}
+
+fn render_explorer_pane_with_profile(
+    frame: &mut Frame,
+    area: Rect,
+    pane: &Pane,
+    scroll: usize,
+    profile: &crate::ui::theme::TerminalAccessibilityProfile,
+) {
     use ratatui::text::Span;
     use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph};
 
-    let border_style = if pane.focused {
-        TuiPalette::title_style()
+    let entries = cached_dir_entries(profile.ascii_only || crate::ui::style::is_ascii_mode());
+    let probe_inner = Block::default().borders(Borders::ALL).inner(area);
+    let max_rows = probe_inner.height as usize;
+    let max_scroll = entries.len().saturating_sub(max_rows);
+    let skip = scroll.min(max_scroll);
+    let focus_tag = focus_badge_suffix(pane.focused, area.width, profile);
+    let raw_title = if skip > 0 {
+        format!(
+            " {} {} (+{}){focus_tag} ",
+            pane_render_icon_for_profile(pane.pane_type, profile),
+            pane.title(),
+            skip
+        )
     } else {
-        TuiPalette::border_style()
+        format!(
+            " {} {}{focus_tag} ",
+            pane_render_icon_for_profile(pane.pane_type, profile),
+            pane.title()
+        )
     };
+    let title = crate::ui::components::truncate_to_display_width(
+        &raw_title,
+        area.width.saturating_sub(2) as usize,
+    );
 
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(border_style)
-        .title(Span::styled(
-            format!(" {} {} ", pane_render_icon(pane.pane_type), pane.title()),
-            TuiPalette::title_style(),
-        ));
+        .border_set(tui_border_set(profile))
+        .border_style(pane_border_style_for_profile(pane.focused, profile))
+        .title(Span::styled(title, pane_title_style_for_profile(profile)));
 
     let inner = block.inner(area);
     frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
 
-    let entries = cached_dir_entries();
     if entries.is_empty() {
-        let empty = Paragraph::new("  No files found").style(TuiPalette::muted_style());
+        let empty = Paragraph::new("  No files found").style(pane_muted_style_for_profile(profile));
         frame.render_widget(empty, inner);
         return;
     }
 
     let items: Vec<ListItem> = entries
         .into_iter()
+        .skip(skip)
         .take(inner.height as usize)
-        .map(ListItem::new)
+        .map(|e| {
+            ListItem::new(crate::ui::components::truncate_to_display_width(
+                &e,
+                inner.width as usize,
+            ))
+        })
         .collect();
     frame.render_widget(List::new(items), inner);
 }
 
+#[allow(dead_code)]
 fn render_diff_pane(frame: &mut Frame, area: Rect, pane: &Pane, state: &DashboardState) {
+    let profile = detect_tui_accessibility_profile(Some(area.width));
+    render_diff_pane_with_profile(frame, area, pane, state, 0, &profile);
+}
+
+fn render_diff_pane_with_profile(
+    frame: &mut Frame,
+    area: Rect,
+    pane: &Pane,
+    state: &DashboardState,
+    scroll: usize,
+    profile: &crate::ui::theme::TerminalAccessibilityProfile,
+) {
     use ratatui::text::Span;
-    use ratatui::widgets::{Block, Borders, Paragraph};
+    use ratatui::widgets::{Block, Borders};
 
-    let border_style = if pane.focused {
-        TuiPalette::title_style()
-    } else {
-        TuiPalette::border_style()
-    };
-
+    let focus_tag = focus_badge_suffix(pane.focused, area.width, profile);
+    let title = crate::ui::components::truncate_to_display_width(
+        &format!(
+            " {} {}{} ",
+            pane_render_icon_for_profile(pane.pane_type, profile),
+            pane.title(),
+            focus_tag
+        ),
+        area.width.saturating_sub(2) as usize,
+    );
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(border_style)
-        .title(Span::styled(
-            format!(" {} {} ", pane_render_icon(pane.pane_type), pane.title()),
-            TuiPalette::title_style(),
-        ));
+        .border_set(tui_border_set(profile))
+        .border_style(pane_border_style_for_profile(pane.focused, profile))
+        .title(Span::styled(title, pane_title_style_for_profile(profile)));
 
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let summary = format!(
-        "  No active diff\n\n  Session logs: {}\n  Active tools: {}\n  Use review workflows to populate diff content",
-        state.logs.len(),
-        state.active_tools.len()
-    );
-    frame.render_widget(
-        Paragraph::new(summary).style(TuiPalette::muted_style()),
+    let lines = vec![
+        "  No active diff".to_string(),
+        String::new(),
+        format!("  Session logs: {}", state.logs.len()),
+        format!("  Active tools: {}", state.active_tools.len()),
+        "  Use review workflows to populate diff content".to_string(),
+    ];
+    render_scrollable_lines_in_pane(
+        frame,
         inner,
+        &lines,
+        scroll,
+        pane_muted_style_for_profile(profile),
     );
 }
 
+#[allow(dead_code)]
 fn render_debug_pane(frame: &mut Frame, area: Rect, pane: &Pane, state: &DashboardState) {
+    let profile = detect_tui_accessibility_profile(Some(area.width));
+    render_debug_pane_with_profile(frame, area, pane, state, 0, &profile);
+}
+
+fn render_debug_pane_with_profile(
+    frame: &mut Frame,
+    area: Rect,
+    pane: &Pane,
+    state: &DashboardState,
+    scroll: usize,
+    profile: &crate::ui::theme::TerminalAccessibilityProfile,
+) {
     use ratatui::text::Span;
-    use ratatui::widgets::{Block, Borders, Paragraph};
+    use ratatui::widgets::{Block, Borders};
 
-    let border_style = if pane.focused {
-        TuiPalette::title_style()
-    } else {
-        TuiPalette::border_style()
-    };
-
+    let focus_tag = focus_badge_suffix(pane.focused, area.width, profile);
+    let title = crate::ui::components::truncate_to_display_width(
+        &format!(
+            " {} {}{} ",
+            pane_render_icon_for_profile(pane.pane_type, profile),
+            pane.title(),
+            focus_tag
+        ),
+        area.width.saturating_sub(2) as usize,
+    );
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(border_style)
-        .title(Span::styled(
-            format!(" {} {} ", pane_render_icon(pane.pane_type), pane.title()),
-            TuiPalette::title_style(),
-        ));
+        .border_set(tui_border_set(profile))
+        .border_style(pane_border_style_for_profile(pane.focused, profile))
+        .title(Span::styled(title, pane_title_style_for_profile(profile)));
 
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let content = format!(
-        "  Connected: {}\n  Tokens used: {}\n  Active tools: {}\n  Logs: {}\n  Status: {}",
-        if state.connected { "yes" } else { "no" },
-        state.tokens_used,
-        state.active_tools.len(),
-        state.logs.len(),
-        crate::ui::components::tui_safe_text(&state.status_message)
-    );
-    frame.render_widget(
-        Paragraph::new(content).style(TuiPalette::muted_style()),
+    let conn_label = if profile.no_color || profile.ascii_only {
+        if state.connected {
+            "[OK] yes"
+        } else {
+            "[WARN] no"
+        }
+    } else if state.connected {
+        "yes"
+    } else {
+        "no"
+    };
+    let safe_status = crate::ui::components::tui_safe_text(&state.status_message);
+    let lines = vec![
+        format!("  Connected: {conn_label}"),
+        format!("  Tokens used: {}", state.tokens_used),
+        format!("  Active tools: {}", state.active_tools.len()),
+        format!("  Logs: {}", state.logs.len()),
+        format!("  Status: {safe_status}"),
+    ];
+    render_scrollable_lines_in_pane(
+        frame,
         inner,
+        &lines,
+        scroll,
+        pane_muted_style_for_profile(profile),
     );
 }
 
+#[allow(dead_code)]
 fn render_help_pane(frame: &mut Frame, area: Rect, pane: &Pane) {
+    let profile = detect_tui_accessibility_profile(Some(area.width));
+    render_help_pane_with_profile(frame, area, pane, 0, &profile);
+}
+
+fn render_help_pane_with_profile(
+    frame: &mut Frame,
+    area: Rect,
+    pane: &Pane,
+    scroll: usize,
+    profile: &crate::ui::theme::TerminalAccessibilityProfile,
+) {
     use ratatui::text::Span;
-    use ratatui::widgets::{Block, Borders, Paragraph};
+    use ratatui::widgets::{Block, Borders};
 
-    let border_style = if pane.focused {
-        TuiPalette::title_style()
-    } else {
-        TuiPalette::border_style()
-    };
-
+    let focus_tag = focus_badge_suffix(pane.focused, area.width, profile);
+    let title = crate::ui::components::truncate_to_display_width(
+        &format!(
+            " {} {}{} ",
+            pane_render_icon_for_profile(pane.pane_type, profile),
+            pane.title(),
+            focus_tag
+        ),
+        area.width.saturating_sub(2) as usize,
+    );
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(border_style)
-        .title(Span::styled(
-            format!(" {} {} ", pane_render_icon(pane.pane_type), pane.title()),
-            TuiPalette::title_style(),
-        ));
+        .border_set(tui_border_set(profile))
+        .border_style(pane_border_style_for_profile(pane.focused, profile))
+        .title(Span::styled(title, pane_title_style_for_profile(profile)));
 
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let content = "  ?        Toggle help\n  q        Quit (press twice)\n  Ctrl+C   Force quit\n  Tab      Cycle panes\n  z        Zoom pane\n  Alt+1-6  Layout presets";
-    frame.render_widget(
-        Paragraph::new(content).style(TuiPalette::muted_style()),
+    let lines = vec![
+        "  ?           Toggle help".to_string(),
+        "  q           Quit (press twice)".to_string(),
+        "  Ctrl+C      Force quit".to_string(),
+        "  Tab/S-Tab   Cycle panes".to_string(),
+        "  j/k/PgUp/Dn Scroll focused pane".to_string(),
+        "  z           Zoom pane".to_string(),
+        "  Esc         Return to Chat".to_string(),
+        "  Alt+1-6     Layout presets".to_string(),
+    ];
+    render_scrollable_lines_in_pane(
+        frame,
         inner,
+        &lines,
+        scroll,
+        pane_muted_style_for_profile(profile),
     );
 }
 
 /// Render pause indicator
+#[allow(dead_code)]
 fn render_pause_indicator(frame: &mut Frame, area: Rect) {
+    let profile = detect_tui_accessibility_profile(Some(area.width));
+    render_pause_indicator_with_profile(frame, area, &profile);
+}
+
+fn render_pause_indicator_with_profile(
+    frame: &mut Frame,
+    area: Rect,
+    profile: &crate::ui::theme::TerminalAccessibilityProfile,
+) {
     use ratatui::text::Span;
     use ratatui::widgets::{Block, Clear, Paragraph};
 
-    // Tiny terminals (< 20 wide / < 5 tall) previously panicked here on u16
-    // subtract-overflow (`area.width - width`, `area.height - height - 2`),
-    // killing the whole TUI mid-session. Clamp to the available area with
-    // saturating arithmetic instead.
     let width = 20u16.min(area.width);
     let height = 3u16.min(area.height);
     if width == 0 || height == 0 {
@@ -6687,20 +9067,199 @@ fn render_pause_indicator(frame: &mut Frame, area: Rect) {
     let indicator_area = Rect::new(x, y, width, height);
 
     frame.render_widget(Clear, indicator_area);
-    let block = Block::default().style(Style::default().bg(TuiPalette::WILT));
-
+    let block_style = if profile.no_color {
+        Style::default()
+            .fg(Color::Reset)
+            .add_modifier(Modifier::REVERSED | Modifier::BOLD)
+    } else {
+        Style::default().bg(TuiPalette::WILT)
+    };
+    let block = Block::default().style(block_style);
     frame.render_widget(block, indicator_area);
 
-    // The label needs a second row; on a 1-row sliver the block alone is
-    // the best we can do.
     if height >= 2 {
-        let text = Paragraph::new(Span::styled(
-            " || DISPLAY PAUSED  ",
+        let label_style = if profile.no_color {
+            Style::default()
+                .fg(Color::Reset)
+                .add_modifier(Modifier::REVERSED | Modifier::BOLD)
+        } else {
             Style::default()
                 .fg(TuiPalette::PARCHMENT)
-                .add_modifier(Modifier::BOLD),
-        ));
+                .add_modifier(Modifier::BOLD)
+        };
+        let label = crate::ui::components::truncate_to_display_width(
+            " || DISPLAY PAUSED  ",
+            width as usize,
+        );
+        let text = Paragraph::new(Span::styled(label, label_style));
         frame.render_widget(text, Rect::new(x, y + 1, width, 1));
+    }
+}
+
+/// Pure keyboard-only navigation step used by unit tests and accessible keyboard journeys:
+/// handles Help overlay (`?`, `j`/`k`/`PgUp`/`PgDn`/`Home`/`Esc`), pane cycling (`Tab`/`BackTab`),
+/// pane scrolling (`Up`/`Down`/`j`/`k`/`PgUp`/`PgDn`/`Home`/`End`), zoom (`z`), and `Esc` return-to-Chat.
+#[allow(clippy::too_many_arguments, dead_code)]
+pub(crate) fn apply_accessible_keyboard_navigation_key(
+    key: crossterm::event::KeyEvent,
+    layout_engine: &mut LayoutEngine,
+    app: &mut App,
+    garden_view: &mut GardenView,
+    shared_state: &SharedDashboardState,
+    show_help: &mut bool,
+    help_scroll: &mut usize,
+    aux_pane_scroll: &mut usize,
+) -> bool {
+    if key.kind == crossterm::event::KeyEventKind::Release {
+        return false;
+    }
+
+    if *show_help {
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') => {
+                *show_help = false;
+                *help_scroll = 0;
+            }
+            KeyCode::Down | KeyCode::Char('j') | KeyCode::Char('J') => {
+                *help_scroll = help_scroll.saturating_add(1);
+            }
+            KeyCode::Up | KeyCode::Char('k') | KeyCode::Char('K') => {
+                *help_scroll = help_scroll.saturating_sub(1);
+            }
+            KeyCode::PageDown => {
+                *help_scroll = help_scroll.saturating_add(8);
+            }
+            KeyCode::PageUp => {
+                *help_scroll = help_scroll.saturating_sub(8);
+            }
+            KeyCode::Home => {
+                *help_scroll = 0;
+            }
+            _ => {}
+        }
+        return true;
+    }
+
+    match key.code {
+        KeyCode::Tab => {
+            *aux_pane_scroll = 0;
+            layout_engine.focus_next();
+            on_pane_focus_changed(layout_engine, garden_view, shared_state);
+            return true;
+        }
+        KeyCode::BackTab => {
+            *aux_pane_scroll = 0;
+            layout_engine.focus_prev();
+            on_pane_focus_changed(layout_engine, garden_view, shared_state);
+            return true;
+        }
+        KeyCode::Char('?') if app.input.is_empty() && app.state != AppState::Palette => {
+            *show_help = true;
+            *help_scroll = 0;
+            return true;
+        }
+        _ => {}
+    }
+
+    let focused_type = layout_engine
+        .focused()
+        .and_then(|id| layout_engine.get_pane(id))
+        .map(|p| p.pane_type);
+    let chat_focused = matches!(focused_type, Some(PaneType::Chat) | None);
+
+    if chat_focused {
+        match key.code {
+            KeyCode::Up => {
+                app.on_up();
+                true
+            }
+            KeyCode::Down => {
+                app.on_down();
+                true
+            }
+            KeyCode::PageUp => {
+                for _ in 0..8 {
+                    app.on_up();
+                }
+                true
+            }
+            KeyCode::PageDown => {
+                for _ in 0..8 {
+                    app.on_down();
+                }
+                true
+            }
+            _ => false,
+        }
+    } else if matches!(
+        focused_type,
+        Some(PaneType::GardenView | PaneType::GardenHealth)
+    ) {
+        if key.code == KeyCode::Esc {
+            focus_chat_pane(layout_engine);
+            return true;
+        }
+        garden_view.on_key(key).is_some()
+    } else {
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') | KeyCode::Char('K') => {
+                if matches!(focused_type, Some(PaneType::Logs | PaneType::Terminal)) {
+                    with_dashboard_state(shared_state, |s| s.scroll_logs_up(1));
+                } else {
+                    *aux_pane_scroll = aux_pane_scroll.saturating_sub(1);
+                }
+                true
+            }
+            KeyCode::Down | KeyCode::Char('j') | KeyCode::Char('J') => {
+                if matches!(focused_type, Some(PaneType::Logs | PaneType::Terminal)) {
+                    with_dashboard_state(shared_state, |s| s.scroll_logs_down(1));
+                } else {
+                    *aux_pane_scroll = aux_pane_scroll.saturating_add(1);
+                }
+                true
+            }
+            KeyCode::PageUp => {
+                if matches!(focused_type, Some(PaneType::Logs | PaneType::Terminal)) {
+                    with_dashboard_state(shared_state, |s| s.scroll_logs_up(8));
+                } else {
+                    *aux_pane_scroll = aux_pane_scroll.saturating_sub(8);
+                }
+                true
+            }
+            KeyCode::PageDown => {
+                if matches!(focused_type, Some(PaneType::Logs | PaneType::Terminal)) {
+                    with_dashboard_state(shared_state, |s| s.scroll_logs_down(8));
+                } else {
+                    *aux_pane_scroll = aux_pane_scroll.saturating_add(8);
+                }
+                true
+            }
+            KeyCode::Home => {
+                if matches!(focused_type, Some(PaneType::Logs | PaneType::Terminal)) {
+                    with_dashboard_state(shared_state, |s| s.log_scroll = 0);
+                } else {
+                    *aux_pane_scroll = 0;
+                }
+                true
+            }
+            KeyCode::Char('z') | KeyCode::Char('Z') => {
+                layout_engine.toggle_zoom();
+                true
+            }
+            KeyCode::Char('i') | KeyCode::Char('I') => {
+                focus_chat_pane(layout_engine);
+                true
+            }
+            KeyCode::Esc => {
+                if layout_engine.is_zoomed() {
+                    layout_engine.toggle_zoom();
+                } else {
+                    focus_chat_pane(layout_engine);
+                }
+                true
+            }
+            _ => false,
+        }
     }
 }
 
@@ -6717,6 +9276,1038 @@ pub(crate) fn parse_step_status(message: &str) -> Option<usize> {
 #[cfg(test)]
 #[path = "../../../tests/unit/ui/tui/mod_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod p1_4_tui_accessibility_tests {
+    use super::*;
+    use crate::ui::theme::TerminalAccessibilityProfile;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use ratatui::backend::TestBackend;
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    fn extract_buffer_text(buf: &ratatui::buffer::Buffer) -> String {
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            let mut x = 0u16;
+            while x < buf.area.width {
+                let sym = buf[(x, y)].symbol();
+                out.push_str(sym);
+                let step = unicode_width::UnicodeWidthStr::width(sym).max(1) as u16;
+                x = x.saturating_add(step);
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    #[test]
+    fn tui_ascii_and_no_color_journeys_render_pure_7bit_ascii_borders_and_reset_colors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut layout_engine = LayoutEngine::new();
+        layout_engine.apply_preset(LayoutPreset::Dashboard);
+
+        let mut app = App::new("gemma-270m");
+        app.add_user_message("Check math x ≤ y · 日本語 · Привет");
+        app.add_assistant_message("Verified: x ≤ y holds in 日本語 and Привет");
+        app.append_streaming("Streaming UTF-8: ≤ 日本語");
+
+        let mut dash = DashboardState::new("gemma-270m");
+        dash.log(LogLevel::Success, "Verified local GGUF");
+        dash.log(LogLevel::Warning, "⚠️ Optional LAN peer offline");
+        dash.log(LogLevel::Error, "❌ Remote timeout");
+        let mut garden_view = GardenView::new();
+        let mut inline_arena = None;
+
+        // 1. ASCII + NO_COLOR profile: UI chrome borders/titles/badges use strictly 7-bit ASCII
+        //    (`+ - |` borders, `[>] Chat`, `[FOCUS]`, `|` streaming cursor), all cells use
+        //    `Color::Reset`, AND user/model UTF-8 content (`≤`, CJK, Cyrillic) is preserved verbatim (`CT-1`).
+        let ascii_nc = TerminalAccessibilityProfile::for_test(true, true, true, 80);
+        assert_eq!(tui_border_set(&ascii_nc), ASCII_BORDER_SET);
+
+        let pane_rects = calculate_accessible_pane_layouts(&layout_engine, Rect::new(0, 0, 80, 24));
+        let chat_rect = pane_rects
+            .iter()
+            .find(|(id, _)| {
+                layout_engine
+                    .get_pane(*id)
+                    .is_some_and(|p| p.pane_type == PaneType::Chat)
+            })
+            .map(|(_, r)| *r)
+            .expect("Chat pane rect");
+        let chat_inner = ratatui::widgets::Block::default()
+            .borders(ratatui::widgets::Borders::ALL)
+            .inner(chat_rect);
+        let logs_inner = pane_rects
+            .iter()
+            .find(|(id, _)| {
+                layout_engine
+                    .get_pane(*id)
+                    .is_some_and(|p| p.pane_type == PaneType::Logs)
+            })
+            .map(|(_, r)| {
+                ratatui::widgets::Block::default()
+                    .borders(ratatui::widgets::Borders::ALL)
+                    .inner(*r)
+            })
+            .expect("Logs pane rect");
+
+        let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        term.draw(|frame| {
+            render_dashboard_frame_with_profile(
+                frame,
+                &layout_engine,
+                &app,
+                &dash,
+                &mut garden_view,
+                tmp.path(),
+                &mut inline_arena,
+                false,
+                false,
+                0,
+                0,
+                true,
+                None,
+                &tasks_view::TasksInputs::default(),
+                None,
+                None,
+                &ascii_nc,
+            );
+        })
+        .unwrap();
+
+        let buf = term.backend().buffer();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                let cell = &buf[(x, y)];
+                let in_chat_content = x >= chat_inner.x
+                    && x < chat_inner.x + chat_inner.width
+                    && y >= chat_inner.y
+                    && y < chat_inner.y + chat_inner.height;
+                let in_logs_content = x >= logs_inner.x
+                    && x < logs_inner.x + logs_inner.width
+                    && y >= logs_inner.y
+                    && y < logs_inner.y + logs_inner.height;
+                if !in_chat_content && !in_logs_content {
+                    assert!(
+                        cell.symbol().is_ascii(),
+                        "non-ASCII UI chrome cell at ({x},{y}): {:?}",
+                        cell.symbol()
+                    );
+                }
+                assert_eq!(
+                    cell.fg,
+                    Color::Reset,
+                    "NO_COLOR cell ({x},{y}) must use Color::Reset fg"
+                );
+                assert_eq!(
+                    cell.bg,
+                    Color::Reset,
+                    "NO_COLOR cell ({x},{y}) must use Color::Reset bg"
+                );
+            }
+        }
+        let text = extract_buffer_text(buf);
+        assert!(text.contains('+'), "must draw ASCII `+` corners:\n{text}");
+        assert!(
+            text.contains("[>] Chat"),
+            "chat pane title chrome must use ASCII `[>]`:\n{text}"
+        );
+        assert!(
+            text.contains('[') && text.contains("FOCUS"),
+            "must show text focus tag under NO_COLOR:\n{text}"
+        );
+        assert!(
+            text.contains("x ≤ y") && text.contains("日本語") && text.contains("Привет"),
+            "user and assistant UTF-8 content (≤, CJK, Cyrillic) must be preserved intact under ascii_only:\n{text}"
+        );
+
+        // 2. Also verify Terminal & Debug panes preserve `[OK]`, `[WARN]`, `[ERR]` text contrast tags under NO_COLOR
+        layout_engine.apply_preset(LayoutPreset::Debugging);
+        for id in layout_engine.pane_ids() {
+            if layout_engine
+                .get_pane(id)
+                .is_some_and(|p| p.pane_type == PaneType::Terminal)
+            {
+                layout_engine.set_focus(id);
+            }
+        }
+        let mut debug_term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        debug_term
+            .draw(|frame| {
+                render_dashboard_frame_with_profile(
+                    frame,
+                    &layout_engine,
+                    &app,
+                    &dash,
+                    &mut garden_view,
+                    tmp.path(),
+                    &mut inline_arena,
+                    false,
+                    false,
+                    0,
+                    0,
+                    false,
+                    None,
+                    &tasks_view::TasksInputs::default(),
+                    None,
+                    None,
+                    &ascii_nc,
+                );
+            })
+            .unwrap();
+        let debug_text = extract_buffer_text(debug_term.backend().buffer());
+        assert!(
+            debug_text.contains("[OK]"),
+            "must contain [OK] tag:\n{debug_text}"
+        );
+        assert!(
+            debug_text.contains("[WARN]"),
+            "must contain [WARN] tag:\n{debug_text}"
+        );
+        assert!(
+            debug_text.contains("[ERR]"),
+            "must contain [ERR] tag:\n{debug_text}"
+        );
+    }
+
+    #[test]
+    fn tui_narrow_terminal_journey_collapses_sidebars_and_renders_36x10_40x12_50x16_without_panic()
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = App::new("gemma-270m");
+        app.add_user_message("窄终端布局安全验证 🦊 testing narrow wrap");
+        app.add_assistant_message("Single-column collapse preserves Chat and Input!");
+        app.input = "/tour 2".to_string();
+        app.cursor = app.input.chars().count();
+
+        let dash = DashboardState::new("gemma-270m");
+        let mut garden_view = GardenView::new();
+        let mut inline_arena = None;
+
+        for (w, h) in [(36u16, 10u16), (40, 12), (50, 16)] {
+            let profile = TerminalAccessibilityProfile::for_test(true, false, true, w as usize);
+            assert!(profile.is_narrow());
+
+            for preset in [
+                LayoutPreset::Dashboard,
+                LayoutPreset::Focus,
+                LayoutPreset::Coding,
+                LayoutPreset::Debugging,
+                LayoutPreset::Review,
+                LayoutPreset::Explore,
+                LayoutPreset::FullWorkspace,
+            ] {
+                let mut layout_engine = LayoutEngine::new();
+                layout_engine.apply_preset(preset);
+
+                let rects =
+                    calculate_accessible_pane_layouts(&layout_engine, Rect::new(0, 0, w, h));
+                assert!(!rects.is_empty());
+                for (_, r) in &rects {
+                    assert_eq!(
+                        r.width, w,
+                        "narrow {w}x{h} preset {preset:?} must collapse to full single-column width"
+                    );
+                }
+
+                let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+                // Cycle through every focusable pane via Tab and render each at narrow dimensions!
+                let focus_count = layout_engine.focusable_pane_ids().len().max(1);
+                for step in 0..focus_count {
+                    term.draw(|frame| {
+                        render_dashboard_frame_with_profile(
+                            frame,
+                            &layout_engine,
+                            &app,
+                            &dash,
+                            &mut garden_view,
+                            tmp.path(),
+                            &mut inline_arena,
+                            false,
+                            step == focus_count - 1, // exercise help overlay on final step too
+                            0,
+                            0,
+                            step == 0,
+                            None,
+                            &tasks_view::TasksInputs::default(),
+                            None,
+                            None,
+                            &profile,
+                        );
+                    })
+                    .unwrap_or_else(|e| panic!("narrow render failed on {w}x{h} {preset:?}: {e}"));
+
+                    if step == 0 && preset == LayoutPreset::Dashboard {
+                        let rendered = extract_buffer_text(term.backend().buffer());
+                        assert!(
+                            rendered.contains("Input"),
+                            "Input box must remain unclipped on {w}x{h}:\n{rendered}"
+                        );
+                    }
+                    layout_engine.focus_next();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tui_keyboard_only_journey_bypasses_mouse_capture_and_navigates_panes_scroll_and_help() {
+        // 1. `SELFWARE_KEYBOARD_ONLY=1` and `TERM=dumb` bypass mouse capture
+        let kb_env: HashMap<&str, &str> = HashMap::from([("SELFWARE_KEYBOARD_ONLY", "1")]);
+        assert!(!should_enable_tui_mouse_capture_with(
+            |k| kb_env.get(k).map(|v| (*v).to_string()),
+            false
+        ));
+        let dumb_env: HashMap<&str, &str> = HashMap::from([("TERM", "dumb")]);
+        assert!(!should_enable_tui_mouse_capture_with(
+            |k| dumb_env.get(k).map(|v| (*v).to_string()),
+            false
+        ));
+        let default_env: HashMap<&str, &str> = HashMap::from([("TERM", "xterm-256color")]);
+        assert!(should_enable_tui_mouse_capture_with(
+            |k| default_env.get(k).map(|v| (*v).to_string()),
+            false
+        ));
+        assert!(!should_enable_tui_mouse_capture_with(
+            |k| default_env.get(k).map(|v| (*v).to_string()),
+            true
+        ));
+
+        // 2. Full keyboard-only pane cycling, log/explorer scrolling, help overlay, and Esc return
+        let mut layout_engine = LayoutEngine::new();
+        layout_engine.apply_preset(LayoutPreset::Dashboard);
+        let mut app = App::new("gemma-270m");
+        for i in 0..25 {
+            app.add_assistant_message(&format!("Line {i}"));
+        }
+        app.sync_chat_viewport(40, 6);
+
+        let shared: SharedDashboardState = Arc::new(Mutex::new(DashboardState::new("gemma-270m")));
+        with_dashboard_state(&shared, |s| {
+            s.log_viewport_height = 4;
+            for i in 0..20 {
+                s.log(LogLevel::Info, &format!("Log entry {i}"));
+            }
+        });
+        let mut garden_view = GardenView::new();
+        let mut show_help = false;
+        let mut help_scroll = 0usize;
+        let mut aux_scroll = 0usize;
+
+        let press = |code: KeyCode,
+                     le: &mut LayoutEngine,
+                     app: &mut App,
+                     gv: &mut GardenView,
+                     sh: &mut bool,
+                     hs: &mut usize,
+                     ascr: &mut usize| {
+            apply_accessible_keyboard_navigation_key(
+                KeyEvent::new(code, KeyModifiers::NONE),
+                le,
+                app,
+                gv,
+                &shared,
+                sh,
+                hs,
+                ascr,
+            )
+        };
+
+        // Chat focused initially: PageUp scrolls chat history up, PageDown scrolls back down
+        assert!(press(
+            KeyCode::PageUp,
+            &mut layout_engine,
+            &mut app,
+            &mut garden_view,
+            &mut show_help,
+            &mut help_scroll,
+            &mut aux_scroll,
+        ));
+        assert!(app.scroll > 0);
+        press(
+            KeyCode::PageDown,
+            &mut layout_engine,
+            &mut app,
+            &mut garden_view,
+            &mut show_help,
+            &mut help_scroll,
+            &mut aux_scroll,
+        );
+        assert_eq!(app.scroll, 0);
+
+        // `?` opens Help overlay; `j` and `PageDown` scroll help; `Esc` closes Help overlay
+        press(
+            KeyCode::Char('?'),
+            &mut layout_engine,
+            &mut app,
+            &mut garden_view,
+            &mut show_help,
+            &mut help_scroll,
+            &mut aux_scroll,
+        );
+        assert!(show_help);
+        press(
+            KeyCode::Char('j'),
+            &mut layout_engine,
+            &mut app,
+            &mut garden_view,
+            &mut show_help,
+            &mut help_scroll,
+            &mut aux_scroll,
+        );
+        assert_eq!(help_scroll, 1);
+        press(
+            KeyCode::Esc,
+            &mut layout_engine,
+            &mut app,
+            &mut garden_view,
+            &mut show_help,
+            &mut help_scroll,
+            &mut aux_scroll,
+        );
+        assert!(!show_help);
+
+        // `Tab` cycles through GardenView -> ActiveTools -> Logs, `j` scrolls Logs, `Esc` returns to Chat
+        for _ in 0..3 {
+            press(
+                KeyCode::Tab,
+                &mut layout_engine,
+                &mut app,
+                &mut garden_view,
+                &mut show_help,
+                &mut help_scroll,
+                &mut aux_scroll,
+            );
+        }
+        let focused_type = layout_engine
+            .focused()
+            .and_then(|id| layout_engine.get_pane(id))
+            .map(|p| p.pane_type);
+        assert_eq!(focused_type, Some(PaneType::Logs));
+
+        press(
+            KeyCode::Char('j'),
+            &mut layout_engine,
+            &mut app,
+            &mut garden_view,
+            &mut show_help,
+            &mut help_scroll,
+            &mut aux_scroll,
+        );
+        assert_eq!(dashboard_state_snapshot(&shared).log_scroll, 1);
+
+        press(
+            KeyCode::Esc,
+            &mut layout_engine,
+            &mut app,
+            &mut garden_view,
+            &mut show_help,
+            &mut help_scroll,
+            &mut aux_scroll,
+        );
+        let back_to_chat = layout_engine
+            .focused()
+            .and_then(|id| layout_engine.get_pane(id))
+            .map(|p| p.pane_type);
+        assert_eq!(back_to_chat, Some(PaneType::Chat));
+
+        // `/walkthrough` and `/tour` are recognized TUI slash commands
+        assert!(is_known_tui_slash_command("/tour", None));
+        assert!(is_known_tui_slash_command("/walkthrough", None));
+    }
+
+    #[test]
+    fn tui_ascii_preserves_permission_overlay_commands_diffs_logs_and_filenames_byte_for_byte() {
+        use crate::safety::confirm_view::{ConfirmLine, LineKind, PermissionPrompt, RiskTag};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut layout_engine = LayoutEngine::new();
+        layout_engine.apply_preset(LayoutPreset::Dashboard);
+
+        let mut app = App::new("gemma-270m");
+        app.add_user_message("Inspect café.rs and 日本語.txt");
+        app.input = "git checkout -- café.rs 日本語.txt".to_string();
+        app.cursor = app.input.chars().count();
+
+        let mut dash = DashboardState::new("gemma-270m");
+        dash.status_message = "Reviewing café.rs".to_string();
+        dash.log(LogLevel::Info, "Touched src/café.rs and docs/日本語.txt");
+
+        let mut garden_view = GardenView::new();
+        let mut inline_arena = None;
+
+        let prompt = PermissionPrompt {
+            tool_name: "shell_exec".to_string(),
+            risk: RiskTag::RunsCommand,
+            reason: Some("Confirm command touching café.rs & 日本語.txt".to_string()),
+            body: vec![
+                ConfirmLine {
+                    kind: LineKind::Field,
+                    text: "command: git diff -- src/café.rs docs/日本語.txt".to_string(),
+                },
+                ConfirmLine {
+                    kind: LineKind::Added,
+                    text: "+let ok = x ≤ y; // • ─ │ Привет".to_string(),
+                },
+            ],
+            allow_always: true,
+            shell_rule: Some("commands matching `git diff -- src/café.rs`".to_string()),
+            full_view: None,
+        };
+
+        let ascii_profile = TerminalAccessibilityProfile::for_test(true, true, true, 100);
+        let mut term = Terminal::new(TestBackend::new(100, 28)).unwrap();
+        term.draw(|frame| {
+            render_dashboard_frame_with_profile_and_perm_scroll(
+                frame,
+                &layout_engine,
+                &app,
+                &dash,
+                &mut garden_view,
+                tmp.path(),
+                &mut inline_arena,
+                true,
+                false,
+                0,
+                0,
+                false,
+                None,
+                &tasks_view::TasksInputs::default(),
+                None,
+                Some(&prompt),
+                0,
+                &ascii_profile,
+            );
+        })
+        .unwrap();
+
+        let rendered = extract_buffer_text(term.backend().buffer());
+        // Chrome borders use pure 7-bit ASCII `+ - |`
+        assert!(
+            rendered.contains("+") && rendered.contains("Permission Required"),
+            "permission modal must render ASCII border chrome:\n{rendered}"
+        );
+        assert!(
+            !rendered.contains('┌') && !rendered.contains('╭') && !rendered.contains('❯'),
+            "all box borders and input prompt chrome must convert to ASCII:\n{rendered}"
+        );
+        // Proposed commands, filenames, diffs (including literal `• ─ │`), reasons, shell rules,
+        // logs, status, and input buffer survive byte-for-byte in UTF-8 without `?` mangling!
+        for exact in [
+            "Confirm command touching café.rs & 日本語.txt",
+            "command: git diff -- src/café.rs docs/日本語.txt",
+            "+let ok = x ≤ y; // • ─ │ Привет",
+            "commands matching `git diff -- src/café.rs`",
+            "Touched src/café.rs and docs/日本語.txt",
+            "Reviewing café.rs",
+            "git checkout -- café.rs 日本語.txt",
+        ] {
+            assert!(
+                rendered.contains(exact),
+                "expected exact UTF-8 string {exact:?} preserved byte-for-byte under --ascii:\n{rendered}"
+            );
+        }
+
+        // Also verify `AppState::Confirming` modal preserves UTF-8 confirmation body byte-for-byte
+        // and Debug pane preserves UTF-8 status filenames without `sanitize_for_ascii` mangling.
+        app.state = AppState::Confirming("Discard draft for café.rs & 日本語.txt?".to_string());
+        layout_engine.apply_preset(LayoutPreset::Debugging);
+        if let Some(fid) = layout_engine.focused() {
+            if let Some(pane) = layout_engine.get_pane_mut(fid) {
+                pane.pane_type = PaneType::Debug;
+            }
+        }
+        term.draw(|frame| {
+            render_dashboard_frame_with_profile_and_perm_scroll(
+                frame,
+                &layout_engine,
+                &app,
+                &dash,
+                &mut garden_view,
+                tmp.path(),
+                &mut inline_arena,
+                true,
+                false,
+                0,
+                0,
+                false,
+                None,
+                &tasks_view::TasksInputs::default(),
+                None,
+                None,
+                0,
+                &ascii_profile,
+            );
+        })
+        .unwrap();
+        let confirm_rendered = extract_buffer_text(term.backend().buffer());
+        assert!(
+            confirm_rendered.contains("Discard draft for café.rs & 日本語.txt?"),
+            "confirming modal body must preserve UTF-8 byte-for-byte under --ascii:\n{confirm_rendered}"
+        );
+        assert!(
+            confirm_rendered.contains("Status: Reviewing café.rs"),
+            "debug pane status must preserve UTF-8 filenames under --ascii:\n{confirm_rendered}"
+        );
+    }
+
+    #[test]
+    fn tui_agent_error_flushes_partial_assistant_stream_with_interruption_marker() {
+        let mut app = App::new("gemma-270m");
+        let mut pending_permission = None;
+
+        apply_agent_event(&mut app, &mut pending_permission, &TuiEvent::AgentStarted);
+        apply_agent_event(
+            &mut app,
+            &mut pending_permission,
+            &TuiEvent::AssistantDelta {
+                text: "Step 1: patching café.rs and 日本語.txt".to_string(),
+            },
+        );
+        assert!(app.streaming_assistant.is_some());
+
+        apply_agent_event(
+            &mut app,
+            &mut pending_permission,
+            &TuiEvent::AgentError {
+                message: "HTTP 502 upstream reset".to_string(),
+            },
+        );
+
+        assert!(
+            app.streaming_assistant.is_none(),
+            "live streaming buffer must be finalized on error"
+        );
+        assert!(
+            !app.connected,
+            "app.connected must be false after AgentError even when partial stream was committed"
+        );
+        let assistant_msgs: Vec<&ChatMessage> = app
+            .messages
+            .iter()
+            .filter(|m| m.role == MessageRole::Assistant)
+            .collect();
+        assert_eq!(
+            assistant_msgs.len(),
+            1,
+            "partial assistant stream must be committed into transcript instead of dropped"
+        );
+        assert!(
+            assistant_msgs[0]
+                .content
+                .contains("Step 1: patching café.rs and 日本語.txt"),
+            "partial assistant text must survive intact: {:?}",
+            assistant_msgs[0].content
+        );
+        assert!(
+            assistant_msgs[0].content.contains("[interrupted by error]"),
+            "committed partial stream must carry explicit interruption marker: {:?}",
+            assistant_msgs[0].content
+        );
+        let last_msg = app.messages.last().expect("error system message");
+        assert_eq!(last_msg.role, MessageRole::System);
+        assert_eq!(last_msg.content, "Error: HTTP 502 upstream reset");
+    }
+
+    #[test]
+    fn tui_event_channel_disconnect_clears_stale_endpoint_connected_immediately() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut layout_engine = LayoutEngine::new();
+        layout_engine.apply_preset(LayoutPreset::Dashboard);
+        let mut app = App::new("gemma-270m");
+        app.connected = true;
+        app.append_streaming("In-flight partial response before channel drop");
+
+        let shared: SharedDashboardState = Arc::new(Mutex::new(DashboardState::new("gemma-270m")));
+        with_dashboard_state(&shared, |s| {
+            s.connected = true;
+            s.status_message = "Agent working...".to_string();
+            s.active_tools.push(ActiveTool {
+                name: "shell_exec".to_string(),
+                progress: 0.4,
+                started: std::time::Instant::now(),
+            });
+        });
+
+        assert_eq!(
+            connection_state_for_dashboard(&dashboard_state_snapshot(&shared)),
+            ConnectionState::Connected
+        );
+
+        let mut pending_permission = None;
+        let mut perm_scroll = 5usize;
+        let mut already_disconnected = false;
+        assert!(handle_event_channel_disconnect(
+            &mut app,
+            &mut pending_permission,
+            &mut perm_scroll,
+            &shared,
+            &mut already_disconnected,
+        ));
+        // Second tick on disconnected channel is a no-op (prevents 10Hz log spam).
+        assert!(!handle_event_channel_disconnect(
+            &mut app,
+            &mut pending_permission,
+            &mut perm_scroll,
+            &shared,
+            &mut already_disconnected,
+        ));
+
+        let snap = dashboard_state_snapshot(&shared);
+        assert!(!snap.connected);
+        assert!(!app.connected);
+        assert!(snap.active_tools.is_empty());
+        assert_eq!(perm_scroll, 0);
+        assert_eq!(
+            connection_state_for_dashboard(&snap),
+            ConnectionState::Disconnected
+        );
+        assert!(
+            app.messages.iter().any(|m| {
+                m.role == MessageRole::Assistant
+                    && m.content
+                        .contains("In-flight partial response before channel drop")
+                    && m.content.contains("[interrupted by disconnect]")
+            }),
+            "partial stream must be preserved on event-channel disconnect"
+        );
+
+        let profile = TerminalAccessibilityProfile::for_test(false, false, true, 120);
+        let mut garden_view = GardenView::new();
+        let mut inline_arena = None;
+        let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        term.draw(|frame| {
+            render_dashboard_frame_with_profile_and_perm_scroll(
+                frame,
+                &layout_engine,
+                &app,
+                &snap,
+                &mut garden_view,
+                tmp.path(),
+                &mut inline_arena,
+                false,
+                false,
+                0,
+                0,
+                false,
+                None,
+                &tasks_view::TasksInputs::default(),
+                None,
+                None,
+                0,
+                &profile,
+            );
+        })
+        .unwrap();
+        let rendered = extract_buffer_text(term.backend().buffer());
+        assert!(
+            rendered.contains("Disconnected"),
+            "dashboard must render truthful Disconnected state:\n{rendered}"
+        );
+        assert!(
+            !rendered.contains("Endpoint Connected"),
+            "stale 'Endpoint Connected' indicator must NEVER linger after channel disconnect:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn tui_production_key_dispatcher_80x24_overlays_permissions_palette_and_panes() {
+        use crate::safety::confirm_view::{
+            ConfirmLine, FullDiffView, LineKind, PermissionAnswer, PermissionPrompt, RiskTag,
+        };
+        use std::sync::atomic::AtomicBool;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().to_path_buf();
+        let shared: SharedDashboardState = Arc::new(Mutex::new(DashboardState::new("gemma-270m")));
+        with_dashboard_state(&shared, |s| {
+            s.log_viewport_height = 4;
+            for i in 0..16 {
+                s.log(LogLevel::Info, &format!("Log row {i}"));
+            }
+        });
+        let (user_tx, user_rx) = std::sync::mpsc::channel::<String>();
+        let (perm_tx, perm_rx) = std::sync::mpsc::channel::<PermissionAnswer>();
+        let (reap_tx, _reap_rx) = std::sync::mpsc::channel::<String>();
+        let (git_tx, _git_rx) = std::sync::mpsc::channel::<String>();
+        let (sub_tx, _sub_rx) = std::sync::mpsc::channel::<String>();
+        let cancel_token = Arc::new(AtomicBool::new(false));
+        let task_control = crate::lifecycle::control::TaskControl::new(cancel_token.clone());
+        let supervisor_handle: Option<TuiSupervisorHandle> = None;
+
+        let mut layout_engine = LayoutEngine::new();
+        layout_engine.apply_preset(LayoutPreset::Dashboard);
+        let mut session = TuiKeySession {
+            app: App::new("gemma-270m"),
+            layout_engine,
+            garden_view: GardenView::new(),
+            garden_scan_gen: 0,
+            pending_permission: None,
+            permission_body_scroll: 0,
+            show_help: false,
+            help_scroll: 0,
+            aux_pane_scroll: 0,
+            paused: false,
+            held_events: Vec::new(),
+            quit_armed_at: None,
+            tasks_pane: None,
+            tasks_inputs: tasks_view::TasksInputs::default(),
+            tasks_refreshed: Instant::now(),
+            phi_arena_pane: None,
+            inline_arena_pane: None,
+            phi_arena_refreshed: Instant::now(),
+        };
+
+        let term_area = Rect::new(0, 0, 80, 24);
+        let profile = TerminalAccessibilityProfile::for_test(true, false, true, 80);
+        let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+
+        let send_key = |sess: TuiKeySession, code: KeyCode, mods: KeyModifiers| {
+            let env = TuiKeyEnv {
+                cwd: &cwd,
+                shared_state: &shared,
+                user_input_tx: &user_tx,
+                permission_response_tx: &perm_tx,
+                reap_tx: &reap_tx,
+                git_cmd_tx: &git_tx,
+                subagent_cmd_tx: &sub_tx,
+                cancel_token: &cancel_token,
+                task_control: &task_control,
+                supervisor_handle: &supervisor_handle,
+            };
+            sess.dispatch_key_owned(KeyEvent::new(code, mods), term_area, &env, |_| {})
+        };
+        let draw_80x24 = |term: &mut Terminal<TestBackend>, sess: &mut TuiKeySession| -> String {
+            let snap = dashboard_state_snapshot(&shared);
+            let modal_blocks = sess.app.state == AppState::Palette
+                || matches!(sess.app.state, AppState::Confirming(_))
+                || sess.show_help
+                || sess.pending_permission.is_some()
+                || sess.tasks_pane.is_some()
+                || sess.phi_arena_pane.is_some();
+            term.draw(|frame| {
+                assert_eq!(frame.area(), Rect::new(0, 0, 80, 24));
+                render_dashboard_frame_with_profile_and_perm_scroll(
+                    frame,
+                    &sess.layout_engine,
+                    &sess.app,
+                    &snap,
+                    &mut sess.garden_view,
+                    &cwd,
+                    &mut sess.inline_arena_pane,
+                    modal_blocks,
+                    sess.show_help,
+                    sess.help_scroll,
+                    sess.aux_pane_scroll,
+                    sess.paused,
+                    sess.tasks_pane.as_mut(),
+                    &sess.tasks_inputs,
+                    sess.phi_arena_pane.as_mut(),
+                    sess.pending_permission.as_ref(),
+                    sess.permission_body_scroll,
+                    &profile,
+                );
+            })
+            .unwrap();
+            let buf = term.backend().buffer();
+            assert_eq!(buf.area, Rect::new(0, 0, 80, 24));
+            extract_buffer_text(buf)
+        };
+
+        // 1. Help overlay (`?`, `j` scroll, `Tab` blocked from leaking, `Esc` close) on 80x24
+        let (s, out) = send_key(session, KeyCode::Char('?'), KeyModifiers::NONE);
+        session = s;
+        assert_eq!(out, ProductionKeyDispatchOutcome::Handled);
+        assert!(session.show_help);
+        let initial_focus = session.layout_engine.focused();
+        let (s, _) = send_key(session, KeyCode::Tab, KeyModifiers::NONE);
+        session = s;
+        assert_eq!(
+            session.layout_engine.focused(),
+            initial_focus,
+            "Tab inside Help overlay must not cycle background panes"
+        );
+        let (s, _) = send_key(session, KeyCode::Char('j'), KeyModifiers::NONE);
+        session = s;
+        assert_eq!(session.help_scroll, 1);
+        let help_frame = draw_80x24(&mut term, &mut session);
+        assert!(help_frame.contains("Shortcuts"));
+        let (s, _) = send_key(session, KeyCode::Esc, KeyModifiers::NONE);
+        session = s;
+        assert!(!session.show_help);
+
+        // 2. Permission confirmation on 80x24 with a 28-line body (`full_view: None`):
+        //    footer stays visible, `Tab` stays trapped in modal, `PageDown`/`End` reach
+        //    the final line (`LINE_28_TAIL_café.rs`) so approval content is NEVER unreachably
+        //    truncated on 80x24, and `y`/`n`/`Esc` dispatch exact answers!
+        let long_body: Vec<ConfirmLine> = (1..=28)
+            .map(|i| ConfirmLine {
+                kind: LineKind::Field,
+                text: if i == 28 {
+                    "arg_28: LINE_28_TAIL_café.rs".to_string()
+                } else {
+                    format!("arg_{i:02}: proposed line {i}")
+                },
+            })
+            .collect();
+        let base_prompt = PermissionPrompt {
+            tool_name: "shell_exec".to_string(),
+            risk: RiskTag::RunsCommand,
+            reason: Some("80x24 reachability audit".to_string()),
+            body: long_body,
+            allow_always: true,
+            shell_rule: None,
+            full_view: None,
+        };
+        session.pending_permission = Some(base_prompt.clone());
+        let perm_top = draw_80x24(&mut term, &mut session);
+        assert!(
+            perm_top.contains("[y] allow") && perm_top.contains("[n/Esc] deny"),
+            "80x24 permission modal must never clip [y]/[n/Esc] footer:\n{perm_top}"
+        );
+        assert!(perm_top.contains("arg_01: proposed line 1"));
+
+        // `Tab` while permission modal is active must NOT change focused pane or answer prompt
+        let (s, _) = send_key(session, KeyCode::Tab, KeyModifiers::NONE);
+        session = s;
+        assert!(session.pending_permission.is_some());
+        assert_eq!(session.layout_engine.focused(), initial_focus);
+        assert!(perm_rx.try_recv().is_err());
+
+        // Scroll to the bottom of the 28-line body on 80x24 via `End`
+        let (s, _) = send_key(session, KeyCode::End, KeyModifiers::NONE);
+        session = s;
+        let perm_bottom = draw_80x24(&mut term, &mut session);
+        assert!(
+            perm_bottom.contains("LINE_28_TAIL_café.rs"),
+            "scrolling permission modal on 80x24 must reach final approval line:\n{perm_bottom}"
+        );
+        assert!(
+            perm_bottom.contains("[y] allow"),
+            "footer must remain anchored after scrolling:\n{perm_bottom}"
+        );
+
+        // `y` approves once and resets scroll
+        let (s, _) = send_key(session, KeyCode::Char('y'), KeyModifiers::NONE);
+        session = s;
+        assert!(session.pending_permission.is_none());
+        assert_eq!(session.permission_body_scroll, 0);
+        assert_eq!(perm_rx.try_recv().unwrap(), PermissionAnswer::Once);
+
+        // `n` denies; `Esc` closes open `FullDiffView` first, then second `Esc` denies
+        let mut diff_prompt = base_prompt;
+        diff_prompt.full_view = Some(FullDiffView::new(vec![
+            ConfirmLine {
+                kind: LineKind::Header,
+                text: "café.rs +1 -0".to_string(),
+            },
+            ConfirmLine {
+                kind: LineKind::Added,
+                text: "+full_diff_tail_日本語".to_string(),
+            },
+        ]));
+        session.pending_permission = Some(diff_prompt.clone());
+        let (s, _) = send_key(session, KeyCode::Char('n'), KeyModifiers::NONE);
+        session = s;
+        assert_eq!(perm_rx.try_recv().unwrap(), PermissionAnswer::Deny);
+
+        session.pending_permission = Some(diff_prompt);
+        let (s, _) = send_key(session, KeyCode::Char('v'), KeyModifiers::NONE);
+        session = s;
+        let (s, _) = send_key(session, KeyCode::Esc, KeyModifiers::NONE);
+        session = s;
+        assert!(
+            session.pending_permission.is_some(),
+            "first Esc while full diff is open must only close full diff"
+        );
+        let (s, _) = send_key(session, KeyCode::Esc, KeyModifiers::NONE);
+        session = s;
+        assert!(session.pending_permission.is_none());
+        assert_eq!(perm_rx.try_recv().unwrap(), PermissionAnswer::Deny);
+
+        // 3. Pane navigation (`Tab`, `BackTab`, `z` zoom, `j` log scroll) + Command Palette (`Ctrl+P`)
+        //    while zoomed: `Tab`/`BackTab` navigate palette items and `Esc` closes Palette before unzooming!
+        for _ in 0..3 {
+            let (s, _) = send_key(session, KeyCode::Tab, KeyModifiers::NONE);
+            session = s;
+        }
+        let focused_kind = session
+            .layout_engine
+            .focused()
+            .and_then(|id| session.layout_engine.get_pane(id))
+            .map(|p| p.pane_type);
+        assert_eq!(focused_kind, Some(PaneType::Logs));
+        let (s, _) = send_key(session, KeyCode::Char('j'), KeyModifiers::NONE);
+        session = s;
+        assert_eq!(dashboard_state_snapshot(&shared).log_scroll, 1);
+        let (s, _) = send_key(session, KeyCode::Char('z'), KeyModifiers::NONE);
+        session = s;
+        assert!(session.layout_engine.is_zoomed());
+
+        // Open Command Palette while zoomed on Logs
+        let (s, _) = send_key(session, KeyCode::Char('p'), KeyModifiers::CONTROL);
+        session = s;
+        assert_eq!(session.app.state, AppState::Palette);
+        let logs_focus_id = session.layout_engine.focused();
+        let (s, _) = send_key(session, KeyCode::Tab, KeyModifiers::NONE);
+        session = s;
+        assert_eq!(
+            session.layout_engine.focused(),
+            logs_focus_id,
+            "Tab inside Command Palette must move palette selection, not background panes"
+        );
+        let _ = draw_80x24(&mut term, &mut session);
+        let (s, _) = send_key(session, KeyCode::Esc, KeyModifiers::NONE);
+        session = s;
+        assert_eq!(
+            session.app.state,
+            AppState::Chatting,
+            "Esc must close Command Palette first even when background pane is zoomed"
+        );
+        assert!(
+            session.layout_engine.is_zoomed(),
+            "background zoom must remain intact when closing Command Palette"
+        );
+
+        // Next Esc unzooms; next Esc returns focus to Chat; next Esc opens Confirming modal
+        let (s, _) = send_key(session, KeyCode::Esc, KeyModifiers::NONE);
+        session = s;
+        assert!(!session.layout_engine.is_zoomed());
+        let (s, _) = send_key(session, KeyCode::Esc, KeyModifiers::NONE);
+        session = s;
+        assert_eq!(
+            session
+                .layout_engine
+                .focused()
+                .and_then(|id| session.layout_engine.get_pane(id))
+                .map(|p| p.pane_type),
+            Some(PaneType::Chat)
+        );
+
+        // Open Palette in Chat, filter `/clear`, press Enter -> executes `/clear`
+        let (s, _) = send_key(session, KeyCode::Char('p'), KeyModifiers::CONTROL);
+        session = s;
+        for ch in ['c', 'l', 'e', 'a', 'r'] {
+            let (s, _) = send_key(session, KeyCode::Char(ch), KeyModifiers::NONE);
+            session = s;
+        }
+        let (s, _) = send_key(session, KeyCode::Enter, KeyModifiers::NONE);
+        session = s;
+        assert_eq!(session.app.state, AppState::Chatting);
+        assert_eq!(user_rx.try_recv().unwrap(), "/clear");
+
+        // `Esc` on clean Chat opens `Confirming`, `y` exits cleanly
+        let (s, _) = send_key(session, KeyCode::Esc, KeyModifiers::NONE);
+        session = s;
+        assert!(matches!(session.app.state, AppState::Confirming(_)));
+        let confirm_frame = draw_80x24(&mut term, &mut session);
+        assert!(confirm_frame.contains("Confirm Exit"));
+        let (_s, exit_out) = send_key(session, KeyCode::Char('y'), KeyModifiers::NONE);
+        assert_eq!(exit_out, ProductionKeyDispatchOutcome::Exit);
+        assert!(cancel_token.load(std::sync::atomic::Ordering::Relaxed));
+    }
+}
 
 #[cfg(all(test, unix))]
 mod slice10_tui_symlink_tests {

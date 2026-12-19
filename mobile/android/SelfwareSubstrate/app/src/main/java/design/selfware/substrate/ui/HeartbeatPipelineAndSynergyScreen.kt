@@ -81,6 +81,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import design.selfware.substrate.bridge.PrivacyLedger
 import java.security.MessageDigest
 import java.util.Locale
 import kotlin.math.abs
@@ -1442,12 +1443,22 @@ data class HeartbeatPipelineAndSynergyState(
 fun HeartbeatPipelineAndSynergyScreen(
     modifier: Modifier = Modifier,
     initialState: HeartbeatPipelineAndSynergyState = HeartbeatPipelineAndSynergyState.sampleDeterministicState(),
-    onClose: (() -> Unit)? = null
+    onClose: (() -> Unit)? = null,
+    hasMeasuredZeroEgressReceipt: Boolean = false,
+    ledgerSnapshot: PrivacyLedgerSnapshot? = null,
+    privacyLedger: PrivacyLedger? = null
 ) {
     var state by remember { mutableStateOf(initialState) }
     val density = LocalDensity.current
     val isLargeFont = density.fontScale >= FullPixelSpatialLayout.LARGE_FONT_STACK_THRESHOLD
     val badgeSize = scaledCircularBadgeSize(24.dp)
+    val egressBadge = resolveHonestZeroEgressBadge(
+        hasMeasuredZeroEgressReceipt = hasMeasuredZeroEgressReceipt,
+        ledgerSnapshot = ledgerSnapshot,
+        privacyLedger = privacyLedger,
+        verifiedLabel = MEASURED_ZERO_BYTES_NBSP,
+        unmeasuredLabel = UNMEASURED_ZERO_BYTES_CLOUD_NBSP
+    )
 
     BoxWithConstraints(
         modifier = modifier
@@ -1470,6 +1481,7 @@ fun HeartbeatPipelineAndSynergyScreen(
                 HbStudioHeaderSection(
                     state = state,
                     isLargeFont = isLargeFont,
+                    egressBadge = egressBadge,
                     onSelectTab = { state = state.copy(selectedTab = it) },
                     onClose = onClose
                 )
@@ -1496,6 +1508,7 @@ fun HeartbeatPipelineAndSynergyScreen(
                         state = state,
                         isWideBento = isWideBento,
                         isLargeFont = isLargeFont,
+                        egressBadge = egressBadge,
                         onStateChange = { state = it }
                     )
                     HeartbeatStudioTab.DATA_PIPELINE -> DataPipelineTabSection(
@@ -1503,6 +1516,7 @@ fun HeartbeatPipelineAndSynergyScreen(
                         isWideBento = isWideBento,
                         isLargeFont = isLargeFont,
                         badgeSize = badgeSize,
+                        egressBadge = egressBadge,
                         onStateChange = { state = it }
                     )
                     HeartbeatStudioTab.COMPOSABLE_SYNERGIES -> ComposableSynergiesTabSection(
@@ -1510,6 +1524,7 @@ fun HeartbeatPipelineAndSynergyScreen(
                         isWideBento = isWideBento,
                         isLargeFont = isLargeFont,
                         badgeSize = badgeSize,
+                        egressBadge = egressBadge,
                         onStateChange = { state = it }
                     )
                 }
@@ -1518,6 +1533,7 @@ fun HeartbeatPipelineAndSynergyScreen(
             HbStudioThumbCapsuleBar(
                 state = state,
                 pixelBudget = pixelBudget,
+                egressBadge = egressBadge,
                 onToggleChrome = { state = state.copy(isChromeCollapsed = !state.isChromeCollapsed) },
                 onClose = onClose
             )
@@ -1530,6 +1546,7 @@ fun HeartbeatPipelineAndSynergyScreen(
 private fun HbStudioHeaderSection(
     state: HeartbeatPipelineAndSynergyState,
     isLargeFont: Boolean,
+    egressBadge: HonestZeroEgressBadgeSpec,
     onSelectTab: (HeartbeatStudioTab) -> Unit,
     onClose: (() -> Unit)?
 ) {
@@ -1554,14 +1571,14 @@ private fun HbStudioHeaderSection(
                     modifier = Modifier.semantics { heading() }
                 )
                 Text(
-                    text = ltrToken("HEARTBEAT.md · ETL1 Integer Cents · 12 Synergies · ${HeartbeatStudioTokens.ZERO_BYTES_CLOUD_NBSP}"),
+                    text = ltrToken("HEARTBEAT.md · ETL1 Integer Cents · 12 Synergies · ${egressBadge.label}"),
                     fontFamily = FontFamily.Monospace,
                     fontSize = 11.sp,
                     color = SelfwareColors.TextMuted
                 )
             }
             if (!isLargeFont) {
-                HonestStatusBadge(HeartbeatStudioTokens.ZERO_BYTES_CLOUD_NBSP, HonestStatusLevel.VERIFIED)
+                HonestStatusBadge(egressBadge.label, egressBadge.level)
             }
             if (onClose != null) {
                 IconButton(
@@ -1577,7 +1594,7 @@ private fun HbStudioHeaderSection(
         }
 
         if (isLargeFont) {
-            HonestStatusBadge(HeartbeatStudioTokens.ZERO_BYTES_CLOUD_NBSP, HonestStatusLevel.VERIFIED)
+            HonestStatusBadge(egressBadge.label, egressBadge.level)
         }
 
         FlowRow(
@@ -1632,6 +1649,7 @@ private fun HbStudioHeaderSection(
 private fun HbStudioThumbCapsuleBar(
     state: HeartbeatPipelineAndSynergyState,
     pixelBudget: StudioPixelBudget,
+    egressBadge: HonestZeroEgressBadgeSpec,
     onToggleChrome: () -> Unit,
     onClose: (() -> Unit)?
 ) {
@@ -1677,7 +1695,7 @@ private fun HbStudioThumbCapsuleBar(
                         .background(pulseColor)
                 )
                 Text(
-                    text = ltrToken("${state.selectedTab.title} · ${HeartbeatStudioTokens.ZERO_BYTES_NBSP}"),
+                    text = ltrToken("${state.selectedTab.title} · ${egressBadge.label}"),
                     fontFamily = FontFamily.Monospace,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Bold,
@@ -1776,10 +1794,25 @@ private fun HeartbeatTabSection(
     state: HeartbeatPipelineAndSynergyState,
     isWideBento: Boolean,
     isLargeFont: Boolean,
+    egressBadge: HonestZeroEgressBadgeSpec,
     onStateChange: (HeartbeatPipelineAndSynergyState) -> Unit
 ) {
     val result = state.heartbeatResult
     val constrained = SovereignHeartbeatEvaluator.isThermalOrBatteryConstrained(state.heartbeatContext)
+    val verdictClaimsZeroCloud = result.honestBadgeLabel.contains(HeartbeatStudioTokens.ZERO_BYTES_CLOUD_NBSP)
+    val verdictDisplayLabel = result.honestBadgeLabel.replace(HeartbeatStudioTokens.ZERO_BYTES_CLOUD_NBSP, egressBadge.label)
+    val verdictDisplayLevel = if (verdictClaimsZeroCloud && result.outcome.badgeLevel == HonestStatusLevel.VERIFIED) {
+        egressBadge.level
+    } else {
+        result.outcome.badgeLevel
+    }
+    val secondaryClaimsZeroCloud = result.secondaryReasonBadge.contains(HeartbeatStudioTokens.ZERO_BYTES_CLOUD_NBSP)
+    val secondaryDisplayLabel = result.secondaryReasonBadge.replace(HeartbeatStudioTokens.ZERO_BYTES_CLOUD_NBSP, egressBadge.label)
+    val secondaryDisplayLevel = if (secondaryClaimsZeroCloud && result.outcome.badgeLevel == HonestStatusLevel.VERIFIED) {
+        egressBadge.level
+    } else {
+        result.outcome.badgeLevel
+    }
 
     val cards: List<@Composable () -> Unit> = listOf(
         // Card 1: Verdict Hero + Crimson Hard-Block Shield
@@ -1803,8 +1836,8 @@ private fun HeartbeatTabSection(
                         color = SelfwareColors.TextMuted,
                         modifier = Modifier.align(Alignment.CenterVertically).semantics { heading() }
                     )
-                    HonestStatusBadge(result.honestBadgeLabel, result.outcome.badgeLevel, modifier = Modifier.testTag("hb_verdict_badge"))
-                    HonestStatusBadge(result.secondaryReasonBadge, result.outcome.badgeLevel)
+                    HonestStatusBadge(verdictDisplayLabel, verdictDisplayLevel, modifier = Modifier.testTag("hb_verdict_badge"))
+                    HonestStatusBadge(secondaryDisplayLabel, secondaryDisplayLevel)
                 }
 
                 if (result.isHardBlocked) {
@@ -1855,9 +1888,10 @@ private fun HeartbeatTabSection(
 
                 HbStudioKeyValueRow("Lean Outcome", result.outcome.wireName, isLargeFont)
                 HbStudioKeyValueRow("Local LLM Tokens", "${result.llmTokensUsed} / ${SovereignHeartbeatEvaluator.MAX_HEARTBEAT_LLM_TOKENS}", isLargeFont)
-                HbStudioKeyValueRow("Ambient Cloud Egress", HeartbeatStudioTokens.ZERO_BYTES_NBSP, isLargeFont)
-                HbStudioKeyValueRow("Local State Mutated", if (result.mutatedLocalState) "YES (Verified Local)" else "NO (0 Mutations)", isLargeFont)
-                HbStudioKeyValueRow("Executed L3 Irreversible", if (result.executedL3) "YES (Live Biometric)" else "NO", isLargeFont)
+                HbStudioKeyValueRow("Ambient Cloud Egress", egressBadge.label, isLargeFont)
+                HbStudioKeyValueRow("OS Background Scheduler", design.selfware.substrate.bridge.SovereignBackgroundSchedulerTokens.MANUAL_FOREGROUND_ONLY_LABEL, isLargeFont)
+                HbStudioKeyValueRow("Local State Mutated", if (result.mutatedLocalState) "YES (Foreground Evaluation)" else "NO (0 Mutations)", isLargeFont)
+                HbStudioKeyValueRow("Foreground L3 Biometric Eval", if (result.executedL3) "YES (Live Biometric)" else "NO", isLargeFont)
             }
         },
         // Card 2: 4 One-Tap Quick Tests
@@ -2270,7 +2304,7 @@ private fun HeartbeatTabSection(
                         color = SelfwareColors.TextMuted,
                         modifier = Modifier.align(Alignment.CenterVertically).semantics { heading() }
                     )
-                    HonestStatusBadge("LOCAL ONLY · ${HeartbeatStudioTokens.ZERO_BYTES_NBSP}", HonestStatusLevel.VERIFIED)
+                    HonestStatusBadge("LOCAL ONLY · ${egressBadge.label}", egressBadge.level)
                 }
                 Text(
                     text = ltrToken(SovereignHeartbeatEvaluator.renderHeartbeatMarkdownSpec(state.heartbeatContext, result)),
@@ -2298,6 +2332,7 @@ private fun DataPipelineTabSection(
     isWideBento: Boolean,
     isLargeFont: Boolean,
     badgeSize: Dp,
+    egressBadge: HonestZeroEgressBadgeSpec,
     onStateChange: (HeartbeatPipelineAndSynergyState) -> Unit
 ) {
     val rec = state.activeRecord
@@ -2372,7 +2407,7 @@ private fun DataPipelineTabSection(
                 HbStudioKeyValueRow("Idempotent Dup Skips", "${state.ledger.duplicateSkipsCount} (0 Dupes)", isLargeFont)
                 HbStudioKeyValueRow("Human Review Queue", "${state.ledger.reviewQueueCount}", isLargeFont)
                 HbStudioKeyValueRow("Pinned Golden Cases", "${state.ledger.pinnedGoldenCases.size}", isLargeFont)
-                HbStudioKeyValueRow("Ambient Cloud Egress", HeartbeatStudioTokens.ZERO_BYTES_NBSP, isLargeFont)
+                HbStudioKeyValueRow("Ambient Cloud Egress", egressBadge.label, isLargeFont)
 
                 FlowRow(
                     modifier = Modifier.fillMaxWidth(),
@@ -2536,7 +2571,7 @@ private fun DataPipelineTabSection(
                         color = SelfwareColors.TextMuted,
                         modifier = Modifier.align(Alignment.CenterVertically).semantics { heading() }
                     )
-                    HonestStatusBadge("IDEMPOTENT · ${HeartbeatStudioTokens.ZERO_BYTES_NBSP}", HonestStatusLevel.VERIFIED)
+                    HonestStatusBadge("IDEMPOTENT · ${egressBadge.label}", egressBadge.level)
                 }
 
                 EtlPipelineStage.entries.forEach { stage ->
@@ -2711,6 +2746,7 @@ private fun ComposableSynergiesTabSection(
     isWideBento: Boolean,
     isLargeFont: Boolean,
     badgeSize: Dp,
+    egressBadge: HonestZeroEgressBadgeSpec,
     onStateChange: (HeartbeatPipelineAndSynergyState) -> Unit
 ) {
     val plan = state.activeSplicedPlan
@@ -2735,7 +2771,7 @@ private fun ComposableSynergiesTabSection(
                         color = SelfwareColors.TextMuted,
                         modifier = Modifier.align(Alignment.CenterVertically).semantics { heading() }
                     )
-                    HonestStatusBadge("12 FLAGSHIP · ${HeartbeatStudioTokens.ZERO_BYTES_NBSP}", HonestStatusLevel.VERIFIED)
+                    HonestStatusBadge("12 FLAGSHIP · ${egressBadge.label}", egressBadge.level)
                 }
 
                 FlowRow(
@@ -2788,7 +2824,7 @@ private fun ComposableSynergiesTabSection(
                         modifier = Modifier.align(Alignment.CenterVertically).semantics { heading() }
                     )
                     HonestStatusBadge(plan.effectiveTaint.badgeLabel, plan.effectiveTaint.badgeLevel, modifier = Modifier.testTag("syn_taint_badge"))
-                    HonestStatusBadge(HeartbeatStudioTokens.ZERO_BYTES_EGRESS_NBSP, HonestStatusLevel.VERIFIED, modifier = Modifier.testTag("syn_egress_badge"))
+                    HonestStatusBadge(egressBadge.label, egressBadge.level, modifier = Modifier.testTag("syn_egress_badge"))
                 }
 
                 Text(
@@ -2923,14 +2959,14 @@ private fun ComposableSynergiesTabSection(
                             HbStudioKeyValueRow(plan.primary.primaryKpiLabel, plan.primary.primaryKpiValue, isLargeFont)
                             HbStudioKeyValueRow("Monotonic Taint Lattice", plan.effectiveTaint.badgeLabel, isLargeFont)
                             HbStudioKeyValueRow("Autonomy Ceiling", plan.effectiveAutonomyCeiling.title, isLargeFont)
-                            HbStudioKeyValueRow("Cloud Egress", HeartbeatStudioTokens.ZERO_BYTES_NBSP, isLargeFont)
+                            HbStudioKeyValueRow("Cloud Egress", egressBadge.label, isLargeFont)
                             HbStudioKeyValueRow("Formal Bounds", plan.primary.proofTheoremRef, isLargeFont)
                         }
                         SynergyPolymorphicViewMode.TABLE -> {
                             plan.chainSteps.forEach { row ->
                                 HbStudioKeyValueRow(row.stage, row.detail, isLargeFont)
                             }
-                            HbStudioKeyValueRow("Egress", HeartbeatStudioTokens.ZERO_BYTES_NBSP, isLargeFont)
+                            HbStudioKeyValueRow("Egress", egressBadge.label, isLargeFont)
                         }
                         SynergyPolymorphicViewMode.TIMELINE -> {
                             plan.chainSteps.forEachIndexed { idx, row ->

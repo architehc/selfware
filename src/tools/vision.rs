@@ -804,20 +804,32 @@ pub(crate) async fn call_vision_endpoint(
     body: &Value,
 ) -> Result<Value> {
     let url = format!("{}/chat/completions", endpoint.trim_end_matches('/'));
+    crate::tools::enforce_offline_loopback_url(&url, "vision_endpoint")?;
     let parsed = reqwest::Url::parse(&url).context("Invalid vision endpoint URL")?;
-    let allow_private = std::env::var("SELFWARE_ALLOW_PRIVATE_NETWORK").unwrap_or_default() == "1";
+    let allow_private = !crate::boot::offline_fallback::is_process_offline_mode()
+        && std::env::var("SELFWARE_ALLOW_PRIVATE_NETWORK").unwrap_or_default() == "1";
     let policy = net_policy::validate_url_target(&parsed, allow_private)
         .context("Vision endpoint rejected by network policy")?;
-    let client = Client::builder()
+    let mut builder = Client::builder()
         .timeout(Duration::from_secs(120))
         .connect_timeout(Duration::from_secs(15))
         .dns_resolver(Arc::new(PinnedDnsResolver::with_localhost(
             policy.allow_private,
             policy.allow_localhost,
-        )))
+        )));
+    if crate::boot::offline_fallback::is_process_offline_mode() {
+        builder = builder.no_proxy();
+    }
+    let client = builder
         .redirect(reqwest::redirect::Policy::custom(move |attempt| {
             if attempt.previous().len() > 10 {
                 return attempt.error("Too many redirects");
+            }
+            if let Err(err) = crate::tools::enforce_offline_loopback_url(
+                attempt.url().as_str(),
+                "vision_endpoint",
+            ) {
+                return attempt.error(err);
             }
             match net_policy::validate_redirect_target(attempt.url(), &policy) {
                 Ok(_) => attempt.follow(),

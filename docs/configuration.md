@@ -36,17 +36,24 @@ built-in defaults  <  model-defaults profile  <  TOML file  <  env var  <  CLI f
 | 4. Env var | `SELFWARE_TEMPERATURE=0.2` | Per-process |
 | 5. CLI flag | `selfware --max-turns 20` | Per-invocation; only some settings have flags |
 
-`--model <MODEL>` is a supported CLI flag (overriding `model` per invocation,
-alongside `SELFWARE_MODEL`), whereas `endpoint` and `temperature` do not have
-`--endpoint` / `--temperature` CLI flags — configure those in TOML or use the
-`SELFWARE_ENDPOINT` / `SELFWARE_TEMPERATURE` environment variables for
-per-invocation overrides. The CLI flags that adjust configuration are
-`--model <MODEL>`, `--mode` / `-y` / `--daemon` (execution mode),
+`--endpoint <URL>` and `--model <MODEL>` are global CLI flags (overriding
+`endpoint` and `model` per invocation, alongside `SELFWARE_ENDPOINT` and
+`SELFWARE_MODEL`; endpoint-benchmarking and diagnostic subcommands such as
+`selfware bench`, `selfware long-run`, and `selfware doctor` also accept
+`-e` / `--endpoint`), whereas `temperature` does not have a `--temperature`
+CLI flag — configure `temperature` in TOML, select a `--profile <name>`, or use
+the `SELFWARE_TEMPERATURE` environment variable for per-invocation overrides.
+The CLI flags that adjust configuration are `--endpoint <URL>`,
+`--model <MODEL>`, `--mode` / `-m` / `-y` / `--daemon` (execution mode),
+`--offline` and `--allow-offline-fallback` (zero-internet offline mode and
+explicit permission for automatic failover to local FunctionGemma 270M neural
+inference when the primary endpoint is unreachable initially or mid-run),
 `--profile <name>` (built-in profiles `architect`, `swarm-8`, `batch-16`,
-`batch-32`, `visual`, `quick` — overrides `max_tokens`, `temperature`,
-iteration and timeout limits), `--max-turns`, `--max-budget-tokens`,
-`--max-wall-secs`, `--max-cost-usd` (run bounds), and `--theme` / `--compact`
-/ `--verbose` / `--show-tokens` (display).
+`batch-32`, `visual`, `quick`, `mobile` — overrides `max_tokens`,
+`temperature`, iteration and timeout limits), `--max-turns`,
+`--max-budget-tokens`, `--max-wall-secs`, `--max-cost-usd` (run bounds;
+explicit `0` is rejected), and `--theme` / `--compact` / `--verbose` /
+`--show-tokens` / `--ascii` (display).
 
 For example, given:
 
@@ -105,7 +112,9 @@ over the fallback.
 ```toml
 # API endpoint URL (must start with http:// or https://)
 # Default (`Config::default()`): "https://llm.selfware.design/v1"
-# Pass `--offline` or `SELFWARE_OFFLINE=1` to block all non-loopback endpoints.
+# Override per invocation with `--endpoint <URL>` (or `-e` / `--endpoint` on `bench`/`doctor`/`long-run`).
+# Pass `--offline` (`SELFWARE_OFFLINE=1`) to block all non-loopback endpoints, or
+# `--allow-offline-fallback` to permit automatic failover to local neural inference when unreachable.
 endpoint = "http://localhost:8000/v1"
 
 # Model identifier sent to the API
@@ -136,8 +145,12 @@ The API key is resolved in this priority order:
 # Set via environment (recommended for CI/scripts)
 export SELFWARE_API_KEY="sk-..."
 
-# Write to the OS keyring for the active endpoint (reads from stdin if <KEY> is omitted)
+# Write to the OS keyring interactively for the active endpoint (prompts when stdin/stderr are terminals)
 selfware config set-key
+
+# Write to the OS keyring non-interactively via stdin or env (required when stdin is piped or `--no-input` is active; avoids argv secret exposure)
+printf '%s\n' "$SELFWARE_API_KEY" | selfware config set-key --api-key-stdin
+selfware config set-key --from-env
 
 # Selfware reads from the system keyring automatically once stored via `selfware config set-key`.
 ```
@@ -206,9 +219,9 @@ done_check = false
 require_verification_before_completion = true
 
 # Fail any single LLM call that runs longer than this many wall-clock seconds
-# with a typed error (terminal for that call, not retried). Unset or 0 means
-# uncapped, so slow local endpoints keep working. See README "Built-in Model
-# Profiles" for profile-backed values.
+# with a typed error (terminal for that call, not retried). Omit the field for
+# uncapped (explicit `0` is rejected), so slow local endpoints keep working.
+# See README "Built-in Model Profiles" for profile-backed values.
 # Default: unset
 max_call_secs = 600
 ```

@@ -26,6 +26,26 @@ pub(crate) struct TaskUsage {
     pub cost_complete: bool,
     /// Attempts that did not report a provider cost.
     pub unmetered_attempts: usize,
+    /// Every attempt reported complete, reconciled provider token counts
+    /// (including positive `total_tokens`) with zero fallback estimates.
+    pub token_accounting_complete: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct FoldedCatalogAccumulator {
+    uncached_input_tokens: usize,
+    cached_input_tokens: usize,
+    output_tokens: usize,
+    uncached_input_usd: f64,
+    cached_input_usd: f64,
+    prefix_cache_saved_usd: f64,
+    output_usd: f64,
+    actual_cost_usd: f64,
+    pricing: OpenRouterReferencePricing,
+    catalog_provenance: PricingProvenance,
+    multi_model_rates: bool,
+    speed_completion_tokens: u64,
+    speed_elapsed_ms: u64,
 }
 
 /// Session totals: every finished task folded together with the current one.
@@ -49,6 +69,12 @@ pub(crate) struct SessionUsage {
     /// True when any folded task included tokenizer fallback estimates instead
     /// of complete provider-reported token counts.
     pub has_estimated_fallback: bool,
+    /// Folded session-wide pricing provenance across all token-consuming tasks.
+    /// Downgrades permanently to [`PricingProvenance::Unpriced`] if any
+    /// token-consuming task ran on an unpriced model or had unreported cost.
+    pub pricing_provenance: PricingProvenance,
+    savings_acc: Option<FoldedCatalogAccumulator>,
+    savings_poisoned: bool,
 }
 
 impl Default for SessionUsage {
@@ -64,6 +90,9 @@ impl Default for SessionUsage {
             tasks: 0,
             usage_complete: true,
             has_estimated_fallback: false,
+            pricing_provenance: PricingProvenance::Unpriced,
+            savings_acc: None,
+            savings_poisoned: false,
         }
     }
 }
@@ -77,6 +106,7 @@ impl SessionUsage {
 
     /// Fold one task's usage into the session totals, recording whether any
     /// component of `task` came from a tokenizer fallback estimate.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn with_task_estimated(
         &self,
         task: &TaskUsage,
@@ -91,6 +121,7 @@ impl SessionUsage {
     /// `cost_complete = true` — loopback URLs (`127.0.0.1`, `localhost`, `[::1]`)
     /// frequently front billed proxies, tunnels, or gateways that omit billing
     /// fields (`AGENTS.md` Rules 3 & 4).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn with_task_and_endpoint(
         &self,
         task: &TaskUsage,
@@ -129,7 +160,14 @@ impl SessionUsage {
         let task_usage_complete = !used
             || (!task_has_estimated_fallback
                 && !missing_or_unreconciled_total
-                && coverage.is_complete());
+                && coverage.is_complete()
+                && task.token_accounting_complete);
+        let savings_poisoned = self.savings_poisoned || used;
+        let pricing_provenance = if used {
+            PricingProvenance::Unpriced
+        } else {
+            self.pricing_provenance
+        };
         Self {
             prompt_tokens: self.prompt_tokens.saturating_add(task.prompt_tokens),
             completion_tokens: self
@@ -145,6 +183,13 @@ impl SessionUsage {
             usage_complete: self.usage_complete && task_usage_complete,
             has_estimated_fallback: self.has_estimated_fallback
                 || (used && task_has_estimated_fallback),
+            pricing_provenance,
+            savings_acc: if savings_poisoned {
+                None
+            } else {
+                self.savings_acc
+            },
+            savings_poisoned,
         }
     }
 
@@ -156,6 +201,27 @@ impl SessionUsage {
         &self,
         task: &TaskUsage,
         attempts: &[crate::api::usage::UsageAttempt],
+        task_has_estimated_fallback: bool,
+        endpoint: &str,
+    ) -> Self {
+        self.with_task_attempts_and_shapes(
+            task,
+            attempts,
+            &[],
+            task_has_estimated_fallback,
+            endpoint,
+        )
+    }
+
+    /// Fold one task's usage, wire [`UsageAttempt`]s, and [`CallShape`]s into
+    /// session totals, verifying per-attempt `PINNED_PRICING_CATALOG` rates and
+    /// per-task `cached_tokens` so `/model` switches never retroactively re-price
+    /// earlier tasks' tokens at the new model's rates.
+    pub(crate) fn with_task_attempts_and_shapes(
+        &self,
+        task: &TaskUsage,
+        attempts: &[crate::api::usage::UsageAttempt],
+        shapes: &[crate::api::usage::CallShape],
         task_has_estimated_fallback: bool,
         endpoint: &str,
     ) -> Self {
@@ -173,23 +239,126 @@ impl SessionUsage {
                     cov.intersect(a.reported_fields)
                 })
         };
+        let prior_poisoned = self.savings_poisoned;
+        let prior_acc = self.savings_acc;
+        let prior_prov = self.pricing_provenance;
+
         let mut next =
             self.with_task_and_coverage(task, coverage, task_has_estimated_fallback, endpoint);
-        if (task.total_tokens > 0 || task.prompt_tokens > 0 || task.completion_tokens > 0)
-            && (attempts.is_empty()
+        let used = task.total_tokens > 0
+            || task.prompt_tokens > 0
+            || task.completion_tokens > 0
+            || attempts.iter().any(|a| {
+                a.usage
+                    .as_ref()
+                    .is_some_and(crate::api::types::Usage::has_any_tokens)
+            });
+        if used
+            && (!task.token_accounting_complete
+                || attempts.is_empty()
                 || attempts
                     .iter()
                     .any(|a| !crate::api::usage::UsageAttempt::usage_complete(a)))
         {
             next.usage_complete = false;
         }
+
+        if !used {
+            next.savings_poisoned = prior_poisoned;
+            next.savings_acc = prior_acc;
+            next.pricing_provenance = prior_prov;
+            return next;
+        }
+
+        if prior_poisoned {
+            next.savings_poisoned = true;
+            next.savings_acc = None;
+            next.pricing_provenance = PricingProvenance::Unpriced;
+            return next;
+        }
+
+        match compute_task_catalog_accumulator(task, attempts, shapes, task_has_estimated_fallback)
+        {
+            Some(task_acc) => {
+                let merged = match prior_acc {
+                    None => task_acc,
+                    Some(prev) => {
+                        let same_single_model = !prev.multi_model_rates
+                            && !task_acc.multi_model_rates
+                            && prev.catalog_provenance == task_acc.catalog_provenance;
+                        FoldedCatalogAccumulator {
+                            uncached_input_tokens: prev
+                                .uncached_input_tokens
+                                .saturating_add(task_acc.uncached_input_tokens),
+                            cached_input_tokens: prev
+                                .cached_input_tokens
+                                .saturating_add(task_acc.cached_input_tokens),
+                            output_tokens: prev
+                                .output_tokens
+                                .saturating_add(task_acc.output_tokens),
+                            uncached_input_usd: prev.uncached_input_usd
+                                + task_acc.uncached_input_usd,
+                            cached_input_usd: prev.cached_input_usd + task_acc.cached_input_usd,
+                            prefix_cache_saved_usd: prev.prefix_cache_saved_usd
+                                + task_acc.prefix_cache_saved_usd,
+                            output_usd: prev.output_usd + task_acc.output_usd,
+                            actual_cost_usd: prev.actual_cost_usd + task_acc.actual_cost_usd,
+                            pricing: if same_single_model {
+                                prev.pricing
+                            } else {
+                                task_acc.pricing
+                            },
+                            catalog_provenance: if same_single_model {
+                                prev.catalog_provenance
+                            } else {
+                                PricingProvenance::ProviderReported
+                            },
+                            multi_model_rates: !same_single_model,
+                            speed_completion_tokens: prev
+                                .speed_completion_tokens
+                                .saturating_add(task_acc.speed_completion_tokens),
+                            speed_elapsed_ms: prev
+                                .speed_elapsed_ms
+                                .saturating_add(task_acc.speed_elapsed_ms),
+                        }
+                    }
+                };
+                next.savings_poisoned = false;
+                next.savings_acc = Some(merged);
+                next.pricing_provenance =
+                    if next.cost_usd.is_some_and(|c| c > 0.0) || merged.multi_model_rates {
+                        PricingProvenance::ProviderReported
+                    } else {
+                        merged.catalog_provenance
+                    };
+            }
+            None => {
+                next.savings_poisoned = true;
+                next.savings_acc = None;
+                next.pricing_provenance = PricingProvenance::Unpriced;
+            }
+        }
         next
+    }
+
+    /// Cumulative verified OpenRouter-equivalent dollar value saved across every
+    /// folded task in this session, priced strictly per attempt/task model ID and
+    /// per-task `cached_tokens`, or `None` if any token-consuming task ran on an
+    /// `Unpriced` model, had `CostProvenance::Unreported`, used fallback estimates,
+    /// or reported zero cumulative `cached_tokens`.
+    pub(crate) fn openrouter_savings(&self) -> Option<OpenRouterSavings> {
+        if self.savings_poisoned || self.has_estimated_fallback {
+            return None;
+        }
+        let acc = self.savings_acc?;
+        materialize_openrouter_savings(&acc)
     }
 
     /// Session-level cost provenance across all folded tasks (`AGENTS.md` Rules 3 & 4).
     ///
     /// Requires explicit provider-reported cost provenance across every
     /// token-consuming task; never infers `$0.00` from a loopback URL.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn cost_provenance(&self) -> CostProvenance {
         if self.tasks == 0 {
             return CostProvenance::Unreported;
@@ -197,13 +366,19 @@ impl SessionUsage {
         CostProvenance::from_usage(self.cost_usd, self.cost_complete)
     }
 
-    /// Explicit [`PricingProvenance`] for this session given `endpoint` and `model`.
-    #[cfg(test)]
-    pub(crate) fn pricing_provenance_for(&self, endpoint: &str, model: &str) -> PricingProvenance {
-        if self.tasks == 0 {
+    /// Explicit [`PricingProvenance`] for this session. Never retroactively applies
+    /// a newly switched `model` to prior tasks that ran on an `Unpriced` model or
+    /// had `CostProvenance::Unreported`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn pricing_provenance_for(
+        &self,
+        _endpoint: &str,
+        _model: &str,
+    ) -> PricingProvenance {
+        if self.tasks == 0 || self.savings_poisoned {
             return PricingProvenance::Unpriced;
         }
-        resolve_pricing_provenance(endpoint, model, self.cost_usd, self.cost_complete)
+        self.pricing_provenance
     }
 
     /// Tokens not attributable to main-loop calls: side calls (compaction,
@@ -637,6 +812,7 @@ pub struct OpenRouterSavings {
     pub tok_per_sec: Option<f64>,
     pub pricing: OpenRouterReferencePricing,
     pub catalog_provenance: PricingProvenance,
+    pub multi_model_rates: bool,
 }
 
 impl OpenRouterSavings {
@@ -646,6 +822,7 @@ impl OpenRouterSavings {
     /// 2) `model` has an exact canonical entry in [`OpenRouterReferencePricing::lookup`],
     /// 3) `cached_prompt_tokens > 0` was reported by actual provider wire usage receipts, AND
     /// 4) positive dollar value was saved relative to `actual_cost_usd`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn compute(
         model: &str,
         prompt_tokens: usize,
@@ -692,6 +869,7 @@ impl OpenRouterSavings {
             tok_per_sec: tok_per_sec.filter(|v| v.is_finite() && *v >= 0.1),
             pricing,
             catalog_provenance,
+            multi_model_rates: false,
         })
     }
 
@@ -701,17 +879,23 @@ impl OpenRouterSavings {
             Some(tps) => format!(" · speed: {tps:.1} tok/s"),
             None => String::new(),
         };
+        let rates_clause = if self.multi_model_rates {
+            "per-task pinned catalog rates".to_string()
+        } else {
+            format!(
+                "${:.2}/${:.2}/${:.2}/1M",
+                self.pricing.input_per_million,
+                self.pricing.cached_input_per_million,
+                self.pricing.output_per_million
+            )
+        };
         format!(
-            "openrouter value saved: ~${:.4} (${:.4} input + ${:.4} prefix-cache [saved ${:.4}] + ${:.4} output @ ${:.2}/${:.2}/${:.2}/1M){}",
+            "openrouter value saved: ~${:.4} (${:.4} input + ${:.4} prefix-cache [saved ${:.4}] + ${:.4} output @ {rates_clause}){speed_clause}",
             self.total_saved_usd,
             self.uncached_input_usd,
             self.cached_input_usd,
             self.prefix_cache_saved_usd,
             self.output_usd,
-            self.pricing.input_per_million,
-            self.pricing.cached_input_per_million,
-            self.pricing.output_per_million,
-            speed_clause,
         )
     }
 
@@ -729,12 +913,190 @@ impl OpenRouterSavings {
     }
 }
 
+fn materialize_openrouter_savings(acc: &FoldedCatalogAccumulator) -> Option<OpenRouterSavings> {
+    if acc.cached_input_tokens == 0 {
+        return None;
+    }
+    let openrouter_equiv_usd = acc.uncached_input_usd + acc.cached_input_usd + acc.output_usd;
+    let total_saved_usd = openrouter_equiv_usd - acc.actual_cost_usd;
+    if !total_saved_usd.is_finite() || total_saved_usd <= 0.0 {
+        return None;
+    }
+    let tok_per_sec = if acc.speed_completion_tokens > 0 && acc.speed_elapsed_ms > 0 {
+        let tps = acc.speed_completion_tokens as f64 / (acc.speed_elapsed_ms as f64 / 1000.0);
+        (tps.is_finite() && tps >= 0.1).then_some(tps)
+    } else {
+        None
+    };
+    Some(OpenRouterSavings {
+        uncached_input_tokens: acc.uncached_input_tokens,
+        cached_input_tokens: acc.cached_input_tokens,
+        output_tokens: acc.output_tokens,
+        uncached_input_usd: acc.uncached_input_usd,
+        cached_input_usd: acc.cached_input_usd,
+        prefix_cache_saved_usd: acc.prefix_cache_saved_usd,
+        output_usd: acc.output_usd,
+        total_saved_usd,
+        tok_per_sec,
+        pricing: acc.pricing,
+        catalog_provenance: acc.catalog_provenance,
+        multi_model_rates: acc.multi_model_rates,
+    })
+}
+
+fn compute_task_catalog_accumulator(
+    task: &TaskUsage,
+    attempts: &[crate::api::usage::UsageAttempt],
+    shapes: &[crate::api::usage::CallShape],
+    task_has_estimated_fallback: bool,
+) -> Option<FoldedCatalogAccumulator> {
+    if (task.prompt_tokens == 0 && task.completion_tokens == 0 && task.total_tokens == 0)
+        || task_has_estimated_fallback
+    {
+        return None;
+    }
+    let actual_cost_usd = match CostProvenance::from_usage(task.cost_usd, task.cost_complete) {
+        CostProvenance::ProviderReported(actual) if actual.is_finite() && actual >= 0.0 => actual,
+        CostProvenance::ProviderReported(_) | CostProvenance::Unreported => return None,
+    };
+    if attempts.is_empty()
+        || attempts.iter().any(|a| {
+            a.estimated_usage
+                .as_ref()
+                .is_some_and(crate::api::types::Usage::has_any_tokens)
+        })
+    {
+        return None;
+    }
+
+    let mut uncached_input_tokens = 0usize;
+    let mut cached_input_tokens = 0usize;
+    let mut output_tokens = 0usize;
+    let mut accounted_prompt_sum = 0usize;
+    let mut accounted_completion_sum = 0usize;
+    let mut uncached_input_usd = 0.0f64;
+    let mut cached_input_usd = 0.0f64;
+    let mut prefix_cache_saved_usd = 0.0f64;
+    let mut output_usd = 0.0f64;
+    let mut first_model: Option<(OpenRouterReferencePricing, PricingProvenance)> = None;
+    let mut multi_model_rates = false;
+    let mut saw_token_attempt = false;
+
+    for attempt in attempts {
+        let has_raw_tokens = attempt
+            .raw_usage
+            .as_ref()
+            .is_some_and(crate::api::types::Usage::has_any_tokens);
+        let Some(usage) = attempt.usage.as_ref() else {
+            if has_raw_tokens {
+                return None;
+            }
+            continue;
+        };
+        if !usage.has_any_tokens() && !has_raw_tokens {
+            continue;
+        }
+        saw_token_attempt = true;
+        let (pricing, prov) = OpenRouterReferencePricing::lookup(&attempt.model)?;
+        match first_model {
+            None => first_model = Some((pricing, prov)),
+            Some((_, existing_prov)) if existing_prov != prov => {
+                multi_model_rates = true;
+            }
+            Some(_) => {}
+        }
+
+        let prompt = usage.prompt_tokens;
+        let completion = usage.completion_tokens;
+        accounted_prompt_sum = accounted_prompt_sum.saturating_add(prompt);
+        accounted_completion_sum = accounted_completion_sum.saturating_add(completion);
+
+        let cached = if attempt.outcome == crate::api::usage::AttemptOutcome::Completed {
+            usage
+                .prompt_tokens_details
+                .as_ref()
+                .and_then(|d| d.cached_tokens)
+                .filter(|&c| c > 0)
+                .unwrap_or(0)
+                .min(prompt)
+        } else {
+            0
+        };
+        let uncached = prompt.saturating_sub(cached);
+        let u_usd = (uncached as f64 / 1_000_000.0) * pricing.input_per_million;
+        let c_usd = (cached as f64 / 1_000_000.0) * pricing.cached_input_per_million;
+        let full_u_usd = (prompt as f64 / 1_000_000.0) * pricing.input_per_million;
+        let saved_prefix_usd = (full_u_usd - (u_usd + c_usd)).max(0.0);
+        let o_usd = (completion as f64 / 1_000_000.0) * pricing.output_per_million;
+
+        uncached_input_tokens = uncached_input_tokens.saturating_add(uncached);
+        cached_input_tokens = cached_input_tokens.saturating_add(cached);
+        output_tokens = output_tokens.saturating_add(completion);
+        uncached_input_usd += u_usd;
+        cached_input_usd += c_usd;
+        prefix_cache_saved_usd += saved_prefix_usd;
+        output_usd += o_usd;
+    }
+
+    if !saw_token_attempt
+        || accounted_prompt_sum != task.prompt_tokens
+        || accounted_completion_sum != task.completion_tokens
+    {
+        return None;
+    }
+    let (pricing, single_prov) = first_model?;
+    let (speed_completion_tokens, speed_elapsed_ms) = shapes
+        .iter()
+        .filter(|s| s.completion_tokens > 0 && s.elapsed_ms > 0)
+        .fold((0u64, 0u64), |(c, ms), s| {
+            (
+                c.saturating_add(s.completion_tokens),
+                ms.saturating_add(s.elapsed_ms),
+            )
+        });
+
+    Some(FoldedCatalogAccumulator {
+        uncached_input_tokens,
+        cached_input_tokens,
+        output_tokens,
+        uncached_input_usd,
+        cached_input_usd,
+        prefix_cache_saved_usd,
+        output_usd,
+        actual_cost_usd,
+        pricing,
+        catalog_provenance: if multi_model_rates {
+            PricingProvenance::ProviderReported
+        } else {
+            single_prov
+        },
+        multi_model_rates,
+        speed_completion_tokens,
+        speed_elapsed_ms,
+    })
+}
+
+/// Compute single-task [`OpenRouterSavings`] strictly from that task's own recorded
+/// wire [`UsageAttempt`]s (verifying every token-consuming attempt's `model` against
+/// [`PINNED_PRICING_CATALOG`] and subtracting each attempt's own `cached_tokens`).
+pub(crate) fn compute_task_openrouter_savings_from_attempts(
+    task: &TaskUsage,
+    attempts: &[crate::api::usage::UsageAttempt],
+    shapes: &[crate::api::usage::CallShape],
+    task_has_estimated_fallback: bool,
+) -> Option<OpenRouterSavings> {
+    let acc =
+        compute_task_catalog_accumulator(task, attempts, shapes, task_has_estimated_fallback)?;
+    materialize_openrouter_savings(&acc)
+}
+
 /// Measure provider-reported prefix-cached prompt tokens and average decode speed
 /// (`tok/s`) from the API client's recorded call shapes and completed wire attempts.
 ///
 /// Never infers or fabricates `cached_tokens` from consecutive `CallShape`
 /// prompt-length overlap: only completed provider wire receipts that explicitly
 /// reported `prompt_tokens_details.cached_tokens > 0` contribute (`AGENTS.md` Rules 3 & 4).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn measure_cache_and_speed(
     shapes: &[crate::api::usage::CallShape],
     attempts: &[crate::api::usage::UsageAttempt],
@@ -813,6 +1175,7 @@ mod fallback_cost_label_tests {
             cost_usd: None,
             cost_complete: false,
             unmetered_attempts: 1,
+            token_accounting_complete: true,
         };
         let measured_lines = SessionUsage::default()
             .with_task_estimated(&task, false)
@@ -847,6 +1210,7 @@ mod fallback_cost_label_tests {
             cost_usd: None,
             cost_complete: false,
             unmetered_attempts: 1,
+            token_accounting_complete: true,
         };
         let measured_quit = SessionUsage::default()
             .with_task_estimated(&task, false)

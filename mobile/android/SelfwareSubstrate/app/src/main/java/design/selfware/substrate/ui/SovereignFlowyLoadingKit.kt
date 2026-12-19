@@ -214,7 +214,7 @@ data class SovereignWaitingContext(
     val loadedMiB: Double? = null,
     val totalMiB: Double? = null,
     val elapsedSeconds: Double? = null,
-    val zeroEgressVerified: Boolean = true,
+    val zeroEgressVerified: Boolean = false,
     val isCancellable: Boolean = false
 ) {
     val hasMeasuredByteProgress: Boolean
@@ -243,7 +243,7 @@ data class SovereignWaitingContext(
         }
 
     val egressBadgeText: String
-        get() = if (zeroEgressVerified) "0 B Cloud Egress · Local" else "Egress Status Unverified"
+        get() = if (zeroEgressVerified) "Measured 0 B · Local" else "Unmeasured · Unverified"
 
     companion object {
         fun preset(
@@ -251,13 +251,14 @@ data class SovereignWaitingContext(
             loadedMiB: Double? = null,
             totalMiB: Double? = null,
             elapsedSeconds: Double? = null,
+            zeroEgressVerified: Boolean = false,
             isCancellable: Boolean = false
         ): SovereignWaitingContext = SovereignWaitingContext(
             style = style,
             loadedMiB = loadedMiB,
             totalMiB = totalMiB,
             elapsedSeconds = elapsedSeconds,
-            zeroEgressVerified = true,
+            zeroEgressVerified = zeroEgressVerified,
             isCancellable = isCancellable
         )
     }
@@ -309,7 +310,7 @@ object SovereignLoadingRouter {
         loadedMiB: Double? = null,
         totalMiB: Double? = null,
         elapsedSeconds: Double? = null,
-        zeroEgressVerified: Boolean = true,
+        zeroEgressVerified: Boolean = false,
         isCancellable: Boolean = false
     ): SovereignWaitingContext {
         val style = styleFor(phase)
@@ -394,7 +395,7 @@ object SovereignLoadingRouter {
         loadedMiB: Double? = null,
         totalMiB: Double? = null,
         elapsedSeconds: Double? = null,
-        zeroEgressVerified: Boolean = true,
+        zeroEgressVerified: Boolean = false,
         isCancellable: Boolean = false
     ): SovereignWaitingContext? {
         val explicitDetail = detailSubtitle?.trim()?.takeIf { it.isNotEmpty() }
@@ -456,7 +457,7 @@ object SovereignLoadingRouter {
     fun galleryContexts(
         measuredLoadedMiB: Double? = null,
         measuredTotalMiB: Double? = null,
-        zeroEgressVerified: Boolean = true
+        zeroEgressVerified: Boolean = false
     ): List<SovereignWaitingContext> = SovereignRuntimeWaitingPhase.entries.map { phase ->
         contextFor(
             phase = phase,
@@ -1200,7 +1201,7 @@ private fun DrawScope.drawKineticPaperFold(
 fun SovereignFlowyLoadingGalleryScreen(
     initialSelectedStyle: SovereignLoadingCanvasStyle? = null,
     reduceMotion: Boolean = false,
-    zeroEgressVerified: Boolean = true,
+    zeroEgressVerified: Boolean = false,
     measuredLoadedMiB: Double? = null,
     measuredTotalMiB: Double? = null,
     onClose: (() -> Unit)? = null,
@@ -1240,7 +1241,11 @@ fun SovereignFlowyLoadingGalleryScreen(
                         modifier = Modifier.semantics { heading() }
                     )
                     Text(
-                        text = "6 Live Native Waiting States · 0\u00A0B Cloud",
+                        text = if (zeroEgressVerified) {
+                            "6 Live Native Waiting States · Measured 0\u00A0B Cloud"
+                        } else {
+                            "6 Live Native Waiting States · Egress Unmeasured"
+                        },
                         fontSize = 11.sp,
                         fontFamily = FontFamily.Monospace,
                         color = SelfwareColors.TextSecondary

@@ -45,16 +45,34 @@ public final class HealthDiagnosticsViewModel: ObservableObject {
     @Published public var statusBanner: String?
     @Published public var errorMessage: String?
     @Published public var isBusy: Bool = false
+    @Published public private(set) var livePrivacyLedger: PrivacyLedger?
 
     private let client: SelfwareCoreClient?
+    private let privacyLedgerProvider: (() throws -> PrivacyLedger)?
     private let onTimelineMutated: (() -> Void)?
 
     public init(
         client: SelfwareCoreClient?,
+        privacyLedgerProvider: (() throws -> PrivacyLedger)? = nil,
         onTimelineMutated: (() -> Void)? = nil
     ) {
         self.client = client
+        self.privacyLedgerProvider = privacyLedgerProvider
         self.onTimelineMutated = onTimelineMutated
+    }
+
+    public func setPrivacyLedgerForTesting(_ ledger: PrivacyLedger?) {
+        self.livePrivacyLedger = ledger
+    }
+
+    private func refreshLivePrivacyLedger() {
+        if let privacyLedgerProvider {
+            self.livePrivacyLedger = try? privacyLedgerProvider()
+        } else if let client {
+            self.livePrivacyLedger = try? client.privacyLedger()
+        } else {
+            self.livePrivacyLedger = nil
+        }
     }
 
     public var isUrgentRedFlagActive: Bool {
@@ -63,8 +81,17 @@ public final class HealthDiagnosticsViewModel: ObservableObject {
             || (failedUrgentEscalation?.triggered == true)
     }
 
+    /// True strictly when a real native Privacy Ledger receipt confirms `tx_accounting_basis == "measured"`
+    /// with complete non-blocked telemetry schema and `0 B` actual cloud egress (`AGENTS.md` Rules 3 & 4).
+    /// Never inferred from `capability != nil` or unmeasured health responses.
+    public var hasMeasuredEgressReceipt: Bool {
+        guard let ledger = livePrivacyLedger else { return false }
+        return ledger.hasVerifiedMeasuredZeroCloudEgress && totalEgressCloudBytes == 0
+    }
+
     public var totalEgressCloudBytes: UInt64 {
         var maxBytes: UInt64 = 0
+        maxBytes = max(maxBytes, livePrivacyLedger?.cloudBytesSent ?? 0)
         maxBytes = max(maxBytes, capability?.egressCloudBytes ?? 0)
         maxBytes = max(maxBytes, lastResponse?.egressCloudBytes ?? 0)
         maxBytes = max(maxBytes, overviewResponse?.egressCloudBytes ?? 0)
@@ -84,6 +111,7 @@ public final class HealthDiagnosticsViewModel: ObservableObject {
 
     public func refreshCapabilityAndRecords() {
         guard let client else {
+            refreshLivePrivacyLedger()
             errorMessage = "Native Rust substrate client unavailable."
             return
         }
@@ -92,7 +120,9 @@ public final class HealthDiagnosticsViewModel: ObservableObject {
             capability = try client.healthCapability()
             let listResp = try client.healthListRecords()
             timelineRecords = listResp.records
+            refreshLivePrivacyLedger()
         } catch {
+            refreshLivePrivacyLedger()
             errorMessage = error.localizedDescription
         }
     }
@@ -176,11 +206,20 @@ public final class HealthDiagnosticsViewModel: ObservableObject {
                 statusBanner = "Saved compact deterministic record \(response.recordId ?? "") to encrypted local timeline."
                 onTimelineMutated?()
             }
+            refreshLivePrivacyLedger()
+            if response.urgentEscalation.triggered {
+                SelfwareVoiceOverAnnouncer.announce("Urgent medical warning signs detected. Seek emergency clinical care immediately.")
+            }
         } catch let SelfwareCoreError.healthBackendError(message, urgent) {
             failedUrgentEscalation = urgent
             errorMessage = message
+            refreshLivePrivacyLedger()
+            if urgent.triggered {
+                SelfwareVoiceOverAnnouncer.announce("Urgent medical warning signs detected. Seek emergency clinical care immediately.")
+            }
         } catch {
             errorMessage = error.localizedDescription
+            refreshLivePrivacyLedger()
         }
     }
 
@@ -203,8 +242,11 @@ public final class HealthDiagnosticsViewModel: ObservableObject {
             calibration = HealthCalibrationProfile()
             interviewSkipped = false
             statusBanner = "Ephemeral session burned · RAM & KV zeroized (\(receipt.vaultEntriesRemaining) encrypted timeline record(s) untouched)."
+            refreshLivePrivacyLedger()
+            SelfwareVoiceOverAnnouncer.announce("Ephemeral health session burned and memory zeroized.")
         } catch {
             errorMessage = error.localizedDescription
+            refreshLivePrivacyLedger()
         }
     }
 
@@ -306,9 +348,11 @@ public final class HealthDiagnosticsViewModel: ObservableObject {
             statusBanner = del.deleted
                 ? "Deleted record \(recordId). \(del.remainingCount) record(s) remaining."
                 : "Record \(recordId) was already absent."
+            refreshLivePrivacyLedger()
             onTimelineMutated?()
         } catch {
             errorMessage = error.localizedDescription
+            refreshLivePrivacyLedger()
         }
     }
 
@@ -322,8 +366,10 @@ public final class HealthDiagnosticsViewModel: ObservableObject {
             let overview = try client.healthRegenerateOverview()
             overviewResponse = overview
             statusBanner = "Regenerated deterministic overview across \(overview.recordIdsIncluded.count) record(s) in \(String(format: "%.2f", overview.latencyMs)) ms."
+            refreshLivePrivacyLedger()
         } catch {
             errorMessage = error.localizedDescription
+            refreshLivePrivacyLedger()
         }
     }
 
@@ -352,9 +398,15 @@ public final class HealthDiagnosticsViewModel: ObservableObject {
             calibration = HealthCalibrationProfile()
             interviewSkipped = false
             statusBanner = "Cryptographic panic-wipe complete: \(receipt.filesWiped) file(s) shredded, vault key & Keychain deleted."
+            refreshLivePrivacyLedger()
             onTimelineMutated?()
+            SelfwareVoiceOverAnnouncer.announce(
+                "Cryptographic panic wipe complete. \(receipt.filesWiped) files shredded and vault key zeroized."
+            )
         } catch {
             errorMessage = error.localizedDescription
+            refreshLivePrivacyLedger()
+            SelfwareVoiceOverAnnouncer.announce("Cryptographic panic wipe failed: \(error.localizedDescription)")
         }
     }
 
@@ -380,8 +432,10 @@ public final class HealthDiagnosticsViewModel: ObservableObject {
             exportedSnapshotResponse = resp
             restoreSnapshotInput = resp.snapshot
             statusBanner = "Exported encrypted snapshot (\(resp.recordCount) record(s), cloud_escrow=\(resp.cloudEscrow ? "true" : "false"))."
+            refreshLivePrivacyLedger()
         } catch {
             errorMessage = error.localizedDescription
+            refreshLivePrivacyLedger()
         }
     }
 
@@ -400,9 +454,11 @@ public final class HealthDiagnosticsViewModel: ObservableObject {
             timelineRecords = try client.healthListRecords().records
             overviewResponse = nil
             statusBanner = "Restored \(resp.restoredCount) encrypted record(s) locally (0 B cloud egress)."
+            refreshLivePrivacyLedger()
             onTimelineMutated?()
         } catch {
             errorMessage = error.localizedDescription
+            refreshLivePrivacyLedger()
         }
     }
 }
@@ -521,10 +577,20 @@ public struct HealthDiagnosticsView: View {
             }
             Spacer(minLength: 4)
             HonestStatusBadge(
-                viewModel.totalEgressCloudBytes == 0 ? "AIR-GAP · 0 B CLOUD" : "EGRESS DETECTED",
-                level: viewModel.totalEgressCloudBytes == 0 && airGapHardLock ? .verified : .blocked
+                viewModel.totalEgressCloudBytes > 0
+                    ? "EGRESS DETECTED"
+                    : (viewModel.hasMeasuredEgressReceipt ? "AIR-GAP · MEASURED 0 B" : "UNMEASURED"),
+                level: viewModel.totalEgressCloudBytes > 0
+                    ? .blocked
+                    : (viewModel.hasMeasuredEgressReceipt && airGapHardLock ? .verified : .partial)
             )
             .fixedSize(horizontal: true, vertical: false)
+            .accessibilityLabel("Health diagnostics outbound cloud egress status")
+            .accessibilityValue(
+                viewModel.totalEgressCloudBytes > 0
+                    ? "Egress detected: \(viewModel.totalEgressCloudBytes) bytes"
+                    : (viewModel.hasMeasuredEgressReceipt ? "Measured zero bytes" : "Unmeasured")
+            )
             if let onClose {
                 Button("Done", action: onClose)
                     .font(.callout.weight(.semibold))
@@ -542,7 +608,14 @@ public struct HealthDiagnosticsView: View {
         let modeLevel: HonestStatusBadge.Level = mode.isNeuralLive ? .verified : .info
         return cardContainer {
             HStack(spacing: 8) {
-                HonestStatusBadge("0 B CLOUD EGRESS", level: .verified)
+                HonestStatusBadge(
+                    viewModel.totalEgressCloudBytes > 0
+                        ? "EGRESS · \(viewModel.totalEgressCloudBytes) B"
+                        : (viewModel.hasMeasuredEgressReceipt ? "MEASURED 0 B CLOUD" : "UNMEASURED"),
+                    level: viewModel.totalEgressCloudBytes > 0
+                        ? .blocked
+                        : (viewModel.hasMeasuredEgressReceipt ? .verified : .partial)
+                )
                 HonestStatusBadge(mode.displayBadge, level: modeLevel)
                 Spacer()
             }
@@ -1045,6 +1118,9 @@ public struct HealthDiagnosticsView: View {
                 }
                 .buttonStyle(.bordered)
                 .tint(SelfwarePalette.statusPartialInk)
+                .accessibilityLabel("Burn ephemeral health session")
+                .accessibilityValue(viewModel.lastBurnReceipt != nil ? "Last session burned" : "Ready")
+                .accessibilityHint("Zeroizes ephemeral RAM and KV cache buffers immediately without deleting encrypted timeline records.")
 
                 Button(role: .destructive) {
                     viewModel.cryptographicPanicWipe()
@@ -1056,6 +1132,9 @@ public struct HealthDiagnosticsView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(SelfwarePalette.statusBlocked)
+                .accessibilityLabel("Cryptographic panic wipe all health evidence")
+                .accessibilityValue("\(viewModel.timelineRecords.count) stored records")
+                .accessibilityHint("Destructive action. Shreds all encrypted health records, vault ciphertexts, and deletes Keychain vault keys.")
             }
 
             if let wipe = viewModel.lastWipeReceipt {

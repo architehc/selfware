@@ -250,40 +250,9 @@ a coding task verified. Secure artifact traversal is currently Unix-only. See
 
 ### 1. Install Selfware
 
-**Option A: Verified prebuilt binary installer (recommended)**
+**Option A: Install via Cargo from crates.io (verified live today)**
 
-The official installers verify both the `SHA256SUMS` digest and the Sigstore `cosign` keyless OIDC certificate (`release.yml`) before extracting any archive.
-
-> **Installer prerequisites (`scripts/install.sh` — Linux & macOS):** `curl`, `tar` (or `unzip` on macOS `.zip` archives), `sha256sum` or `shasum`, and [Sigstore `cosign`](https://docs.sigstore.dev/cosign/system_config/installation/) **v2+** (`cosign verify-blob` keyless OIDC signature verification). On minimal hosts without `cosign`, pass an explicit caller-pinned `--sha256 <64-hex-sha256>` together with `--allow-unverified-cosign`.
->
-> **Installer prerequisites (`scripts/install.ps1` — Windows x86_64):** Windows 10/11 or Windows Server 2019+ (`x86_64`), Windows PowerShell 5.1+ (`powershell.exe`) or PowerShell 7+ (`pwsh`), TLS 1.2 outbound HTTPS to GitHub Releases (`api.github.com` / `github.com`), built-in `Get-FileHash` (`Microsoft.PowerShell.Utility`) and `Expand-Archive` (`Microsoft.PowerShell.Archive`), and `cosign.exe` **v2+** on `PATH` for Sigstore OIDC signature verification (or pass an explicit `-Sha256 <64-hex>` with `-AllowUnverifiedCosign`; for air-gapped `-FromArchive <zip>` installs without reachable checksum/signature manifests, pair `-Sha256 <64-hex>` + `-AllowUnverifiedCosign` or explicit `-AllowUnverified`).
-
-```bash
-# Linux & macOS (verifies SHA-256 + cosign v2+ keyless OIDC signature before extraction)
-curl -fsSL https://raw.githubusercontent.com/architehc/selfware/main/scripts/install.sh | bash
-
-# Pin an explicit version and SHA-256 digest (add --allow-unverified-cosign if cosign v2+ is not installed):
-curl -fsSL https://raw.githubusercontent.com/architehc/selfware/main/scripts/install.sh | bash -s -- \
-  --version v0.9.22 \
-  --sha256 <64-hex-sha256>
-```
-
-```powershell
-# Windows PowerShell (x86_64 — verifies SHA-256 + cosign OIDC signature before Expand-Archive)
-irm https://raw.githubusercontent.com/architehc/selfware/main/scripts/install.ps1 | iex
-```
-
-| Platform | Architecture | Release Archive (verified via `SHA256SUMS` + `.sig`/`.pem`) |
-|----------|--------------|-------------------------------------------------------------|
-| **Linux** | x86_64 (Intel/AMD) | [selfware-linux-x86_64.tar.gz](https://github.com/architehc/selfware/releases/latest) |
-| **Linux** | aarch64 (ARM64) | [selfware-linux-aarch64.tar.gz](https://github.com/architehc/selfware/releases/latest) |
-| **macOS** | Apple Silicon (M1–M4) | [selfware-macos-aarch64.zip](https://github.com/architehc/selfware/releases/latest) |
-| **macOS** | Intel | [selfware-macos-x86_64.zip](https://github.com/architehc/selfware/releases/latest) |
-| **Windows** | x86_64 | [selfware-windows-x86_64.zip](https://github.com/architehc/selfware/releases/latest) |
-
-**Option B: Install via Cargo**
-
-Compiling requires native build packages. On Debian/Ubuntu:
+Compiling from crates.io works across all published releases with locked dependency resolution. On Debian/Ubuntu, install the native build packages first:
 
 ```bash
 sudo apt-get update && sudo apt-get install -y \
@@ -292,12 +261,80 @@ sudo apt-get update && sudo apt-get install -y \
 ```
 
 ```bash
-# Install from crates.io
-cargo install selfware
+# Install the published crate with locked Cargo.lock dependencies (recommended today)
+cargo install selfware --locked
 
 # Or install the latest unreleased main branch:
-cargo install --git https://github.com/architehc/selfware
+cargo install --git https://github.com/architehc/selfware --locked
 ```
+
+**Option B: Signed prebuilt binary installer (`v0.9.23+` GitHub Releases)**
+
+Starting in `v0.9.23`, published GitHub Releases attach standalone `install.sh` / `install.ps1` installers alongside `SHA256SUMS` and Sigstore `cosign` keyless OIDC signatures (`.sig` / `.pem`, signed by `release.yml`), verifying both the `SHA256SUMS` digest and the Sigstore certificate before extracting any archive (unless an explicit `--allow-unverified-cosign` / `--allow-unverified` opt-out is supplied).
+
+> **Installer prerequisites (`scripts/install.sh` — Linux & macOS):** `curl`, `tar` (or `unzip` on macOS `.zip` archives), `sha256sum` or `shasum`, and [Sigstore `cosign`](https://docs.sigstore.dev/cosign/system_config/installation/) **v2+** (`cosign verify-blob` keyless OIDC signature verification). On minimal hosts without `cosign`, pass an explicit caller-pinned `--sha256 <64-hex-sha256>` together with `--allow-unverified-cosign`.
+>
+> **Installer prerequisites (`scripts/install.ps1` — Windows x86_64):** Windows 10/11 or Windows Server 2019+ (`x86_64`), Windows PowerShell 5.1+ (`powershell.exe`) or PowerShell 7+ (`pwsh`), TLS 1.2 outbound HTTPS to GitHub Releases (`api.github.com` / `github.com`), built-in `Get-FileHash` (`Microsoft.PowerShell.Utility`) and `Expand-Archive` (`Microsoft.PowerShell.Archive`), and `cosign.exe` **v2+** on `PATH` for Sigstore OIDC signature verification (or pass an explicit `-Sha256 <64-hex>` with `-AllowUnverifiedCosign`; for air-gapped `-FromArchive <zip>` installs without reachable checksum/signature manifests, pair `-Sha256 <64-hex>` + `-AllowUnverifiedCosign` or explicit `-AllowUnverified`).
+
+```bash
+# Linux & macOS — tag-pinned download + SHA256SUMS + cosign verification for v0.9.23+:
+TAG="v0.9.23"
+BASE="https://github.com/architehc/selfware/releases/download/${TAG}"
+curl -fsSLO "${BASE}/install.sh" \
+     -fsSLO "${BASE}/SHA256SUMS" \
+     -fsSLO "${BASE}/SHA256SUMS.sig" \
+     -fsSLO "${BASE}/SHA256SUMS.pem"
+cosign verify-blob \
+  --signature SHA256SUMS.sig \
+  --certificate SHA256SUMS.pem \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-identity-regexp "^https://github\.com/architehc/selfware/\.github/workflows/release\.yml@refs/tags/${TAG}$" \
+  SHA256SUMS
+grep "  install.sh$" SHA256SUMS | (sha256sum -c - 2>/dev/null || shasum -a 256 -c -)
+less install.sh   # inspect before running
+bash install.sh --version "${TAG}"
+
+# Or fetch from /releases/latest/download/install.sh once a v0.9.23+ release with installer assets is published
+# (optionally pairing --sha256 <64-hex-sha256>, plus --allow-unverified-cosign if cosign v2+ is not installed):
+curl -fsSLo install.sh https://github.com/architehc/selfware/releases/latest/download/install.sh
+less install.sh
+bash install.sh \
+  --version v0.9.23 \
+  --sha256 <64-hex-sha256>
+```
+
+```powershell
+# Windows PowerShell (x86_64 — tag-pinned v0.9.23+ download + SHA256SUMS + cosign OIDC verification):
+$Tag = "v0.9.23"
+$Base = "https://github.com/architehc/selfware/releases/download/$Tag"
+foreach ($Asset in @("install.ps1", "SHA256SUMS", "SHA256SUMS.sig", "SHA256SUMS.pem")) {
+  Invoke-WebRequest -Uri "$Base/$Asset" -OutFile $Asset
+}
+cosign.exe verify-blob `
+  --signature SHA256SUMS.sig `
+  --certificate SHA256SUMS.pem `
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com `
+  --certificate-identity-regexp "^https://github\.com/architehc/selfware/\.github/workflows/release\.yml@refs/tags/$Tag$" `
+  SHA256SUMS
+$Expected = (Select-String -Path .\SHA256SUMS -Pattern "  install\.ps1$").Line.Split(" ")[0]
+if ((Get-FileHash .\install.ps1 -Algorithm SHA256).Hash.ToLower() -ne $Expected.ToLower()) { throw "install.ps1 SHA-256 mismatch" }
+Get-Content .\install.ps1 | Out-Host -Paging   # inspect before running
+.\install.ps1 -Version $Tag
+
+# Or fetch from /releases/latest/download/install.ps1 on v0.9.23+ releases:
+Invoke-WebRequest -Uri https://github.com/architehc/selfware/releases/latest/download/install.ps1 -OutFile install.ps1
+.\install.ps1 -Version v0.9.23
+```
+
+> **Release tag note:** Standalone `install.sh` / `install.ps1` release assets and signed `SHA256SUMS` manifests are attached starting in `v0.9.23`. `/releases/latest/download/install.sh` (`install.ps1`) only resolves when the latest published GitHub Release is `v0.9.23` or newer (older pre-`v0.9.23` source-only tags do not attach standalone installer scripts, and `/releases/download/v0.9.23/...` resolves once tag `v0.9.23` is published on GitHub Releases). Before `v0.9.23` is published — or on hosts targeting older tags — use `cargo install selfware --locked` (Option A), build from source (Option C), or run `scripts/install.sh --from-archive` / `scripts/install.ps1 -FromArchive` against a locally built archive.
+
+| Platform | Architecture | Release Archive (verified via `SHA256SUMS` + `.sig`/`.pem`) |
+|----------|--------------|-------------------------------------------------------------|
+| **Linux** | x86_64 (Intel/AMD) | [selfware-linux-x86_64.tar.gz](https://github.com/architehc/selfware/releases/latest) |
+| **Linux** | aarch64 (ARM64) | [selfware-linux-aarch64.tar.gz](https://github.com/architehc/selfware/releases/latest) |
+| **macOS** | Apple Silicon (M1–M4) | [selfware-macos-aarch64.zip](https://github.com/architehc/selfware/releases/latest) |
+| **macOS** | Intel | [selfware-macos-x86_64.zip](https://github.com/architehc/selfware/releases/latest) |
+| **Windows** | x86_64 | [selfware-windows-x86_64.zip](https://github.com/architehc/selfware/releases/latest) |
 
 **Option C: Build from source**
 
@@ -313,11 +350,7 @@ cargo build --release
 ./target/release/selfware --help
 ```
 
-> The default feature set already includes the TUI, resilience, execution
-> modes, log analysis, self-improvement, and consolidation modules. CI tests
-> the endpoint-free `extras` set and compiles/lints every feature; running the
-> `integration` or `system-tests` suites still requires their external
-> services. Release builds use `--features extras,vendored-openssl`.
+> The default Cargo feature set (`default = ["tui", "resilience", "execution-modes", "log-analysis", "self-improvement", "consolidation"]`) already includes the TUI dashboard, resilience, execution modes, log analysis, evolution/self-improvement, and memory consolidation modules — no extra `--features` flags are needed for standard builds. Pass `--features extras` to additionally enable optional benchmark, hot-reload, native screen-capture, and OpenTelemetry/Prometheus telemetry modules (`hot-reload`, `vlm-bench`, `bench-harness`, `telemetry`, `screen-capture`), or `--features redis` for the optional Redis workflow-state backend. Release archives build with `--features extras,vendored-openssl`; running the `integration` or `system-tests` suites requires their external services.
 
 **Option D: Docker**
 
@@ -438,8 +471,9 @@ max_delay_ms = 60000
 > **Run bounds:** by default a task is bounded only by `[agent] max_iterations`
 > (400 when unset, plus the adaptive extension): the wall-clock
 > (`max_wall_secs`), token (`max_budget_tokens`) and cost (`max_cost_usd`)
-> budgets are unset unless you configure them or pass `--max-wall-secs`,
-> `--max-budget-tokens`, `--max-cost-usd`. A value of `0` means unset. With
+> budgets are unset unless you configure them (`> 0`) or pass `--max-wall-secs`,
+> `--max-budget-tokens`, `--max-cost-usd`. Explicit `0` / `0.0` values are
+> rejected (omit the field for uncapped). With
 > `--verbose`, or when a run hits the iteration cap, the run summary prints the
 > bounds that were in force, e.g. `bounds: iterations 400 · no wall/token/cost
 > budget set`. A separate per-call cap, `agent.max_call_secs`, fails one stuck
@@ -476,6 +510,15 @@ selfware --tui
 ```
 
 ---
+
+## What's New in 0.9.23
+
+0.9.23 completes the `0.9.21`–`0.9.23` hardening, onboarding, and mobile-unification train (full details in [CHANGELOG.md](CHANGELOG.md)):
+
+- **Informed 5-option provisioning, reversible config resolution, & 5-stage readiness evidence:** First-run provisioning resolves endpoint-scoped API keys/keyring entries across runtime switches (including hosted OpenRouter), pairs reversible `.prev.bak` config rollback with local/global shadow detection, and verifies real `ToolRegistry` workspace execution across a 5-stage `ReadinessEvidenceLevel` ladder (`UNMEASURED` until actually probed) alongside checkpoint-backed provider recovery.
+- **Two-layer `--offline` loopback policy, verified HTTP `206` downloads, & content-preserving accessibility:** `--offline` enforces cooperative loopback-only zero-egress (`offline_egress_blocked`) across built-in HTTP/LLM calls, doctor, boot/runtime-pack/model/tokenizer fetches, benchmark runners, OTLP export, URL checks, and built-in network/package/container/known-launcher tools (`http_request`, `vision_analyze`, `browser_*`, `page_control`, `package_*`, `git_push`, `container_*` with `--network=none` + `--pull=never`/`--pull=false`, `models_*`, `shell_exec`, `pty_shell`, `process_start`, `hooks`, `MCP`), while universal zero-egress for arbitrary native executables, unknown launchers, and third-party MCP servers requires pairing `--offline` with `--sandbox` OS network-namespace / container network isolation (`connect()` syscall containment); downloads support cooperative `DownloadControl` + SHA-256-verified HTTP `206` resume and symlink-rejecting Day-0 installers; and UI-chrome `--ascii` / `NO_COLOR` / reduced-motion / narrow-terminal / keyboard accessibility preserves model and code content verbatim.
+- **Taint-fenced sessions, cross-process `DeviceMesh` leases, redaction hardening, & unified mobile/web CI:** Hydrates `/taint clear` across `SavedChat` and checkpoints with settled-child generation fencing, enforces cross-process `DeviceMesh` revocation + `approval_id` leases + bounded recursive directory TOCTOU snapshots, closes bracket/PEM-truncation/PTY-split/`llm-doctor` secret redaction gaps, scopes `release.yml` Sigstore OIDC strictly to `sign-release` with SHA-pinned actions, and gates `selfware-mobile` (`146` C99 / `110` JNI exports), `selfware-web`, and `vscode-selfware` in CI.
+- **3,417-row Lean 4 ↔ Rust formal verification suite (`./scripts/check_formal.sh`):** `formal/` now comprises **`37`** `.lean` specifications (**`58,451`** lines, **`1,974`** `theorem` declarations, zero `sorry`/`admit`/`axiom`/`unsafe`) exporting **`3,417`** JSON decision-table rows across **`37`** `formal/*_table.json` files — including **`455`** theorems / **`402`** rows in `formal/PhiArenaAndTrustBounds.lean` (`formal/phi_arena_trust_table.json`) and **`40`** theorems / **`62`** rows in `formal/WorkflowBounds.lean` (`formal/workflow_table.json`). Re-verify at any time with `./scripts/check_formal.sh`.
 
 ## What's New in 0.9.16
 
@@ -514,10 +557,8 @@ Windows, and TUI improvements. Details are in [CHANGELOG.md](CHANGELOG.md):
   score **GSM8K**, **HumanEval** (isolated scrubbed temp dirs), **BFCL**, and
   **MMLU-CS** alongside hard RSS + discrete VRAM ceilings and degenerate
   reasoning-loop guards.
-- **402-row Lean 4 ↔ Rust formal bisimulation (`PA1–PA82`) & honesty/security hardening.**
-  Wave 21 (`PA79`–`PA82`) brings `formal/PhiArenaAndTrustBounds.lean` to `402`
-  decision-table rows (`442` theorems) and `formal/` to `1,063` total rows (`680`
-  theorems across `11` `.lean` files, `14,954` lines, zero `sorry`/`admit`/`axiom`):
+- **Lean 4 ↔ Rust formal bisimulation (`PA1–PA82` in `0.9.15`; now `3,417` rows across `37` specs in `0.9.23`) & honesty/security hardening.**
+  Wave 21 (`PA79`–`PA82`) introduced `402` decision-table rows in `formal/phi_arena_trust_table.json`; as of `0.9.23` (verified deterministically by `./scripts/check_formal.sh`), `formal/PhiArenaAndTrustBounds.lean` spans `10,459` lines and `455` theorems (`402` rows), `formal/WorkflowBounds.lean` spans `1,361` lines and `40` theorems (`62` rows in `formal/workflow_table.json`), and the full `formal/` suite comprises `37` `.lean` files (`58,451` lines, `1,974` `theorem` declarations, and `3,417` total exported rows across `37` `formal/*_table.json` tables, with zero `sorry`/`admit`/`axiom`/`unsafe`):
   - *Honest non-neural separation (`PA79`):* `StandbyNoServer` and deterministic
     `StubHarness` report `neural_inference: false`; `llama-server` `/health` and
     endpoint scouting reject `"is_stub": true` / `"neural_inference": false` and
@@ -556,9 +597,9 @@ Windows, and TUI improvements. Details are in [CHANGELOG.md](CHANGELOG.md):
 ## What's New in 0.9.9
 
 0.9.9 expands the Lean 4 ↔ Rust formal bisimulation suite to 395 proved rows
-(`PA1–PA78` and `PT1–PT5`), makes the verified completion gate (`done_check = true`)
-the default, and hardens live-endpoint reviews, citations, and 4-gate
-self-improvement (`evolve`). Details are in [CHANGELOG.md](CHANGELOG.md):
+(`PA1–PA78` and `PT1–PT5`), adds the opt-in verified completion gate
+(`[agent] done_check`, default `false`), and hardens live-endpoint reviews,
+citations, and 4-gate self-improvement (`evolve`). Details are in [CHANGELOG.md](CHANGELOG.md):
 
 - **1,056 Lean 4 ↔ Rust bisimulation rows (`670` theorems across `11` `.lean` specs).**
   `formal/PhiArenaAndTrustBounds.lean` (`395` rows in `formal/phi_arena_trust_table.json`,
@@ -569,9 +610,10 @@ self-improvement (`evolve`). Details are in [CHANGELOG.md](CHANGELOG.md):
   `PhiMediator` cooldowns, `Arena` winner selection, `GroundedAssistant` trust
   gates, conjoined multi-citation fenced quotes, multimodal fast-fail, and RSI
   4-gate promotion.
-- **Verified completion by default (`done_check = true`).** Multi-step coding
-  runs verify completion before exiting, cutting live `c24` runtime by **19.8×**
-  (`21.2s` vs `420s`, `-88.2%` tokens).
+- **Opt-in verified completion gate (`[agent] done_check`, default `false`).**
+  When enabled (`done_check = true`), multi-step coding runs verify completion
+  against harness-recorded evidence before exiting, cutting live `c24` runtime by
+  **19.8×** (`21.2s` vs `420s`, `-88.2%` tokens).
 - **Stronger citation grounding.** `src/agent/citation_check.rs` verifies
   conjoined multi-citation lines (`a.rs:10 and b.rs:20`), fenced code blocks
   following introductory prose, and numbered `file_read` code fences (`12 |`,
@@ -1028,7 +1070,7 @@ The **MoE models** (35B-A3B, 122B-A10B, 397B-A17B) only activate a fraction of p
 
 | Model | Quant | VRAM | Recommended GPU | Context | SAB Score |
 |-------|-------|------|-----------------|---------|-----------|
-| **Qwen3-Coder-Next-FP8** | FP8 | 80 GB | H100 / A100 80 GB | 1M | **90/100** (27 rounds) |
+| **Qwen3-Coder-Next-FP8** | FP8 | 80+ GB | RTX 6000 Pro (96 GB) / H100 80 GB | 131K–1M | **90/100** (27 rounds on RTX 6000 Pro via SGLang at 131K ctx) |
 | **Qwen3.5-Coder 35B-A3B** | Q4_K_M | 22 GB | **RTX 5090** (32 GB) | 32–128K | Best value |
 | **Qwen3.5 27B** | Q4 | 17 GB | RTX 4090 / 3090 (24 GB) | 32–64K | Strong |
 | **LFM2 24B-A2B** | 4-bit | 13 GB | RTX 4090 / 3090 (24 GB) | 32–64K | Good |
@@ -1076,8 +1118,9 @@ This lets a 27B model handle the high-volume grind (file reads, edits, cargo che
 ### Quick Setup Examples
 
 ```bash
-# H100 with vLLM (reference setup, 90/100 SAB)
-vllm serve Qwen/Qwen3-Coder-Next-FP8 --max-model-len 131072
+# RTX 6000 Pro 96 GB / H100 80 GB with SGLang (reference setup for 90/100 SAB; vLLM also supported)
+python -m sglang.launch_server --model-path Qwen/Qwen3-Coder-Next-FP8 \
+  --context-length 131072 --tool-call-parser qwen --reasoning-parser qwen3 --port 8000
 
 # RTX 5090 with Qwen3.5 35B MoE (llama.cpp)
 ./llama-server -m qwen3.5-coder-35b-a3b-q4_k_m.gguf \
@@ -1256,14 +1299,14 @@ Selfware gives the LLM a full toolkit for autonomous coding:
 
 | Category | Tools | Examples |
 |----------|-------|---------|
-| **File Tending** | Read, write, edit, search, tree | `file_read`, `file_write`, `file_edit`, `directory_tree` |
-| **Git Cultivation** | Status, diff, commit, branch, log | `git_status`, `git_diff`, `git_commit`, `git_checkpoint` |
-| **Cargo Workshop** | Test, check, clippy, fmt, build | `cargo_test`, `cargo_check`, `cargo_clippy`, `cargo_fmt` |
+| **File Tending** | Read, write, edit, multi-edit, tree | `file_read`, `file_write`, `file_edit`, `file_multi_edit`, `directory_tree` |
+| **Git Cultivation** | Status, diff, commit, checkpoint, push | `git_status`, `git_diff`, `git_commit`, `git_checkpoint`, `git_push` |
+| **Cargo Workshop** | Test, check, clippy, fmt | `cargo_test`, `cargo_check`, `cargo_clippy`, `cargo_fmt` |
 | **Code Foraging** | Grep, glob, symbol search | `grep_search`, `glob_find`, `symbol_search` |
 | **Shell** | Execute commands with safety checks | `shell_exec` |
 | **PTY Shell** | Persistent interactive sessions | `pty_shell` |
-| **Analysis** | AST parsing, complexity, BM25 | `code_analysis`, `bm25_search` |
-| **Knowledge** | Web fetch, documentation lookup | `web_fetch`, `knowledge_query` |
+| **Analysis** | AST introspection, metrics, code map, localization | `code_introspect`, `code_metrics`, `code_map`, `localize_issue` |
+| **Knowledge & HTTP** | HTTP requests, browser fetch, knowledge graph | `http_request`, `browser_fetch`, `knowledge_query`, `knowledge_add` |
 | **FIM Editing** | Fill-in-the-Middle AI code replacement | `file_fim_edit` |
 | **Computer Control** | Mouse, keyboard, screen, window management | `computer_mouse`, `computer_keyboard`, `computer_screen`, `computer_window` |
 | **LSP** | Semantic code intelligence | `lsp_goto_definition`, `lsp_find_references`, `lsp_document_symbols`, `lsp_hover` |
@@ -1401,10 +1444,6 @@ Colored unified and side-by-side diffs with word-level highlighting before apply
 
 IDE integration via the Zed editor extension. It launches `selfware lsp` for navigation and exposes `/selfware-graph` for workspace graph exploration.
 
-### TQEC Lab
-
-An interactive, browser-based course on topological quantum error correction — 19 lessons as a prerequisite graph, with live lattice and decoder widgets. Run it with `cargo run --bin tqec_lab` and see [lab/README.md](lab/README.md).
-
 ---
 
 ## Evolution Engine — Recursive Self-Improvement
@@ -1435,8 +1474,8 @@ The evolution engine is selfware's most unique feature: it uses an LLM to genera
 ### Running Evolution
 
 ```bash
-# Build with the self-improvement feature
-cargo build --release --features self-improvement
+# Build release binary (`self-improvement` is enabled in the default feature set)
+cargo build --release
 
 # Run 3 generations with 4 hypotheses each
 ./target/release/selfware evolve --generations 3 --population 4
@@ -1488,7 +1527,7 @@ The evolution engine **CANNOT** modify:
 | `benches/sab_*` | Cannot game fitness measurements |
 | `.selfware/` | Cannot tamper with evolution lock or run state |
 
-These are enforced at the code level via `PROTECTED_PATHS` in `src/evolution/mod.rs`.
+These are enforced at the code level via `PROTECTED_PATHS` in `src/evolve/mod.rs` (covering `src/evolution/`, `src/evolve/`, `src/safety/`, `src/testing/`, `system_tests/`, `tests/`, `benches/`, `formal/`, `scripts/`, `Cargo.toml`, `Cargo.lock`, `.github/`, `AGENTS.md`, and `.selfware/`).
 
 ### Evolution Output
 
@@ -1542,7 +1581,7 @@ Round ratings: **BLOOM** (>=85) · **GROW** (>=60) · **WILT** (>=30) · **FROST
 
 ### Benchmark Results — Qwen3-Coder-Next-FP8
 
-Tested on RTX 6000 Pro via custom [SGLang](https://github.com/architehc/sglang), 6 parallel scenarios, 27 rounds (323 scenario runs):
+Tested on an **RTX 6000 Pro (96 GB VRAM)** workstation via [SGLang](https://github.com/architehc/sglang) (`131,072` context length, native tool calling; reproducible on equivalent `>= 80 GB` VRAM GPUs such as H100 80 GB), 6 parallel scenarios, 27 rounds (323 scenario runs; raw per-run logs and screenshots are written locally under `system_tests/projecte2e/reports/<timestamp>/` and live outside the git/crate repository):
 
 | Metric | Value |
 |--------|-------|
@@ -1630,17 +1669,16 @@ bash system_tests/projecte2e/run_full_sab.sh
 | `selfware boot` | | Zero-key recipe-card wizard (`--chat`, `--check`, `--cards`) |
 | `selfware engine <cmd>` | | Hardware & runtime engine (`probe`, `status`, `preflight`, `packs`, `plan`) |
 | `selfware models <cmd>` | | 4-tier local GGUF cohort (`list`, `fit`, `inspect`) |
-| `selfware evolve` | | Run evolution engine* |
-| `selfware improve` | | Self-improvement pass* |
+| `selfware evolve` | | Run evolution engine |
+| `selfware improve` | | Self-improvement pass |
 | `selfware doctor` | | System dependency check |
 | `selfware llm-doctor` | | LLM backend diagnostics |
 | `selfware mcp-server` | | Run as MCP server |
 | `selfware lsp` | | Run as LSP server (stub) |
-| `selfware demo` | | Run animated demo** |
-| `selfware dashboard` | | Launch TUI dashboard** |
+| `selfware demo` | | Run animated demo |
+| `selfware dashboard` | | Launch TUI dashboard |
 
-\* Requires `--features self-improvement`
-\*\* Requires `--features tui`
+> **Cargo features:** `tui`, `resilience`, `execution-modes`, `log-analysis`, `self-improvement`, and `consolidation` are all enabled in `default`. Only `--no-default-features` builds need explicit `--features self-improvement` or `--features tui`. Optional modules use `--features extras` (`hot-reload`, `vlm-bench`, `bench-harness`, `telemetry` [OpenTelemetry OTLP + Prometheus], `screen-capture`) and `--features redis`.
 
 ### Global Flags
 
@@ -1697,16 +1735,11 @@ During a chat session, use slash commands to control the agent:
 
 ## Slow Model Support
 
-Designed for local LLMs on consumer hardware. The agent will wait patiently:
+Designed for local LLMs on consumer hardware (`src/api/client.rs` & `src/config/agent.rs`). Rather than fixed speed buckets, `ApiClient` sizes each call's response/stream deadline dynamically from measured whole-call generation throughput (`tok/s`):
 
-```
-Model Speed          Timeout Setting
-─────────────────────────────────────
-> 10 tok/s           300s (5 min)
-1-10 tok/s           3600s (1 hour)
-< 1 tok/s            14400s (4 hours)
-0.08 tok/s           Works! Be patient.
-```
+- **Dynamic throughput estimate:** `ceil((max_tokens / effective_tps) * 2.5)` using `speed_tracker`'s measured `tok/s` (defaulting before the first measurement to `3.0 tok/s` for local endpoints and `30.0 tok/s` for remote endpoints).
+- **Floor & ceiling:** Floored at `max(600s, agent.step_timeout_secs)` (`10 min` minimum) and clamped at **`7200s` (`2 hours`)** so neither slow local prefills nor endless streaming monologues hang unboundedly.
+- **Explicit overrides:** Raise `agent.step_timeout_secs` (default `300s`, or `SELFWARE_TIMEOUT`) to lift the per-step tool/header floor (up to `7200s` on LLM responses), or set `agent.max_call_secs` to tighten the hard per-call wall-time cap (e.g. `1628` in the `qwen38` profile) alongside `agent.max_wall_secs` for overall run duration.
 
 ---
 
@@ -1728,26 +1761,29 @@ src/
 ├── lsp/            LSP client (rust-analyzer, pyright, tsserver, gopls)
 ├── computer/       Desktop automation (mouse, keyboard, screen capture, window management)
 ├── devops/         Container support, process manager
-├── evolution/      Recursive self-improvement engine (feature-gated)
+├── boot/           Day-0 hardware-guided bootstrap, recipe cards, background monitor, `--offline` latch
+├── engine/         Pure-Rust GGUF inference engines, quantized KV caches, Metal/CUDA/HIP/Vulkan kernels
+├── evolve/         Grounded review, protected-path enforcement (`PROTECTED_PATHS`), `/panel`, DeviceMesh
+├── evolution/      Recursive self-improvement engine (`self-improvement`, enabled in default features)
 │   ├── daemon.rs   Main evolution loop + LLM hypothesis generation
 │   ├── fitness.rs  SAB-based fitness scoring
-│   ├── sandbox.rs  Isolated evaluation environments
 │   └── tournament.rs  Parallel hypothesis evaluation
-├── observability/  OpenTelemetry tracing, Prometheus metrics
+├── observability/  OpenTelemetry tracing, Prometheus metrics (`--features telemetry` / `extras`)
 ├── orchestration/  Multi-agent swarm, planning, workflows
-├── safety/         Path validation, command filtering, sandboxing, JSONL audit logging
+├── safety/         Path validation, command filtering, taint airlock, secret redaction, JSONL audit logging
 ├── self_healing/   Error classification, recovery, exponential backoff
-├── session/        Checkpoint persistence
+├── session/        Checkpoint persistence, encrypted/owner-only chat stores
 ├── testing/        Verification, contract testing, workflow DSL, multi-language QA
 ├── doctor.rs       System dependency diagnostics (30+ checks)
 ├── llm_doctor.rs   LLM configuration diagnostics and optimization
 ├── interview.rs    Pre-task interview with smart defaults
 ├── memory.rs       Memory management
-├── tool_parser.rs  Robust multi-format XML parser
-└── token_count.rs  Token estimation
+├── tool_parser.rs  Robust multi-format XML & native tool-call parser
+└── token_count.rs  Measured BPE token accounting (`tiktoken` + local-cache HF tokenizers)
 
+formal/             Lean 4 formal verification suite (37 `.lean` specs, 37 JSON tables, `./scripts/check_formal.sh`)
 zed-extension/      ZED editor extension (WASM-based)
-docs/               User documentation (8 guides)
+docs/               User & reference documentation (32 top-level Markdown guides, 107 git-tracked Markdown docs; 106 excluding docs/reviews/)
 ```
 
 ---
@@ -1763,12 +1799,9 @@ cargo test --features extras
 # Quick unit tests only
 cargo test --lib --features extras
 
-# Evolution engine tests (95 tests)
-cargo test --features self-improvement evolution::
-cargo test --features self-improvement --test evolution_integration_test
-
-# With resilience features
-cargo test --features resilience
+# Evolution engine tests (`self-improvement` is enabled by default)
+cargo test --lib evolution::
+cargo test --test evolution_integration_test
 
 # Endpoint-dependent integration tests with a real LLM
 SELFWARE_ENDPOINT=http://localhost:8000/v1 \
@@ -1812,7 +1845,7 @@ Full guides are available in the [`docs/`](docs/) directory:
 | [Codegraph JSON Schema](docs/codegraph-schema.md) | Canonical `codegraph.json` v2 schema for CLI and editor plugins |
 | [Serving with SGLang](docs/serving-sglang.md) | Measured SGLang launch flags for `qwen38-flash-next`-class models |
 | [ZED Extension](docs/zed-extension.md) | IDE integration via ZED |
-| [Privacy Policy](PRIVACY.md) | Local-first defaults, opt-in OTLP/remote endpoints, and `--offline` zero-egress guarantees |
+| [Privacy Policy](PRIVACY.md) | Local-first defaults, opt-in OTLP/remote endpoints, and two-layer `--offline` / `--sandbox` containment |
 | [Website Redesign Guidelines](docs/SELFWARE_DESIGN_WEBSITE_GUIDELINES.md) | Anti-slop engineering specification & blueprint for `selfware.design` |
 
 ---
@@ -1820,8 +1853,8 @@ Full guides are available in the [`docs/`](docs/) directory:
 ## Privacy & Network Guarantees
 
 - **Zero telemetry & transparent default endpoint**: Selfware collects **zero** background telemetry or analytics and never phones home for updates. When no config file, `SELFWARE_ENDPOINT`, or local bootstrap card is set, `Config::default()` compiles in `endpoint = "https://llm.selfware.design/v1"` (`model = "deepseek-v4.1-flash"`); run `selfware boot`, `selfware init`, or configure `selfware.toml` / `~/.config/selfware/config.toml` to bind a local loopback server (`http://127.0.0.1:8000/v1`, `http://127.0.0.1:8787/v1`, `http://127.0.0.1:11434/v1`).
-- **Explicitly configured connections & repository trust**: Network traffic leaves your machine only when connecting to your active non-loopback LLM `endpoint`, an explicitly configured OpenTelemetry OTLP collector (`OTEL_EXPORTER_OTLP_ENDPOINT`), an explicit model/runtime download (`selfware boot`, `selfware guide --use`, `selfware models download`), or an invoked MCP server / network tool. Untrusted repository `selfware.toml` files cannot redirect conversations or API keys to remote endpoints without `selfware trust`.
-- **Loopback-only `--offline` mode**: Passing `--offline` (or `SELFWARE_OFFLINE=1` / `[agent] offline_mode = true`) enforces strict zero internet egress — blocking all non-loopback LLM, Hugging Face, and OTLP connections (`offline_egress_blocked`, including `Config::default()`'s remote endpoint) before DNS lookup or socket connect while keeping local `127.0.0.1` / `::1` / `localhost` inference available. See [PRIVACY.md](PRIVACY.md) for full details.
+- **Explicitly configured connections & repository trust**: Network traffic leaves your machine only when connecting to your active non-loopback LLM `endpoint`, an explicitly configured OpenTelemetry OTLP collector (`OTEL_EXPORTER_OTLP_ENDPOINT`), an explicit model/runtime download (`selfware boot`, `selfware guide --use`, `selfware models download`, or opt-in `SELFWARE_ALLOW_HF_TOKENIZER_DOWNLOAD=1` forwarding `HF_TOKEN` strictly to `https://huggingface.co`), an opt-in loopback Phi speech worker (`SELFWARE_PHI_TTS_ENDPOINT` + `SELFWARE_PHI_TTS_TOKEN`), or an invoked MCP server / network tool. Untrusted repository `selfware.toml` files cannot redirect conversations or API keys to remote endpoints without `selfware trust`.
+- **Two-layer loopback-only `--offline` mode**: Passing `--offline` (or `SELFWARE_OFFLINE=1` / `[agent] offline_mode = true`) enforces a **two-layer loopback-only offline policy**: (1) **cooperative userspace & harness enforcement** refuses non-loopback connections (`offline_egress_blocked`) across Selfware's built-in HTTP/LLM client (including `Config::default()`'s remote endpoint), `doctor` / `boot --check`, boot/runtime-pack/model/tokenizer fetches, benchmark runners, OTLP export, URL validators, built-in network/package/container tools (`http_request`, `vision_analyze`, `browser_*`, `page_control`, `package_*`, `git_push`, `models_*`, `container_pull`, `compose_up`, `container_run` forced to `--network=none --pull=never`, and `container_build` forced to `--network=none --pull=false`), and known command-launcher gates (`shell_exec`, `pty_shell`, `process_start`, `hooks`, `MCP` stdio) while propagating cooperative offline registry/hub environment flags (`CARGO_NET_OFFLINE=true` + `cargo --offline`, `PIP_NO_INDEX=1`, `npm_config_offline=true`, `HF_HUB_OFFLINE=1`, `TRANSFORMERS_OFFLINE=1`) and keeping local `127.0.0.1` / `::1` / `localhost` inference available; and (2) **OS network-namespace / container syscall containment (`--sandbox`)** — because an unprivileged userspace process on macOS, Windows, or Linux cannot intercept raw `connect()` syscalls made directly by arbitrary native executables, unknown launchers, custom `build.rs` / compiled test binaries, or third-party MCP servers, universal zero-egress requires pairing `--offline` with `--sandbox` (`--network=none` OS network-namespace / container containment or `deploy/contained/run-contained.sh`). See [PRIVACY.md](PRIVACY.md) for full details.
 
 ---
 
@@ -1832,10 +1865,11 @@ Full guides are available in the [`docs/`](docs/) directory:
 curl http://localhost:8000/v1/models
 ```
 
-**"Request timeout"** — Increase timeout for slow models:
+**"Request timeout"** — Adaptive LLM response deadlines already scale from `600s` up to `7200s` (`2 hours`) based on measured `tok/s`; you can raise the per-step floor (up to `7200s` for LLM responses) or adjust any explicit per-call cap:
 ```toml
 [agent]
-step_timeout_secs = 14400  # 4 hours
+step_timeout_secs = 1800  # 30 min step/header floor (LLM adaptive ceiling is 7200s)
+# max_call_secs = 3600    # optional hard cap per single LLM call
 ```
 
 **"Safety check failed"** — Check `allowed_paths` in your config. The agent only accesses paths you permit.

@@ -760,7 +760,10 @@ async fn resolve_upgrade_candidate(
             bail!("Refused arbitrary external URL `{raw}` for upgrade (use a verified cohort slug or HF `owner/repo`).");
         }
         // Zero-network offline `--dry-run` planning for locally cached `.gguf` files (`P2 #9c`)
-        if opts.dry_run && (effective_offline || raw.to_ascii_lowercase().ends_with(".gguf")) {
+        if opts.dry_run
+            && (effective_offline
+                || crate::boot::hf_hub::should_use_online_local_gguf_dry_run_shortcut(raw))
+        {
             if let Some(art) =
                 crate::boot::hf_hub::resolve_offline_cached_gguf_plan(raw, &opts.boot_dir)?
             {
@@ -1338,10 +1341,10 @@ fn render_upgraded_toml(
         None => (2048, String::new()),
     };
     Ok(format!(
-        "endpoint = {ep:?}\nmodel = {m:?}\nmodel_path = {mp:?}\nmax_tokens = {max_tok}\n{ctx_line}",
-        ep = endpoint_url,
-        m = candidate.model_id,
-        mp = model_dest.display().to_string(),
+        "endpoint = {ep}\nmodel = {m}\nmodel_path = {mp}\nmax_tokens = {max_tok}\n{ctx_line}",
+        ep = toml::Value::String(endpoint_url.to_string()),
+        m = toml::Value::String(candidate.model_id.clone()),
+        mp = toml::Value::String(model_dest.display().to_string()),
     ))
 }
 
@@ -1561,6 +1564,18 @@ fn verify_upgrade_gguf_budget_fits_live_hw(
                 "Lower `--ctx`, free host RAM, or select a smaller model (`selfware models select`).".to_string(),
             ));
         }
+    }
+
+    if budget.defaults_used {
+        return Err((
+            "incomplete_gguf_kv_metadata",
+            format!(
+                "Refusing live model upgrade to `{}`: GGUF header at {} omits mandatory KV/scratch metadata (`defaults_used=true`); heuristic KV fallbacks cannot authorize live model upgrade.",
+                candidate.model_id,
+                dest.display()
+            ),
+            "Use a verified GGUF checkpoint with complete architecture KV metadata.".to_string(),
+        ));
     }
 
     Ok(())
@@ -1848,7 +1863,7 @@ pub async fn execute_model_upgrade(
         }
     };
     if let Ok(meta) = std::fs::symlink_metadata(&dest) {
-        if meta.file_type().is_symlink() {
+        if crate::boot::model::metadata_is_symlink_or_reparse(&meta) {
             let mut out = refused_outcome(
                 snapshot.active_model_id.clone(),
                 "symlink_target_refused",
@@ -1874,15 +1889,6 @@ pub async fn execute_model_upgrade(
         pre_upgrade_dest_sha256.clone()
     };
 
-    let normalized_expected_size = candidate.expected_size_bytes.filter(|&n| n > 0);
-    let cached_verified = std::fs::symlink_metadata(&dest)
-        .is_ok_and(|m| m.file_type().is_file() && m.len() > 0)
-        && sha256_file(&dest)
-            .map(|h| h.eq_ignore_ascii_case(&candidate.expected_sha256))
-            .unwrap_or(false)
-        && normalized_expected_size
-            .is_none_or(|sz| std::fs::metadata(&dest).is_ok_and(|m| m.len() == sz));
-
     let (avail_disk_mb, disk_measured, disk_simulated) = match opts.simulate_free_disk_mb {
         Some(sim) => (sim, false, true),
         None => {
@@ -1890,6 +1896,19 @@ pub async fn execute_model_upgrade(
             (avail, measured, false)
         }
     };
+    let normalized_expected_size = candidate.expected_size_bytes.filter(|&n| n > 0);
+    let cached_verified = !disk_simulated
+        && !is_simulated
+        && std::fs::symlink_metadata(&dest).is_ok_and(|m| {
+            !crate::boot::model::metadata_is_symlink_or_reparse(&m)
+                && m.file_type().is_file()
+                && m.len() > 0
+        })
+        && sha256_file(&dest)
+            .map(|h| h.eq_ignore_ascii_case(&candidate.expected_sha256))
+            .unwrap_or(false)
+        && normalized_expected_size
+            .is_none_or(|sz| std::fs::metadata(&dest).is_ok_and(|m| m.len() == sz));
     let size_for_guard = normalized_expected_size.unwrap_or(0);
     if let Err(err) = check_download_disk_reserve_with_provenance(
         &candidate.model_id,
@@ -2850,14 +2869,27 @@ pub async fn upgrade_agent_endpoint(
     execute_model_upgrade(&opts, Some(agent)).await
 }
 
-/// Inspect a local `.gguf` file header cleanly without following symlinks.
+/// Inspect a local `.gguf` file header cleanly without following symlinks,
+/// requiring at least one non-empty tensor.
 pub fn inspect_regular_gguf(path: &Path) -> Result<crate::engine::GgufPreflight> {
     let meta =
         std::fs::symlink_metadata(path).with_context(|| format!("stat {}", path.display()))?;
-    if meta.file_type().is_symlink() {
-        bail!("refusing symlinked GGUF path {}", path.display());
+    if crate::boot::model::metadata_is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
+        bail!(
+            "refusing symlinked or non-regular GGUF path {}",
+            path.display()
+        );
     }
-    inspect_gguf_file(path)
+    let pf = inspect_gguf_file(path)?;
+    if pf.tensor_count == 0 || pf.total_tensor_bytes == 0 {
+        bail!(
+            "GGUF file {} declares zero tensors (`tensor_count={}`, `total_tensor_bytes={}`)",
+            path.display(),
+            pf.tensor_count,
+            pf.total_tensor_bytes
+        );
+    }
+    Ok(pf)
 }
 
 #[cfg(test)]
@@ -3262,5 +3294,134 @@ mod offline_upgrade_tests {
             "expected offline_dry_run_metadata_required guardrail, got {:?}",
             uncached_hf_out.guardrails_triggered
         );
+
+        // 4. Simulated disk (`simulate_free_disk_mb: Some(100)`) on cached local `.gguf`
+        //    gates `cached_verified = false`, enforcing the 4096 MiB reserve!
+        let sim_low_disk_cached = execute_model_upgrade(
+            &UpgradeOptions {
+                target: Some(cached_gguf.display().to_string()),
+                boot_dir: tmp.path().to_path_buf(),
+                dry_run: true,
+                offline: true,
+                persist_config: false,
+                simulate_free_disk_mb: Some(100),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("simulated low disk on cached GGUF outcome");
+        assert!(!sim_low_disk_cached.ok);
+        assert!(sim_low_disk_cached
+            .guardrails_triggered
+            .contains(&"disk_reserve_violation".to_string()));
+    }
+
+    #[test]
+    fn windows_toml_backslash_paths_round_trip_and_partial_gguf_metadata_rejected_on_ample_ram() {
+        let win_model_path = r"C:\Users\RUNNER~1\AppData\Local\Temp\.tmp3PfY9k\models\old.gguf";
+        let win_allowed_dir = r"C:\Users\RUNNER~1\AppData\Local\Temp\.tmp3PfY9k";
+
+        let cand = UpgradeCandidate {
+            model_id: "unsloth/functiongemma-270m-it-GGUF".to_string(),
+            file_name: "functiongemma-270m-it-UD-Q6_K_XL.gguf".to_string(),
+            download_url: "https://example.invalid/m.gguf".to_string(),
+            expected_sha256: "a".repeat(64),
+            expected_size_bytes: Some(1024),
+            revision: None,
+            context_length: Some(32_768),
+            kv_precision: None,
+            is_cohort: false,
+            card_name: None,
+        };
+
+        // 1. Fresh TOML rendering with Windows `\U`, `\t`, `\r`-style path segments round-trips cleanly!
+        let fresh_rendered = render_upgraded_toml(
+            None,
+            &cand,
+            "unsloth/functiongemma-270m-it-GGUF",
+            "http://127.0.0.1:8787/v1",
+            Path::new(win_model_path),
+            Some(32_768),
+        )
+        .expect("render fresh upgraded TOML with Windows path");
+        Config::validate_generated_toml(&fresh_rendered)
+            .expect("Windows path fresh TOML must validate cleanly");
+        let fresh_parsed: toml::Value =
+            toml::from_str(&fresh_rendered).expect("parse Windows fresh TOML");
+        assert_eq!(
+            fresh_parsed.get("model_path").and_then(|v| v.as_str()),
+            Some(win_model_path)
+        );
+
+        // 2. Existing TOML constructed with `toml::Value::String` Windows paths round-trips through
+        //    `render_upgraded_toml` and `Config::validate_generated_toml` on every OS!
+        let existing_win_toml = format!(
+            "endpoint = {}\nmodel = \"old\"\nmodel_path = {}\n\n[safety]\nallowed_paths = [{}]\n",
+            toml::Value::String("http://127.0.0.1:9999/v1".to_string()),
+            toml::Value::String(win_model_path.to_string()),
+            toml::Value::String(win_allowed_dir.to_string()),
+        );
+        let new_win_dest =
+            r"C:\Users\RUNNER~1\AppData\Local\Temp\.tmp3PfY9k\models\new_release\tree.gguf";
+        let updated_rendered = render_upgraded_toml(
+            Some(&existing_win_toml),
+            &cand,
+            "unsloth/functiongemma-270m-it-GGUF",
+            "http://127.0.0.1:8787/v1",
+            Path::new(new_win_dest),
+            Some(32_768),
+        )
+        .expect("render updated TOML with Windows paths");
+        Config::validate_generated_toml(&updated_rendered)
+            .expect("updated Windows TOML must pass validate_generated_toml");
+        let updated_parsed: toml::Value = toml::from_str(&updated_rendered).unwrap();
+        assert_eq!(
+            updated_parsed.get("model_path").and_then(|v| v.as_str()),
+            Some(new_win_dest)
+        );
+        assert_eq!(
+            updated_parsed["safety"]["allowed_paths"][0].as_str(),
+            Some(win_allowed_dir)
+        );
+
+        // 3. Small partial-metadata GGUF (`defaults_used == true`) is rejected even on ample 64 GiB RAM!
+        let tmp = tempfile::tempdir().unwrap();
+        let partial_small_path = tmp.path().join("partial_small.gguf");
+        let partial_small_bytes =
+            crate::engine::encode_synthetic_gguf_v3(&crate::engine::SyntheticGgufSpec {
+                architecture: "llama".into(),
+                name: "partial-small".into(),
+                u32_kvs: vec![
+                    ("llama.context_length".into(), 4096),
+                    ("llama.block_count".into(), 2),
+                ],
+                bool_kvs: vec![],
+                u32_array_kvs: vec![],
+                string_array_kvs: vec![],
+                tensors: vec![(
+                    "output_norm.weight".into(),
+                    vec![64],
+                    crate::engine::GgmlType::F32,
+                )],
+            });
+        std::fs::write(&partial_small_path, partial_small_bytes).unwrap();
+        let mut ample_hw = HardwareProfile::from_json_str(
+            r#"{"os":"linux","arch":"x86_64","cpu_brand":"Test","cpu_cores":16,"cpu_isa":"X86Avx2Fma","ram_total_mb":65536,"ram_available_mb":60000,"ram_available_measured":true,"gpus":[]}"#,
+        )
+        .unwrap();
+        ample_hw.simulated = false;
+        let (guardrail, msg, _) = verify_upgrade_gguf_budget_fits_live_hw(
+            &ample_hw,
+            &partial_small_path,
+            &cand,
+            Some(4096),
+            None,
+        )
+        .expect_err(
+            "partial GGUF metadata (defaults_used=true) must fail live upgrade even on ample RAM",
+        );
+        assert_eq!(guardrail, "incomplete_gguf_kv_metadata");
+        assert!(msg.contains("defaults_used=true"));
     }
 }

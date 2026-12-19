@@ -9143,6 +9143,28 @@ mod vk_ffi {
     unsafe impl Send for VulkanLibHandle {}
     unsafe impl Sync for VulkanLibHandle {}
 
+    impl VulkanLibHandle {
+        pub unsafe fn lookup_raw_symbol(&self, name: &CStr) -> *const c_void {
+            match self {
+                #[cfg(unix)]
+                Self::Unix(handle) => {
+                    if handle.is_null() {
+                        std::ptr::null()
+                    } else {
+                        libc::dlsym(*handle, name.as_ptr())
+                    }
+                }
+                #[cfg(windows)]
+                Self::Windows(lib) => lib
+                    .get::<*const c_void>(name.to_bytes_with_nul())
+                    .map(|sym| *sym)
+                    .unwrap_or(std::ptr::null()),
+                #[cfg(test)]
+                Self::Mock => std::ptr::null(),
+            }
+        }
+    }
+
     impl Drop for VulkanLibHandle {
         fn drop(&mut self) {
             match self {
@@ -9730,8 +9752,14 @@ impl Drop for VulkanSingleCbPool {
 
 impl VulkanSingleCbPool {
     /// Allocate and update one persistent 4-SSBO descriptor set binding `(b0, b1, b2, b3)`.
+    ///
+    /// # Safety
+    ///
+    /// Each of `(b0, b1, b2, b3)` must be a valid, live `VkBuffer` handle allocated from the
+    /// same `VkDevice` that created this [`VulkanSingleCbPool`], and must remain live across
+    /// every command-buffer submission referencing the returned `VkDescriptorSet`.
     #[cfg(any(unix, windows))]
-    pub fn bake_desc_set(&mut self, b0: u64, b1: u64, b2: u64, b3: u64) -> Result<u64> {
+    pub unsafe fn bake_desc_set(&mut self, b0: u64, b1: u64, b2: u64, b3: u64) -> Result<u64> {
         use std::ptr;
         use vk_ffi::*;
         ensure!(
@@ -9765,8 +9793,13 @@ impl VulkanSingleCbPool {
     }
 
     /// Stub on unsupported targets.
+    ///
+    /// # Safety
+    ///
+    /// Same contract as the `unix`/`windows` implementation: `(b0, b1, b2, b3)` must be
+    /// live `VkBuffer` handles belonging to this pool's `VkDevice`.
     #[cfg(not(any(unix, windows)))]
-    pub fn bake_desc_set(&mut self, _b0: u64, _b1: u64, _b2: u64, _b3: u64) -> Result<u64> {
+    pub unsafe fn bake_desc_set(&mut self, _b0: u64, _b1: u64, _b2: u64, _b3: u64) -> Result<u64> {
         bail!("Vulkan compute backend is not enabled on this target")
     }
 }
@@ -10202,14 +10235,38 @@ impl VulkanComputeBackend {
     /// Initialize a specific Vulkan physical device ordinal with explicit subgroup control.
     #[cfg(any(unix, windows))]
     pub fn new_on_device_with_subgroups(ordinal: usize, allow_subgroups: bool) -> Result<Self> {
+        unsafe {
+            let (lib_handle, get_inst_proc) = vk_ffi::open_vulkan_library()
+                .ok_or_else(|| anyhow::anyhow!("Vulkan loader library not found"))?;
+            Self::new_on_device_with_loader(ordinal, allow_subgroups, lib_handle, get_inst_proc)
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    unsafe fn new_on_device_with_loader(
+        ordinal: usize,
+        allow_subgroups: bool,
+        lib_handle: vk_ffi::VulkanLibHandle,
+        get_inst_proc: vk_ffi::PfnGetInstanceProcAddr,
+    ) -> Result<Self> {
         use std::ffi::{c_void, CStr};
         use std::ptr;
         use vk_ffi::*;
 
-        unsafe {
-            let (lib_handle, get_inst_proc) = open_vulkan_library()
-                .ok_or_else(|| anyhow::anyhow!("Vulkan loader library not found"))?;
+        {
             let mut guard = VulkanInitGuard::new(lib_handle);
+
+            let resolve_pre_instance_sym =
+                |guard: &VulkanInitGuard, name: &CStr| -> *const c_void {
+                    let p = get_inst_proc(ptr::null_mut(), name.as_ptr());
+                    if !p.is_null() {
+                        return p;
+                    }
+                    guard
+                        .lib_handle
+                        .as_ref()
+                        .map_or(ptr::null(), |h| h.lookup_raw_symbol(name))
+                };
 
             macro_rules! load_inst {
                 ($inst:expr, $name:literal, $ty:ty) => {{
@@ -10221,8 +10278,25 @@ impl VulkanComputeBackend {
                 }};
             }
 
+            // Prove `vkGetInstanceProcAddr` and `vkDestroyInstance` resolve BEFORE calling
+            // `vkCreateInstance` so a partial/broken loader can never leak a created `VkInstance`.
+            if resolve_pre_instance_sym(&guard, c"vkGetInstanceProcAddr").is_null() {
+                bail!("missing Vulkan symbol \"vkGetInstanceProcAddr\" before vkCreateInstance");
+            }
+            let pre_destroy_inst_raw = resolve_pre_instance_sym(&guard, c"vkDestroyInstance");
+            if pre_destroy_inst_raw.is_null() {
+                bail!("missing Vulkan destructor symbol \"vkDestroyInstance\" before vkCreateInstance");
+            }
+            guard.destroy_instance = Some(
+                std::mem::transmute::<*const c_void, PfnDestroyInstance>(pre_destroy_inst_raw),
+            );
+
+            let create_inst_raw = resolve_pre_instance_sym(&guard, c"vkCreateInstance");
+            if create_inst_raw.is_null() {
+                bail!("missing Vulkan symbol \"vkCreateInstance\"");
+            }
             let create_inst: PfnCreateInstance =
-                load_inst!(ptr::null_mut(), c"vkCreateInstance", PfnCreateInstance);
+                std::mem::transmute::<*const c_void, PfnCreateInstance>(create_inst_raw);
             let app_info = VkApplicationInfo {
                 sType: VK_STRUCTURE_TYPE_APPLICATION_INFO,
                 pNext: ptr::null(),
@@ -10276,6 +10350,48 @@ impl VulkanComputeBackend {
                 load_inst!(instance, c"vkCreateDevice", PfnCreateDevice);
             let get_dev_proc: PfnGetDeviceProcAddr =
                 load_inst!(instance, c"vkGetDeviceProcAddr", PfnGetDeviceProcAddr);
+
+            // Prove `vkDestroyDevice` and every mandatory device resource destructor exist via
+            // `vkGetInstanceProcAddr(instance, ...)` BEFORE calling `vkCreateDevice` so an
+            // incomplete ICD/loader fails closed with zero leaked `VkDevice` handles.
+            guard.destroy_device = Some(load_inst!(instance, c"vkDestroyDevice", PfnDestroyDevice));
+            guard.device_wait_idle =
+                Some(load_inst!(instance, c"vkDeviceWaitIdle", PfnDeviceWaitIdle));
+            guard.destroy_shader_module = Some(load_inst!(
+                instance,
+                c"vkDestroyShaderModule",
+                PfnDestroyShaderModule
+            ));
+            guard.destroy_desc_set_layout = Some(load_inst!(
+                instance,
+                c"vkDestroyDescriptorSetLayout",
+                PfnDestroyDescriptorSetLayout
+            ));
+            guard.destroy_pipeline_layout = Some(load_inst!(
+                instance,
+                c"vkDestroyPipelineLayout",
+                PfnDestroyPipelineLayout
+            ));
+            guard.destroy_pipeline = Some(load_inst!(
+                instance,
+                c"vkDestroyPipeline",
+                PfnDestroyPipeline
+            ));
+            guard.destroy_buffer = Some(load_inst!(instance, c"vkDestroyBuffer", PfnDestroyBuffer));
+            guard.free_memory = Some(load_inst!(instance, c"vkFreeMemory", PfnFreeMemory));
+            guard.unmap_memory = Some(load_inst!(instance, c"vkUnmapMemory", PfnUnmapMemory));
+            guard.destroy_cmd_pool = Some(load_inst!(
+                instance,
+                c"vkDestroyCommandPool",
+                PfnDestroyCommandPool
+            ));
+            guard.destroy_desc_pool = Some(load_inst!(
+                instance,
+                c"vkDestroyDescriptorPool",
+                PfnDestroyDescriptorPool
+            ));
+            guard.destroy_fence = Some(load_inst!(instance, c"vkDestroyFence", PfnDestroyFence));
+
             let get_props2_raw =
                 get_inst_proc(instance, c"vkGetPhysicalDeviceProperties2".as_ptr());
             let enum_dev_exts_raw =
@@ -12717,8 +12833,15 @@ impl VulkanComputeBackend {
     /// Record and submit an entire sequence of GPU compute dispatches + pipeline barriers
     /// inside **ONE** `VkCommandBuffer` with **ONE** `vkQueueSubmit + vkWaitForFences`.
     /// Zero descriptor updates, zero host staging copies, zero intermediate fences.
+    ///
+    /// # Safety
+    ///
+    /// Every `VkDescriptorSet` (`desc_set`) and `VkBuffer` (`src`, `dst`) raw handle encoded
+    /// in `ops` must originate from this [`VulkanComputeBackend`]'s `VkDevice`, remain live
+    /// until `execute_single_cb` returns, and stay within allocated buffer byte bounds for
+    /// all shader SSBO accesses and `CopyBuffer` ranges.
     #[cfg(any(unix, windows))]
-    pub fn execute_single_cb(&self, ops: &[VulkanSingleCbOp]) -> Result<()> {
+    pub unsafe fn execute_single_cb(&self, ops: &[VulkanSingleCbOp]) -> Result<()> {
         use std::ptr;
         use vk_ffi::*;
         if ops.is_empty() {
@@ -12918,8 +13041,13 @@ impl VulkanComputeBackend {
     }
 
     /// Stub on unsupported targets.
+    ///
+    /// # Safety
+    ///
+    /// Same contract as the `unix`/`windows` implementation: all raw `VkDescriptorSet` and
+    /// `VkBuffer` handles in `ops` must belong to this backend's `VkDevice` and remain live.
     #[cfg(not(any(unix, windows)))]
-    pub fn execute_single_cb(&self, _ops: &[VulkanSingleCbOp]) -> Result<()> {
+    pub unsafe fn execute_single_cb(&self, _ops: &[VulkanSingleCbOp]) -> Result<()> {
         bail!("Vulkan compute backend is not enabled on this target")
     }
 
@@ -12950,6 +13078,25 @@ impl VulkanComputeBackend {
                 }};
             }
 
+            let pre_destroy_inst = {
+                let p = get_inst_proc(ptr::null_mut(), c"vkDestroyInstance".as_ptr());
+                if !p.is_null() {
+                    p
+                } else {
+                    guard
+                        .lib_handle
+                        .as_ref()
+                        .map_or(ptr::null(), |h| h.lookup_raw_symbol(c"vkDestroyInstance"))
+                }
+            };
+            if pre_destroy_inst.is_null() {
+                return VulkanProbeStatus::Unavailable(
+                    "missing Vulkan symbol \"vkDestroyInstance\" before vkCreateInstance".into(),
+                );
+            }
+            guard.destroy_instance = Some(
+                std::mem::transmute::<*const c_void, PfnDestroyInstance>(pre_destroy_inst),
+            );
             let create_inst: PfnCreateInstance =
                 load_probe_sym!(ptr::null_mut(), c"vkCreateInstance", PfnCreateInstance);
 
@@ -14995,8 +15142,8 @@ mod tests {
                 .is_some());
 
             // 2b. `execute_single_cb` pre-validates all ops before vkBeginCommandBuffer.
-            let cb_over_err = vk
-                .execute_single_cb(&[VulkanSingleCbOp::Dispatch {
+            let cb_over_err = unsafe {
+                vk.execute_single_cb(&[VulkanSingleCbOp::Dispatch {
                     kind: VulkanKernelKind::SiluMulF32,
                     desc_set: 0x104,
                     pc: [64, 0, 0, 0, 0, 0],
@@ -15004,7 +15151,8 @@ mod tests {
                     groups_y: 1,
                     groups_z: 2,
                 }])
-                .expect_err("groups_z=2 > max=1 must fail before Single-CB recording");
+            }
+            .expect_err("groups_z=2 > max=1 must fail before Single-CB recording");
             assert!(cb_over_err
                 .downcast_ref::<VulkanDispatchBoundsError>()
                 .is_some());
@@ -15244,8 +15392,8 @@ mod tests {
             let log = Arc::new(Mutex::new(Vec::new()));
             let (mut vk, _) = mock_vk::build_mock_backend(16 * 1024 * 1024, Arc::clone(&log));
 
-            assert!(vk
-                .execute_single_cb(&[VulkanSingleCbOp::Dispatch {
+            assert!(unsafe {
+                vk.execute_single_cb(&[VulkanSingleCbOp::Dispatch {
                     kind: VulkanKernelKind::SiluMulF32,
                     desc_set: 0,
                     pc: [4, 0, 0, 0, 0, 0],
@@ -15253,7 +15401,8 @@ mod tests {
                     groups_y: 1,
                     groups_z: 1,
                 }])
-                .is_err());
+            }
+            .is_err());
             for bad_copy in [
                 VulkanSingleCbOp::CopyBuffer {
                     src: 1,
@@ -15291,7 +15440,7 @@ mod tests {
                     size: 8,
                 },
             ] {
-                assert!(vk.execute_single_cb(&[bad_copy]).is_err());
+                assert!(unsafe { vk.execute_single_cb(&[bad_copy]) }.is_err());
             }
 
             let w = vk.upload_weight_region(&[0u8; 256]).unwrap();
@@ -15434,12 +15583,313 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("faulted"));
-            assert!(vk
-                .execute_single_cb(&[VulkanSingleCbOp::Barrier])
-                .unwrap_err()
-                .to_string()
-                .contains("faulted"));
+            assert!(
+                unsafe { vk.execute_single_cb(&[VulkanSingleCbOp::Barrier]) }
+                    .unwrap_err()
+                    .to_string()
+                    .contains("faulted")
+            );
             drop(w);
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn vulkan_loader_verifies_destructors_before_create_instance_and_create_device() {
+        use std::ffi::{c_char, c_void, CStr};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        struct LoaderTestHarness {
+            omitted_inst_sym: Option<&'static str>,
+            omitted_dev_sym: Option<&'static str>,
+            create_inst_calls: AtomicUsize,
+            create_dev_calls: AtomicUsize,
+            create_res_calls: AtomicUsize,
+            destroy_log: Arc<Mutex<Vec<(&'static str, u64)>>>,
+        }
+
+        thread_local! {
+            static HARNESS: std::cell::RefCell<Option<Arc<LoaderTestHarness>>> =
+                const { std::cell::RefCell::new(None) };
+        }
+
+        unsafe extern "system" fn stub_create_inst(
+            _ci: *const vk_ffi::VkInstanceCreateInfo,
+            _alloc: *const c_void,
+            out: *mut vk_ffi::VkInstance,
+        ) -> vk_ffi::VkResult {
+            let h = HARNESS.with(|c| c.borrow().clone()).unwrap();
+            h.create_inst_calls.fetch_add(1, Ordering::SeqCst);
+            *out = Box::into_raw(Box::new(mock_vk::MockVkInstanceState {
+                destroy_log: Arc::clone(&h.destroy_log),
+                tag: 0x51,
+            }))
+            .cast::<c_void>();
+            vk_ffi::VK_SUCCESS
+        }
+
+        unsafe extern "system" fn stub_enum_phys(
+            _inst: vk_ffi::VkInstance,
+            cnt: *mut u32,
+            devs: *mut vk_ffi::VkPhysicalDevice,
+        ) -> vk_ffi::VkResult {
+            *cnt = 1;
+            if !devs.is_null() {
+                *devs = (0x77usize) as *mut c_void;
+            }
+            vk_ffi::VK_SUCCESS
+        }
+
+        unsafe extern "system" fn stub_get_props(
+            _phys: vk_ffi::VkPhysicalDevice,
+            props: *mut vk_ffi::VkPhysicalDeviceProperties,
+        ) {
+            let mut p: vk_ffi::VkPhysicalDeviceProperties = std::mem::zeroed();
+            p.apiVersion = vk_ffi::VK_API_VERSION_1_1;
+            p.deviceType = 2; // VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU
+            p.limits.maxComputeWorkGroupCount = [65535, 65535, 65535];
+            p.limits.maxComputeWorkGroupSize = [1024, 1024, 64];
+            p.limits.maxComputeWorkGroupInvocations = 1024;
+            p.limits.maxComputeSharedMemorySize = 32768;
+            p.limits.maxStorageBufferRange = 64 * 1024 * 1024;
+            p.limits.nonCoherentAtomSize = 64;
+            *props = p;
+        }
+
+        unsafe extern "system" fn stub_get_mem_props(
+            _phys: vk_ffi::VkPhysicalDevice,
+            mp: *mut vk_ffi::VkPhysicalDeviceMemoryProperties,
+        ) {
+            let mut m: vk_ffi::VkPhysicalDeviceMemoryProperties = std::mem::zeroed();
+            m.memoryHeapCount = 1;
+            m.memoryHeaps[0].size = 256 * 1024 * 1024;
+            m.memoryHeaps[0].flags = vk_ffi::VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
+            m.memoryTypeCount = 1;
+            m.memoryTypes[0].heapIndex = 0;
+            m.memoryTypes[0].propertyFlags = vk_ffi::VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+                | vk_ffi::VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+            *mp = m;
+        }
+
+        unsafe extern "system" fn stub_get_qf_props(
+            _phys: vk_ffi::VkPhysicalDevice,
+            cnt: *mut u32,
+            qfs: *mut vk_ffi::VkQueueFamilyProperties,
+        ) {
+            *cnt = 1;
+            if !qfs.is_null() {
+                let mut qf: vk_ffi::VkQueueFamilyProperties = std::mem::zeroed();
+                qf.queueFlags = vk_ffi::VK_QUEUE_COMPUTE_BIT;
+                qf.queueCount = 1;
+                *qfs = qf;
+            }
+        }
+
+        unsafe extern "system" fn stub_create_dev(
+            _phys: vk_ffi::VkPhysicalDevice,
+            _ci: *const vk_ffi::VkDeviceCreateInfo,
+            _alloc: *const c_void,
+            out: *mut vk_ffi::VkDevice,
+        ) -> vk_ffi::VkResult {
+            let h = HARNESS.with(|c| c.borrow().clone()).unwrap();
+            h.create_dev_calls.fetch_add(1, Ordering::SeqCst);
+            *out = mock_vk::MockVkDeviceState::new_boxed(0x61, Arc::clone(&h.destroy_log));
+            vk_ffi::VK_SUCCESS
+        }
+
+        unsafe extern "system" fn stub_create_dsl(
+            _dev: vk_ffi::VkDevice,
+            _ci: *const vk_ffi::VkDescriptorSetLayoutCreateInfo,
+            _alloc: *const c_void,
+            out: *mut vk_ffi::VkDescriptorSetLayout,
+        ) -> vk_ffi::VkResult {
+            let h = HARNESS.with(|c| c.borrow().clone()).unwrap();
+            h.create_res_calls.fetch_add(1, Ordering::SeqCst);
+            *out = 0x301;
+            vk_ffi::VK_SUCCESS
+        }
+
+        unsafe extern "system" fn stub_noop_fn() {}
+
+        unsafe extern "system" fn stub_get_dev_proc(
+            _dev: vk_ffi::VkDevice,
+            name_ptr: *const c_char,
+        ) -> *const c_void {
+            let name = CStr::from_ptr(name_ptr).to_str().unwrap_or("");
+            let h = HARNESS.with(|c| c.borrow().clone()).unwrap();
+            if h.omitted_dev_sym == Some(name) {
+                return std::ptr::null();
+            }
+            match name {
+                "vkDestroyDevice" => mock_vk::mock_destroy_device as *const (),
+                "vkDeviceWaitIdle" => mock_vk::mock_device_wait_idle as *const (),
+                "vkDestroyShaderModule" => mock_vk::mock_destroy_sm as *const (),
+                "vkDestroyDescriptorSetLayout" => mock_vk::mock_destroy_dsl as *const (),
+                "vkDestroyPipelineLayout" => mock_vk::mock_destroy_pl as *const (),
+                "vkDestroyPipeline" => mock_vk::mock_destroy_pipeline as *const (),
+                "vkDestroyBuffer" => mock_vk::mock_destroy_buffer as *const (),
+                "vkFreeMemory" => mock_vk::mock_free_mem as *const (),
+                "vkUnmapMemory" => mock_vk::mock_unmap_mem as *const (),
+                "vkDestroyCommandPool" => mock_vk::mock_destroy_cp as *const (),
+                "vkDestroyDescriptorPool" => mock_vk::mock_destroy_dp as *const (),
+                "vkDestroyFence" => mock_vk::mock_destroy_fence as *const (),
+                "vkCreateDescriptorSetLayout" => stub_create_dsl as *const (),
+                _ => stub_noop_fn as *const (),
+            }
+            .cast::<c_void>()
+        }
+
+        unsafe extern "system" fn stub_get_inst_proc(
+            _inst: vk_ffi::VkInstance,
+            name_ptr: *const c_char,
+        ) -> *const c_void {
+            let name = CStr::from_ptr(name_ptr).to_str().unwrap_or("");
+            let h = HARNESS.with(|c| c.borrow().clone()).unwrap();
+            if h.omitted_inst_sym == Some(name) {
+                return std::ptr::null();
+            }
+            match name {
+                "vkGetInstanceProcAddr" => stub_get_inst_proc as *const (),
+                "vkCreateInstance" => stub_create_inst as *const (),
+                "vkDestroyInstance" => mock_vk::mock_destroy_instance as *const (),
+                "vkEnumeratePhysicalDevices" => stub_enum_phys as *const (),
+                "vkGetPhysicalDeviceProperties" => stub_get_props as *const (),
+                "vkGetPhysicalDeviceMemoryProperties" => stub_get_mem_props as *const (),
+                "vkGetPhysicalDeviceQueueFamilyProperties" => stub_get_qf_props as *const (),
+                "vkGetPhysicalDeviceProperties2" | "vkEnumerateDeviceExtensionProperties" => {
+                    return std::ptr::null();
+                }
+                "vkCreateDevice" => stub_create_dev as *const (),
+                "vkGetDeviceProcAddr" => stub_get_dev_proc as *const (),
+                "vkDestroyDevice" => mock_vk::mock_destroy_device as *const (),
+                "vkDeviceWaitIdle" => mock_vk::mock_device_wait_idle as *const (),
+                "vkDestroyShaderModule" => mock_vk::mock_destroy_sm as *const (),
+                "vkDestroyDescriptorSetLayout" => mock_vk::mock_destroy_dsl as *const (),
+                "vkDestroyPipelineLayout" => mock_vk::mock_destroy_pl as *const (),
+                "vkDestroyPipeline" => mock_vk::mock_destroy_pipeline as *const (),
+                "vkDestroyBuffer" => mock_vk::mock_destroy_buffer as *const (),
+                "vkFreeMemory" => mock_vk::mock_free_mem as *const (),
+                "vkUnmapMemory" => mock_vk::mock_unmap_mem as *const (),
+                "vkDestroyCommandPool" => mock_vk::mock_destroy_cp as *const (),
+                "vkDestroyDescriptorPool" => mock_vk::mock_destroy_dp as *const (),
+                "vkDestroyFence" => mock_vk::mock_destroy_fence as *const (),
+                _ => stub_noop_fn as *const (),
+            }
+            .cast::<c_void>()
+        }
+
+        // 1. Missing `vkGetInstanceProcAddr` or `vkDestroyInstance` fails BEFORE `vkCreateInstance`!
+        for missing_pre_inst in ["vkGetInstanceProcAddr", "vkDestroyInstance"] {
+            let h = Arc::new(LoaderTestHarness {
+                omitted_inst_sym: Some(missing_pre_inst),
+                omitted_dev_sym: None,
+                create_inst_calls: AtomicUsize::new(0),
+                create_dev_calls: AtomicUsize::new(0),
+                create_res_calls: AtomicUsize::new(0),
+                destroy_log: Arc::new(Mutex::new(Vec::new())),
+            });
+            HARNESS.with(|c| *c.borrow_mut() = Some(Arc::clone(&h)));
+            let res = unsafe {
+                VulkanComputeBackend::new_on_device_with_loader(
+                    0,
+                    false,
+                    vk_ffi::VulkanLibHandle::Mock,
+                    stub_get_inst_proc,
+                )
+            };
+            HARNESS.with(|c| *c.borrow_mut() = None);
+            assert!(res.is_err(), "missing {missing_pre_inst} must fail closed");
+            assert_eq!(
+                h.create_inst_calls.load(Ordering::SeqCst),
+                0,
+                "vkCreateInstance must NOT be called when {missing_pre_inst} is missing"
+            );
+        }
+
+        // 2. Missing `vkDestroyDevice` or ANY mandatory resource destructor on `vkGetInstanceProcAddr`
+        //    fails BEFORE `vkCreateDevice` AND destroys `VkInstance` cleanly!
+        let mandatory_destructors = [
+            "vkDestroyDevice",
+            "vkDeviceWaitIdle",
+            "vkDestroyBuffer",
+            "vkFreeMemory",
+            "vkUnmapMemory",
+            "vkDestroyCommandPool",
+            "vkDestroyDescriptorPool",
+            "vkDestroyDescriptorSetLayout",
+            "vkDestroyPipeline",
+            "vkDestroyPipelineLayout",
+            "vkDestroyShaderModule",
+            "vkDestroyFence",
+        ];
+        for missing_inst_dtor in mandatory_destructors {
+            let h = Arc::new(LoaderTestHarness {
+                omitted_inst_sym: Some(missing_inst_dtor),
+                omitted_dev_sym: None,
+                create_inst_calls: AtomicUsize::new(0),
+                create_dev_calls: AtomicUsize::new(0),
+                create_res_calls: AtomicUsize::new(0),
+                destroy_log: Arc::new(Mutex::new(Vec::new())),
+            });
+            HARNESS.with(|c| *c.borrow_mut() = Some(Arc::clone(&h)));
+            let res = unsafe {
+                VulkanComputeBackend::new_on_device_with_loader(
+                    0,
+                    false,
+                    vk_ffi::VulkanLibHandle::Mock,
+                    stub_get_inst_proc,
+                )
+            };
+            HARNESS.with(|c| *c.borrow_mut() = None);
+            assert!(res.is_err(), "missing {missing_inst_dtor} must fail closed");
+            assert_eq!(
+                h.create_dev_calls.load(Ordering::SeqCst),
+                0,
+                "vkCreateDevice must NOT be called when {missing_inst_dtor} is missing on instance"
+            );
+            assert_eq!(
+                *h.destroy_log.lock().unwrap(),
+                vec![("instance", 0x51)],
+                "created VkInstance must be destroyed cleanly when {missing_inst_dtor} is missing"
+            );
+        }
+
+        // 3. Missing any destructor on `vkGetDeviceProcAddr` fails BEFORE creating any device resource
+        //    and destroys `VkDevice` + `VkInstance` cleanly!
+        for missing_dev_dtor in mandatory_destructors {
+            let h = Arc::new(LoaderTestHarness {
+                omitted_inst_sym: None,
+                omitted_dev_sym: Some(missing_dev_dtor),
+                create_inst_calls: AtomicUsize::new(0),
+                create_dev_calls: AtomicUsize::new(0),
+                create_res_calls: AtomicUsize::new(0),
+                destroy_log: Arc::new(Mutex::new(Vec::new())),
+            });
+            HARNESS.with(|c| *c.borrow_mut() = Some(Arc::clone(&h)));
+            let res = unsafe {
+                VulkanComputeBackend::new_on_device_with_loader(
+                    0,
+                    false,
+                    vk_ffi::VulkanLibHandle::Mock,
+                    stub_get_inst_proc,
+                )
+            };
+            HARNESS.with(|c| *c.borrow_mut() = None);
+            assert!(
+                res.is_err(),
+                "missing device {missing_dev_dtor} must fail closed"
+            );
+            assert_eq!(
+                h.create_res_calls.load(Ordering::SeqCst),
+                0,
+                "zero device resources may be created when {missing_dev_dtor} is missing on device"
+            );
+            let log = h.destroy_log.lock().unwrap().clone();
+            assert!(
+                log.contains(&("device", 0x61)) && log.contains(&("instance", 0x51)),
+                "device and instance must both be destroyed when {missing_dev_dtor} fails: {log:?}"
+            );
         }
     }
 }

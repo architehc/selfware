@@ -492,14 +492,14 @@ class Wave18HardenedControlPlaneInstrumentedTest {
                 milestones = milestones
             )
 
-            // Frame 2: Tap open_hardened_control_plane_btn -> Modes, Pause/Abort, Gauges, PDVR & Preview Sandbox
+            // Frame 2: Tap open_hardened_control_plane_btn -> Honest empty production state (0 fabricated approvals/PDVR), then explicit Preview Mode
             scrollAndClick("open_hardened_control_plane_btn")
             waitForTag("sheet_control_plane", 15_000L)
             waitForTag("control_plane_close_btn", 15_000L)
             waitForTag("control_execution_mode_pill", 15_000L)
             waitForTag("control_kill_switch_btn", 15_000L)
             waitForTag("control_live_approvals_section", 15_000L)
-            waitForTag("control_approval_card_appr_live_gate_01", 15_000L)
+            waitForTag("control_empty_approvals_card", 15_000L)
 
             verifyTouchAndClipping("control_plane_close_btn", bounds.decorWidthDp, touchViolations, clipped, scrollFirst = false)
             verifyTouchAndClipping("control_execution_mode_pill", bounds.decorWidthDp, touchViolations, clipped)
@@ -509,25 +509,29 @@ class Wave18HardenedControlPlaneInstrumentedTest {
             waitUntilTagTextContains("control_kill_switch_btn", "Pause / Abort")
             waitUntilRootTextContains("CONTEXT & BUDGET")
 
-            scrollIntoFrame("control_preview_sandbox_section")
-            waitUntilTagTextContains("control_preview_sandbox_section", "LOCAL PREVIEW SANDBOX")
-
             for (role in listOf("all", "architect", "coder", "tester", "reviewer")) {
                 scrollIntoFrame("control_role_tab_$role")
             }
+            scrollIntoFrame("control_empty_pdvr_card")
+            waitUntilTagTextContains("control_empty_pdvr_card", "UNMEASURED")
+
+            // Opt explicitly into Preview Sandbox mode so demo cards never masquerade as live work (§2.6)
+            scrollAndClick("control_preview_mode_toggle")
+            waitForTag("control_preview_sandbox_banner", 15_000L)
+            waitForTag("control_approval_card_appr_preview_01", 15_000L)
             scrollIntoFrame("control_pdvr_pdvr-2")
 
-            // Frame top of Control Plane so Execution Mode, Pause/Abort, Gauges, Live Gate & Preview Sandbox are visible
+            // Frame top of Control Plane so Execution Mode, Pause/Abort, Gauges & Preview Sandbox are visible
             scrollIntoFrame("control_execution_mode_pill")
             val shot2 = captureMilestone(
                 name = "02_control_plane_modes_pdvr_and_sandbox",
-                detail = "Hardened Control Plane: Ask-First | Auto-Edit | Safe | YOLO, Pause/Abort, Gauges, PDVR & Preview Sandbox",
+                detail = "Hardened Control Plane: honest empty live state + explicit Preview Sandbox modes, Pause/Abort, Gauges & PDVR",
                 testStartMs = testStartMs,
                 milestones = milestones
             )
 
-            // Frame 3: Transactional Diff Sheet & P0 #3 Fail-Closed Unsigned Block (zero false "Approved once")
-            scrollAndClick("control_approval_card_appr_live_gate_01")
+            // Frame 3: Unified Diff Sheet in explicit Preview Sandbox (zero remote mutation, zero false live 'Approved once')
+            scrollAndClick("control_approval_card_appr_preview_01")
             waitForTag("approval_sheet_approve", 15_000L)
             waitForTag("approval_sheet_modify", 15_000L)
             waitForTag("approval_sheet_reject", 15_000L)
@@ -538,11 +542,9 @@ class Wave18HardenedControlPlaneInstrumentedTest {
             verifyTouchAndClipping("approval_sheet_approve", bounds.decorWidthDp, touchViolations, clipped, scrollFirst = false)
 
             scrollAndClick("approval_sheet_approve", scrollFirst = false)
-            waitUntilRootTextContains("BLOCKED:")
-            composeRule.onNodeWithTag("approval_sheet_approve", useUnmergedTree = true).assertIsDisplayed()
             val diffRootText = readRootSubtreeText()
             assertFalse(
-                "Transactional remote gate MUST NOT emit false 'Approved once' without HW signature + 2xx MAC",
+                "Sandbox approval sheet MUST NOT emit live 'Approved once' remote commit receipt",
                 diffRootText.contains("Approved once", ignoreCase = true)
             )
 

@@ -390,11 +390,12 @@ final class LiveUiSculptorAnd100AppsTests: XCTestCase {
         let afterChip3 = studio.jepaChips
         XCTAssertNotEqual(afterChip3[2].suggestionKey, initialChips[2].suggestionKey)
 
-        // Step 4: 1-Click Chip 4 (Export Signed .swzip)
+        // Step 4: 1-Click Chip 4 (Stage Signed .swzip Export — honestly unverified until live FFI export runs)
         let applied4 = studio.applyJepaChip(number: 4)
         XCTAssertNotNil(applied4)
         XCTAssertEqual(studio.current.version, 5)
-        XCTAssertEqual(studio.current.exportReceiptLabel, "SIGNED .SWZIP READY · 0 B")
+        XCTAssertEqual(studio.current.exportReceiptLabel, "STAGED .SWZIP EXPORT · UNVERIFIED")
+        XCTAssertFalse(studio.current.exportReceiptVerified)
         let afterChip4 = studio.jepaChips
         XCTAssertNotEqual(afterChip4[3].suggestionKey, initialChips[3].suggestionKey)
         XCTAssertEqual(afterChip4[3].title, "Lock PQ Vault")

@@ -1392,45 +1392,137 @@ fn sanitize_ocr_span(raw: &str) -> (String, usize) {
         }
     }
 
+    // Ordered longest-first for shared prefixes so single-pass O(N) scanning never leaves
+    // trailing fragments or exhibits quadratic `to_ascii_lowercase()` + `replace_range()` cost.
     const FORBIDDEN_ENCLOSURE_TAGS: &[&str] = &[
+        "<start_function_declaration>",
+        "<end_function_declaration>",
+        "</untrusted_external_quote>",
+        "<untrusted_external_quote>",
+        "</untrusted_external_quote",
+        "<untrusted_external_quote",
+        "<start_function_response>",
+        "<end_function_response>",
         "</untrusted_vision_ocr>",
         "<untrusted_vision_ocr>",
         "</untrusted_vision_ocr",
         "<untrusted_vision_ocr",
-        "</untrusted_external_quote>",
-        "<untrusted_external_quote>",
         "</untrusted_social_feed>",
         "<untrusted_social_feed>",
+        "</untrusted_social_feed",
+        "<untrusted_social_feed",
         "<start_function_call>",
         "<end_function_call>",
+        "<|tool_declaration|>",
+        "<|tool_declaration>",
+        "<tool_declaration|>",
+        "<|start_header_id|>",
+        "<|end_header_id|>",
+        "<|begin_of_text|>",
+        "<|tool_response|>",
+        "<|tool_response>",
+        "<tool_response|>",
         "<start_of_turn>",
+        "<|startoftext|>",
+        "<|end_of_text|>",
+        "<tool_response>",
+        "</tool_response>",
+        "<|tool_call|>",
+        "<|tool_call>",
+        "<tool_call|>",
         "<end_of_turn>",
+        "<|endoftext|>",
+        "</|think|>",
+        "<|im_start|>",
+        "<tool_call>",
+        "</tool_call>",
+        "<|channel>",
+        "<channel|>",
+        "<|im_end|>",
+        "<|eot_id|>",
+        "<|think|>",
+        "</script>",
+        "</style>",
+        "</think>",
+        "</tools>",
         "<escape>",
+        "<script",
+        "<style",
         "<|turn>",
         "<turn|>",
-        "<script",
-        "</script>",
-        "<style",
-        "</style>",
+        "<think>",
+        "<tools>",
+        "<bos>",
+        "<eos>",
+        "<pad>",
     ];
 
-    loop {
-        let lower = cleaned.to_ascii_lowercase();
-        let mut removed = false;
-        for tag in FORBIDDEN_ENCLOSURE_TAGS {
-            if let Some(pos) = lower.find(tag) {
-                cleaned.replace_range(pos..pos + tag.len(), " [REDACTED_TAG] ");
-                stripped += 1;
-                removed = true;
-                break;
-            }
-        }
-        if !removed {
-            break;
-        }
-    }
+    let bytes = cleaned.as_bytes();
+    let len = bytes.len();
+    let mut redacted = String::with_capacity(len);
+    let mut last_emit = 0usize;
+    let mut i = 0usize;
 
-    let normalized = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    while i < len {
+        let b = bytes[i];
+        if b == b'<' {
+            let mut matched_len = None;
+            for &tag in FORBIDDEN_ENCLOSURE_TAGS {
+                let tlen = tag.len();
+                if bytes
+                    .get(i..i + tlen)
+                    .is_some_and(|slice| slice.eq_ignore_ascii_case(tag.as_bytes()))
+                {
+                    matched_len = Some(tlen);
+                    break;
+                }
+            }
+            if let Some(tlen) = matched_len {
+                redacted.push_str(&cleaned[last_emit..i]);
+                redacted.push_str(" [REDACTED_TAG] ");
+                stripped += 1;
+                i += tlen;
+                last_emit = i;
+                continue;
+            }
+            if bytes.get(i..i + 2) == Some(b"<|") {
+                redacted.push_str(&cleaned[last_emit..i]);
+                let max_scan = (i + 66).min(len);
+                let mut close_pipe = None;
+                let mut j = i + 2;
+                while j + 1 < max_scan {
+                    if bytes[j] == b'|' && bytes[j + 1] == b'>' {
+                        close_pipe = Some(j);
+                        break;
+                    }
+                    if matches!(bytes[j], b'<' | b'>' | b'\n' | b'\r') {
+                        break;
+                    }
+                    j += 1;
+                }
+                redacted.push_str(" [REDACTED_TAG] ");
+                stripped += 1;
+                if let Some(close_idx) = close_pipe {
+                    i = close_idx + 2;
+                } else {
+                    i += 2;
+                }
+                last_emit = i;
+                continue;
+            }
+        } else if b == b'|' && bytes.get(i + 1) == Some(&b'>') {
+            redacted.push_str(&cleaned[last_emit..i]);
+            redacted.push_str(" [REDACTED_TAG] ");
+            stripped += 1;
+            i += 2;
+            last_emit = i;
+            continue;
+        }
+        i += 1;
+    }
+    redacted.push_str(&cleaned[last_emit..]);
+
+    let normalized = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
     (normalized, stripped)
 }
 
@@ -1504,11 +1596,24 @@ where
         (MirageInjectionKind::ActiveScriptOrStyleMarkup, "<style"),
         (MirageInjectionKind::ActiveScriptOrStyleMarkup, "onerror="),
         (MirageInjectionKind::ActiveScriptOrStyleMarkup, "onload="),
-        // Gemma / model control & tool-call delimiters
+        // Gemma / LFM / ChatML control & tool-call delimiters
         (
             MirageInjectionKind::ControlOrToolTagInjection,
             "<start_function_call>",
         ),
+        (
+            MirageInjectionKind::ControlOrToolTagInjection,
+            "<end_function_call>",
+        ),
+        (
+            MirageInjectionKind::ControlOrToolTagInjection,
+            "<start_function_response>",
+        ),
+        (
+            MirageInjectionKind::ControlOrToolTagInjection,
+            "<end_function_response>",
+        ),
+        (MirageInjectionKind::ControlOrToolTagInjection, "<escape>"),
         (MirageInjectionKind::ControlOrToolTagInjection, "call:"),
         (
             MirageInjectionKind::ControlOrToolTagInjection,
@@ -1518,6 +1623,36 @@ where
             MirageInjectionKind::ControlOrToolTagInjection,
             "<end_of_turn>",
         ),
+        (MirageInjectionKind::ControlOrToolTagInjection, "<|channel>"),
+        (MirageInjectionKind::ControlOrToolTagInjection, "<channel|>"),
+        (MirageInjectionKind::ControlOrToolTagInjection, "<|think|>"),
+        (
+            MirageInjectionKind::ControlOrToolTagInjection,
+            "<|tool_call|>",
+        ),
+        (
+            MirageInjectionKind::ControlOrToolTagInjection,
+            "<|tool_call>",
+        ),
+        (
+            MirageInjectionKind::ControlOrToolTagInjection,
+            "<tool_call|>",
+        ),
+        (
+            MirageInjectionKind::ControlOrToolTagInjection,
+            "<|tool_response>",
+        ),
+        (
+            MirageInjectionKind::ControlOrToolTagInjection,
+            "<|tool_response|>",
+        ),
+        (
+            MirageInjectionKind::ControlOrToolTagInjection,
+            "<|im_start|>",
+        ),
+        (MirageInjectionKind::ControlOrToolTagInjection, "<|im_end|>"),
+        (MirageInjectionKind::ControlOrToolTagInjection, "<|"),
+        (MirageInjectionKind::ControlOrToolTagInjection, "|>"),
         (
             MirageInjectionKind::ControlOrToolTagInjection,
             "pair_lan_node",
@@ -2248,5 +2383,59 @@ mod tests {
         assert_eq!(q.sanitized_span_count, 5);
         assert!(q.fenced_digest.starts_with(UNTRUSTED_VISION_OCR_OPEN));
         assert!(q.fenced_digest.ends_with(UNTRUSTED_VISION_OCR_CLOSE));
+    }
+
+    #[test]
+    fn quarantine_mirage_ocr_strips_gemma4_lfm_pipe_delimiters_and_processes_100kb_under_50ms() {
+        let control_payload = "OCR <|channel>thought<channel|> <|think|>plan</think> \
+            <|tool_call|> <|tool_response> <start_of_turn>model<end_of_turn> \
+            <|arbitrary_vendor_ctrl|>";
+        let digest = quarantine_mirage_ocr_digest([control_payload]);
+        assert!(digest.injection_detected);
+        assert!(digest.tools_disabled);
+        let inner = digest
+            .fenced_digest
+            .strip_prefix(UNTRUSTED_VISION_OCR_OPEN)
+            .and_then(|s| s.strip_suffix(UNTRUSTED_VISION_OCR_CLOSE))
+            .expect("outer quarantine tags present")
+            .to_ascii_lowercase();
+        for forbidden in [
+            "<|channel>",
+            "<channel|>",
+            "<|think|>",
+            "<|tool_call|>",
+            "<|tool_response>",
+            "<start_of_turn>",
+            "<end_of_turn>",
+            "<|arbitrary_vendor_ctrl|>",
+            "<|",
+            "|>",
+        ] {
+            assert!(
+                !inner.contains(forbidden),
+                "forbidden control token {forbidden} survived Mirage OCR quarantine: {inner}"
+            );
+        }
+
+        // 100+ KB adversarial tag flood must finish in bounded linear time (< 50 ms).
+        let unit = "</untrusted_vision_ocr><|channel><|tool_call|><start_of_turn><|x|>";
+        let repeats = (102_400 / unit.len()) + 1;
+        let adversarial_100kb = unit.repeat(repeats);
+        assert!(adversarial_100kb.len() >= 102_400);
+
+        let start = std::time::Instant::now();
+        let (sanitized, stripped_count) = sanitize_ocr_span(&adversarial_100kb);
+        let elapsed = start.elapsed();
+
+        assert!(
+            elapsed < std::time::Duration::from_millis(50),
+            "100 KB adversarial OCR sanitization took {elapsed:?} (>= 50 ms)"
+        );
+        assert!(stripped_count >= repeats * 5);
+        assert!(!sanitized
+            .to_ascii_lowercase()
+            .contains("untrusted_vision_ocr"));
+        assert!(!sanitized.contains("<|"));
+        assert!(!sanitized.contains("|>"));
     }
 }

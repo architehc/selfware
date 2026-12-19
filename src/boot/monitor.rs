@@ -37,7 +37,7 @@ use super::offline_fallback::{
     OfflineFallbackState,
 };
 use super::state_machine::{
-    find_state, recommend_resources_for_state, GardenStatus, ResourceRecommendation,
+    recommend_resources_for_state, GardenStatus, ReadinessEvidenceLevel, ResourceRecommendation,
     STANDARD_DISK_RESERVE_MB,
 };
 use crate::config::Config;
@@ -187,6 +187,10 @@ pub struct DeviceMonitorSnapshot {
     pub active_model_id: String,
     pub state_machine_id: String,
     pub garden_status: GardenStatus,
+    #[serde(default)]
+    pub readiness_evidence: ReadinessEvidenceLevel,
+    #[serde(default)]
+    pub status_badge: String,
     pub resource_recommendation: ResourceRecommendation,
     pub phi_timebox_summary: PhiMonitorTickSummary,
     pub alerts: Vec<DeviceMonitorAlert>,
@@ -267,6 +271,79 @@ pub fn is_global_monitor_active() -> bool {
     GLOBAL_MONITOR_ACTIVE.load(Ordering::Acquire)
 }
 
+/// Classify monitor state-machine node, garden health, 5-stage readiness evidence, and status badge
+/// without ever reporting `GardenStatus::Bloom` unless `FirstTaskVerified` evidence is present (`P0.3`).
+pub fn classify_monitor_readiness_state(
+    air_gap: bool,
+    engine_healthy: bool,
+    endpoint_reachable: Option<bool>,
+    verified_readiness: Option<ReadinessEvidenceLevel>,
+) -> (&'static str, GardenStatus, ReadinessEvidenceLevel, String) {
+    if air_gap {
+        if engine_healthy {
+            if verified_readiness == Some(ReadinessEvidenceLevel::FirstTaskVerified) {
+                (
+                    "C_COUPLED_BLOOM_READY",
+                    GardenStatus::Bloom,
+                    ReadinessEvidenceLevel::FirstTaskVerified,
+                    GardenStatus::Bloom.as_str().to_string(),
+                )
+            } else {
+                let ev = verified_readiness.unwrap_or(ReadinessEvidenceLevel::EndpointVerified);
+                (
+                    "P_BACKEND_FAILOVER_SWITCH",
+                    GardenStatus::Grow,
+                    ev,
+                    GardenStatus::Grow.as_str().to_string(),
+                )
+            }
+        } else {
+            (
+                "E_LOCAL_WARMING_UP",
+                GardenStatus::Wilt,
+                ReadinessEvidenceLevel::Unmeasured,
+                GardenStatus::Wilt.as_str().to_string(),
+            )
+        }
+    } else if endpoint_reachable == Some(false) {
+        (
+            "F_ENGINE_MIDTASK_CRASH_FROST",
+            GardenStatus::Frost,
+            ReadinessEvidenceLevel::ConfigWrittenUnverified,
+            GardenStatus::Frost.as_str().to_string(),
+        )
+    } else if engine_healthy || endpoint_reachable == Some(true) {
+        if verified_readiness == Some(ReadinessEvidenceLevel::FirstTaskVerified) {
+            (
+                "C_COUPLED_BLOOM_READY",
+                GardenStatus::Bloom,
+                ReadinessEvidenceLevel::FirstTaskVerified,
+                GardenStatus::Bloom.as_str().to_string(),
+            )
+        } else {
+            let ev = verified_readiness.unwrap_or(ReadinessEvidenceLevel::EndpointVerified);
+            let state_id = if engine_healthy {
+                "E_LOCAL_SERVING_READY"
+            } else {
+                "E_CLOUD_SERVING_READY"
+            };
+            (
+                state_id,
+                GardenStatus::Grow,
+                ev,
+                GardenStatus::Grow.as_str().to_string(),
+            )
+        }
+    } else {
+        (
+            "H_CONFIG_BOOTSTRAP",
+            GardenStatus::Unmeasured,
+            ReadinessEvidenceLevel::Unmeasured,
+            GardenStatus::Unmeasured.as_str().to_string(),
+        )
+    }
+}
+
 /// Bounded stateful sampler executing each monitor tick.
 pub struct DeviceMonitorService {
     config: DeviceMonitorConfig,
@@ -277,6 +354,8 @@ pub struct DeviceMonitorService {
     total_outbound_probe_packets: u64,
     local_reflex_server: Option<crate::engine::NativeServerHandle>,
     local_reflex_attempted: bool,
+    verified_readiness: Option<ReadinessEvidenceLevel>,
+    local_port_range_override: Option<std::ops::RangeInclusive<u16>>,
 }
 
 impl DeviceMonitorService {
@@ -290,7 +369,24 @@ impl DeviceMonitorService {
             total_outbound_probe_packets: 0,
             local_reflex_server: None,
             local_reflex_attempted: false,
+            verified_readiness: None,
+            local_port_range_override: None,
         }
+    }
+
+    pub fn with_readiness_evidence(mut self, level: ReadinessEvidenceLevel) -> Self {
+        self.verified_readiness = Some(level);
+        self
+    }
+
+    pub fn set_readiness_evidence(&mut self, level: Option<ReadinessEvidenceLevel>) {
+        self.verified_readiness = level;
+    }
+
+    #[cfg(test)]
+    fn with_local_port_range(mut self, range: std::ops::RangeInclusive<u16>) -> Self {
+        self.local_port_range_override = Some(range);
+        self
     }
 
     pub async fn shutdown(&mut self) {
@@ -369,9 +465,13 @@ impl DeviceMonitorService {
 
         // 2. Local engine health (pure loopback)
         let llama_bin = find_llama_server();
+        let port_range = self
+            .local_port_range_override
+            .clone()
+            .unwrap_or(BOOT_PORT_RANGE);
         let local_report = probe_local_engine_status(
             &hw,
-            BOOT_PORT_RANGE,
+            port_range,
             active_boot_server_kind(),
             llama_bin.as_deref(),
             Duration::from_millis(200),
@@ -381,7 +481,8 @@ impl DeviceMonitorService {
         } else {
             Some(local_report.kind)
         };
-        let mut engine_healthy = local_report.neural_inference;
+        let mut engine_healthy =
+            local_report.neural_inference && engine_kind != Some(EngineKind::StubHarness);
         let mut local_reflex_model_id: Option<String> = None;
         if self.local_reflex_server.is_some() {
             engine_kind = Some(EngineKind::InProcessRust);
@@ -458,24 +559,14 @@ impl DeviceMonitorService {
             None
         };
 
-        // 4. Derive state-machine node + resource recommendation
-        let state_id = if air_gap {
-            if engine_healthy {
-                "P_BACKEND_FAILOVER_SWITCH"
-            } else {
-                "E_LOCAL_WARMING_UP"
-            }
-        } else if endpoint_reachable == Some(false) {
-            "F_ENGINE_MIDTASK_CRASH_FROST"
-        } else if engine_healthy || endpoint_reachable == Some(true) {
-            "R_SESSION_INTERACTIVE_TUI"
-        } else {
-            "C_COUPLED_BLOOM_READY"
-        };
-
-        let garden_status = find_state(state_id)
-            .map(|s| s.garden_status)
-            .unwrap_or(GardenStatus::Grow);
+        // 4. Derive state-machine node + readiness evidence + resource recommendation
+        let (state_id, garden_status, readiness_evidence, status_badge) =
+            classify_monitor_readiness_state(
+                air_gap,
+                engine_healthy,
+                endpoint_reachable,
+                self.verified_readiness,
+            );
         let rec = recommend_resources_for_state(
             state_id,
             Some(&hw),
@@ -645,6 +736,8 @@ impl DeviceMonitorService {
             active_model_id,
             state_machine_id: state_id.to_string(),
             garden_status,
+            readiness_evidence,
+            status_badge,
             resource_recommendation: rec,
             phi_timebox_summary: PhiMonitorTickSummary {
                 active_projects: tracker.projects.len(),
@@ -853,12 +946,18 @@ pub fn render_monitor_snapshot_text(snap: &DeviceMonitorSnapshot) -> String {
             None => "no remote endpoint probed".to_string(),
         }
     };
+    let badge = if snap.status_badge.is_empty() {
+        snap.garden_status.as_str()
+    } else {
+        snap.status_badge.as_str()
+    };
     let mut lines = vec![
         format!(
-            "Selfware Always-On Device Monitor [tick #{}, state={}, garden={}]",
+            "Selfware Always-On Device Monitor [tick #{}, state={}, garden={}, readiness={}]",
             snap.tick_index,
             snap.state_machine_id,
-            snap.garden_status.as_str()
+            badge,
+            snap.readiness_evidence.as_str()
         ),
         format!(
             "  Memory   : selfware={} MiB · combined={} MiB ({}) · avail={} MiB",
@@ -1124,5 +1223,84 @@ mod tests {
         let enospc_err = write_monitor_output_line_to(EnospcFlushWriter, "{}").err();
         assert!(enospc_err.is_some());
         assert!(finish_monitor_io_result(enospc_err).is_err());
+    }
+
+    #[tokio::test]
+    async fn monitor_renders_unmeasured_without_endpoint_or_engine_and_gates_bloom_on_first_task() {
+        // 1. Pure classifier checks across all readiness states
+        let (st_unm, gs_unm, ev_unm, badge_unm) =
+            classify_monitor_readiness_state(false, false, None, None);
+        assert_eq!(st_unm, "H_CONFIG_BOOTSTRAP");
+        assert_eq!(gs_unm, GardenStatus::Unmeasured);
+        assert_eq!(ev_unm, ReadinessEvidenceLevel::Unmeasured);
+        assert_eq!(badge_unm, "UNMEASURED");
+
+        // Endpoint reachable without FirstTaskVerified -> GROW / EndpointVerified, NEVER BLOOM!
+        let (st_ep, gs_ep, ev_ep, badge_ep) =
+            classify_monitor_readiness_state(false, false, Some(true), None);
+        assert_eq!(st_ep, "E_CLOUD_SERVING_READY");
+        assert_eq!(gs_ep, GardenStatus::Grow);
+        assert_eq!(ev_ep, ReadinessEvidenceLevel::EndpointVerified);
+        assert_eq!(badge_ep, "GROW");
+
+        // Only FirstTaskVerified unlocks C_COUPLED_BLOOM_READY / BLOOM
+        let (st_bloom, gs_bloom, ev_bloom, badge_bloom) = classify_monitor_readiness_state(
+            false,
+            true,
+            Some(true),
+            Some(ReadinessEvidenceLevel::FirstTaskVerified),
+        );
+        assert_eq!(st_bloom, "C_COUPLED_BLOOM_READY");
+        assert_eq!(gs_bloom, GardenStatus::Bloom);
+        assert_eq!(ev_bloom, ReadinessEvidenceLevel::FirstTaskVerified);
+        assert_eq!(badge_bloom, "BLOOM");
+
+        // 2. Full DeviceMonitorService::sample_once with no endpoint_url and an guaranteed-unbound local port
+        let unbound_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_port = unbound_listener.local_addr().unwrap().port();
+        drop(unbound_listener);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = DeviceMonitorConfig {
+            interval_secs: 15,
+            air_gap: false,
+            endpoint_url: None,
+            model_id: None,
+            max_ticks: Some(1),
+            json_output: true,
+            workspace_dir: tmp.path().to_path_buf(),
+            start_local_reflex: false,
+        };
+        let mut service =
+            DeviceMonitorService::new(cfg).with_local_port_range(closed_port..=closed_port);
+        let mut tracker = ProjectTracker::new();
+        let mut enforcer = PhiPolicyEnforcer::new(PhiProjectPolicy::default());
+        let mut presence = PhiPresence::new(&PhiPolicy::default());
+        let snap = service
+            .sample_once(&mut tracker, &mut enforcer, &mut presence, 0)
+            .await;
+
+        if !snap.air_gap && !snap.engine_healthy {
+            assert_eq!(snap.garden_status, GardenStatus::Unmeasured);
+            assert_eq!(snap.readiness_evidence, ReadinessEvidenceLevel::Unmeasured);
+            assert_eq!(snap.status_badge, "UNMEASURED");
+            assert_ne!(snap.state_machine_id, "C_COUPLED_BLOOM_READY");
+
+            let rendered_text = render_monitor_snapshot_text(&snap);
+            assert!(
+                rendered_text.contains("garden=UNMEASURED"),
+                "{rendered_text}"
+            );
+            assert!(
+                rendered_text.contains("readiness=unmeasured"),
+                "{rendered_text}"
+            );
+            assert!(!rendered_text.contains("BLOOM"), "{rendered_text}");
+
+            let rendered_json = serde_json::to_string(&snap).unwrap();
+            assert!(rendered_json.contains("\"garden_status\":\"UNMEASURED\""));
+            assert!(rendered_json.contains("\"readiness_evidence\":\"unmeasured\""));
+            assert!(rendered_json.contains("\"status_badge\":\"UNMEASURED\""));
+        }
     }
 }

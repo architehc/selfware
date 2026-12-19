@@ -2724,19 +2724,17 @@ pub fn resolve_local_gguf_for_test(model_arg: &str, search_dir: &Path) -> Result
 }
 
 /// Compute `(usable_memory_mb, memory_measured)` for behavior audit headroom checks
-/// (`AGENTS.md` Rule 4: never treat unmeasured `effective_accelerator_memory_mb()`
-/// or unmeasured host RAM as measured memory).
+/// (`AGENTS.md` Rule 4: never treat simulated hardware, unmeasured
+/// `effective_accelerator_memory_mb()`, or unmeasured host RAM as measured memory).
 pub(crate) fn measured_behavior_audit_memory(
     hw: &crate::engine::HardwareProfile,
     live_sys_mem: Option<(u64, bool)>,
 ) -> (u64, bool) {
-    let (host_ram_mb, host_ram_measured) = if hw.simulated {
-        if hw.ram_available_measured {
-            (hw.ram_available_mb, true)
-        } else {
-            (0, false)
-        }
-    } else if let Some((avail_mb, true)) = live_sys_mem {
+    if hw.simulated {
+        return (0, false);
+    }
+
+    let (host_ram_mb, host_ram_measured) = if let Some((avail_mb, true)) = live_sys_mem {
         (avail_mb, true)
     } else if hw.ram_available_measured {
         (hw.ram_available_mb, true)
@@ -2762,6 +2760,29 @@ pub(crate) fn measured_behavior_audit_memory(
         0
     };
     (usable_mb, memory_measured)
+}
+
+/// Require complete measured GGUF tensor and KV/scratch geometry metadata
+/// (`pf.tensor_count > 0` and `!budget.defaults_used`) before any live
+/// behavior-audit model startup (`AGENTS.md` Rules 3 & 4).
+pub(crate) fn validate_live_behavior_audit_gguf_metadata(
+    pf: &crate::engine::GgufPreflight,
+    budget: &crate::engine::MeasuredMemoryBudget,
+    gguf_path: &Path,
+) -> Result<()> {
+    if pf.tensor_count == 0 {
+        bail!(
+            "unmeasured_gguf_metadata: GGUF `{}` has zero tensors (`tensor_count == 0`); refusing live behavior-audit startup without measured tensor metadata",
+            gguf_path.display()
+        );
+    }
+    if budget.defaults_used {
+        bail!(
+            "unmeasured_gguf_metadata: GGUF `{}` is missing required KV/scratch geometry metadata (`defaults_used == true`); refusing live behavior-audit startup on heuristic defaults",
+            gguf_path.display()
+        );
+    }
+    Ok(())
 }
 
 /// Batch `AllCachedBehaviorReport.ok` rule (`AGENTS.md` Rule 3):
@@ -2805,6 +2826,7 @@ pub async fn run_local_gguf_behavior_audit(
 
     let audit_ctx = (preflight.context_length as usize).clamp(2048, 4096);
     let budget = preflight.estimate_memory_budget(audit_ctx, KvCacheDtype::Q4_0, 1, true, 128);
+    validate_live_behavior_audit_gguf_metadata(&preflight, &budget, &gguf_path)?;
     let est_mb = budget.total_mib().max(
         std::fs::metadata(&gguf_path)
             .map(|m| m.len().div_ceil(1024 * 1024))
@@ -2816,6 +2838,12 @@ pub async fn run_local_gguf_behavior_audit(
         (mem.system_available_mb, mem.measured)
     });
     let (usable_mem, mem_measured) = measured_behavior_audit_memory(&hw, live_mem);
+    if hw.simulated {
+        bail!(
+            "simulated_inputs_require_dry_run: refusing live behavior-audit startup for `{}` under a simulated hardware profile (`memory_measured = false`)",
+            gguf_path.display()
+        );
+    }
     if !mem_measured {
         bail!(
             "Cannot verify memory headroom for `{}` (~{} MiB required at ctx={}): neither available host RAM nor free GPU VRAM was measured",
@@ -2960,9 +2988,29 @@ pub async fn run_all_cached_behavior_audit(
             continue;
         }
 
+        if let Err(err) = validate_live_behavior_audit_gguf_metadata(&preflight, &budget, &path) {
+            skipped_invalid_gguf += 1;
+            entries.push(CachedModelBehaviorEntry {
+                file_name,
+                path,
+                architecture: arch,
+                size_bytes,
+                estimated_ram_mb,
+                status: "skipped_invalid_gguf".to_string(),
+                skipped: true,
+                skip_reason: Some(format!("{err:#}")),
+                report: None,
+            });
+            continue;
+        }
+
         if !memory_measured || usable_memory_mb < estimated_ram_mb {
             skipped_insufficient_memory += 1;
-            let skip_msg = if !memory_measured {
+            let skip_msg = if hw.simulated {
+                format!(
+                    "simulated_inputs_require_dry_run: simulated hardware profile cannot authorize live behavior-audit startup (requires ~{estimated_ram_mb} MiB at ctx={audit_ctx})"
+                )
+            } else if !memory_measured {
                 format!(
                     "Memory headroom unmeasured (requires ~{estimated_ram_mb} MiB at ctx={audit_ctx})"
                 )
@@ -3348,5 +3396,175 @@ mod offline_egress_tests {
 
         redir_srv.abort();
         trap_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn simulated_hardware_and_incomplete_gguf_metadata_never_pass_live_behavior_startup() {
+        // 1. Simulated hardware (`hw.simulated == true`) MUST always return `(0, false)` even when
+        //    both `ram_available_measured` and `vram_free_measured` are true or `live_sys_mem` is passed.
+        let sim_hw = crate::engine::HardwareProfile::from_json_str(
+            r#"{"os":"linux","arch":"x86_64","cpu_brand":"Sim","cpu_cores":16,"cpu_isa":"X86Avx2Fma","ram_total_mb":131072,"ram_available_mb":120000,"ram_available_measured":true,"gpus":[{"vendor":"Nvidia","name":"Sim H100","vram_total_mb":81920,"vram_free_mb":80000,"vram_free_measured":true,"unified_memory":false}]}"#,
+        )
+        .unwrap();
+        assert!(sim_hw.simulated);
+        assert_eq!(measured_behavior_audit_memory(&sim_hw, None), (0, false));
+        assert_eq!(
+            measured_behavior_audit_memory(&sim_hw, Some((64_000, true))),
+            (0, false)
+        );
+
+        let mut real_hw = sim_hw.clone();
+        real_hw.simulated = false;
+        let (real_usable, real_measured) = measured_behavior_audit_memory(&real_hw, None);
+        assert!(real_measured);
+        assert!(real_usable >= 70_000);
+
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 2. Supported architecture (`llama`) with `tensor_count == 0` fails closed before live startup.
+        let zero_tensor_path = tmp.path().join("zero_tensors.gguf");
+        let zero_tensor_bytes =
+            crate::engine::encode_synthetic_gguf_v3(&crate::engine::SyntheticGgufSpec {
+                architecture: "llama".into(),
+                name: "zero-tensors".into(),
+                u32_kvs: vec![
+                    ("llama.context_length".into(), 2048),
+                    ("llama.block_count".into(), 4),
+                    ("llama.embedding_length".into(), 256),
+                    ("llama.feed_forward_length".into(), 512),
+                    ("llama.attention.head_count".into(), 4),
+                    ("llama.attention.head_count_kv".into(), 2),
+                    ("llama.attention.key_length".into(), 64),
+                    ("llama.attention.value_length".into(), 64),
+                ],
+                bool_kvs: vec![],
+                u32_array_kvs: vec![],
+                string_array_kvs: vec![],
+                tensors: vec![],
+            });
+        std::fs::write(&zero_tensor_path, zero_tensor_bytes).unwrap();
+        let err_zero = run_local_gguf_behavior_audit(
+            zero_tensor_path.to_str().unwrap(),
+            Some(tmp.path()),
+            false,
+        )
+        .await
+        .expect_err("0-tensor GGUF must be refused before live behavior-audit startup");
+        assert!(
+            format!("{err_zero:#}").contains("tensor_count == 0"),
+            "unexpected error: {err_zero:#}"
+        );
+
+        // 3. Supported architecture (`llama`) missing KV/scratch geometry (`defaults_used == true`)
+        //    fails closed before live startup.
+        let missing_meta_path = tmp.path().join("missing_kv_meta.gguf");
+        let missing_meta_bytes =
+            crate::engine::encode_synthetic_gguf_v3(&crate::engine::SyntheticGgufSpec {
+                architecture: "llama".into(),
+                name: "missing-kv-meta".into(),
+                u32_kvs: vec![
+                    ("llama.context_length".into(), 2048),
+                    ("llama.block_count".into(), 4),
+                    ("llama.embedding_length".into(), 256),
+                    // `feed_forward_length` & `head_count_kv` intentionally omitted -> `defaults_used == true`
+                ],
+                bool_kvs: vec![],
+                u32_array_kvs: vec![],
+                string_array_kvs: vec![],
+                tensors: vec![(
+                    "output_norm.weight".into(),
+                    vec![256],
+                    crate::engine::GgmlType::F32,
+                )],
+            });
+        std::fs::write(&missing_meta_path, missing_meta_bytes).unwrap();
+        let err_defaults = run_local_gguf_behavior_audit(
+            missing_meta_path.to_str().unwrap(),
+            Some(tmp.path()),
+            false,
+        )
+        .await
+        .expect_err("heuristic-defaulted GGUF budget must be refused before live startup");
+        assert!(
+            format!("{err_defaults:#}").contains("defaults_used == true"),
+            "unexpected error: {err_defaults:#}"
+        );
+
+        // 4. Complete measured GGUF metadata passes `validate_live_behavior_audit_gguf_metadata`,
+        //    yet simulated hardware (`SELFWARE_SIMULATE_HARDWARE_JSON`) refuses live startup
+        //    across both `run_local_gguf_behavior_audit` and `run_all_cached_behavior_audit`.
+        let complete_dir = tmp.path().join("complete_only");
+        std::fs::create_dir_all(&complete_dir).unwrap();
+        let complete_path = complete_dir.join("complete_measured.gguf");
+        let complete_bytes =
+            crate::engine::encode_synthetic_gguf_v3(&crate::engine::SyntheticGgufSpec {
+                architecture: "llama".into(),
+                name: "complete-measured".into(),
+                u32_kvs: vec![
+                    ("llama.context_length".into(), 2048),
+                    ("llama.block_count".into(), 4),
+                    ("llama.embedding_length".into(), 256),
+                    ("llama.feed_forward_length".into(), 512),
+                    ("llama.attention.head_count".into(), 4),
+                    ("llama.attention.head_count_kv".into(), 2),
+                    ("llama.attention.key_length".into(), 64),
+                    ("llama.attention.value_length".into(), 64),
+                ],
+                bool_kvs: vec![],
+                u32_array_kvs: vec![],
+                string_array_kvs: vec![],
+                tensors: vec![(
+                    "output_norm.weight".into(),
+                    vec![256],
+                    crate::engine::GgmlType::F32,
+                )],
+            });
+        std::fs::write(&complete_path, complete_bytes).unwrap();
+        let pf = inspect_gguf_file(&complete_path).unwrap();
+        let budget = pf.estimate_memory_budget(2048, KvCacheDtype::Q4_0, 1, true, 128);
+        assert!(pf.tensor_count > 0 && !budget.defaults_used);
+        validate_live_behavior_audit_gguf_metadata(&pf, &budget, &complete_path)
+            .expect("complete measured GGUF metadata must pass metadata gate");
+
+        // Batch audit skips incomplete-metadata GGUFs with `ok == false` without opening weights.
+        let batch_incomplete = run_all_cached_behavior_audit(Some(tmp.path()), false)
+            .await
+            .unwrap();
+        assert!(!batch_incomplete.ok);
+        assert_eq!(batch_incomplete.tested_count, 0);
+        assert_eq!(batch_incomplete.skipped_count, 2);
+        assert!(batch_incomplete
+            .models
+            .iter()
+            .all(|m| m.skipped && m.status == "skipped_invalid_gguf"));
+
+        {
+            let _env = crate::test_support::EnvGuard::capture(&["SELFWARE_SIMULATE_HARDWARE_JSON"]);
+            std::env::set_var(
+                "SELFWARE_SIMULATE_HARDWARE_JSON",
+                r#"{"os":"linux","arch":"x86_64","cpu_brand":"Sim","cpu_cores":16,"cpu_isa":"X86Avx2Fma","ram_total_mb":131072,"ram_available_mb":120000,"ram_available_measured":true,"gpus":[]}"#,
+            );
+            let sim_err = run_local_gguf_behavior_audit(
+                complete_path.to_str().unwrap(),
+                Some(&complete_dir),
+                false,
+            )
+            .await
+            .expect_err("simulated hardware must never launch live behavior audit");
+            assert!(
+                format!("{sim_err:#}").contains("simulated_inputs_require_dry_run"),
+                "unexpected error: {sim_err:#}"
+            );
+
+            let sim_batch = run_all_cached_behavior_audit(Some(&complete_dir), false)
+                .await
+                .unwrap();
+            assert!(!sim_batch.memory_measured);
+            assert_eq!(sim_batch.usable_memory_mb, 0);
+            assert!(!sim_batch.ok);
+            assert_eq!(sim_batch.tested_count, 0);
+            assert_eq!(sim_batch.skipped_count, 1);
+            assert_eq!(sim_batch.models[0].status, "skipped_insufficient_memory");
+        }
     }
 }

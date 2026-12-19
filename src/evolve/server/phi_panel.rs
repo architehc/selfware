@@ -198,6 +198,31 @@ pub(crate) fn snapshot_token_accounting_complete(
 }
 
 /// Classify one supervised subagent row's signal state (`"degraded"`, `"warning"`,
+/// or `"observed_signals"`), inspecting the full buffered log slice as well.
+pub(crate) fn classify_subagent_row_signal_state_with_logs(
+    snap: &crate::supervision::run_supervisor::SubagentSnapshot,
+    logs: &[crate::supervision::run_supervisor::SubagentLogEntry],
+) -> &'static str {
+    let has_degraded_log = logs.iter().any(|entry| {
+        entry.kind.trim().eq_ignore_ascii_case("degraded")
+            || entry
+                .message
+                .to_ascii_lowercase()
+                .contains("token accounting incomplete")
+    });
+    if !snapshot_token_accounting_complete(snap) || has_degraded_log {
+        return "degraded";
+    }
+    let has_warning_log = logs.iter().any(|entry| {
+        matches!(
+            entry.kind.trim().to_ascii_lowercase().as_str(),
+            "warning" | "warn" | "error" | "caveat" | "degraded"
+        )
+    });
+    classify_subagent_row_signal_state(snap, has_warning_log)
+}
+
+/// Classify one supervised subagent row's signal state (`"degraded"`, `"warning"`,
 /// or `"observed_signals"`).
 pub(crate) fn classify_subagent_row_signal_state(
     snap: &crate::supervision::run_supervisor::SubagentSnapshot,
@@ -221,12 +246,42 @@ pub(crate) fn classify_subagent_row_signal_state(
 
 /// Aggregate fleet-level signal state across supervised subagent snapshots,
 /// preserving `"degraded"` > `"warning"` > `"observed_signals"`.
+#[allow(dead_code)]
 pub(crate) fn summarize_supervisor_fleet_signal_state(
     snapshots: &[crate::supervision::run_supervisor::SubagentSnapshot],
 ) -> &'static str {
     let mut any_warning = false;
     for snap in snapshots {
         match classify_subagent_row_signal_state(snap, false) {
+            "degraded" => return "degraded",
+            "warning" => any_warning = true,
+            _ => {}
+        }
+    }
+    if any_warning {
+        "warning"
+    } else {
+        "observed_signals"
+    }
+}
+
+/// Aggregate fleet-level signal state across a live [`crate::supervision::RunSupervisor`],
+/// scanning the full buffered log ring (`MAX_SUBAGENT_LOGS`) of every supervised run so
+/// warning/degraded log events older than the 8-entry UI tail are never dropped.
+pub(crate) async fn summarize_live_supervisor_fleet_signal_state(
+    supervisor: &crate::supervision::RunSupervisor,
+) -> &'static str {
+    let snapshots = supervisor.list_detailed().await;
+    let mut any_warning = false;
+    for snap in &snapshots {
+        let full_logs = supervisor
+            .logs(
+                &snap.id,
+                crate::supervision::run_supervisor::MAX_SUBAGENT_LOGS,
+            )
+            .await
+            .unwrap_or_default();
+        match classify_subagent_row_signal_state_with_logs(snap, &full_logs) {
             "degraded" => return "degraded",
             "warning" => any_warning = true,
             _ => {}
@@ -264,29 +319,27 @@ async fn phi_agents_list_handler(
             RunStatus::Failed => failed += 1,
             RunStatus::Aborted => aborted += 1,
         }
-        let raw_logs = server
+        let full_logs = server
             .run_supervisor
-            .logs(&snap.id, 8)
+            .logs(
+                &snap.id,
+                crate::supervision::run_supervisor::MAX_SUBAGENT_LOGS,
+            )
             .await
             .unwrap_or_default();
-        let has_warning_log = raw_logs.iter().any(|entry| {
-            matches!(
-                entry.kind.trim().to_ascii_lowercase().as_str(),
-                "warning" | "warn" | "error" | "caveat" | "degraded"
-            )
-        });
         let row_token_complete = snapshot_token_accounting_complete(&snap);
         if !row_token_complete {
             fleet_token_accounting_complete = false;
         }
-        let row_signal_state = classify_subagent_row_signal_state(&snap, has_warning_log);
+        let row_signal_state = classify_subagent_row_signal_state_with_logs(&snap, &full_logs);
         match row_signal_state {
             "degraded" => degraded_rows += 1,
             "warning" => warning_rows += 1,
             _ => {}
         }
-        let logs = raw_logs
-            .into_iter()
+        let tail_start = full_logs.len().saturating_sub(8);
+        let logs = full_logs[tail_start..]
+            .iter()
             .map(|entry| {
                 json!({
                     "timestamp_ms": entry.timestamp_ms,
@@ -2479,6 +2532,9 @@ mod tests {
             reason: "Path outside workspace".to_string(),
             options: vec!["allow_once".to_string(), "deny".to_string()],
             created_at: chrono::Utc::now(),
+            canonical_args_sha256: None,
+            workspace_state_sha256: None,
+            target_snapshots: Vec::new(),
         };
 
         let waiter = tokio::spawn({

@@ -768,20 +768,49 @@ fn redact_session_log_event(event: &mut SessionLogEvent) {
     }
 }
 
-/// Recursively redact every string leaf in a JSON value in place.
+/// Recursively replace every leaf inside a sensitive JSON subtree with `"[REDACTED]"`,
+/// preserving object/array structure and `null` sentinels.
+fn redact_sensitive_json_subtree(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::String(_)
+        | serde_json::Value::Number(_)
+        | serde_json::Value::Bool(_) => {
+            *value = serde_json::Value::String("[REDACTED]".to_string());
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                redact_sensitive_json_subtree(item);
+            }
+        }
+        serde_json::Value::Object(obj) => {
+            for (_, val) in obj.iter_mut() {
+                redact_sensitive_json_subtree(val);
+            }
+        }
+        serde_json::Value::Null => {}
+    }
+}
+
+/// Recursively redact every string leaf (plus sensitive JSON subtrees and split CLI argv pairs)
+/// in a JSON value in place (`S-2`).
 fn redact_json_value_strings(value: &mut serde_json::Value) {
     use crate::observability::telemetry::redact_secrets;
 
     match value {
         serde_json::Value::String(s) => *s = redact_secrets(s),
         serde_json::Value::Array(arr) => {
+            crate::safety::redact::redact_json_argv_for_logs(arr);
             for v in arr {
                 redact_json_value_strings(v);
             }
         }
         serde_json::Value::Object(obj) => {
-            for v in obj.values_mut() {
-                redact_json_value_strings(v);
+            for (k, v) in obj.iter_mut() {
+                if crate::safety::redact::is_sensitive_subtree_key(k) {
+                    redact_sensitive_json_subtree(v);
+                } else {
+                    redact_json_value_strings(v);
+                }
             }
         }
         _ => {}
@@ -1770,5 +1799,137 @@ mod task_end_outcome_tests {
                 "read_recent must refuse symlinked session log files"
             );
         }
+    }
+
+    #[test]
+    fn s2_session_log_redacts_pass_and_passphrase_across_text_and_json_details() {
+        let mut ev = SessionLogEvent {
+            timestamp: Utc::now(),
+            session_id: "s2-test".into(),
+            event_type: SessionEventType::ToolCall,
+            task_id: None,
+            tool_name: Some("shell_exec".into()),
+            input: Some("DB_PASS=Sup3rDbPass1 REDIS_PASS=\"RedisSecret[Pass2\"".into()),
+            arguments: Some("SMTP_PASS='SmtpSecret3' PASS=BarePassSecret4".into()),
+            result: Some(
+                "SSH_PASSPHRASE=MySshPassphrase5 PGP_PASSPHRASE=\"PgpPassphrase6\" passphrase: YamlPassphrase7"
+                    .into(),
+            ),
+            success: Some(true),
+            duration_ms: Some(1),
+            details: Some(json!({
+                "DB_PASS": "ObjDbPass8",
+                "PASS": "ObjBarePass9",
+                "SSH_PASSPHRASE": "ObjSshPassphrase10",
+                "passphrase": "ObjPassphrase11",
+                "argv": ["app", "--db-pass", "ArgvDbPass12", "--ssh-passphrase", "ArgvSshPass13"]
+            })),
+        };
+        redact_session_log_event(&mut ev);
+        let dumped = serde_json::to_string(&ev).unwrap();
+        for leak in [
+            "Sup3rDbPass1",
+            "RedisSecret[Pass2",
+            "SmtpSecret3",
+            "BarePassSecret4",
+            "MySshPassphrase5",
+            "PgpPassphrase6",
+            "YamlPassphrase7",
+            "ObjDbPass8",
+            "ObjBarePass9",
+            "ObjSshPassphrase10",
+            "ObjPassphrase11",
+            "ArgvDbPass12",
+            "ArgvSshPass13",
+        ] {
+            assert!(
+                !dumped.contains(leak),
+                "session_log leaked `{leak}` in: {dumped}"
+            );
+        }
+    }
+
+    #[test]
+    fn session_log_redacts_nested_objects_arrays_numbers_and_bools_under_sensitive_keys_while_preserving_diagnostics(
+    ) {
+        let mut ev = SessionLogEvent {
+            timestamp: Utc::now(),
+            session_id: "nested-sensitive-json-test".into(),
+            event_type: SessionEventType::TurnEnd,
+            task_id: None,
+            tool_name: Some("http_request".into()),
+            input: None,
+            arguments: None,
+            result: None,
+            success: Some(true),
+            duration_ms: Some(12),
+            details: Some(json!({
+                "password": 123456,
+                "secret": true,
+                "api_key": ["KeyElemOne", 778899],
+                "access_token": {"raw": "AccessTokVal", "rotations": [111, 222]},
+                "credentials": {
+                    "pin": 9876,
+                    "items": ["abc", "def"],
+                    "nested": {"active": true, "backup_code": 543210}
+                },
+                "authorization": {"scheme": "Bearer", "token_part": "AuthSubVal"},
+                "db_pass": 654321,
+                // Benign diagnostic & word-boundary keys must NOT be over-redacted:
+                "token_count": 42,
+                "prompt_tokens": 512,
+                "completion_tokens": 128,
+                "total_tokens": 640,
+                "max_tokens": 4096,
+                "token_budget": 16384,
+                "estimated_tokens": 900,
+                "bypass": "enabled",
+                "compass": "north",
+                "nested_list": [
+                    {"client_secret": {"id": 333, "vals": ["sec_a"]}},
+                    {"bypass": "still_enabled"}
+                ]
+            })),
+        };
+
+        redact_session_log_event(&mut ev);
+        let details = ev.details.expect("details present");
+
+        assert_eq!(details["password"], json!("[REDACTED]"));
+        assert_eq!(details["secret"], json!("[REDACTED]"));
+        assert_eq!(details["api_key"], json!(["[REDACTED]", "[REDACTED]"]));
+        assert_eq!(
+            details["access_token"],
+            json!({"raw": "[REDACTED]", "rotations": ["[REDACTED]", "[REDACTED]"]})
+        );
+        assert_eq!(
+            details["credentials"],
+            json!({
+                "pin": "[REDACTED]",
+                "items": ["[REDACTED]", "[REDACTED]"],
+                "nested": {"active": "[REDACTED]", "backup_code": "[REDACTED]"}
+            })
+        );
+        assert_eq!(
+            details["authorization"],
+            json!({"scheme": "[REDACTED]", "token_part": "[REDACTED]"})
+        );
+        assert_eq!(details["db_pass"], json!("[REDACTED]"));
+        assert_eq!(
+            details["nested_list"][0]["client_secret"],
+            json!({"id": "[REDACTED]", "vals": ["[REDACTED]"]})
+        );
+
+        // Verify diagnostic metrics and `bypass` / `compass` stay completely intact.
+        assert_eq!(details["token_count"], json!(42));
+        assert_eq!(details["prompt_tokens"], json!(512));
+        assert_eq!(details["completion_tokens"], json!(128));
+        assert_eq!(details["total_tokens"], json!(640));
+        assert_eq!(details["max_tokens"], json!(4096));
+        assert_eq!(details["token_budget"], json!(16384));
+        assert_eq!(details["estimated_tokens"], json!(900));
+        assert_eq!(details["bypass"], json!("enabled"));
+        assert_eq!(details["compass"], json!("north"));
+        assert_eq!(details["nested_list"][1]["bypass"], json!("still_enabled"));
     }
 }

@@ -7,12 +7,16 @@
 
 local M = {}
 
+local MAX_CODEGRAPH_BYTES = 32 * 1024 * 1024
+local uv = vim.uv or vim.loop
+
 -- ---------------------------------------------------------------------------
 -- State
 -- ---------------------------------------------------------------------------
 
 --- Parsed codegraph (table).  Loaded lazily on first use.
 M._graph = nil
+M._graph_root = nil
 
 --- Context set: map of node_id -> node table.
 M._context = {}
@@ -24,23 +28,100 @@ M._budget = 128000
 -- Graph loading
 -- ---------------------------------------------------------------------------
 
---- Find codegraph.json relative to the workspace root.
-local function graph_path()
+--- Candidate codegraph.json locations relative to the workspace root
+--- (checked in the same order as VS Code and JetBrains: <root>/codegraph.json,
+--- then <root>/.selfware/codegraph.json).
+local function graph_candidates()
     local root = vim.fn.getcwd()
-    return root .. "/codegraph.json"
+    return root, {
+        { path = root .. "/codegraph.json", subdir = nil },
+        { path = root .. "/.selfware/codegraph.json", subdir = root .. "/.selfware" },
+    }
+end
+
+--- Resolve the first regular, non-symlink codegraph.json within workspace root.
+local function resolve_regular_graph_path(root, candidates)
+    local refused_reason = nil
+    for _, cand in ipairs(candidates) do
+        local subdir_ok = true
+        if cand.subdir then
+            local dir_st = uv.fs_lstat(cand.subdir)
+            if not dir_st then
+                subdir_ok = false
+            elseif dir_st.type == "link" or dir_st.type ~= "directory" then
+                refused_reason = "selfware-codemap: refusing symlink or non-directory " .. cand.subdir
+                subdir_ok = false
+            end
+        end
+        if subdir_ok then
+            local st = uv.fs_lstat(cand.path)
+            if st then
+                if st.type == "link" or st.type ~= "file" then
+                    refused_reason = "selfware-codemap: refusing symlink or non-regular file " .. cand.path
+                else
+                    return cand.path, st, nil
+                end
+            end
+        end
+    end
+    return nil, nil, refused_reason
 end
 
 --- (Re)load codegraph.json into M._graph.
 function M.load_graph()
-    local path = graph_path()
-    local ok, lines = pcall(vim.fn.readfile, path)
-    if not ok then
+    local root, candidates = graph_candidates()
+    M._graph = nil
+    M._graph_root = root
+
+    if not uv or not uv.fs_lstat then
+        vim.notify("selfware-codemap: libuv fs_lstat unavailable", vim.log.levels.ERROR)
+        return
+    end
+
+    local root_st = uv.fs_lstat(root)
+    if not root_st or root_st.type == "link" or root_st.type ~= "directory" then
+        vim.notify("selfware-codemap: refusing symlink or invalid workspace root " .. root, vim.log.levels.ERROR)
+        return
+    end
+
+    local path, st, refused_reason = resolve_regular_graph_path(root, candidates)
+    if not path or not st then
+        if refused_reason then
+            vim.notify(refused_reason, vim.log.levels.ERROR)
+        else
+            vim.notify(
+                "selfware-codemap: cannot read " .. root .. "/codegraph.json or " .. root .. "/.selfware/codegraph.json",
+                vim.log.levels.WARN
+            )
+        end
+        return
+    end
+    if (st.size or 0) > MAX_CODEGRAPH_BYTES then
+        vim.notify("selfware-codemap: refusing codegraph.json larger than 32 MiB", vim.log.levels.ERROR)
+        return
+    end
+
+    local fd = uv.fs_open(path, "r", 292)
+    if not fd then
+        vim.notify("selfware-codemap: cannot open " .. path, vim.log.levels.WARN)
+        return
+    end
+    local fst = uv.fs_fstat(fd)
+    if not fst or fst.type ~= "file" or (fst.size or 0) > MAX_CODEGRAPH_BYTES then
+        uv.fs_close(fd)
+        vim.notify("selfware-codemap: refusing unsafe or oversized codegraph.json", vim.log.levels.ERROR)
+        return
+    end
+    local raw = uv.fs_read(fd, fst.size or 0, 0)
+    uv.fs_close(fd)
+
+    if not raw or #raw > MAX_CODEGRAPH_BYTES then
         vim.notify("selfware-codemap: cannot read " .. path, vim.log.levels.WARN)
         return
     end
-    local raw = table.concat(lines, "\n")
-    local parsed = vim.fn.json_decode(raw)
-    if parsed then
+
+    local ok, parsed = pcall(vim.fn.json_decode, raw)
+    if ok and type(parsed) == "table" then
         M._graph = parsed
     else
         vim.notify("selfware-codemap: failed to parse codegraph.json", vim.log.levels.ERROR)
@@ -49,10 +130,15 @@ end
 
 --- Return the nodes list from the graph, loading if needed.
 local function nodes()
-    if not M._graph then
+    local root = vim.fn.getcwd()
+    if not M._graph or M._graph_root ~= root then
         M.load_graph()
     end
-    return (M._graph or {}).nodes or {}
+    local list = (M._graph or {}).nodes
+    if type(list) ~= "table" then
+        return {}
+    end
+    return list
 end
 
 -- ---------------------------------------------------------------------------
@@ -89,28 +175,43 @@ end
 -- Inspect (floating window)
 -- ---------------------------------------------------------------------------
 
+local function split_sanitized_lines(raw_lines)
+    local out = {}
+    for _, entry in ipairs(raw_lines) do
+        local normalized = tostring(entry):gsub("\r\n", "\n"):gsub("\r", "\n")
+        for part in (normalized .. "\n"):gmatch("(.-)\n") do
+            table.insert(out, part)
+        end
+    end
+    return out
+end
+
 function M.inspect(node)
     if not node then return end
 
-    local lines = {
-        "Node: " .. (node.id or "?"),
-        "Kind: " .. (node.kind or "?"),
-        "File: " .. (node.file or "?"),
+    local raw_lines = {
+        "Node: " .. tostring(node.id or "?"),
+        "Kind: " .. tostring(node.kind or "?"),
+        "File: " .. tostring(node.file or "?"),
         "Tokens: " .. tostring(node.tokens or 0),
         "",
         "Dependencies:",
     }
-    for _, dep in ipairs(node.deps or {}) do
-        table.insert(lines, "  -> " .. dep)
+    if type(node.deps) == "table" then
+        for _, dep in ipairs(node.deps) do
+            table.insert(raw_lines, "  -> " .. tostring(dep))
+        end
     end
+
+    local lines = split_sanitized_lines(raw_lines)
 
     local buf = vim.api.nvim_create_buf(false, true)
     vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
 
-    local width = 60
-    local height = #lines
-    local row = math.floor((vim.o.lines - height) / 2)
-    local col = math.floor((vim.o.columns - width) / 2)
+    local width = math.min(60, math.max(20, vim.o.columns - 4))
+    local height = math.max(1, math.min(#lines, math.max(1, vim.o.lines - 4)))
+    local row = math.max(0, math.floor((vim.o.lines - height) / 2))
+    local col = math.max(0, math.floor((vim.o.columns - width) / 2))
 
     vim.api.nvim_open_win(buf, true, {
         relative = "editor",

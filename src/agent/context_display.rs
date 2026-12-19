@@ -146,9 +146,15 @@ impl Agent {
     /// OpenRouter savings badge requiring BOTH an identified model price tier
     /// AND positive provider-reported `cached_tokens > 0`.
     pub(crate) fn status_bar_cost_or_savings(&self) -> Option<String> {
-        self.session_usage().status_bar_cost().or_else(|| {
-            self.session_openrouter_savings()
-                .filter(|s| s.cached_input_tokens > 0 && s.total_saved_usd > 0.0)
+        let usage = self.session_usage();
+        usage.status_bar_cost().or_else(|| {
+            usage
+                .openrouter_savings()
+                .filter(|s| {
+                    usage.pricing_provenance != crate::api::usage::PricingProvenance::Unpriced
+                        && s.cached_input_tokens > 0
+                        && s.total_saved_usd > 0.0
+                })
                 .map(|s| s.status_bar_badge())
         })
     }

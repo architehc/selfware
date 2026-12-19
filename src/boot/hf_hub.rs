@@ -895,29 +895,98 @@ fn is_valid_sha256_hex(raw: &str) -> bool {
     trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Maximum on-disk GGUF size hashed inline during synchronous catalog/local discovery scans (`64 MiB`).
-/// Larger files remain `on_disk_sha256_verified = false` until explicit download/upgrade SHA-256 verification.
+/// Maximum on-disk GGUF size hashed inline during arbitrary non-catalog local discovery scans (`64 MiB`).
 const MAX_INLINE_SCAN_HASH_BYTES: u64 = 64 * 1024 * 1024;
 
-fn regular_gguf_actual_sha256(path: &Path) -> Option<String> {
-    let meta = std::fs::symlink_metadata(path).ok()?;
-    if meta.file_type().is_symlink()
-        || !meta.file_type().is_file()
-        || meta.len() < 16
-        || meta.len() > MAX_INLINE_SCAN_HASH_BYTES
-    {
-        return None;
-    }
-    inspect_gguf_file(path).ok()?;
-    sha256_file(path).ok().map(|s| s.to_ascii_lowercase())
+/// Maximum on-disk GGUF size hashed (with `(PathBuf, len, mtime)` memoization) for verified catalog
+/// models matching `spec.size_bytes` (`16 GiB`, covering every real cohort GGUF `273 MiB–9.3 GiB`).
+const MAX_CATALOG_VERIFIED_HASH_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+
+type GgufSha256MemoKey = (PathBuf, u64, Option<std::time::SystemTime>);
+
+fn gguf_sha256_memo_cache(
+) -> &'static std::sync::Mutex<std::collections::HashMap<GgufSha256MemoKey, String>> {
+    static MEMO: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<GgufSha256MemoKey, String>>,
+    > = std::sync::OnceLock::new();
+    MEMO.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
-fn check_verified_gguf_cached(path: &Path, expected_sha256: &str) -> bool {
-    let expected = expected_sha256.trim();
+#[cfg(test)]
+static GGUF_SHA256_COMPUTE_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LocalGgufDigestProbe {
+    Digest(String),
+    HashSkippedOverSizeCap,
+    InvalidOrUnreadable,
+}
+
+fn probe_regular_gguf_sha256_with_cap(
+    path: &Path,
+    max_bytes: u64,
+    required_exact_len: Option<u64>,
+) -> LocalGgufDigestProbe {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return LocalGgufDigestProbe::InvalidOrUnreadable;
+    };
+    if crate::boot::model::metadata_is_symlink_or_reparse(&meta)
+        || !meta.file_type().is_file()
+        || meta.len() < 16
+    {
+        return LocalGgufDigestProbe::InvalidOrUnreadable;
+    }
+    if let Some(exact_len) = required_exact_len {
+        if meta.len() != exact_len {
+            return LocalGgufDigestProbe::InvalidOrUnreadable;
+        }
+    }
+    if meta.len() > max_bytes {
+        return LocalGgufDigestProbe::HashSkippedOverSizeCap;
+    }
+    let key = (path.to_path_buf(), meta.len(), meta.modified().ok());
+    if let Ok(guard) = gguf_sha256_memo_cache().lock() {
+        if let Some(cached_sha) = guard.get(&key) {
+            return LocalGgufDigestProbe::Digest(cached_sha.clone());
+        }
+    }
+    if inspect_gguf_file(path).is_err() {
+        return LocalGgufDigestProbe::InvalidOrUnreadable;
+    }
+    #[cfg(test)]
+    GGUF_SHA256_COMPUTE_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let Ok(sha) = sha256_file(path).map(|s| s.to_ascii_lowercase()) else {
+        return LocalGgufDigestProbe::InvalidOrUnreadable;
+    };
+    if let Ok(mut guard) = gguf_sha256_memo_cache().lock() {
+        if guard.len() >= 512 {
+            guard.clear();
+        }
+        guard.insert(key, sha.clone());
+    }
+    LocalGgufDigestProbe::Digest(sha)
+}
+
+/// Verify that `path` is a regular non-symlink GGUF matching `spec.size_bytes` and `spec.sha256`
+/// (up to `16 GiB`, memoized by `(PathBuf, len, mtime)` across `models select`, `models search`, and `models fit`).
+pub(crate) fn check_verified_catalog_spec_cached(path: &Path, spec: &BootModelSpec) -> bool {
+    check_verified_gguf_cached(path, spec.sha256.trim(), Some(spec.size_bytes))
+}
+
+fn check_verified_gguf_cached(path: &Path, expected_sha: &str, expected_size: Option<u64>) -> bool {
+    let expected = expected_sha.trim();
     if !is_valid_sha256_hex(expected) {
         return false;
     }
-    regular_gguf_actual_sha256(path).is_some_and(|actual| actual.eq_ignore_ascii_case(expected))
+    matches!(
+        probe_regular_gguf_sha256_with_cap(
+            path,
+            MAX_CATALOG_VERIFIED_HASH_BYTES,
+            expected_size.filter(|&s| s > 0),
+        ),
+        LocalGgufDigestProbe::Digest(actual) if actual.eq_ignore_ascii_case(expected)
+    )
 }
 
 fn kv_precision_to_preflight_dtype(kv: KvPrecision) -> KvCacheDtype {
@@ -966,7 +1035,7 @@ fn compute_cohort_candidate(
 
     let on_disk_sha256_verified = !hw.simulated
         && join_safe_model_dest(cache_dir, spec.file_name)
-            .is_ok_and(|dest| check_verified_gguf_cached(&dest, spec.sha256));
+            .is_ok_and(|dest| check_verified_catalog_spec_cached(&dest, spec));
     let cached_on_disk = on_disk_sha256_verified;
     let cached_budget = if on_disk_sha256_verified {
         join_safe_model_dest(cache_dir, spec.file_name)
@@ -1281,6 +1350,27 @@ fn build_local_gguf_candidate(
     kv_override: Option<KvPrecision>,
     ctx_override: Option<usize>,
 ) -> ModelCandidate {
+    build_local_gguf_candidate_with_cap(
+        path,
+        pf,
+        size_bytes,
+        hw_ctx,
+        kv_override,
+        ctx_override,
+        MAX_INLINE_SCAN_HASH_BYTES,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_local_gguf_candidate_with_cap(
+    path: &Path,
+    pf: &GgufPreflight,
+    size_bytes: u64,
+    hw_ctx: &ResolvedHwAndDisk,
+    kv_override: Option<KvPrecision>,
+    ctx_override: Option<usize>,
+    inline_scan_cap_bytes: u64,
+) -> ModelCandidate {
     let hw = &hw_ctx.hw;
     let avail_disk_mb = hw_ctx.avail_disk_mb;
     let disk_measured = hw_ctx.disk_measured;
@@ -1294,14 +1384,28 @@ fn build_local_gguf_candidate(
             .and_then(|n| n.to_str())
             .unwrap_or("local.gguf"),
     );
-    let actual_sha256 = regular_gguf_actual_sha256(path);
     let filename_spec = BOOT_MODELS
         .iter()
         .find(|s| s.file_name.eq_ignore_ascii_case(&file_name));
+    let digest_probe = match filename_spec {
+        Some(spec) if size_bytes == spec.size_bytes => probe_regular_gguf_sha256_with_cap(
+            path,
+            MAX_CATALOG_VERIFIED_HASH_BYTES,
+            Some(spec.size_bytes),
+        ),
+        Some(_) => probe_regular_gguf_sha256_with_cap(path, inline_scan_cap_bytes, None),
+        None => probe_regular_gguf_sha256_with_cap(path, inline_scan_cap_bytes, None),
+    };
+    let actual_sha256 = match &digest_probe {
+        LocalGgufDigestProbe::Digest(sha) => Some(sha.clone()),
+        LocalGgufDigestProbe::HashSkippedOverSizeCap
+        | LocalGgufDigestProbe::InvalidOrUnreadable => None,
+    };
     let verified_spec = filename_spec.filter(|s| {
-        actual_sha256
-            .as_deref()
-            .is_some_and(|actual| actual.eq_ignore_ascii_case(s.sha256))
+        size_bytes == s.size_bytes
+            && actual_sha256
+                .as_deref()
+                .is_some_and(|actual| actual.eq_ignore_ascii_case(s.sha256))
     });
     let on_disk_sha256_verified = verified_spec.is_some();
     let context_length =
@@ -1366,18 +1470,36 @@ fn build_local_gguf_candidate(
         .unwrap_or_else(|| file_name.trim_end_matches(".gguf").to_string());
     let (raw_behavior_gate_passed, behavior_gate_note) = if let Some(spec) = verified_spec {
         cohort_raw_behavior_gate_status_in_dir(spec.id, path.parent())
-    } else if filename_spec.is_some() {
-        (
-            false,
-            Some(
-                "Local GGUF filename matches catalog, but on-disk SHA-256 did not match pinned catalog digest — treated as unverified local file.",
-            ),
-        )
+    } else if let Some(spec) = filename_spec {
+        if size_bytes == spec.size_bytes
+            && matches!(digest_probe, LocalGgufDigestProbe::HashSkippedOverSizeCap)
+        {
+            (
+                false,
+                Some(
+                    "Local GGUF inline SHA-256 scan skipped over size cap; run `selfware models download` or `selfware models test --honeypot` to verify.",
+                ),
+            )
+        } else {
+            (
+                false,
+                Some(
+                    "Local GGUF filename matches catalog, but on-disk SHA-256 did not match pinned catalog digest — treated as unverified local file.",
+                ),
+            )
+        }
     } else if actual_sha256
         .as_deref()
         .is_some_and(|sha| has_verified_behavior_audit_receipt(path.parent(), &file_name, sha))
     {
         (true, None)
+    } else if matches!(digest_probe, LocalGgufDigestProbe::HashSkippedOverSizeCap) {
+        (
+            false,
+            Some(
+                "Unverified local GGUF (inline SHA-256 scan skipped over size cap): run `selfware models test --honeypot` to verify behavior gate.",
+            ),
+        )
     } else {
         (
             false,
@@ -1818,7 +1940,7 @@ fn parse_hf_model_entry(
         && pinned_sha256
         && sibling_sha.as_deref().is_some_and(|expected_sha| {
             join_safe_model_dest(cache_dir, &file_name)
-                .is_ok_and(|dest| check_verified_gguf_cached(&dest, expected_sha))
+                .is_ok_and(|dest| check_verified_gguf_cached(&dest, expected_sha, sibling_size))
         });
     let cached_on_disk = on_disk_sha256_verified;
     let req_disk_mb = if cached_on_disk {
@@ -2158,6 +2280,9 @@ async fn query_ollama_local_tags_at(
     let Ok(val) = resp.json::<serde_json::Value>().await else {
         return Vec::new();
     };
+    if crate::boot::model::is_stub_json_value(&val) {
+        return Vec::new();
+    }
     let Some(models) = val.get("models").and_then(|m| m.as_array()) else {
         return Vec::new();
     };
@@ -2168,11 +2293,14 @@ async fn query_ollama_local_tags_at(
     };
     let mut out = Vec::new();
     for item in models {
+        if crate::boot::model::is_stub_json_value(item) {
+            continue;
+        }
         let Some(raw_name) = item.get("name").and_then(|v| v.as_str()) else {
             continue;
         };
         let name = strip_control_chars(raw_name).trim().to_string();
-        if name.is_empty() {
+        if name.is_empty() || crate::config::unpack::is_non_chat_model_entry(&name, Some(item)) {
             continue;
         }
         let size_bytes = item.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -2975,28 +3103,31 @@ pub async fn select_best_model(
     };
     evaluated.clear();
 
-    let default_chosen_ctx = chosen
+    let mut chosen = chosen;
+    if ctx.is_none() && chosen.id == "lfm3-1.7b-gsq-1gb" {
+        if let Some(spec) = find_boot_model_spec("lfm3-1.7b-gsq-1gb") {
+            let was_authorized = chosen.authorized_fit;
+            for target_ctx in [LFM3_CTX_256K, LFM3_CTX_128K] {
+                if target_ctx <= chosen.context_length.unwrap_or(LFM3_CTX_64K) {
+                    break;
+                }
+                let promoted = compute_cohort_candidate(
+                    spec,
+                    &hw_ctx,
+                    cache_dir,
+                    preferred_kv,
+                    Some(target_ctx),
+                );
+                if promoted.hardware_fits && (!was_authorized || promoted.authorized_fit) {
+                    chosen = promoted;
+                    break;
+                }
+            }
+        }
+    }
+    let ctx_out = chosen
         .context_length
         .unwrap_or_else(|| resolve_boot_model_context(Some(&chosen.id), None));
-    let ctx_out = if ctx.is_some() {
-        default_chosen_ctx
-    } else if chosen.id == "lfm3-1.7b-gsq-1gb" {
-        if hw_ctx
-            .hw
-            .can_fit_cohort_model("lfm3-1.7b-gsq-1gb", LFM3_CTX_256K)
-        {
-            LFM3_CTX_256K
-        } else if hw_ctx
-            .hw
-            .can_fit_cohort_model("lfm3-1.7b-gsq-1gb", LFM3_CTX_128K)
-        {
-            LFM3_CTX_128K
-        } else {
-            LFM3_CTX_64K
-        }
-    } else {
-        default_chosen_ctx
-    };
 
     let mut guardrails = Vec::new();
     if !chosen.raw_behavior_gate_passed {
@@ -3047,14 +3178,55 @@ pub async fn select_best_model(
     }
 }
 
+/// Returns `true` when `raw` starts with a Windows drive-letter prefix (`C:\...` or `C:/...`),
+/// rejecting UNC paths (`\\server\share`) and URL schemes (`http://`).
+pub(crate) fn is_windows_drive_local_path(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+}
+
+/// Returns `true` when `raw` is a syntactically safe local `.gguf` filesystem path candidate
+/// for `--dry-run` / `--offline --dry-run` planning (POSIX `/path/to/m.gguf`, relative `m.gguf`
+/// or `dir/m.gguf`, or Windows drive path `C:\dir\m.gguf`), rejecting `..`, `://`, UNC `\\`,
+/// colons outside a drive-letter prefix (NTFS ADS or `owner/repo:file.gguf`), and control chars.
+pub(crate) fn is_valid_local_gguf_dry_run_path(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || !trimmed.to_ascii_lowercase().ends_with(".gguf")
+        || trimmed.contains("..")
+        || trimmed.contains("://")
+        || trimmed.starts_with("\\\\")
+        || trimmed.contains("\\\\")
+        || trimmed.chars().any(|c| c.is_control())
+    {
+        return false;
+    }
+    if is_windows_drive_local_path(trimmed) {
+        !trimmed[2..].contains(':')
+    } else {
+        !trimmed.contains('\\') && !trimmed.contains(':')
+    }
+}
+
+/// Returns `true` when an online `--dry-run` target should use the local cached `.gguf` planner
+/// rather than Hugging Face `owner/repo[:file.gguf]` online metadata resolution.
+pub(crate) fn should_use_online_local_gguf_dry_run_shortcut(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    is_valid_local_gguf_dry_run_path(trimmed)
+        && (!trimmed.contains('/') || Path::new(trimmed).exists())
+}
+
 /// Zero-network offline `--dry-run` planner for locally cached `.gguf` files or
 /// `owner/repo[:file.gguf]` specifications whose GGUF file is already cached in
 /// `target_dir` (`P2 #9c`).
 ///
 /// - Inspects the real on-disk `.gguf` header and streams its SHA-256 digest
 ///   without performing any network request.
-/// - Returns `Ok(None)` when `raw` is an uncached `owner/repo` so callers can
-///   return [`OfflineDryRunMetadataRequiredError`].
+/// - Returns `Ok(None)` when `raw` is an uncached local `.gguf` path, or
+///   [`OfflineDryRunMetadataRequiredError`] for an uncached `owner/repo`.
 pub fn resolve_offline_cached_gguf_plan(
     raw: &str,
     target_dir: &Path,
@@ -3063,6 +3235,8 @@ pub fn resolve_offline_cached_gguf_plan(
     if trimmed.is_empty()
         || trimmed.contains("..")
         || trimmed.contains("://")
+        || trimmed.starts_with("\\\\")
+        || trimmed.contains("\\\\")
         || trimmed.chars().any(|c| c.is_control())
     {
         return Ok(None);
@@ -3073,7 +3247,9 @@ pub fn resolve_offline_cached_gguf_plan(
             crate::boot::model::validate_safe_host_target_path(path)?;
             let meta = std::fs::symlink_metadata(path)
                 .with_context(|| format!("inspecting local GGUF `{}`", path.display()))?;
-            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            if crate::boot::model::metadata_is_symlink_or_reparse(&meta)
+                || !meta.file_type().is_file()
+            {
                 bail!(
                     "Refusing symlinked or non-regular GGUF path `{}`",
                     path.display()
@@ -3132,16 +3308,18 @@ pub fn resolve_offline_cached_gguf_plan(
         return Ok(None);
     }
 
-    // 2. Explicit local filesystem `.gguf` path (e.g. `/path/to/model.gguf` or `dir/model.gguf`)
-    if trimmed.to_ascii_lowercase().ends_with(".gguf") && !trimmed.contains(':') {
+    // 2. Explicit local filesystem `.gguf` path (POSIX `/path/to/model.gguf`, `dir/model.gguf`,
+    //    or Windows drive path `C:\Users\...\model.gguf`).
+    if is_valid_local_gguf_dry_run_path(trimmed) {
+        let fname = trimmed
+            .rsplit(['/', '\\'])
+            .next()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("Invalid local GGUF filename in `{trimmed}`"))?;
+        let clean_name = validate_safe_gguf_filename(fname)?;
         let candidate_path = Path::new(trimmed);
         crate::boot::model::validate_safe_host_target_path(candidate_path)?;
         if std::fs::symlink_metadata(candidate_path).is_ok() {
-            let fname = candidate_path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .ok_or_else(|| anyhow::anyhow!("Invalid local GGUF filename in `{trimmed}`"))?;
-            let clean_name = validate_safe_gguf_filename(fname)?;
             let model_id = clean_name.trim_end_matches(".gguf").to_string();
             return inspect_local_regular_gguf(candidate_path, model_id, clean_name).map(Some);
         }
@@ -3149,7 +3327,7 @@ pub fn resolve_offline_cached_gguf_plan(
     }
 
     // 3. `owner/repo:file.gguf` or `owner/repo` where the GGUF file is already cached in `target_dir`
-    if trimmed.contains('/') {
+    if trimmed.contains('/') && !is_windows_drive_local_path(trimmed) {
         let (raw_repo, raw_file_hint) = match trimmed.split_once(':') {
             Some((r, f)) => {
                 let ft = f.trim();
@@ -3169,7 +3347,9 @@ pub fn resolve_offline_cached_gguf_plan(
             if std::fs::symlink_metadata(&dest).is_ok() {
                 return inspect_local_regular_gguf(&dest, repo_id, clean_fh).map(Some);
             }
-            return Ok(None);
+            return Err(anyhow::Error::new(OfflineDryRunMetadataRequiredError {
+                repo_spec: trimmed.to_string(),
+            }));
         }
         // Check if `<repo_name>.gguf` is cached in `target_dir`
         if let Some(repo_tail) = repo_id.rsplit('/').next() {
@@ -3755,5 +3935,164 @@ mod offline_egress_tests {
             .expect("typed OfflineDryRunMetadataRequiredError");
         assert_eq!(typed.repo_spec, "acme/uncached-custom-model-GGUF");
         assert!(typed.to_string().contains("curated catalog slug"));
+    }
+
+    #[tokio::test]
+    async fn memoized_sha256_hash_skip_note_lfm3_recomputed_promotion_ollama_filter_and_win_paths()
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let gguf_path = tmp.path().join("custom_over_cap.gguf");
+        let gguf_bytes =
+            crate::engine::encode_synthetic_gguf_v3(&crate::engine::SyntheticGgufSpec {
+                architecture: "llama".into(),
+                name: "custom-over-cap".into(),
+                u32_kvs: vec![
+                    ("llama.context_length".into(), 4096),
+                    ("llama.block_count".into(), 2),
+                    ("llama.embedding_length".into(), 64),
+                    ("llama.feed_forward_length".into(), 128),
+                    ("llama.attention.head_count".into(), 2),
+                    ("llama.attention.head_count_kv".into(), 2),
+                    ("llama.attention.key_length".into(), 32),
+                    ("llama.attention.value_length".into(), 32),
+                ],
+                bool_kvs: vec![],
+                u32_array_kvs: vec![],
+                string_array_kvs: vec![],
+                tensors: vec![(
+                    "output_norm.weight".into(),
+                    vec![256],
+                    crate::engine::GgmlType::F32,
+                )],
+            });
+        std::fs::write(&gguf_path, &gguf_bytes).unwrap();
+        let pf = inspect_gguf_file(&gguf_path).unwrap();
+        let sz = std::fs::metadata(&gguf_path).unwrap().len();
+
+        // 1. Memoized `(PathBuf, len, mtime) -> sha256` computes digest only once across repeated scans!
+        let before_hashes = GGUF_SHA256_COMPUTE_COUNT.load(std::sync::atomic::Ordering::SeqCst);
+        let p1 = probe_regular_gguf_sha256_with_cap(
+            &gguf_path,
+            MAX_CATALOG_VERIFIED_HASH_BYTES,
+            Some(sz),
+        );
+        let after_first = GGUF_SHA256_COMPUTE_COUNT.load(std::sync::atomic::Ordering::SeqCst);
+        let p2 = probe_regular_gguf_sha256_with_cap(
+            &gguf_path,
+            MAX_CATALOG_VERIFIED_HASH_BYTES,
+            Some(sz),
+        );
+        let after_second = GGUF_SHA256_COMPUTE_COUNT.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(matches!(p1, LocalGgufDigestProbe::Digest(_)));
+        assert_eq!(p1, p2);
+        assert_eq!(after_first, before_hashes + 1);
+        assert_eq!(
+            after_second, after_first,
+            "second probe with unchanged (path, len, mtime) must hit in-process memo cache"
+        );
+
+        // 2. Non-catalog (and size-matched catalog) GGUFs above the inline scan cap return
+        //    `HashSkippedOverSizeCap` and NEVER emit a false SHA-256 tamper/mismatch warning!
+        let hw_ctx = resolve_hardware_and_disk(&ModelDiscoveryQuery {
+            cache_dir: tmp.path().to_path_buf(),
+            ..Default::default()
+        });
+        let skipped_cand =
+            build_local_gguf_candidate_with_cap(&gguf_path, &pf, sz, &hw_ctx, None, None, 16);
+        let note = skipped_cand.behavior_gate_note.as_deref().unwrap_or("");
+        assert!(
+            note.contains("skipped over size cap") && !note.contains("did not match pinned"),
+            "skipped inline hash must never emit false SHA-256 mismatch warning: {note}"
+        );
+
+        // 3. `select_best_model` LFM3 64k -> 256k/128k promotion recomputes `selected` and `required_ram_mb`!
+        let lfm3_256k_hw = HardwareProfile::from_json_str(
+            r#"{"os":"linux","arch":"x86_64","cpu_brand":"Test","cpu_cores":8,"cpu_isa":"X86Avx2Fma","ram_total_mb":16384,"ram_available_mb":6144,"ram_available_measured":true,"disk_available_mb":50000,"gpus":[]}"#,
+        )
+        .unwrap();
+        let sel_64k = select_best_model(
+            Some("lfm3"),
+            Some(LFM3_CTX_64K),
+            None,
+            Some(lfm3_256k_hw.clone()),
+            tmp.path(),
+        )
+        .await;
+        let sel_promoted =
+            select_best_model(Some("lfm3"), None, None, Some(lfm3_256k_hw), tmp.path()).await;
+        assert_eq!(sel_promoted.context_length, Some(LFM3_CTX_256K));
+        assert_eq!(
+            sel_promoted
+                .selected
+                .as_ref()
+                .and_then(|s| s.context_length),
+            Some(LFM3_CTX_256K),
+            "outcome.selected.context_length must match promoted 256k context"
+        );
+        assert_eq!(
+            sel_promoted.required_ram_mb,
+            sel_promoted.selected.as_ref().map(|s| s.required_ram_mb)
+        );
+        assert!(
+            sel_promoted.required_ram_mb.unwrap_or(0) > sel_64k.required_ram_mb.unwrap_or(0),
+            "256k promoted required_ram_mb ({:?}) must exceed 64k ({:?})",
+            sel_promoted.required_ram_mb,
+            sel_64k.required_ram_mb
+        );
+
+        // 4. `query_ollama_local_tags_at` filters embedding, reranker, and stub entries!
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            if let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf).await;
+                let body = serde_json::json!({
+                    "models": [
+                        { "name": "nomic-embed-text:latest", "size": 274000000, "details": { "family": "nomic-bert" } },
+                        { "name": "bge-reranker-large:latest", "size": 560000000 },
+                        { "name": "stub-ollama:latest", "size": 1000, "is_stub": true },
+                        { "name": "qwen2.5-coder:7b", "size": 4700000000u64, "context_length": 32768, "details": { "family": "qwen2" } }
+                    ]
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+        let ollama_rows =
+            query_ollama_local_tags_at(&format!("http://{addr}"), &hw_ctx, None).await;
+        assert_eq!(ollama_rows.len(), 1);
+        assert_eq!(ollama_rows[0].model_id, "qwen2.5-coder:7b");
+        srv.abort();
+
+        // 5. Windows local `.gguf` path validation allows `C:\...\model.gguf`, blocks UNC / `..` / `://` / `owner/repo:file.gguf`!
+        assert!(is_valid_local_gguf_dry_run_path(
+            r"C:\Users\RUNNER~1\AppData\Local\Temp\.tmp3PfY9k\models\old.gguf"
+        ));
+        assert!(should_use_online_local_gguf_dry_run_shortcut(
+            r"C:\Users\RUNNER~1\AppData\Local\Temp\.tmp3PfY9k\models\old.gguf"
+        ));
+        assert!(!is_valid_local_gguf_dry_run_path(
+            r"\\evil-server\share\m.gguf"
+        ));
+        assert!(!is_valid_local_gguf_dry_run_path(
+            r"C:\Users\..\secret.gguf"
+        ));
+        assert!(!is_valid_local_gguf_dry_run_path(
+            r"C:\Users\m.gguf:ads.gguf"
+        ));
+        assert!(!should_use_online_local_gguf_dry_run_shortcut(
+            "unsloth/functiongemma-270m-it-GGUF:functiongemma-270m-it-UD-Q6_K_XL.gguf"
+        ));
+        assert!(!should_use_online_local_gguf_dry_run_shortcut(
+            "acme/nonexistent-repo.gguf"
+        ));
     }
 }

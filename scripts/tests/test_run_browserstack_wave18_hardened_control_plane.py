@@ -5,12 +5,15 @@
 from __future__ import annotations
 
 import ast
+import io
 import json
 import pathlib
+import struct
 import sys
 import tempfile
 import tokenize
 import unittest
+import zipfile
 from typing import Any, Dict, List, Optional, Tuple
 
 SCRIPT_DIR = pathlib.Path(__file__).resolve().parent.parent
@@ -236,6 +239,45 @@ class Wave18HardenedControlPlaneRunnerTests(unittest.TestCase):
         self.assertFalse(parsed_bad["ipad_findings_abc_verified"])
 
     def test_04_ms8_artifact_sha256_binding_and_offline_audit_dir_pass_and_fail_closed(self) -> None:
+        def build_signed_v2_apk_bytes(payload_label: bytes, cert_der: bytes) -> bytes:
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zf:
+                zf.writestr("AndroidManifest.xml", b"manifest-" + payload_label)
+                zf.writestr("classes.dex", b"dex-" + payload_label)
+            raw_zip = buf.getvalue()
+            eocd_pos = raw_zip.rfind(b"PK\x05\x06")
+            cd_size, cd_offset = struct.unpack_from("<II", raw_zip, eocd_pos + 12)
+            cert_lp = struct.pack("<I", len(cert_der)) + cert_der
+            certs_seq = struct.pack("<I", len(cert_lp)) + cert_lp
+            signed_data = struct.pack("<III", 0, len(certs_seq), 0)
+            signed_data_full = signed_data[:8] + certs_seq + signed_data[8:]
+            signer = (
+                struct.pack("<I", len(signed_data_full))
+                + signed_data_full
+                + struct.pack("<I", 0)
+                + struct.pack("<I", 4)
+                + b"\x30\x82\x00\x00"
+            )
+            signers_seq = struct.pack("<I", len(signer)) + signer
+            v2_val = struct.pack("<I", len(signers_seq)) + signers_seq
+            pair = struct.pack("<QI", 4 + len(v2_val), 0x7109871A) + v2_val
+            block_size = len(pair) + 8 + 16
+            sig_block = (
+                struct.pack("<Q", block_size)
+                + pair
+                + struct.pack("<Q", block_size)
+                + b"APK Sig Block 42"
+            )
+            new_eocd = (
+                raw_zip[eocd_pos : eocd_pos + 16]
+                + struct.pack("<I", cd_offset + len(sig_block))
+                + raw_zip[eocd_pos + 20 :]
+            )
+            return raw_zip[:cd_offset] + sig_block + raw_zip[cd_offset:eocd_pos] + new_eocd
+
+        git_sha = "c3d4e5f6a1b20718293a4b5c6d7e8f9012345678"
+        cert_der = b"\x30\x82\x01\x22wave18-release-signing-cert-der-v2"
+
         with tempfile.TemporaryDirectory(prefix="sw_w18_test_") as td:
             root = pathlib.Path(td)
             pkg = root / "pkg"
@@ -246,18 +288,83 @@ class Wave18HardenedControlPlaneRunnerTests(unittest.TestCase):
             runner_zip = pkg / "SelfwareSubstrateRealDeviceUITests-Runner.zip"
             xcfw = pkg / "SelfwareCore.xcframework"
             (xcfw / "ios-arm64").mkdir(parents=True)
-            apk.write_bytes(b"android-apk-v0917")
-            test_apk.write_bytes(b"android-test-apk-v0917")
-            ipa.write_bytes(b"ios-ipa-v0917")
-            runner_zip.write_bytes(b"ios-runner-v0917")
+            apk.write_bytes(build_signed_v2_apk_bytes(b"android-apk-v0923", cert_der))
+            test_apk.write_bytes(build_signed_v2_apk_bytes(b"android-test-apk-v0923", cert_der))
+            ipa.write_bytes(b"ios-ipa-v0923")
+            runner_zip.write_bytes(b"ios-runner-v0923")
             (xcfw / "Info.plist").write_bytes(b"<plist>wave18</plist>")
             (xcfw / "ios-arm64" / "libselfware_mobile.a").write_bytes(b"arm64-archive")
 
             audit_in = root / "audit_in"
-            out_dir = root / "out_ok"
+            out_standalone = root / "out_standalone"
             for slot in wave18.WAVE18_SLOTS:
                 _populate_audit_device_dir(audit_in / slot.slot_id, slot=slot)
 
+            # 1. Standalone Wave 18 BrowserStack receipt honestly certifies only the physical-device UI suites
+            standalone_summary, _ = wave18.run_audit_dir_mode(
+                audit_in,
+                out_standalone,
+                android_apk=apk,
+                android_test_apk=test_apk,
+                ios_ipa=ipa,
+                ios_runner_zip=runner_zip,
+                xcframework=xcfw,
+                git_sha=git_sha,
+            )
+            subset_res = ms8.verify_receipt_bound_to_artifacts(
+                standalone_summary,
+                {"apk": apk, "android_test_apk": test_apk, "ipa": ipa},
+                required_artifacts=("apk", "android_test_apk", "ipa"),
+                required_suites=("android_instrumentation", "ios_ui_tests"),
+                expected_git_sha=git_sha,
+            )
+            self.assertTrue(subset_res["ok"], f"Standalone BrowserStack subset check failed: {subset_res}")
+            self.assertEqual(subset_res["decision"], ms8.DECISION_VERIFIED_CI_SUBSET)
+
+            missing_host_res = ms8.verify_receipt_bound_to_artifacts(
+                standalone_summary,
+                {"apk": apk, "android_test_apk": test_apk, "ipa": ipa, "xcframework": xcfw},
+                expected_git_sha=git_sha,
+            )
+            self.assertFalse(missing_host_res["ok"])
+            self.assertIn("missing_required_canonical_suite:rust_mobile_core", missing_host_res["errors"])
+
+            # 2. Full 4-artifact MS8 release certification passes when paired with verified upstream host suites
+            host_logs = root / "host_logs"
+            host_logs.mkdir()
+            rust_log = host_logs / "rust_mobile_core.log"
+            ignored_lines = "\n".join(
+                f"test {bench_name} ... ignored" for bench_name in ms8.ALLOWED_EXPLICIT_IGNORED_BENCHMARKS
+            )
+            rust_log.write_text(
+                f"running 46 tests\n{ignored_lines}\n"
+                f"test result: ok. 44 passed; 0 failed; {len(ms8.ALLOWED_EXPLICIT_IGNORED_BENCHMARKS)} ignored; 0 measured; 0 filtered out\n",
+                encoding="utf-8",
+            )
+            and_unit_log = host_logs / "android_unit_tests.log"
+            and_unit_log.write_text("BUILD SUCCESSFUL: 18 tests completed, 0 failed, 0 skipped\n", encoding="utf-8")
+            ios_unit_log = host_logs / "ios_unit_tests.log"
+            ios_unit_log.write_text("Executed 24 tests, with 0 failures (0 unexpected)\n", encoding="utf-8")
+
+            upstream_receipt = ms8.emit_artifact_bound_receipt(
+                root / "upstream_host_receipt.json",
+                {"apk": apk, "xcframework": xcfw},
+                {
+                    "rust_mobile_core": "passed",
+                    "android_unit_tests": "passed",
+                    "ios_unit_tests": "passed",
+                },
+                git_sha=git_sha,
+                suite_executed_tests={"android_unit_tests": 18, "ios_unit_tests": 24},
+                suite_ignored_tests={"android_unit_tests": 0, "ios_unit_tests": 0},
+                suite_log_paths={
+                    "rust_mobile_core": rust_log,
+                    "android_unit_tests": and_unit_log,
+                    "ios_unit_tests": ios_unit_log,
+                },
+            )
+
+            out_dir = root / "out_ok"
             summary, _ = wave18.run_audit_dir_mode(
                 audit_in,
                 out_dir,
@@ -266,6 +373,8 @@ class Wave18HardenedControlPlaneRunnerTests(unittest.TestCase):
                 ios_ipa=ipa,
                 ios_runner_zip=runner_zip,
                 xcframework=xcfw,
+                git_sha=git_sha,
+                upstream_receipt=upstream_receipt,
             )
             self.assertEqual(summary["trust_state"], "local_audit_verified")
             self.assertEqual(summary["devices_passing"], 4)
@@ -282,9 +391,25 @@ class Wave18HardenedControlPlaneRunnerTests(unittest.TestCase):
                     "ipa": ipa,
                     "xcframework": xcfw,
                 },
+                expected_git_sha=git_sha,
             )
             self.assertTrue(ms8_res["ok"], f"MS8 verification failed: {ms8_res}")
             self.assertEqual(ms8_res["decision"], ms8.DECISION_CERTIFIED_RELEASE)
+
+            # Upstream receipt from a different git SHA fails closed
+            bad_up = dict(upstream_receipt, git_sha="f" * 40)
+            with self.assertRaises(ValueError):
+                wave18.run_audit_dir_mode(
+                    audit_in,
+                    root / "out_bad_up",
+                    android_apk=apk,
+                    android_test_apk=test_apk,
+                    ios_ipa=ipa,
+                    ios_runner_zip=runner_zip,
+                    xcframework=xcfw,
+                    git_sha=git_sha,
+                    upstream_receipt=bad_up,
+                )
 
             # Frozen transition or non-zero egress fails closed
             bad_in = root / "audit_bad"

@@ -163,6 +163,16 @@ pub(crate) fn is_safe_git_revision(rev: &str) -> bool {
 }
 
 fn run_loader_script() -> Result<String> {
+    if crate::boot::offline_fallback::is_process_offline_mode()
+        || crate::boot::offline_fallback::env_flag_truthy("SELFWARE_OFFLINE")
+        || crate::boot::hf_hub::is_hf_offline_env()
+    {
+        return Err(crate::boot::offline_fallback::offline_egress_blocked_error(
+            "swebench_pro_dataset_download",
+            "https://huggingface.co/datasets/ScaleAI/SWE-bench_Pro",
+            "pass `--instances-jsonl <LOCAL_PATH>` to run SWE-bench Pro in `--offline` mode without downloading from Hugging Face",
+        ));
+    }
     let py = std::env::var("SELFWARE_PYTHON").unwrap_or_else(|_| "python3".to_string());
     let out = Command::new(&py)
         .sanitized_env()
@@ -210,3 +220,19 @@ pub fn coerce_string_list(value: &serde_json::Value) -> Vec<String> {
 #[cfg(test)]
 #[path = "../../../tests/unit/bench_harness/swebench_pro/dataset/dataset_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod a_p2_21_offline_dataset_tests {
+    use super::*;
+
+    #[test]
+    fn load_instances_without_local_jsonl_fails_closed_in_offline_mode() {
+        let _offline = crate::boot::offline_fallback::ScopedProcessOfflineMode::enter(true);
+        let err = load_instances(&[], 3, None)
+            .expect_err("HuggingFace dataset load must fail closed in --offline mode");
+        assert!(
+            err.to_string().contains("offline_egress_blocked"),
+            "unexpected err: {err}"
+        );
+    }
+}

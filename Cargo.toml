@@ -1,7 +1,7 @@
 [package]
 name = "selfware"
 default-run = "selfware"
-version = "0.9.22"
+version = "0.9.23"
 edition = "2021"
 license = "MIT"
 description = "Your personal AI workshop — software you own, software that lasts"
@@ -373,6 +373,12 @@ harness = false
 name = "visual_e2e"
 path = "tests/visual_e2e.rs"
 required-features = ["integration"]
+
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.dev.package.digest]
+opt-level = 3
 
 [profile.release]
 lto = "thin"

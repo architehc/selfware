@@ -33,7 +33,15 @@ fn valid_config_passes() {
 
 #[test]
 fn max_cost_usd_rejects_nonpositive_and_nonfinite() {
-    for bad in [0.0_f64, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+    for bad in [
+        0.0_f64,
+        -0.0_f64,
+        -1.0_f64,
+        -0.0001,
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    ] {
         let mut cfg = valid_config();
         cfg.agent.max_cost_usd = Some(bad);
         let err = cfg.validate().unwrap_err().to_string();
@@ -815,7 +823,23 @@ fn max_tokens_error_before_context_length() {
 // ──────────────────────────────────────────────
 
 #[test]
-fn max_wall_secs_rejects_sentinel_overflow() {
+fn max_wall_secs_rejects_zero_and_sentinel_overflow() {
+    let mut cfg = valid_config();
+    cfg.agent.max_wall_secs = Some(0);
+    let err = cfg.validate().unwrap_err().to_string();
+    assert!(
+        err.contains("max_wall_secs") && err.contains("omit the field for uncapped"),
+        "0 must be rejected with uncapped hint, got: {err}"
+    );
+
+    let mut cfg = valid_config();
+    cfg.agent.max_budget_tokens = Some(0);
+    let err = cfg.validate().unwrap_err().to_string();
+    assert!(
+        err.contains("max_budget_tokens") && err.contains("omit the field for uncapped"),
+        "max_budget_tokens=0 must be rejected with uncapped hint, got: {err}"
+    );
+
     // u64::MAX panics on `Instant + Duration` at the first billable request.
     let mut cfg = valid_config();
     cfg.agent.max_wall_secs = Some(u64::MAX);

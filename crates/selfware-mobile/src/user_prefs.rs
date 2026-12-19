@@ -17,20 +17,152 @@
 //!   `default_coder_target = "paired_lan"` NEVER overrides
 //!   [`PrivacyMode::SovereignDeviceOnly`].
 
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::{File, OpenOptions};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
+use crate::ed25519_mesh::ct_eq;
 use crate::micro_app::{check_safe_text_for_runtime, validate_hex_color};
 use crate::privacy::PrivacyMode;
 use crate::vault::{
     atomic_write_file_confined, confined_path_exists, ensure_private_dir_confined,
-    read_regular_file_confined, EncryptedVault, VaultError,
+    read_regular_file_confined, verify_confined_path_no_symlinks, EncryptedVault, VaultError,
 };
 use crate::voice_router::UserPreferenceTag;
+
+const MAX_PREFS_CAS_RETRIES: usize = 8;
+
+thread_local! {
+    static HELD_PREFS_LOCK_PATHS: RefCell<HashSet<PathBuf>> = RefCell::new(HashSet::new());
+}
+
+fn prefs_process_lock_table() -> &'static Mutex<HashMap<PathBuf, Arc<Mutex<()>>>> {
+    static TABLE: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    TABLE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct PrefsStoreLockGuard {
+    key_path: PathBuf,
+    is_outermost: bool,
+    file: Option<File>,
+    _mem_guard: Option<MutexGuard<'static, ()>>,
+}
+
+impl Drop for PrefsStoreLockGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(ref f) = self.file {
+            use std::os::fd::AsRawFd;
+            // SAFETY: `f` is a live open lockfile descriptor exclusively locked by this guard.
+            unsafe {
+                let _ = libc::flock(f.as_raw_fd(), libc::LOCK_UN);
+            }
+        }
+        self.file = None;
+        self._mem_guard = None;
+        if self.is_outermost {
+            HELD_PREFS_LOCK_PATHS.with(|held| {
+                held.borrow_mut().remove(&self.key_path);
+            });
+        }
+    }
+}
+
+fn acquire_prefs_flock_exclusive(
+    vault: &EncryptedVault,
+) -> Result<PrefsStoreLockGuard, UserPrefsError> {
+    let vault_root = vault.root_dir();
+    let prefs_dir = vault_root.join("prefs");
+    ensure_private_dir_confined(vault_root, &prefs_dir)?;
+    let raw_lock_path = prefs_dir.join(".user_prefs.lock");
+    verify_confined_path_no_symlinks(vault_root, &raw_lock_path, true)?;
+    let key_path = std::fs::canonicalize(&prefs_dir)
+        .unwrap_or(prefs_dir)
+        .join(".user_prefs.lock");
+
+    let already_held = HELD_PREFS_LOCK_PATHS.with(|held| held.borrow().contains(&key_path));
+    if already_held {
+        return Ok(PrefsStoreLockGuard {
+            key_path,
+            is_outermost: false,
+            file: None,
+            _mem_guard: None,
+        });
+    }
+
+    let arc_mu = {
+        let mut map = prefs_process_lock_table()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            map.entry(key_path.clone())
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
+    };
+    let raw_mem_guard = arc_mu.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: `arc_mu` lives inside `'static` `prefs_process_lock_table` and is never dropped,
+    // and `_mem_guard` is dropped before `PrefsStoreLockGuard::drop` returns.
+    let static_mem_guard: MutexGuard<'static, ()> = unsafe {
+        std::mem::transmute::<MutexGuard<'_, ()>, MutexGuard<'static, ()>>(raw_mem_guard)
+    };
+
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600)
+            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+    }
+    let file = opts.open(&raw_lock_path).map_err(|e| VaultError::Io {
+        path: raw_lock_path.display().to_string(),
+        reason: format!("failed opening user_prefs advisory lockfile: {e}"),
+    })?;
+
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        loop {
+            // SAFETY: `file` owns a live open descriptor.
+            let r = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+            if r == 0 {
+                break;
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(UserPrefsError::Vault(VaultError::Io {
+                path: raw_lock_path.display().to_string(),
+                reason: format!("flock(LOCK_EX) failed on user_prefs lockfile: {err}"),
+            }));
+        }
+    }
+
+    HELD_PREFS_LOCK_PATHS.with(|held| {
+        held.borrow_mut().insert(key_path.clone());
+    });
+
+    Ok(PrefsStoreLockGuard {
+        key_path,
+        is_outermost: true,
+        file: Some(file),
+        _mem_guard: Some(static_mem_guard),
+    })
+}
+
+#[derive(Debug, Clone)]
+struct PrefsCasToken {
+    expected_revision: u64,
+    expected_raw_sha256: Option<[u8; 32]>,
+}
 
 /// AES-256-GCM Associated Authenticated Data label binding `user_prefs_v1.enc`.
 pub const USER_PREFS_AAD: &str = "selfware-mobile:v1:user-prefs";
@@ -98,6 +230,12 @@ pub enum UserPrefsError {
     /// Underlying encrypted vault persistence error.
     #[error("vault preference storage error: {0}")]
     Vault(#[from] VaultError),
+    /// Compare-and-swap conflict detected when concurrent preference writers collided.
+    #[error("preference store CAS conflict: {reason}")]
+    CasConflict {
+        /// Diagnostic detail.
+        reason: String,
+    },
     /// JSON codec error while serializing or deserializing preferences.
     #[error("preference JSON codec error: {0}")]
     Json(#[from] serde_json::Error),
@@ -364,7 +502,9 @@ impl UserPreferencesStore {
         out
     }
 
-    /// Validate, update, and crash-atomically persist a single preference key inside `vault`.
+    /// Validate, rebase onto the latest on-disk preferences under an exclusive advisory `flock`
+    /// and generation/digest CAS check (`§4.1`), and crash-atomically persist a single preference
+    /// key inside `vault` so concurrent handles or processes never clobber sibling updates.
     pub fn set(
         &mut self,
         vault: &EncryptedVault,
@@ -372,40 +512,61 @@ impl UserPreferencesStore {
         value: &str,
     ) -> Result<PrefMutationReceipt, UserPrefsError> {
         let (canonical, normalized) = validate_pref_key_value(key, value)?;
-        let previous_value = get_field_str(&self.prefs, canonical);
-        if previous_value == normalized {
-            return Ok(PrefMutationReceipt {
-                op: "set".to_string(),
-                key: canonical.to_string(),
-                previous_value,
-                new_value: normalized,
-                mutated: false,
-                revision: self.prefs.revision,
-                pref_wire_tag: self.prefs.to_compact_wire_tag(),
-                cloud_egress_bytes: 0,
-            });
+
+        for _attempt in 0..MAX_PREFS_CAS_RETRIES {
+            let _lock = acquire_prefs_flock_exclusive(vault)?;
+            let (disk_opt, cas) = load_preferences_with_cas(vault)?;
+            let base = match disk_opt {
+                Some(disk_prefs) => disk_prefs,
+                None => self.prefs.clone(),
+            };
+            let previous_value = get_field_str(&base, canonical);
+            if previous_value == normalized {
+                self.prefs = base;
+                return Ok(PrefMutationReceipt {
+                    op: "set".to_string(),
+                    key: canonical.to_string(),
+                    previous_value,
+                    new_value: normalized,
+                    mutated: false,
+                    revision: self.prefs.revision,
+                    pref_wire_tag: self.prefs.to_compact_wire_tag(),
+                    cloud_egress_bytes: 0,
+                });
+            }
+
+            let mut candidate = base;
+            apply_field_str(&mut candidate, canonical, &normalized);
+            candidate.revision = cas
+                .expected_revision
+                .max(candidate.revision)
+                .saturating_add(1);
+            match persist_preferences_cas(vault, &candidate, &cas) {
+                Ok(()) => {
+                    self.prefs = candidate;
+                    return Ok(PrefMutationReceipt {
+                        op: "set".to_string(),
+                        key: canonical.to_string(),
+                        previous_value,
+                        new_value: normalized,
+                        mutated: true,
+                        revision: self.prefs.revision,
+                        pref_wire_tag: self.prefs.to_compact_wire_tag(),
+                        cloud_egress_bytes: 0,
+                    });
+                }
+                Err(UserPrefsError::CasConflict { .. }) => continue,
+                Err(e) => return Err(e),
+            }
         }
-
-        let mut candidate = self.prefs.clone();
-        apply_field_str(&mut candidate, canonical, &normalized);
-        candidate.revision = candidate.revision.saturating_add(1);
-        persist_preferences(vault, &candidate)?;
-        self.prefs = candidate;
-
-        Ok(PrefMutationReceipt {
-            op: "set".to_string(),
-            key: canonical.to_string(),
-            previous_value,
-            new_value: normalized,
-            mutated: true,
-            revision: self.prefs.revision,
-            pref_wire_tag: self.prefs.to_compact_wire_tag(),
-            cloud_egress_bytes: 0,
+        Err(UserPrefsError::CasConflict {
+            reason: "exceeded CAS retry ceiling while updating user preferences".to_string(),
         })
     }
 
     /// Reset either one closed-set key (including alias `"lang"`) or `"all"` preferences back
-    /// to deterministic defaults, persisting atomically to `vault` when any value changes.
+    /// to deterministic defaults under an exclusive advisory `flock` + generation/digest CAS check,
+    /// persisting atomically to `vault` when any value changes.
     pub fn reset(
         &mut self,
         vault: &EncryptedVault,
@@ -416,77 +577,114 @@ impl UserPreferencesStore {
         let defaults = UserPreferences::default();
 
         if trimmed_lower == "all" {
-            let previous_tag = self.prefs.to_compact_wire_tag();
-            let mut candidate = defaults;
-            let changed = candidate.units != self.prefs.units
-                || candidate.currency != self.prefs.currency
-                || candidate.locale != self.prefs.locale
-                || candidate.theme != self.prefs.theme
-                || candidate.accent_hex != self.prefs.accent_hex
-                || candidate.quiet_hours != self.prefs.quiet_hours
-                || candidate.thermal_policy != self.prefs.thermal_policy
-                || candidate.default_coder_target != self.prefs.default_coder_target;
+            for _attempt in 0..MAX_PREFS_CAS_RETRIES {
+                let _lock = acquire_prefs_flock_exclusive(vault)?;
+                let (disk_opt, cas) = load_preferences_with_cas(vault)?;
+                let base = match disk_opt {
+                    Some(disk_prefs) => disk_prefs,
+                    None => self.prefs.clone(),
+                };
+                let previous_tag = base.to_compact_wire_tag();
+                let mut candidate = defaults.clone();
+                let changed = candidate.units != base.units
+                    || candidate.currency != base.currency
+                    || candidate.locale != base.locale
+                    || candidate.theme != base.theme
+                    || candidate.accent_hex != base.accent_hex
+                    || candidate.quiet_hours != base.quiet_hours
+                    || candidate.thermal_policy != base.thermal_policy
+                    || candidate.default_coder_target != base.default_coder_target;
 
-            if !changed {
-                return Ok(PrefMutationReceipt {
-                    op: "reset".to_string(),
-                    key: "all".to_string(),
-                    previous_value: previous_tag.clone(),
-                    new_value: previous_tag.clone(),
-                    mutated: false,
-                    revision: self.prefs.revision,
-                    pref_wire_tag: previous_tag,
-                    cloud_egress_bytes: 0,
-                });
+                if !changed {
+                    self.prefs = base;
+                    return Ok(PrefMutationReceipt {
+                        op: "reset".to_string(),
+                        key: "all".to_string(),
+                        previous_value: previous_tag.clone(),
+                        new_value: previous_tag.clone(),
+                        mutated: false,
+                        revision: self.prefs.revision,
+                        pref_wire_tag: previous_tag,
+                        cloud_egress_bytes: 0,
+                    });
+                }
+
+                candidate.revision = cas.expected_revision.max(base.revision).saturating_add(1);
+                match persist_preferences_cas(vault, &candidate, &cas) {
+                    Ok(()) => {
+                        self.prefs = candidate;
+                        let new_tag = self.prefs.to_compact_wire_tag();
+                        return Ok(PrefMutationReceipt {
+                            op: "reset".to_string(),
+                            key: "all".to_string(),
+                            previous_value: previous_tag,
+                            new_value: new_tag.clone(),
+                            mutated: true,
+                            revision: self.prefs.revision,
+                            pref_wire_tag: new_tag,
+                            cloud_egress_bytes: 0,
+                        });
+                    }
+                    Err(UserPrefsError::CasConflict { .. }) => continue,
+                    Err(e) => return Err(e),
+                }
             }
-
-            candidate.revision = self.prefs.revision.saturating_add(1);
-            persist_preferences(vault, &candidate)?;
-            self.prefs = candidate;
-            let new_tag = self.prefs.to_compact_wire_tag();
-            return Ok(PrefMutationReceipt {
-                op: "reset".to_string(),
-                key: "all".to_string(),
-                previous_value: previous_tag,
-                new_value: new_tag.clone(),
-                mutated: true,
-                revision: self.prefs.revision,
-                pref_wire_tag: new_tag,
-                cloud_egress_bytes: 0,
+            return Err(UserPrefsError::CasConflict {
+                reason: "exceeded CAS retry ceiling while resetting all user preferences"
+                    .to_string(),
             });
         }
 
         let canonical = canonicalize_pref_key(key)?;
         let default_val = get_field_str(&defaults, canonical);
-        let previous_value = get_field_str(&self.prefs, canonical);
-        if previous_value == default_val {
-            return Ok(PrefMutationReceipt {
-                op: "reset".to_string(),
-                key: canonical.to_string(),
-                previous_value,
-                new_value: default_val,
-                mutated: false,
-                revision: self.prefs.revision,
-                pref_wire_tag: self.prefs.to_compact_wire_tag(),
-                cloud_egress_bytes: 0,
-            });
+        for _attempt in 0..MAX_PREFS_CAS_RETRIES {
+            let _lock = acquire_prefs_flock_exclusive(vault)?;
+            let (disk_opt, cas) = load_preferences_with_cas(vault)?;
+            let base = match disk_opt {
+                Some(disk_prefs) => disk_prefs,
+                None => self.prefs.clone(),
+            };
+            let previous_value = get_field_str(&base, canonical);
+            if previous_value == default_val {
+                self.prefs = base;
+                return Ok(PrefMutationReceipt {
+                    op: "reset".to_string(),
+                    key: canonical.to_string(),
+                    previous_value,
+                    new_value: default_val,
+                    mutated: false,
+                    revision: self.prefs.revision,
+                    pref_wire_tag: self.prefs.to_compact_wire_tag(),
+                    cloud_egress_bytes: 0,
+                });
+            }
+
+            let mut candidate = base;
+            apply_field_str(&mut candidate, canonical, &default_val);
+            candidate.revision = cas
+                .expected_revision
+                .max(candidate.revision)
+                .saturating_add(1);
+            match persist_preferences_cas(vault, &candidate, &cas) {
+                Ok(()) => {
+                    self.prefs = candidate;
+                    return Ok(PrefMutationReceipt {
+                        op: "reset".to_string(),
+                        key: canonical.to_string(),
+                        previous_value,
+                        new_value: default_val,
+                        mutated: true,
+                        revision: self.prefs.revision,
+                        pref_wire_tag: self.prefs.to_compact_wire_tag(),
+                        cloud_egress_bytes: 0,
+                    });
+                }
+                Err(UserPrefsError::CasConflict { .. }) => continue,
+                Err(e) => return Err(e),
+            }
         }
-
-        let mut candidate = self.prefs.clone();
-        apply_field_str(&mut candidate, canonical, &default_val);
-        candidate.revision = candidate.revision.saturating_add(1);
-        persist_preferences(vault, &candidate)?;
-        self.prefs = candidate;
-
-        Ok(PrefMutationReceipt {
-            op: "reset".to_string(),
-            key: canonical.to_string(),
-            previous_value,
-            new_value: default_val,
-            mutated: true,
-            revision: self.prefs.revision,
-            pref_wire_tag: self.prefs.to_compact_wire_tag(),
-            cloud_egress_bytes: 0,
+        Err(UserPrefsError::CasConflict {
+            reason: "exceeded CAS retry ceiling while resetting user preference".to_string(),
         })
     }
 
@@ -798,15 +996,68 @@ fn prefs_file_path(vault: &EncryptedVault) -> PathBuf {
     vault.root_dir().join("prefs").join(USER_PREFS_FILENAME)
 }
 
-fn persist_preferences(
+fn load_preferences_with_cas(
+    vault: &EncryptedVault,
+) -> Result<(Option<UserPreferences>, PrefsCasToken), UserPrefsError> {
+    let path = prefs_file_path(vault);
+    if !confined_path_exists(vault.root_dir(), &path)? {
+        return Ok((
+            None,
+            PrefsCasToken {
+                expected_revision: 0,
+                expected_raw_sha256: None,
+            },
+        ));
+    }
+    let raw = read_regular_file_confined(vault.root_dir(), &path)?;
+    let mut raw_sha = [0u8; 32];
+    raw_sha.copy_from_slice(&Sha256::digest(&raw));
+    let plaintext =
+        Zeroizing::new(vault.decrypt_scoped_bytes(USER_PREFS_AAD, &raw, USER_PREFS_FILENAME)?);
+    crate::vault::check_json_schema_version(
+        &plaintext,
+        USER_PREFS_FILENAME,
+        USER_PREFS_SCHEMA_VERSION,
+    )?;
+    let prefs: UserPreferences = serde_json::from_slice(&plaintext)?;
+    prefs.validate_all()?;
+    let cas = PrefsCasToken {
+        expected_revision: prefs.revision,
+        expected_raw_sha256: Some(raw_sha),
+    };
+    Ok((Some(prefs), cas))
+}
+
+fn persist_preferences_cas(
     vault: &EncryptedVault,
     prefs: &UserPreferences,
+    cas: &PrefsCasToken,
 ) -> Result<(), UserPrefsError> {
     let prefs_dir = vault.root_dir().join("prefs");
     ensure_private_dir_confined(vault.root_dir(), &prefs_dir)?;
+    let path = prefs_file_path(vault);
+    let live_sha = if confined_path_exists(vault.root_dir(), &path)? {
+        let live_raw = read_regular_file_confined(vault.root_dir(), &path)?;
+        let mut sha = [0u8; 32];
+        sha.copy_from_slice(&Sha256::digest(&live_raw));
+        Some(sha)
+    } else {
+        None
+    };
+    let cas_ok = match (&cas.expected_raw_sha256, &live_sha) {
+        (None, None) => true,
+        (Some(exp), Some(cur)) => ct_eq(exp, cur),
+        _ => false,
+    };
+    if !cas_ok {
+        return Err(UserPrefsError::CasConflict {
+            reason: "user_prefs_v1.enc ciphertext digest changed between read and write"
+                .to_string(),
+        });
+    }
     let plaintext = Zeroizing::new(serde_json::to_vec(prefs)?);
     let ciphertext = vault.encrypt_scoped_bytes(USER_PREFS_AAD, &plaintext)?;
-    atomic_write_file_confined(vault.root_dir(), &prefs_file_path(vault), &ciphertext)?;
+    atomic_write_file_confined(vault.root_dir(), &path, &ciphertext)?;
     Ok(())
 }
 
@@ -1063,5 +1314,83 @@ mod tests {
                 ..
             }))
         ));
+    }
+
+    #[test]
+    fn multi_handle_concurrent_preference_sets_and_resets_converge_without_clobber() {
+        use std::sync::{Arc, Barrier};
+
+        let dir = PrefsTempDir::new("concurrent_cas");
+        let key = *EncryptedVault::generate_device_key();
+        // Initialize vault root once so all 8 handles open the same vault key epoch cleanly.
+        let _init = EncryptedVault::open(&dir.0, key).expect("init vault");
+        drop(_init);
+
+        let updates: &[(&str, &str)] = &[
+            ("units", "imperial"),
+            ("currency", "CZK"),
+            ("locale", "cs"),
+            ("theme", "hc"),
+            ("accent_hex", "#123456"),
+            ("quiet_hours", "21:45-06:15"),
+            ("thermal_policy", "cool_first"),
+            ("default_coder_target", "paired_lan"),
+        ];
+
+        let root_arc = Arc::new(dir.0.clone());
+        let barrier = Arc::new(Barrier::new(updates.len()));
+        let mut handles = Vec::with_capacity(updates.len());
+
+        for &(k, v) in updates {
+            let root_cl = Arc::clone(&root_arc);
+            let bar = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                // Each thread opens its own independent `EncryptedVault` AND stale `UserPreferencesStore`!
+                let vault_h = EncryptedVault::open(&*root_cl, key).expect("open worker vault");
+                let mut store_h =
+                    UserPreferencesStore::load_or_default(&vault_h).expect("load_or_default");
+                bar.wait();
+                let receipt = store_h.set(&vault_h, k, v).expect("concurrent set");
+                assert!(receipt.mutated);
+            }));
+        }
+
+        for h in handles {
+            h.join().expect("worker panicked");
+        }
+
+        let check_vault = EncryptedVault::open(&dir.0, key).expect("open check");
+        let converged =
+            UserPreferencesStore::load_or_default(&check_vault).expect("load converged");
+        assert_eq!(converged.revision(), updates.len() as u64);
+        assert_eq!(converged.get("units").unwrap(), "imperial");
+        assert_eq!(converged.get("currency").unwrap(), "CZK");
+        assert_eq!(converged.get("locale").unwrap(), "cs");
+        assert_eq!(converged.get("theme").unwrap(), "hc");
+        assert_eq!(converged.get("accent_hex").unwrap(), "#123456");
+        assert_eq!(converged.get("quiet_hours").unwrap(), "21:45-06:15");
+        assert_eq!(converged.get("thermal_policy").unwrap(), "cool_first");
+        assert_eq!(converged.get("default_coder_target").unwrap(), "paired_lan");
+
+        // Two independent stale handles updating + resetting distinct keys sequentially also preserve each other's state!
+        let mut stale_a =
+            UserPreferencesStore::load_or_default(&check_vault).expect("load stale_a");
+        let mut stale_b =
+            UserPreferencesStore::load_or_default(&check_vault).expect("load stale_b");
+        stale_a
+            .set(&check_vault, "currency", "EUR")
+            .expect("stale_a set EUR");
+        stale_b
+            .reset(&check_vault, "quiet_hours")
+            .expect("stale_b reset quiet_hours");
+
+        let final_store = UserPreferencesStore::load_or_default(&check_vault).expect("load final");
+        assert_eq!(
+            final_store.get("currency").unwrap(),
+            "EUR",
+            "stale_b reset must not revert stale_a currency update"
+        );
+        assert_eq!(final_store.get("quiet_hours").unwrap(), "off");
+        assert_eq!(final_store.revision(), (updates.len() + 2) as u64);
     }
 }

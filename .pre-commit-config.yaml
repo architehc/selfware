@@ -1,60 +1,62 @@
 # Pre-commit hooks for selfware
 # Install: pip install pre-commit && pre-commit install
+# Every Rust stop-the-line gate step delegates to scripts/install-hooks.sh --step
+# so .git/hooks/pre-commit and .pre-commit-config.yaml share one canonical flow.
 
 repos:
   - repo: local
     hooks:
       - id: disk-guard-check
         name: disk space guard (pre-flight)
-        entry: bash scripts/disk_guard.sh check
+        entry: sh scripts/install-hooks.sh --step disk-guard-check
         language: system
-        types: [rust]
+        always_run: true
         pass_filenames: false
 
       - id: cargo-fmt
-        name: cargo fmt
-        entry: cargo fmt -- --check
+        name: cargo fmt (workspace + zed-extension)
+        entry: sh scripts/install-hooks.sh --step fmt
         language: system
-        types: [rust]
+        always_run: true
         pass_filenames: false
 
       - id: cargo-clippy
-        name: cargo clippy
-        entry: cargo clippy --all-targets -- -D warnings
+        name: cargo clippy (root + selfware-mobile + selfware-web + zed-extension)
+        entry: sh scripts/install-hooks.sh --step clippy
         language: system
-        types: [rust]
+        always_run: true
         pass_filenames: false
 
       - id: cargo-doc
         name: cargo doc (-D warnings, as the CI Documentation job)
-        entry: sh -c 'RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --features extras'
+        entry: sh scripts/install-hooks.sh --step doc
         language: system
-        types: [rust]
+        always_run: true
         pass_filenames: false
 
       - id: cargo-test
         name: cargo test
-        entry: sh -c "unset GIT_INDEX_FILE GIT_DIR GIT_WORK_TREE && cargo test --lib"
+        entry: sh scripts/install-hooks.sh --step test
         language: system
-        types: [rust]
+        always_run: true
         pass_filenames: false
 
       - id: cargo-check
-        name: cargo check
-        entry: cargo check --all-targets
+        name: cargo check (workspace)
+        entry: sh scripts/install-hooks.sh --step check
         language: system
-        types: [rust]
+        always_run: true
         pass_filenames: false
 
       - id: disk-guard-sweep
         name: disk space guard (post-test artifact sweep)
-        entry: bash scripts/disk_guard.sh sweep --drop-test-bins
+        entry: sh scripts/install-hooks.sh --step disk-guard-sweep
         language: system
-        types: [rust]
+        always_run: true
         pass_filenames: false
 
   - repo: https://github.com/pre-commit/pre-commit-hooks
-    rev: v4.5.0
+    rev: c4a0b883114b00d8d76b479c820ce7950211c99b  # v4.5.0
     hooks:
       - id: trailing-whitespace
       - id: end-of-file-fixer

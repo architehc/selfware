@@ -36,12 +36,20 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::ed25519_mesh::{
+    canonicalize_hardware_key_provenance, ct_eq, ed25519_public_key, ed25519_sign, ed25519_verify,
+    hex_decode, hex_encode, is_valid_ed25519_public_key, p256_encode_der_signature,
+    p256_normalize_uncompressed_pubkey, p256_public_key_uncompressed, p256_sign_sha256_rfc6979,
+    p256_verify_sha256, BIOMETRIC_ALG_P256_ECDSA_SHA256, ED25519_PUBLIC_KEY_LEN,
+    ED25519_SIGNATURE_LEN,
+};
 use crate::health_diagnostics::{
     HealthDiagnosticsError, HkdfSha256AesGcmPqAdapter, PostQuantumRecoveryProvider,
 };
 use crate::vault::{
     atomic_write_file_confined, confined_path_exists, ensure_private_dir_confined,
-    read_regular_file_confined, wipe_tree_recursive, EncryptedVault, VaultError,
+    read_regular_file_confined, wipe_tree_recursive, EncryptedVault,
+    EnrolledHardwareBiometricRecord, VaultError, VaultLockMode,
 };
 
 /// Human-readable Bech32m prefix for offline Selfware Post-Quantum Recovery Keys (`swpq1...`).
@@ -108,6 +116,34 @@ pub enum PqIdentityError {
     /// Underlying encrypted vault storage or I/O error.
     #[error("encrypted vault identity persistence error: {0}")]
     VaultError(String),
+    /// Optimistic compare-and-swap conflict on persisted PQ identity state.
+    #[error(
+        "post-quantum identity CAS conflict: expected fingerprint {expected:?}, actual {actual:?}"
+    )]
+    CasConflict {
+        /// Expected recovery fingerprint (`None` when expecting no existing identity).
+        expected: Option<String>,
+        /// Actual persisted recovery fingerprint (`None` when absent).
+        actual: Option<String>,
+    },
+    /// Enrolled-key cryptographic biometric receipt verification failed.
+    #[error("{code}: {reason}")]
+    BiometricVerificationFailed {
+        /// Canonical machine-readable error code (`"biometric_signature_invalid"`, `"biometric_timestamp_invalid"`, etc.).
+        code: &'static str,
+        /// Human-readable diagnostic detail.
+        reason: String,
+    },
+}
+
+impl PqIdentityError {
+    /// Return a machine-readable biometric failure code when applicable.
+    pub const fn biometric_error_code(&self) -> Option<&'static str> {
+        match self {
+            Self::BiometricVerificationFailed { code, .. } => Some(code),
+            _ => None,
+        }
+    }
 }
 
 impl From<VaultError> for PqIdentityError {
@@ -240,6 +276,18 @@ pub struct PqIdentityMaterial {
     public: PqDeviceIdentityPublic,
 }
 
+impl std::fmt::Debug for PqIdentityMaterial {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PqIdentityMaterial")
+            .field("root_pq", &"[REDACTED]")
+            .field("vault_backup_key", &"[REDACTED]")
+            .field("ml_kem_768_seed", &"[REDACTED]")
+            .field("ml_dsa_65_seed", &"[REDACTED]")
+            .field("public", &self.public)
+            .finish()
+    }
+}
+
 impl Drop for PqIdentityMaterial {
     fn drop(&mut self) {
         self.root_pq.zeroize();
@@ -278,14 +326,24 @@ impl PqIdentityMaterial {
         let dk = MlKemDecapsulationKey::<MlKem768>::from_seed(kem_seed_arr);
         let ek_bytes = dk.encapsulation_key().to_bytes();
         let ek_slice: &[u8] = ek_bytes.as_slice();
-        debug_assert_eq!(ek_slice.len(), ML_KEM_768_EK_BYTES);
+        if ek_slice.len() != ML_KEM_768_EK_BYTES {
+            return Err(PqIdentityError::CryptoVerificationFailed(format!(
+                "derived ML-KEM-768 encapsulation key length {} != {ML_KEM_768_EK_BYTES}",
+                ek_slice.len()
+            )));
+        }
 
         let dsa_seed_arr = MlDsaSeed::try_from(ml_dsa_65_seed.as_slice())
             .map_err(|_| PqIdentityError::WeakOrInvalidRoot)?;
         let sk = MlDsaSigningKey::<MlDsa65>::from_seed(&dsa_seed_arr);
         let vk_bytes = sk.verifying_key().encode();
         let vk_slice: &[u8] = vk_bytes.as_slice();
-        debug_assert_eq!(vk_slice.len(), ML_DSA_65_VK_BYTES);
+        if vk_slice.len() != ML_DSA_65_VK_BYTES {
+            return Err(PqIdentityError::CryptoVerificationFailed(format!(
+                "derived ML-DSA-65 verifying key length {} != {ML_DSA_65_VK_BYTES}",
+                vk_slice.len()
+            )));
+        }
 
         let recovery_fingerprint_hex = hex::encode(recovery_fingerprint);
         let did_swpq1 = format!("did:swpq1:{recovery_fingerprint_hex}");
@@ -336,33 +394,70 @@ impl PqIdentityMaterial {
         &self.vault_backup_key
     }
 
-    /// Load an existing hardware-vault-sealed PQ identity or provision a fresh device-unique one.
+    /// Read an existing hardware-vault-sealed PQ identity under a shared advisory OS `flock`
+    /// without provisioning or mutating the vault (`Ok(None)` when absent).
+    pub fn load_existing_in_vault(vault: &EncryptedVault) -> Result<Option<Self>, PqIdentityError> {
+        let _guard = vault.acquire_flock(VaultLockMode::Shared)?;
+        Self::load_existing_unlocked(vault)
+    }
+
+    fn load_existing_unlocked(vault: &EncryptedVault) -> Result<Option<Self>, PqIdentityError> {
+        let path = identity_root_path(vault);
+        if !confined_path_exists(vault.root_dir(), &path)? {
+            return Ok(None);
+        }
+        let blob = read_regular_file_confined(vault.root_dir(), &path)?;
+        let plain = Zeroizing::new(vault.decrypt_scoped_bytes(
+            VAULT_IDENTITY_AAD,
+            &blob,
+            PQ_ROOT_FILENAME,
+        )?);
+        if plain.len() != 32 {
+            return Err(PqIdentityError::WeakOrInvalidRoot);
+        }
+        let mut root = Zeroizing::new([0u8; 32]);
+        root.copy_from_slice(&plain);
+        Self::from_root_bytes(root).map(Some)
+    }
+
+    fn persist_unlocked(&self, vault: &EncryptedVault) -> Result<(), PqIdentityError> {
+        let id_dir = vault.root_dir().join("identity");
+        ensure_private_dir_confined(vault.root_dir(), &id_dir)?;
+        let path = identity_root_path(vault);
+        let blob = vault.encrypt_scoped_bytes(VAULT_IDENTITY_AAD, &*self.root_pq)?;
+        atomic_write_file_confined(vault.root_dir(), &path, &blob)?;
+        let verified = Self::load_existing_unlocked(vault)?.ok_or_else(|| {
+            PqIdentityError::VaultError(
+                "post-persist read-back verification found missing pq_root_v2.enc".to_string(),
+            )
+        })?;
+        if !ct_eq(
+            verified.public.recovery_fingerprint_hex.as_bytes(),
+            self.public.recovery_fingerprint_hex.as_bytes(),
+        ) {
+            return Err(PqIdentityError::VaultError(
+                "post-persist read-back verification fingerprint mismatch".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Load an existing hardware-vault-sealed PQ identity or atomically provision a fresh
+    /// device-unique one while holding an exclusive advisory OS `flock` (`<vault>/.vault.lock`).
     pub fn load_or_create_in_vault(
         vault: &EncryptedVault,
     ) -> Result<(Self, bool), PqIdentityError> {
-        let path = identity_root_path(vault);
-        if confined_path_exists(vault.root_dir(), &path)? {
-            let blob = read_regular_file_confined(vault.root_dir(), &path)?;
-            let plain = Zeroizing::new(vault.decrypt_scoped_bytes(
-                VAULT_IDENTITY_AAD,
-                &blob,
-                PQ_ROOT_FILENAME,
-            )?);
-            if plain.len() != 32 {
-                return Err(PqIdentityError::WeakOrInvalidRoot);
-            }
-            let mut root = Zeroizing::new([0u8; 32]);
-            root.copy_from_slice(&plain);
-            let mat = Self::from_root_bytes(root)?;
-            Ok((mat, false))
-        } else {
-            let mat = Self::generate_random()?;
-            mat.persist_to_vault(vault)?;
-            Ok((mat, true))
+        let _guard = vault.acquire_flock(VaultLockMode::Exclusive)?;
+        if let Some(existing) = Self::load_existing_unlocked(vault)? {
+            return Ok((existing, false));
         }
+        let mat = Self::generate_random()?;
+        mat.persist_unlocked(vault)?;
+        Ok((mat, true))
     }
 
-    /// Recover a deterministic PQ identity from `swpq1...` and seal it into `vault`.
+    /// Recover a deterministic PQ identity from `swpq1...` and seal it into `vault` under an
+    /// exclusive advisory OS `flock`.
     pub fn recover_into_vault(
         vault: &EncryptedVault,
         swpq_key: &str,
@@ -372,15 +467,53 @@ impl PqIdentityMaterial {
         Ok(mat)
     }
 
+    /// Compare-and-swap variant of [`Self::recover_into_vault`] verifying that the currently
+    /// persisted vault identity matches `expected_prev_fingerprint_hex` (`None` when expecting an
+    /// uninitialized/shredded identity slot) atomically under `<vault>/.vault.lock`.
+    pub fn recover_into_vault_cas(
+        vault: &EncryptedVault,
+        swpq_key: &str,
+        expected_prev_fingerprint_hex: Option<&str>,
+    ) -> Result<Self, PqIdentityError> {
+        let mat = Self::from_swpq_recovery_key(swpq_key)?;
+        mat.persist_to_vault_cas(vault, expected_prev_fingerprint_hex)?;
+        Ok(mat)
+    }
+
     /// Seal `R_pq` into `<vault_root>/identity/pq_root_v2.enc` using `EncryptedVault`'s
-    /// hardware-wrapped AES-256-GCM key with crash-atomic, symlink-free I/O.
+    /// hardware-wrapped AES-256-GCM key under an exclusive advisory OS `flock` with crash-atomic,
+    /// symlink-free I/O and read-back verification.
     pub fn persist_to_vault(&self, vault: &EncryptedVault) -> Result<(), PqIdentityError> {
-        let id_dir = vault.root_dir().join("identity");
-        ensure_private_dir_confined(vault.root_dir(), &id_dir)?;
-        let path = identity_root_path(vault);
-        let blob = vault.encrypt_scoped_bytes(VAULT_IDENTITY_AAD, &*self.root_pq)?;
-        atomic_write_file_confined(vault.root_dir(), &path, &blob)?;
-        Ok(())
+        let _guard = vault.acquire_flock(VaultLockMode::Exclusive)?;
+        self.persist_unlocked(vault)
+    }
+
+    /// Compare-and-swap persistence of `R_pq` into `<vault_root>/identity/pq_root_v2.enc` under an
+    /// exclusive advisory OS `flock`, rejecting concurrent identity overwrites fail-closed with
+    /// [`PqIdentityError::CasConflict`].
+    pub fn persist_to_vault_cas(
+        &self,
+        vault: &EncryptedVault,
+        expected_prev_fingerprint_hex: Option<&str>,
+    ) -> Result<(), PqIdentityError> {
+        let _guard = vault.acquire_flock(VaultLockMode::Exclusive)?;
+        let actual_fp =
+            Self::load_existing_unlocked(vault)?.map(|m| m.public.recovery_fingerprint_hex.clone());
+        let expected_norm = expected_prev_fingerprint_hex
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let matches_expected = match (&expected_norm, &actual_fp) {
+            (None, None) => true,
+            (Some(exp), Some(act)) => ct_eq(exp.as_bytes(), act.as_bytes()),
+            _ => false,
+        };
+        if !matches_expected {
+            return Err(PqIdentityError::CasConflict {
+                expected: expected_norm,
+                actual: actual_fp,
+            });
+        }
+        self.persist_unlocked(vault)
     }
 
     /// Sign an arbitrary challenge/message with NIST FIPS 204 **`ML-DSA-65`** bound to `context`.
@@ -405,7 +538,12 @@ impl PqIdentityMaterial {
             })?;
         let sig_encoded = sig.encode();
         let sig_slice: &[u8] = sig_encoded.as_slice();
-        debug_assert_eq!(sig_slice.len(), ML_DSA_65_SIG_BYTES);
+        if sig_slice.len() != ML_DSA_65_SIG_BYTES {
+            return Err(PqIdentityError::CryptoVerificationFailed(format!(
+                "encoded ML-DSA-65 signature length {} != {ML_DSA_65_SIG_BYTES}",
+                sig_slice.len()
+            )));
+        }
 
         Ok(PqSignatureProof {
             algorithm: "ML-DSA-65".to_string(),
@@ -442,10 +580,12 @@ impl PqIdentityMaterial {
     }
 }
 
-/// Cryptographically shred all sealed PQ identity files inside `<vault_root>/identity/`.
+/// Cryptographically shred all sealed PQ identity files inside `<vault_root>/identity/`
+/// while holding an exclusive advisory OS `flock` and verifying complete removal on disk.
 pub fn shred_pq_identity_in_vault(
     vault: &EncryptedVault,
 ) -> Result<PqKeyShredReceipt, PqIdentityError> {
+    let _guard = vault.acquire_flock(VaultLockMode::Exclusive)?;
     let id_dir = vault.root_dir().join("identity");
     let files_shredded = if id_dir.exists() || id_dir.symlink_metadata().is_ok() {
         let (f, _) = wipe_tree_recursive(&id_dir)?;
@@ -453,6 +593,11 @@ pub fn shred_pq_identity_in_vault(
     } else {
         0
     };
+    if id_dir.exists() || id_dir.symlink_metadata().is_ok() {
+        return Err(PqIdentityError::VaultError(
+            "failed to remove sealed identity directory during cryptographic shred".to_string(),
+        ));
+    }
     Ok(PqKeyShredReceipt {
         ok: true,
         identity_files_shredded: files_shredded,
@@ -527,13 +672,19 @@ pub fn encapsulate_ml_kem_768(
 }
 
 /// Seal arbitrary plaintext into a portable `SWMV` v2 post-quantum backup envelope using
-/// **`ML-KEM-768`** + **`AES-256-GCM`** + optional **`ML-DSA-65`** envelope authentication.
+/// **`ML-KEM-768`** + **`AES-256-GCM`** + mandatory **`ML-DSA-65`** envelope authentication.
 pub fn seal_portable_backup(
     recipient_ek_bytes: &[u8],
     signer: Option<&PqIdentityMaterial>,
     plaintext: &[u8],
     aad_label: &str,
 ) -> Result<PqPortableBackupEnvelope, PqIdentityError> {
+    let id = signer.ok_or_else(|| {
+        PqIdentityError::BackupEnvelopeError(
+            "portable SWMV v2 backup sealing requires a pinned ML-DSA-65 signer identity"
+                .to_string(),
+        )
+    })?;
     let label = aad_label.trim();
     if label.is_empty() || label.len() > 64 {
         return Err(PqIdentityError::BackupEnvelopeError(
@@ -579,20 +730,103 @@ pub fn seal_portable_backup(
         cloud_bytes_sent: 0,
     };
 
-    if let Some(id) = signer {
-        let digest = canonical_backup_envelope_digest(&env);
-        let proof = id.sign_challenge(&digest, "selfware-swmv-v2-backup")?;
-        env.signer_verifying_key_hex = Some(proof.verifying_key_hex);
-        env.signature_hex = Some(proof.signature_hex);
-    }
+    let digest = canonical_backup_envelope_digest(&env);
+    let proof = id.sign_challenge(&digest, "selfware-swmv-v2-backup")?;
+    env.signer_verifying_key_hex = Some(proof.verifying_key_hex);
+    env.signature_hex = Some(proof.signature_hex);
 
     Ok(env)
 }
 
-/// Verify and decrypt a portable `SWMV` v2 post-quantum backup envelope using `identity`.
+/// Verify a [`PqSignatureProof`] (such as a `swbk1` backup manifest signature) strictly against
+/// a pinned [`PqDeviceIdentityPublic`] signer rather than trusting an unpinned key embedded in
+/// the proof.
+pub fn verify_pinned_pq_signature_proof(
+    proof: &PqSignatureProof,
+    expected_signer: &PqDeviceIdentityPublic,
+    message: &[u8],
+    expected_context: &str,
+) -> Result<(), PqIdentityError> {
+    if proof.algorithm != "ML-DSA-65" {
+        return Err(PqIdentityError::CryptoVerificationFailed(format!(
+            "unexpected signature proof algorithm '{}' (expected 'ML-DSA-65')",
+            proof.algorithm
+        )));
+    }
+    if proof.context != expected_context {
+        return Err(PqIdentityError::CryptoVerificationFailed(format!(
+            "unexpected signature proof context '{}' (expected '{expected_context}')",
+            proof.context
+        )));
+    }
+    let proof_fp = proof.recovery_fingerprint_hex.trim().to_ascii_lowercase();
+    if !ct_eq(
+        proof_fp.as_bytes(),
+        expected_signer.recovery_fingerprint_hex.as_bytes(),
+    ) {
+        return Err(PqIdentityError::CryptoVerificationFailed(
+            "signature proof recovery_fingerprint_hex does not match pinned device identity"
+                .to_string(),
+        ));
+    }
+    let pinned_vk_bytes = hex::decode(&expected_signer.dsa_public_key_hex).map_err(|_| {
+        PqIdentityError::CryptoVerificationFailed(
+            "invalid pinned ML-DSA-65 verifying key hex".to_string(),
+        )
+    })?;
+    let supplied_vk_bytes = hex::decode(proof.verifying_key_hex.trim()).map_err(|_| {
+        PqIdentityError::CryptoVerificationFailed(
+            "invalid verifying_key_hex in signature proof".to_string(),
+        )
+    })?;
+    if supplied_vk_bytes.len() != ML_DSA_65_VK_BYTES || !ct_eq(&supplied_vk_bytes, &pinned_vk_bytes)
+    {
+        return Err(PqIdentityError::CryptoVerificationFailed(
+            "signature proof verifying_key_hex does not match pinned device ML-DSA-65 key"
+                .to_string(),
+        ));
+    }
+    let expected_msg_sha = hex::encode(Sha256::digest(message));
+    let proof_msg_sha = proof.message_sha256.trim().to_ascii_lowercase();
+    if proof_msg_sha.len() != 64 || !ct_eq(proof_msg_sha.as_bytes(), expected_msg_sha.as_bytes()) {
+        return Err(PqIdentityError::CryptoVerificationFailed(
+            "signature proof message_sha256 mismatch".to_string(),
+        ));
+    }
+    let sig_bytes = hex::decode(proof.signature_hex.trim()).map_err(|_| {
+        PqIdentityError::CryptoVerificationFailed(
+            "invalid signature_hex in signature proof".to_string(),
+        )
+    })?;
+    let verified = verify_pq_signature(&pinned_vk_bytes, message, expected_context, &sig_bytes)?;
+    if !verified {
+        return Err(PqIdentityError::CryptoVerificationFailed(
+            "pinned ML-DSA-65 signature proof failed cryptographic verification".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Verify and decrypt a portable `SWMV` v2 post-quantum backup envelope using `identity`,
+/// requiring a valid `ML-DSA-65` signature from `identity`'s own pinned verifying key.
 pub fn open_portable_backup(
     identity: &PqIdentityMaterial,
     env: &PqPortableBackupEnvelope,
+) -> Result<Zeroizing<Vec<u8>>, PqIdentityError> {
+    let pinned_vk_bytes = hex::decode(&identity.public().dsa_public_key_hex).map_err(|_| {
+        PqIdentityError::BackupEnvelopeError(
+            "corrupt ML-DSA-65 verifying key hex on identity".into(),
+        )
+    })?;
+    open_portable_backup_with_pinned_signer(identity, env, &pinned_vk_bytes)
+}
+
+/// Verify and decrypt a portable `SWMV` v2 post-quantum backup envelope while pinning the
+/// required `ML-DSA-65` envelope signer to `expected_signer_verifying_key_bytes`.
+pub fn open_portable_backup_with_pinned_signer(
+    identity: &PqIdentityMaterial,
+    env: &PqPortableBackupEnvelope,
+    expected_signer_verifying_key_bytes: &[u8],
 ) -> Result<Zeroizing<Vec<u8>>, PqIdentityError> {
     if env.magic != SWMV_V2_MAGIC || env.version != SWMV_V2_VERSION {
         return Err(PqIdentityError::BackupEnvelopeError(format!(
@@ -600,36 +834,62 @@ pub fn open_portable_backup(
             env.magic, env.version
         )));
     }
-    if env.kem_algorithm != "ML-KEM-768" || env.aead_algorithm != "AES-256-GCM" {
+    if env.kem_algorithm != "ML-KEM-768"
+        || env.aead_algorithm != "AES-256-GCM"
+        || env.sig_algorithm != "ML-DSA-65"
+    {
         return Err(PqIdentityError::BackupEnvelopeError(
             "unexpected PQ backup algorithm suite".to_string(),
         ));
     }
+    if expected_signer_verifying_key_bytes.len() != ML_DSA_65_VK_BYTES {
+        return Err(PqIdentityError::BackupEnvelopeError(format!(
+            "expected pinned ML-DSA-65 verifying key length {ML_DSA_65_VK_BYTES}, got {}",
+            expected_signer_verifying_key_bytes.len()
+        )));
+    }
+    let env_recipient_sha = env.recipient_kem_sha256.trim().to_ascii_lowercase();
+    if env_recipient_sha.len() != 64
+        || !ct_eq(
+            env_recipient_sha.as_bytes(),
+            identity.public().kem_public_key_sha256.as_bytes(),
+        )
+    {
+        return Err(PqIdentityError::BackupEnvelopeError(
+            "backup envelope recipient_kem_sha256 does not match target PQ identity".to_string(),
+        ));
+    }
 
-    // Fail-closed ML-DSA-65 verification whenever signature fields are present (or half-present).
-    match (&env.signer_verifying_key_hex, &env.signature_hex) {
-        (Some(vk_hex), Some(sig_hex)) => {
-            let vk_bytes = hex::decode(vk_hex).map_err(|_| {
-                PqIdentityError::BackupEnvelopeError("invalid signer_verifying_key_hex".into())
-            })?;
-            let sig_bytes = hex::decode(sig_hex).map_err(|_| {
-                PqIdentityError::BackupEnvelopeError("invalid signature_hex".into())
-            })?;
-            let digest = canonical_backup_envelope_digest(env);
-            let verified =
-                verify_pq_signature(&vk_bytes, &digest, "selfware-swmv-v2-backup", &sig_bytes)?;
-            if !verified {
-                return Err(PqIdentityError::CryptoVerificationFailed(
-                    "ML-DSA-65 backup envelope signature failed verification".to_string(),
-                ));
-            }
-        }
-        (None, None) => {}
-        _ => {
-            return Err(PqIdentityError::BackupEnvelopeError(
-                "incomplete ML-DSA-65 signature metadata on backup envelope".to_string(),
-            ));
-        }
+    // Mandatory fail-closed pinned-signer ML-DSA-65 verification before KEM decapsulation!
+    let (Some(vk_hex), Some(sig_hex)) = (&env.signer_verifying_key_hex, &env.signature_hex) else {
+        return Err(PqIdentityError::BackupEnvelopeError(
+            "unsigned or incomplete ML-DSA-65 signature metadata on backup envelope".to_string(),
+        ));
+    };
+    let vk_bytes = hex::decode(vk_hex.trim()).map_err(|_| {
+        PqIdentityError::BackupEnvelopeError("invalid signer_verifying_key_hex".into())
+    })?;
+    if vk_bytes.len() != ML_DSA_65_VK_BYTES
+        || !ct_eq(&vk_bytes, expected_signer_verifying_key_bytes)
+    {
+        return Err(PqIdentityError::CryptoVerificationFailed(
+            "backup envelope signer_verifying_key_hex does not match pinned ML-DSA-65 signer"
+                .to_string(),
+        ));
+    }
+    let sig_bytes = hex::decode(sig_hex.trim())
+        .map_err(|_| PqIdentityError::BackupEnvelopeError("invalid signature_hex".into()))?;
+    let digest = canonical_backup_envelope_digest(env);
+    let verified = verify_pq_signature(
+        expected_signer_verifying_key_bytes,
+        &digest,
+        "selfware-swmv-v2-backup",
+        &sig_bytes,
+    )?;
+    if !verified {
+        return Err(PqIdentityError::CryptoVerificationFailed(
+            "ML-DSA-65 backup envelope signature failed verification".to_string(),
+        ));
     }
 
     let kem_ct = hex::decode(&env.kem_ciphertext_hex)
@@ -865,24 +1125,797 @@ pub fn verify_swpq_recovery_key(
 /// BIP-350 Bech32m Human-Readable Part for M-of-N Shamir recovery shares (`swpqs1...`).
 pub const SWPQS_SHAMIR_BECH32M_HRP: &str = "swpqs";
 
+/// Allowed non-simulated hardware biometric root postures accepted by [`BiometricApprovalProof`].
+pub const ALLOWED_BIOMETRIC_HSM_POSTURES: &[&str] =
+    &["secure_enclave", "strongbox", "hardware_tee", "seed_vault"];
+
+/// Canonical signature algorithm label for hardware-backed Ed25519 biometric keys (e.g. Seed Vault).
+pub const BIOMETRIC_ALG_ED25519: &str = "ed25519";
+
+/// Normalize and validate a hardware biometric HSM posture against [`ALLOWED_BIOMETRIC_HSM_POSTURES`],
+/// rejecting simulated, software, or ephemeral keychain labels fail-closed.
+pub fn canonicalize_biometric_hsm_posture(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "secure_enclave" | "ios_secure_enclave" | "apple_secure_enclave" | "sep" => {
+            Some("secure_enclave")
+        }
+        "strongbox" | "android_strongbox" | "strongbox_keystore" => Some("strongbox"),
+        "hardware_tee" | "tee" | "android_tee" | "trustzone" => Some("hardware_tee"),
+        "seed_vault" | "solana_seed_vault" | "seeker_seed_vault" => Some("seed_vault"),
+        _ => None,
+    }
+}
+
+/// Build the canonical domain-separated biometric intent challenge transcript signed by the
+/// device's pinned hardware biometric key (`P-256 ECDSA-SHA256` or `Ed25519`).
+pub fn build_biometric_intent_transcript(
+    intent_kind: &str,
+    challenge_nonce: &str,
+    payload_sha256: &str,
+    timestamp_value: u64,
+    canonical_hsm_posture: &str,
+) -> String {
+    let kind = intent_kind.trim();
+    let nonce = challenge_nonce.trim();
+    let digest = payload_sha256.trim().to_ascii_lowercase();
+    let posture = canonical_hsm_posture.trim().to_ascii_lowercase();
+    format!("selfware-biometric-intent:v2:{kind}:{nonce}:{digest}:{timestamp_value}:{posture}")
+}
+
+/// Threshold distinguishing Unix seconds from Unix milliseconds (`100_000_000_000` = year 5138 in s, 1973 in ms).
+const UNIX_MS_DISCRIMINATOR: u64 = 100_000_000_000;
+
+fn normalize_timestamp_to_ms(raw_ts: u64) -> Result<u64, PqIdentityError> {
+    if raw_ts == 0 {
+        return Err(PqIdentityError::BiometricVerificationFailed {
+            code: "biometric_timestamp_invalid",
+            reason: "biometric approval proof timestamp must be non-zero".to_string(),
+        });
+    }
+    if raw_ts >= UNIX_MS_DISCRIMINATOR {
+        Ok(raw_ts)
+    } else {
+        raw_ts
+            .checked_mul(1_000)
+            .ok_or_else(|| PqIdentityError::BiometricVerificationFailed {
+                code: "biometric_timestamp_invalid",
+                reason: "biometric approval proof timestamp overflow".to_string(),
+            })
+    }
+}
+
+/// Pinned hardware-enrolled biometric public key (`NIST P-256 ECDSA-SHA256` or `Ed25519`)
+/// loaded from the encrypted vault.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnrolledBiometricVerifyingKey {
+    /// Hardware-attested `65`-byte uncompressed NIST P-256 (`secp256r1`) public key (`0x04 || X || Y`).
+    P256EcdsaSha256 {
+        /// Normalized 65-byte uncompressed P-256 curve point.
+        uncompressed_pubkey: [u8; 65],
+        /// Canonical enrolled hardware posture (`"secure_enclave"`, `"strongbox"`, `"hardware_tee"`).
+        key_provenance: &'static str,
+    },
+    /// Hardware-backed `32`-byte Ed25519 public key (e.g. Seed Vault / hardware TEE).
+    Ed25519 {
+        /// Canonical 32-byte Ed25519 public key.
+        pubkey: [u8; ED25519_PUBLIC_KEY_LEN],
+        /// Canonical enrolled hardware posture.
+        key_provenance: &'static str,
+    },
+}
+
+impl EnrolledBiometricVerifyingKey {
+    /// Decode and validate a pinned [`EnrolledBiometricVerifyingKey`] from a vault [`EnrolledHardwareBiometricRecord`].
+    pub fn from_vault_record(
+        record: &EnrolledHardwareBiometricRecord,
+    ) -> Result<Self, PqIdentityError> {
+        let canonical_prov = canonicalize_biometric_hsm_posture(&record.key_provenance)
+            .or_else(|| canonicalize_hardware_key_provenance(&record.key_provenance))
+            .ok_or_else(|| PqIdentityError::BiometricVerificationFailed {
+                code: "biometric_posture_invalid",
+                reason: format!(
+                    "enrolled biometric record carries non-hardware key_provenance '{}'",
+                    record.key_provenance
+                ),
+            })?;
+        let alg = record.algorithm.trim().to_ascii_lowercase();
+        if alg == BIOMETRIC_ALG_ED25519 || alg == "ed25519_sha512" {
+            let raw = hex_decode(&record.biometric_pubkey_uncompressed_hex).map_err(|e| {
+                PqIdentityError::BiometricVerificationFailed {
+                    code: "biometric_key_invalid",
+                    reason: format!("invalid enrolled Ed25519 biometric public key hex: {e}"),
+                }
+            })?;
+            if raw.len() != ED25519_PUBLIC_KEY_LEN {
+                return Err(PqIdentityError::BiometricVerificationFailed {
+                    code: "biometric_key_invalid",
+                    reason: format!(
+                        "invalid enrolled Ed25519 biometric public key length {} (expected {ED25519_PUBLIC_KEY_LEN})",
+                        raw.len()
+                    ),
+                });
+            }
+            let mut pk = [0u8; ED25519_PUBLIC_KEY_LEN];
+            pk.copy_from_slice(&raw);
+            if !is_valid_ed25519_public_key(&pk) {
+                return Err(PqIdentityError::BiometricVerificationFailed {
+                    code: "biometric_key_invalid",
+                    reason: "enrolled Ed25519 biometric public key is low-order or non-canonical"
+                        .to_string(),
+                });
+            }
+            Ok(Self::Ed25519 {
+                pubkey: pk,
+                key_provenance: canonical_prov,
+            })
+        } else if alg == BIOMETRIC_ALG_P256_ECDSA_SHA256
+            || alg == "p256"
+            || alg == "ecdsa_p256_sha256"
+            || alg == "es256"
+        {
+            let raw = hex_decode(&record.biometric_pubkey_uncompressed_hex).map_err(|e| {
+                PqIdentityError::BiometricVerificationFailed {
+                    code: "biometric_key_invalid",
+                    reason: format!("invalid enrolled P-256 biometric public key hex: {e}"),
+                }
+            })?;
+            let norm = p256_normalize_uncompressed_pubkey(&raw).ok_or_else(|| {
+                PqIdentityError::BiometricVerificationFailed {
+                    code: "biometric_key_invalid",
+                    reason: "enrolled P-256 biometric public key is not on secp256r1".to_string(),
+                }
+            })?;
+            Ok(Self::P256EcdsaSha256 {
+                uncompressed_pubkey: norm,
+                key_provenance: canonical_prov,
+            })
+        } else {
+            Err(PqIdentityError::BiometricVerificationFailed {
+                code: "biometric_key_invalid",
+                reason: format!(
+                    "unsupported enrolled biometric key algorithm '{}'",
+                    record.algorithm
+                ),
+            })
+        }
+    }
+
+    /// Canonical hardware provenance string of this enrolled key.
+    pub const fn key_provenance(&self) -> &'static str {
+        match self {
+            Self::P256EcdsaSha256 { key_provenance, .. } | Self::Ed25519 { key_provenance, .. } => {
+                key_provenance
+            }
+        }
+    }
+
+    /// Canonical signature algorithm identifier (`"p256_ecdsa_sha256"` or `"ed25519"`).
+    pub const fn algorithm(&self) -> &'static str {
+        match self {
+            Self::P256EcdsaSha256 { .. } => BIOMETRIC_ALG_P256_ECDSA_SHA256,
+            Self::Ed25519 { .. } => BIOMETRIC_ALG_ED25519,
+        }
+    }
+}
+
+/// Core-issued single-use biometric intent challenge tracked inside `SwMobileHandle`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BiometricIntentChallenge {
+    /// OS CSPRNG single-use challenge nonce (`>= 128` bits random hex, `swbio_<32+ hex>`).
+    pub challenge_nonce: String,
+    /// Sensitive operation kind bound to this challenge (`"pq_export_recovery_key"`, `"pq_recover_identity"`, `"pq_split_shamir"`, `"pq_shred_identity"`, `"export_encrypted_backup"`, etc.).
+    pub intent_kind: String,
+    /// Lowercase 64-char `SHA-256` digest of the exact target operation + parameters.
+    pub payload_sha256: String,
+    /// Optional secondary payload digest when an interactive option selector refines the target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_label: Option<String>,
+    /// Authoritative core issuance timestamp in Unix milliseconds.
+    pub issued_at_ms: u64,
+    /// Challenge expiration deadline in Unix milliseconds.
+    pub expires_at_ms: u64,
+}
+
+/// Verified single-use biometric authorization receipt emitted by [`BiometricApprovalProof::validate_for_enrolled_intent`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifiedBiometricReceipt {
+    /// Consumed single-use challenge nonce.
+    pub challenge_nonce: String,
+    /// Verified operation kind.
+    pub intent_kind: String,
+    /// Verified 64-hex target payload digest.
+    pub payload_sha256: String,
+    /// Verified hardware HSM posture.
+    pub hsm_posture: String,
+    /// Verified enrolled key algorithm (`"p256_ecdsa_sha256"` or `"ed25519"`).
+    pub key_algorithm: String,
+    /// Verified non-future proof timestamp in Unix milliseconds.
+    pub verified_at_ms: u64,
+}
+
+const MAX_PENDING_BIOMETRIC_CHALLENGES: usize = 32;
+const MAX_CONSUMED_BIOMETRIC_NONCES: usize = 256;
+
+/// Handle-scoped store of core-issued single-use [`BiometricIntentChallenge`]s and consumed nonces.
+#[derive(Debug, Clone, Default)]
+pub struct BiometricIntentChallengeStore {
+    pending: std::collections::BTreeMap<String, BiometricIntentChallenge>,
+    consumed_nonces: std::collections::BTreeMap<String, u64>,
+    consumed_order: std::collections::VecDeque<String>,
+}
+
+impl BiometricIntentChallengeStore {
+    /// Construct an empty challenge store.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Clear all pending challenges and consumed nonce records (e.g. on handle drop or vault wipe).
+    pub fn clear(&mut self) {
+        self.pending.clear();
+        self.consumed_nonces.clear();
+        self.consumed_order.clear();
+    }
+
+    /// Issue a fresh OS-CSPRNG (`128`-bit random) single-use [`BiometricIntentChallenge`] bound
+    /// to `(intent_kind, payload_sha256)` with `ttl_ms` lifetime.
+    pub fn issue_challenge(
+        &mut self,
+        intent_kind: &str,
+        payload_sha256: &str,
+        target_label: Option<&str>,
+        now_ms: u64,
+        ttl_ms: u64,
+    ) -> BiometricIntentChallenge {
+        self.prune_expired(now_ms);
+        let mut rnd = [0u8; 16];
+        rand::rng().fill_bytes(&mut rnd);
+        let nonce = format!("swbio_{}", hex_encode(&rnd));
+        self.insert_challenge_with_nonce(
+            nonce,
+            intent_kind,
+            payload_sha256,
+            target_label,
+            now_ms,
+            ttl_ms,
+        )
+    }
+
+    /// Register a core-generated CSPRNG nonce when the nonce had to be hashed into `payload_sha256`
+    /// prior to registration (such as `swbk1` backup previews).
+    pub fn insert_challenge_with_nonce(
+        &mut self,
+        nonce: String,
+        intent_kind: &str,
+        payload_sha256: &str,
+        target_label: Option<&str>,
+        now_ms: u64,
+        ttl_ms: u64,
+    ) -> BiometricIntentChallenge {
+        self.prune_expired(now_ms);
+        while self.pending.len() >= MAX_PENDING_BIOMETRIC_CHALLENGES {
+            let oldest_key = self
+                .pending
+                .iter()
+                .min_by_key(|(_, c)| c.issued_at_ms)
+                .map(|(k, _)| k.clone());
+            if let Some(k) = oldest_key {
+                self.pending.remove(&k);
+            } else {
+                break;
+            }
+        }
+        let challenge = BiometricIntentChallenge {
+            challenge_nonce: nonce.clone(),
+            intent_kind: intent_kind.trim().to_string(),
+            payload_sha256: payload_sha256.trim().to_ascii_lowercase(),
+            target_label: target_label.map(str::to_string),
+            issued_at_ms: now_ms,
+            expires_at_ms: now_ms.saturating_add(ttl_ms.max(1_000)),
+        };
+        self.pending.insert(nonce, challenge.clone());
+        challenge
+    }
+
+    /// Generate a fresh `128`-bit OS-CSPRNG challenge nonce (`swbio_<32 lowercase hex chars>`).
+    pub fn generate_csprng_nonce() -> String {
+        let mut rnd = [0u8; 16];
+        rand::rng().fill_bytes(&mut rnd);
+        format!("swbio_{}", hex_encode(&rnd))
+    }
+
+    /// Inspect an active pending challenge by nonce without consuming it.
+    pub fn peek_pending(&self, nonce: &str) -> Option<&BiometricIntentChallenge> {
+        self.pending.get(nonce.trim())
+    }
+
+    /// Update the expected `payload_sha256` on an active unconsumed pending challenge.
+    pub fn update_pending_payload_sha256(&mut self, nonce: &str, new_payload_sha256: &str) -> bool {
+        if let Some(entry) = self.pending.get_mut(nonce.trim()) {
+            entry.payload_sha256 = new_payload_sha256.trim().to_ascii_lowercase();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns `true` if `nonce` was already consumed and cannot be replayed.
+    pub fn is_consumed(&self, nonce: &str) -> bool {
+        self.consumed_nonces.contains_key(nonce.trim())
+    }
+
+    /// Prune expired pending challenges as of `now_ms` without clearing `consumed_nonces`.
+    pub fn prune_expired(&mut self, now_ms: u64) {
+        self.pending.retain(|_, ch| now_ms <= ch.expires_at_ms);
+    }
+
+    fn mark_consumed(&mut self, nonce: &str, now_ms: u64) {
+        let key = nonce.trim().to_string();
+        self.pending.remove(&key);
+        if !self.consumed_nonces.contains_key(&key) {
+            self.consumed_order.push_back(key.clone());
+        }
+        self.consumed_nonces.insert(key, now_ms);
+        while self.consumed_order.len() > MAX_CONSUMED_BIOMETRIC_NONCES {
+            if let Some(oldest) = self.consumed_order.pop_front() {
+                self.consumed_nonces.remove(&oldest);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SignedBiometricAttestationEnvelope {
+    #[serde(default)]
+    v: Option<u8>,
+    #[serde(default, alias = "alg")]
+    algorithm: Option<String>,
+    #[serde(default, alias = "pk", alias = "biometric_pubkey_hex")]
+    public_key_hex: Option<String>,
+    #[serde(default, alias = "op")]
+    intent_kind: Option<String>,
+    #[serde(default, alias = "sig", alias = "biometric_signature_hex")]
+    signature_hex: String,
+}
+
 /// Hardware-bound biometric confirmation proof required by sensitive PQ recovery
-/// export, wallet signing, or vault shred ceremonies (`AGENTS.md` Rule 3).
+/// export, identity recovery, Shamir splitting, backup sealing, or vault shred ceremonies
+/// (`AGENTS.md` Rule 3).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BiometricApprovalProof {
     /// Single-use 32-hex+ challenge nonce issued by Rust for this exact intent.
     pub challenge_nonce: String,
     /// `SHA-256` hex digest binding approval to the exact pending operation/payload.
+    #[serde(alias = "payload_sha256")]
     pub intent_sha256: String,
-    /// Hardware root posture (`"secure_enclave"`, `"strongbox"`, `"tee"`, `"seed_vault"`).
+    /// Hardware root posture (`"secure_enclave"`, `"strongbox"`, `"hardware_tee"`, `"seed_vault"`).
     pub hsm_posture: String,
-    /// Native OS biometric attestation / signature payload (non-empty hex/base64).
+    /// Cryptographic hardware biometric signature / signed receipt over [`build_biometric_intent_transcript`].
+    #[serde(alias = "signature_hex", alias = "biometric_signature_hex")]
     pub attestation_payload: String,
-    /// Unix timestamp (seconds) when biometric ceremony succeeded.
+    /// Timestamp when biometric ceremony succeeded (Unix seconds or Unix milliseconds; future values rejected strictly).
+    #[serde(alias = "timestamp_ms", alias = "verified_at_ms")]
     pub verified_at_unix: u64,
 }
 
 impl BiometricApprovalProof {
-    /// Fail-closed structural validation of a native biometric ceremony proof.
+    /// Construct and sign a canonical [`BiometricApprovalProof`] using a NIST P-256 (`secp256r1`)
+    /// `ECDSA-SHA256` private scalar (RFC 6979 deterministic signing for hardware-equivalent tests
+    /// and local Secure Enclave / StrongBox bridge serialization).
+    pub fn sign_with_p256(
+        private_key_32: &[u8; 32],
+        intent_kind: &str,
+        challenge_nonce: &str,
+        payload_sha256: &str,
+        timestamp_value: u64,
+        hsm_posture: &str,
+    ) -> Result<Self, PqIdentityError> {
+        let canonical_posture =
+            canonicalize_biometric_hsm_posture(hsm_posture).ok_or_else(|| {
+                PqIdentityError::BiometricVerificationFailed {
+                    code: "biometric_posture_invalid",
+                    reason: format!("disallowed biometric hsm_posture '{hsm_posture}'"),
+                }
+            })?;
+        let pubkey_uncompressed =
+            p256_public_key_uncompressed(private_key_32).ok_or_else(|| {
+                PqIdentityError::BiometricVerificationFailed {
+                    code: "biometric_key_invalid",
+                    reason: "invalid NIST P-256 private scalar".to_string(),
+                }
+            })?;
+        let transcript = build_biometric_intent_transcript(
+            intent_kind,
+            challenge_nonce,
+            payload_sha256,
+            timestamp_value,
+            canonical_posture,
+        );
+        let raw_sig =
+            p256_sign_sha256_rfc6979(private_key_32, transcript.as_bytes()).ok_or_else(|| {
+                PqIdentityError::BiometricVerificationFailed {
+                    code: "biometric_signature_invalid",
+                    reason: "P-256 ECDSA-SHA256 signing failed".to_string(),
+                }
+            })?;
+        let der_sig = p256_encode_der_signature(&raw_sig);
+        let env = SignedBiometricAttestationEnvelope {
+            v: Some(2),
+            algorithm: Some(BIOMETRIC_ALG_P256_ECDSA_SHA256.to_string()),
+            public_key_hex: Some(hex_encode(&pubkey_uncompressed)),
+            intent_kind: Some(intent_kind.trim().to_string()),
+            signature_hex: hex_encode(&der_sig),
+        };
+        let attestation_payload = serde_json::to_string(&env).map_err(|e| {
+            PqIdentityError::BiometricVerificationFailed {
+                code: "biometric_signature_invalid",
+                reason: e.to_string(),
+            }
+        })?;
+        Ok(Self {
+            challenge_nonce: challenge_nonce.trim().to_string(),
+            intent_sha256: payload_sha256.trim().to_ascii_lowercase(),
+            hsm_posture: canonical_posture.to_string(),
+            attestation_payload,
+            verified_at_unix: timestamp_value,
+        })
+    }
+
+    /// Construct and sign a canonical [`BiometricApprovalProof`] using a 32-byte `Ed25519` seed.
+    pub fn sign_with_ed25519(
+        seed_32: &[u8; 32],
+        intent_kind: &str,
+        challenge_nonce: &str,
+        payload_sha256: &str,
+        timestamp_value: u64,
+        hsm_posture: &str,
+    ) -> Result<Self, PqIdentityError> {
+        let canonical_posture =
+            canonicalize_biometric_hsm_posture(hsm_posture).ok_or_else(|| {
+                PqIdentityError::BiometricVerificationFailed {
+                    code: "biometric_posture_invalid",
+                    reason: format!("disallowed biometric hsm_posture '{hsm_posture}'"),
+                }
+            })?;
+        let pubkey = ed25519_public_key(seed_32);
+        let transcript = build_biometric_intent_transcript(
+            intent_kind,
+            challenge_nonce,
+            payload_sha256,
+            timestamp_value,
+            canonical_posture,
+        );
+        let sig = ed25519_sign(seed_32, transcript.as_bytes());
+        let env = SignedBiometricAttestationEnvelope {
+            v: Some(2),
+            algorithm: Some(BIOMETRIC_ALG_ED25519.to_string()),
+            public_key_hex: Some(hex_encode(&pubkey)),
+            intent_kind: Some(intent_kind.trim().to_string()),
+            signature_hex: hex_encode(&sig),
+        };
+        let attestation_payload = serde_json::to_string(&env).map_err(|e| {
+            PqIdentityError::BiometricVerificationFailed {
+                code: "biometric_signature_invalid",
+                reason: e.to_string(),
+            }
+        })?;
+        Ok(Self {
+            challenge_nonce: challenge_nonce.trim().to_string(),
+            intent_sha256: payload_sha256.trim().to_ascii_lowercase(),
+            hsm_posture: canonical_posture.to_string(),
+            attestation_payload,
+            verified_at_unix: timestamp_value,
+        })
+    }
+
+    /// Authoritative enrolled-key cryptographic verification and single-use replay consumption
+    /// against core-issued challenge state (`§2.3`).
+    ///
+    /// - Strictly rejects future timestamps (`proof_ts_ms > now_ms`, including `now + 60_000` and `u64::MAX`).
+    /// - Enforces non-simulated hardware `hsm_posture` allowlist matching `enrolled_key`.
+    /// - Verifies `expected_nonce` was issued by the core for `(intent_kind, expected_payload_sha256)`
+    ///   and has neither expired nor been consumed previously.
+    /// - Verifies a fresh `P-256 ECDSA-SHA256` or `Ed25519` cryptographic signature over
+    ///   [`build_biometric_intent_transcript`] against the vault-pinned `enrolled_key`.
+    /// - Consumes the single-use challenge ONLY after cryptographic verification succeeds, so
+    ///   forged or malformed attempts never burn a legitimate user's pending confirmation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn validate_for_enrolled_intent(
+        &self,
+        enrolled_key: &EnrolledBiometricVerifyingKey,
+        intent_kind: &str,
+        challenge_store: &mut BiometricIntentChallengeStore,
+        expected_nonce: &str,
+        expected_payload_sha256: &str,
+        now_ms: u64,
+        max_age_ms: u64,
+    ) -> Result<VerifiedBiometricReceipt, PqIdentityError> {
+        let trimmed_expected_nonce = expected_nonce.trim();
+        let trimmed_proof_nonce = self.challenge_nonce.trim();
+        if trimmed_proof_nonce.len() < 16
+            || trimmed_expected_nonce.len() < 16
+            || trimmed_proof_nonce.contains(':')
+            || !ct_eq(
+                trimmed_proof_nonce.as_bytes(),
+                trimmed_expected_nonce.as_bytes(),
+            )
+        {
+            return Err(PqIdentityError::BiometricVerificationFailed {
+                code: "biometric_nonce_mismatch",
+                reason: "biometric challenge nonce mismatch".to_string(),
+            });
+        }
+
+        if challenge_store.is_consumed(trimmed_expected_nonce) {
+            return Err(PqIdentityError::BiometricVerificationFailed {
+                code: "biometric_receipt_replayed",
+                reason: "biometric challenge nonce has already been consumed".to_string(),
+            });
+        }
+
+        let pending = challenge_store
+            .peek_pending(trimmed_expected_nonce)
+            .ok_or_else(|| PqIdentityError::BiometricVerificationFailed {
+                code: "biometric_nonce_not_issued",
+                reason: "biometric challenge nonce was not issued by core or has expired"
+                    .to_string(),
+            })?
+            .clone();
+
+        if now_ms > pending.expires_at_ms {
+            challenge_store.prune_expired(now_ms);
+            return Err(PqIdentityError::BiometricVerificationFailed {
+                code: "biometric_challenge_expired",
+                reason: "core-issued biometric intent challenge expired".to_string(),
+            });
+        }
+
+        if pending.intent_kind != intent_kind.trim() {
+            return Err(PqIdentityError::BiometricVerificationFailed {
+                code: "biometric_intent_mismatch",
+                reason: format!(
+                    "biometric challenge bound to intent '{}', attempted '{}'",
+                    pending.intent_kind,
+                    intent_kind.trim()
+                ),
+            });
+        }
+
+        let exp_sha = expected_payload_sha256.trim().to_ascii_lowercase();
+        let proof_sha = self.intent_sha256.trim().to_ascii_lowercase();
+        if exp_sha.len() != 64
+            || proof_sha.len() != 64
+            || !exp_sha.bytes().all(|b| b.is_ascii_hexdigit())
+            || !ct_eq(proof_sha.as_bytes(), exp_sha.as_bytes())
+            || !ct_eq(pending.payload_sha256.as_bytes(), exp_sha.as_bytes())
+        {
+            return Err(PqIdentityError::BiometricVerificationFailed {
+                code: "biometric_intent_mismatch",
+                reason: "biometric payload SHA-256 digest mismatch against core-issued challenge"
+                    .to_string(),
+            });
+        }
+
+        let canonical_posture =
+            canonicalize_biometric_hsm_posture(&self.hsm_posture).ok_or_else(|| {
+                PqIdentityError::BiometricVerificationFailed {
+                    code: "biometric_posture_invalid",
+                    reason: format!(
+                        "rejected non-hardware or simulated biometric hsm_posture '{}'",
+                        self.hsm_posture
+                    ),
+                }
+            })?;
+        if canonical_posture != enrolled_key.key_provenance() {
+            return Err(PqIdentityError::BiometricVerificationFailed {
+                code: "biometric_posture_invalid",
+                reason: format!(
+                    "biometric proof hsm_posture '{canonical_posture}' does not match enrolled key provenance '{}'",
+                    enrolled_key.key_provenance()
+                ),
+            });
+        }
+
+        let proof_ts_ms = normalize_timestamp_to_ms(self.verified_at_unix)?;
+        if proof_ts_ms > now_ms {
+            return Err(PqIdentityError::BiometricVerificationFailed {
+                code: "biometric_timestamp_invalid",
+                reason: format!(
+                    "biometric approval proof timestamp ({proof_ts_ms} ms) is in the future (now={now_ms} ms)"
+                ),
+            });
+        }
+        if now_ms - proof_ts_ms > max_age_ms {
+            return Err(PqIdentityError::BiometricVerificationFailed {
+                code: "biometric_timestamp_invalid",
+                reason: "biometric approval proof expired".to_string(),
+            });
+        }
+        // Proof cannot predate the challenge issuance (allowing sub-second floor when caller supplied whole seconds).
+        let issued_floor_ms = if self.verified_at_unix < UNIX_MS_DISCRIMINATOR {
+            (pending.issued_at_ms / 1_000) * 1_000
+        } else {
+            pending.issued_at_ms
+        };
+        if proof_ts_ms < issued_floor_ms {
+            return Err(PqIdentityError::BiometricVerificationFailed {
+                code: "biometric_timestamp_invalid",
+                reason: "biometric approval proof timestamp predates challenge issuance"
+                    .to_string(),
+            });
+        }
+
+        self.verify_signature_against_enrolled_key(
+            enrolled_key,
+            intent_kind.trim(),
+            trimmed_proof_nonce,
+            &exp_sha,
+            canonical_posture,
+        )?;
+
+        // Consume single-use challenge ONLY after full cryptographic verification passes!
+        challenge_store.mark_consumed(trimmed_expected_nonce, now_ms);
+
+        Ok(VerifiedBiometricReceipt {
+            challenge_nonce: trimmed_expected_nonce.to_string(),
+            intent_kind: intent_kind.trim().to_string(),
+            payload_sha256: exp_sha,
+            hsm_posture: canonical_posture.to_string(),
+            key_algorithm: enrolled_key.algorithm().to_string(),
+            verified_at_ms: proof_ts_ms,
+        })
+    }
+
+    fn verify_signature_against_enrolled_key(
+        &self,
+        enrolled_key: &EnrolledBiometricVerifyingKey,
+        intent_kind: &str,
+        nonce: &str,
+        payload_sha256: &str,
+        canonical_posture: &str,
+    ) -> Result<(), PqIdentityError> {
+        let raw_payload = self.attestation_payload.trim();
+        if raw_payload.is_empty() {
+            return Err(PqIdentityError::BiometricVerificationFailed {
+                code: "biometric_signature_invalid",
+                reason: "biometric hardware signature payload missing".to_string(),
+            });
+        }
+
+        let sig_bytes = if raw_payload.starts_with('{') {
+            let env: SignedBiometricAttestationEnvelope = serde_json::from_str(raw_payload)
+                .map_err(|e| PqIdentityError::BiometricVerificationFailed {
+                    code: "biometric_signature_invalid",
+                    reason: format!("malformed biometric signature envelope JSON: {e}"),
+                })?;
+            if let Some(ref env_kind) = env.intent_kind {
+                if env_kind.trim() != intent_kind {
+                    return Err(PqIdentityError::BiometricVerificationFailed {
+                        code: "biometric_intent_mismatch",
+                        reason: format!(
+                            "signed biometric receipt intent_kind '{}' mismatches expected '{intent_kind}'",
+                            env_kind.trim()
+                        ),
+                    });
+                }
+            }
+            if let Some(ref env_alg) = env.algorithm {
+                let norm_alg = env_alg.trim().to_ascii_lowercase();
+                let alg_matches = match enrolled_key {
+                    EnrolledBiometricVerifyingKey::P256EcdsaSha256 { .. } => {
+                        norm_alg == BIOMETRIC_ALG_P256_ECDSA_SHA256
+                            || norm_alg == "p256"
+                            || norm_alg == "es256"
+                            || norm_alg == "ecdsa_p256_sha256"
+                    }
+                    EnrolledBiometricVerifyingKey::Ed25519 { .. } => {
+                        norm_alg == BIOMETRIC_ALG_ED25519 || norm_alg == "ed25519_sha512"
+                    }
+                };
+                if !alg_matches {
+                    return Err(PqIdentityError::BiometricVerificationFailed {
+                        code: "biometric_signature_invalid",
+                        reason: format!(
+                            "biometric receipt algorithm '{}' mismatches pinned enrolled key algorithm '{}'",
+                            env_alg.trim(),
+                            enrolled_key.algorithm()
+                        ),
+                    });
+                }
+            }
+            if let Some(ref pk_hex) = env.public_key_hex {
+                let supplied_pk = hex_decode(pk_hex).map_err(|e| {
+                    PqIdentityError::BiometricVerificationFailed {
+                        code: "biometric_signature_invalid",
+                        reason: format!("invalid public_key_hex in biometric receipt: {e}"),
+                    }
+                })?;
+                match enrolled_key {
+                    EnrolledBiometricVerifyingKey::P256EcdsaSha256 {
+                        uncompressed_pubkey,
+                        ..
+                    } => {
+                        let Some(norm_pk) = p256_normalize_uncompressed_pubkey(&supplied_pk) else {
+                            return Err(PqIdentityError::BiometricVerificationFailed {
+                                code: "biometric_signature_invalid",
+                                reason: "supplied biometric public_key_hex is not a valid P-256 curve point"
+                                    .to_string(),
+                            });
+                        };
+                        if !ct_eq(&norm_pk, uncompressed_pubkey) {
+                            return Err(PqIdentityError::BiometricVerificationFailed {
+                                code: "biometric_signature_invalid",
+                                reason: "biometric receipt public_key_hex does not match vault-pinned enrolled P-256 key"
+                                    .to_string(),
+                            });
+                        }
+                    }
+                    EnrolledBiometricVerifyingKey::Ed25519 { pubkey, .. } => {
+                        if supplied_pk.len() != ED25519_PUBLIC_KEY_LEN
+                            || !ct_eq(&supplied_pk, pubkey)
+                        {
+                            return Err(PqIdentityError::BiometricVerificationFailed {
+                                code: "biometric_signature_invalid",
+                                reason: "biometric receipt public_key_hex does not match vault-pinned enrolled Ed25519 key"
+                                    .to_string(),
+                            });
+                        }
+                    }
+                }
+            }
+            hex_decode(&env.signature_hex).map_err(|e| {
+                PqIdentityError::BiometricVerificationFailed {
+                    code: "biometric_signature_invalid",
+                    reason: format!("invalid signature_hex in biometric receipt: {e}"),
+                }
+            })?
+        } else {
+            hex_decode(raw_payload).map_err(|e| PqIdentityError::BiometricVerificationFailed {
+                code: "biometric_signature_invalid",
+                reason: format!("biometric attestation_payload is neither valid receipt JSON nor hex signature: {e}"),
+            })?
+        };
+
+        let transcript = build_biometric_intent_transcript(
+            intent_kind,
+            nonce,
+            payload_sha256,
+            self.verified_at_unix,
+            canonical_posture,
+        );
+        let sig_valid = match enrolled_key {
+            EnrolledBiometricVerifyingKey::P256EcdsaSha256 {
+                uncompressed_pubkey,
+                ..
+            } => p256_verify_sha256(uncompressed_pubkey, transcript.as_bytes(), &sig_bytes),
+            EnrolledBiometricVerifyingKey::Ed25519 { pubkey, .. } => {
+                if sig_bytes.len() != ED25519_SIGNATURE_LEN {
+                    false
+                } else {
+                    let mut sig64 = [0u8; ED25519_SIGNATURE_LEN];
+                    sig64.copy_from_slice(&sig_bytes);
+                    ed25519_verify(pubkey, transcript.as_bytes(), &sig64)
+                }
+            }
+        };
+        if !sig_valid {
+            return Err(PqIdentityError::BiometricVerificationFailed {
+                code: "biometric_signature_invalid",
+                reason: format!(
+                    "{} cryptographic signature verification failed over canonical biometric intent transcript",
+                    enrolled_key.algorithm()
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// Cryptographic, posture, and strict non-future timestamp validation of a [`BiometricApprovalProof`]
+    /// when invoked from stateless inner helpers (e.g. `vault_backup::confirm_and_seal_swbk1_backup`).
+    ///
+    /// **Important (`§2.3`):** FFI and stateful vault entry points MUST additionally invoke
+    /// [`Self::validate_for_enrolled_intent`] so the signer is verified against the vault's
+    /// pinned [`EnrolledBiometricVerifyingKey`] and the core-issued single-use challenge is consumed.
     pub fn validate_for_intent(
         &self,
         expected_nonce: &str,
@@ -890,27 +1923,178 @@ impl BiometricApprovalProof {
         now_unix: u64,
         max_age_secs: u64,
     ) -> Result<(), PqIdentityError> {
-        if self.challenge_nonce.trim().len() < 16 || self.challenge_nonce != expected_nonce {
-            return Err(PqIdentityError::InvalidRecoveryKey(
-                "biometric challenge nonce mismatch".to_string(),
-            ));
+        let trimmed_nonce = self.challenge_nonce.trim();
+        let trimmed_expected_nonce = expected_nonce.trim();
+        if trimmed_nonce.len() < 16
+            || trimmed_expected_nonce.len() < 16
+            || trimmed_nonce.contains(':')
+            || !ct_eq(trimmed_nonce.as_bytes(), trimmed_expected_nonce.as_bytes())
+        {
+            return Err(PqIdentityError::BiometricVerificationFailed {
+                code: "biometric_nonce_mismatch",
+                reason: "biometric challenge nonce mismatch".to_string(),
+            });
         }
-        if self.intent_sha256.trim().len() != 64 || self.intent_sha256 != expected_intent_sha256 {
-            return Err(PqIdentityError::InvalidRecoveryKey(
-                "biometric intent SHA-256 mismatch".to_string(),
-            ));
+        let exp_sha = expected_intent_sha256.trim().to_ascii_lowercase();
+        let proof_sha = self.intent_sha256.trim().to_ascii_lowercase();
+        if exp_sha.len() != 64
+            || proof_sha.len() != 64
+            || !exp_sha.bytes().all(|b| b.is_ascii_hexdigit())
+            || !ct_eq(proof_sha.as_bytes(), exp_sha.as_bytes())
+        {
+            return Err(PqIdentityError::BiometricVerificationFailed {
+                code: "biometric_intent_mismatch",
+                reason: "biometric intent SHA-256 mismatch".to_string(),
+            });
         }
-        if self.attestation_payload.trim().len() < 16 {
-            return Err(PqIdentityError::InvalidRecoveryKey(
-                "biometric hardware attestation payload missing".to_string(),
-            ));
+        let canonical_posture =
+            canonicalize_biometric_hsm_posture(&self.hsm_posture).ok_or_else(|| {
+                PqIdentityError::BiometricVerificationFailed {
+                    code: "biometric_posture_invalid",
+                    reason: format!(
+                        "rejected non-hardware or simulated biometric hsm_posture '{}'",
+                        self.hsm_posture
+                    ),
+                }
+            })?;
+
+        // Strict non-future timestamp verification (NEVER `now.saturating_sub(ts)`!).
+        let now_ms = if now_unix >= UNIX_MS_DISCRIMINATOR {
+            now_unix
+        } else {
+            now_unix
+                .checked_mul(1_000)
+                .and_then(|ms| ms.checked_add(999))
+                .ok_or_else(|| PqIdentityError::BiometricVerificationFailed {
+                    code: "biometric_timestamp_invalid",
+                    reason: "invalid current timestamp".to_string(),
+                })?
+        };
+        let max_age_ms = if now_unix >= UNIX_MS_DISCRIMINATOR {
+            max_age_secs
+        } else {
+            max_age_secs.saturating_mul(1_000).saturating_add(999)
+        };
+        let proof_ts_ms = normalize_timestamp_to_ms(self.verified_at_unix)?;
+        // When both caller `now_unix` and `self.verified_at_unix` are in whole seconds, compare
+        // directly in seconds so `verified_at_unix == now_unix + 1` is strictly rejected!
+        if now_unix < UNIX_MS_DISCRIMINATOR && self.verified_at_unix < UNIX_MS_DISCRIMINATOR {
+            if self.verified_at_unix > now_unix {
+                return Err(PqIdentityError::BiometricVerificationFailed {
+                    code: "biometric_timestamp_invalid",
+                    reason: "biometric approval proof timestamp is in the future".to_string(),
+                });
+            }
+            if now_unix - self.verified_at_unix > max_age_secs {
+                return Err(PqIdentityError::BiometricVerificationFailed {
+                    code: "biometric_timestamp_invalid",
+                    reason: "biometric approval proof expired".to_string(),
+                });
+            }
+        } else {
+            if proof_ts_ms > now_ms {
+                return Err(PqIdentityError::BiometricVerificationFailed {
+                    code: "biometric_timestamp_invalid",
+                    reason: "biometric approval proof timestamp is in the future".to_string(),
+                });
+            }
+            if now_ms - proof_ts_ms > max_age_ms {
+                return Err(PqIdentityError::BiometricVerificationFailed {
+                    code: "biometric_timestamp_invalid",
+                    reason: "biometric approval proof expired".to_string(),
+                });
+            }
         }
-        if now_unix.saturating_sub(self.verified_at_unix) > max_age_secs {
-            return Err(PqIdentityError::InvalidRecoveryKey(
-                "biometric approval proof expired".to_string(),
-            ));
+
+        // Require a structured cryptographic signature envelope over the canonical transcript
+        // (rejecting arbitrary structural hex strings fail-closed!).
+        let raw_payload = self.attestation_payload.trim();
+        if !raw_payload.starts_with('{') {
+            return Err(PqIdentityError::BiometricVerificationFailed {
+                code: "biometric_signature_invalid",
+                reason: "unpinned structural attestation_payload rejected; cryptographic biometric signature receipt required"
+                    .to_string(),
+            });
         }
-        Ok(())
+        let env: SignedBiometricAttestationEnvelope =
+            serde_json::from_str(raw_payload).map_err(|e| {
+                PqIdentityError::BiometricVerificationFailed {
+                    code: "biometric_signature_invalid",
+                    reason: format!("malformed biometric signature envelope JSON: {e}"),
+                }
+            })?;
+        let intent_kind = env
+            .intent_kind
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| PqIdentityError::BiometricVerificationFailed {
+                code: "biometric_signature_invalid",
+                reason: "biometric signature envelope missing intent_kind".to_string(),
+            })?;
+        let pk_hex = env
+            .public_key_hex
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| PqIdentityError::BiometricVerificationFailed {
+                code: "biometric_signature_invalid",
+                reason: "biometric signature envelope missing public_key_hex".to_string(),
+            })?;
+        let alg = env
+            .algorithm
+            .as_deref()
+            .unwrap_or(BIOMETRIC_ALG_P256_ECDSA_SHA256)
+            .trim()
+            .to_ascii_lowercase();
+        let key = if alg == BIOMETRIC_ALG_ED25519 || alg == "ed25519_sha512" {
+            let pk_raw =
+                hex_decode(pk_hex).map_err(|e| PqIdentityError::BiometricVerificationFailed {
+                    code: "biometric_signature_invalid",
+                    reason: format!("invalid Ed25519 public_key_hex: {e}"),
+                })?;
+            if pk_raw.len() != ED25519_PUBLIC_KEY_LEN {
+                return Err(PqIdentityError::BiometricVerificationFailed {
+                    code: "biometric_signature_invalid",
+                    reason: "invalid Ed25519 public key length".to_string(),
+                });
+            }
+            let mut pk = [0u8; ED25519_PUBLIC_KEY_LEN];
+            pk.copy_from_slice(&pk_raw);
+            if !is_valid_ed25519_public_key(&pk) {
+                return Err(PqIdentityError::BiometricVerificationFailed {
+                    code: "biometric_signature_invalid",
+                    reason: "non-canonical or low-order Ed25519 public key".to_string(),
+                });
+            }
+            EnrolledBiometricVerifyingKey::Ed25519 {
+                pubkey: pk,
+                key_provenance: canonical_posture,
+            }
+        } else {
+            let pk_raw =
+                hex_decode(pk_hex).map_err(|e| PqIdentityError::BiometricVerificationFailed {
+                    code: "biometric_signature_invalid",
+                    reason: format!("invalid P-256 public_key_hex: {e}"),
+                })?;
+            let norm = p256_normalize_uncompressed_pubkey(&pk_raw).ok_or_else(|| {
+                PqIdentityError::BiometricVerificationFailed {
+                    code: "biometric_signature_invalid",
+                    reason: "public_key_hex is not a valid P-256 curve point".to_string(),
+                }
+            })?;
+            EnrolledBiometricVerifyingKey::P256EcdsaSha256 {
+                uncompressed_pubkey: norm,
+                key_provenance: canonical_posture,
+            }
+        };
+        self.verify_signature_against_enrolled_key(
+            &key,
+            intent_kind,
+            trimmed_nonce,
+            &exp_sha,
+            canonical_posture,
+        )
     }
 }
 
@@ -1533,5 +2717,388 @@ mod tests {
             fresh.public().kem_public_key_sha256,
             dev1.public().kem_public_key_sha256
         );
+    }
+
+    #[test]
+    fn vault_identity_flock_convergence_readonly_load_and_cas_conflict() {
+        use std::sync::{Arc, Barrier};
+
+        let dir = PqTempDir::new("flock_cas");
+        let shared_key = *EncryptedVault::generate_device_key();
+        let v_init = EncryptedVault::open_with_zeroizing_key(&dir.0, Zeroizing::new(shared_key))
+            .expect("open init vault");
+
+        // Read-only load on an uninitialized vault MUST return Ok(None) without creating identity!
+        assert!(PqIdentityMaterial::load_existing_in_vault(&v_init)
+            .expect("readonly load")
+            .is_none());
+        assert!(!dir.0.join("identity").join(PQ_ROOT_FILENAME).exists());
+
+        // Concurrent multi-handle load_or_create_in_vault MUST serialize under advisory flock
+        // and converge on a single deterministic identity!
+        let barrier = Arc::new(Barrier::new(6));
+        let mut joins = Vec::new();
+        for _ in 0..6 {
+            let root_path = dir.0.clone();
+            let b = Arc::clone(&barrier);
+            joins.push(std::thread::spawn(move || {
+                let v =
+                    EncryptedVault::open_with_zeroizing_key(&root_path, Zeroizing::new(shared_key))
+                        .expect("open thread vault");
+                b.wait();
+                let (mat, created) =
+                    PqIdentityMaterial::load_or_create_in_vault(&v).expect("load_or_create");
+                (mat.public().recovery_fingerprint_hex.clone(), created)
+            }));
+        }
+        let results: Vec<(String, bool)> = joins.into_iter().map(|j| j.join().unwrap()).collect();
+        let created_count = results.iter().filter(|(_, c)| *c).count();
+        assert_eq!(
+            created_count, 1,
+            "exactly one handle should provision identity"
+        );
+        let winner_fp = &results[0].0;
+        for (fp, _) in &results {
+            assert_eq!(fp, winner_fp);
+        }
+
+        // CAS conflict when expected_prev_fingerprint_hex mismatches actual persisted identity.
+        let replacement_a = PqIdentityMaterial::generate_random().unwrap();
+        let replacement_b = PqIdentityMaterial::generate_random().unwrap();
+        let cas_none_err = replacement_a
+            .persist_to_vault_cas(&v_init, None)
+            .expect_err("expecting None when identity exists must fail CAS");
+        assert!(matches!(
+            cas_none_err,
+            PqIdentityError::CasConflict {
+                expected: None,
+                actual: Some(_)
+            }
+        ));
+
+        // Valid CAS transition succeeds, then stale CAS transition with old fingerprint fails!
+        replacement_a
+            .persist_to_vault_cas(&v_init, Some(winner_fp))
+            .expect("valid CAS overwrite");
+        let swpq_b = replacement_b.export_swpq_recovery_key();
+        let stale_err =
+            PqIdentityMaterial::recover_into_vault_cas(&v_init, &swpq_b, Some(winner_fp))
+                .expect_err("stale prev fingerprint must fail recover_into_vault_cas");
+        assert!(matches!(stale_err, PqIdentityError::CasConflict { .. }));
+        let loaded_after = PqIdentityMaterial::load_existing_in_vault(&v_init)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            loaded_after.public().recovery_fingerprint_hex,
+            replacement_a.public().recovery_fingerprint_hex
+        );
+    }
+
+    #[test]
+    fn portable_backup_and_manifest_reject_unsigned_and_unpinned_signers() {
+        let owner = PqIdentityMaterial::generate_random().unwrap();
+        let attacker = PqIdentityMaterial::generate_random().unwrap();
+        let owner_ek = hex::decode(&owner.public().kem_public_key_hex).unwrap();
+
+        // 1. seal_portable_backup MUST reject signer == None.
+        assert!(seal_portable_backup(&owner_ek, None, b"secret", "vault-export").is_err());
+
+        // 2. Stripping signature metadata to (None, None) MUST fail closed!
+        let valid_env =
+            seal_portable_backup(&owner_ek, Some(&owner), b"secret", "vault-export").unwrap();
+        let mut unsigned_env = valid_env.clone();
+        unsigned_env.signer_verifying_key_hex = None;
+        unsigned_env.signature_hex = None;
+        assert!(open_portable_backup(&owner, &unsigned_env).is_err());
+
+        // 3. Envelope encrypted to `owner` but signed by `attacker` MUST be rejected because
+        //    `attacker`'s verifying key does not match `owner`'s pinned ML-DSA-65 key!
+        let forged_env =
+            seal_portable_backup(&owner_ek, Some(&attacker), b"forged", "vault-export").unwrap();
+        let err = open_portable_backup(&owner, &forged_env)
+            .expect_err("unpinned attacker signer must be rejected");
+        assert!(matches!(err, PqIdentityError::CryptoVerificationFailed(_)));
+
+        // 4. Backup manifest proof signed by `attacker` MUST fail `verify_pinned_pq_signature_proof`
+        //    against `owner.public()` even though `attacker`'s signature is self-consistent!
+        let manifest_bytes = b"swbk1-manifest-payload";
+        let attacker_proof = attacker
+            .sign_challenge(manifest_bytes, "selfware-swbk1-manifest-v1")
+            .unwrap();
+        assert!(verify_pinned_pq_signature_proof(
+            &attacker_proof,
+            owner.public(),
+            manifest_bytes,
+            "selfware-swbk1-manifest-v1"
+        )
+        .is_err());
+        let owner_proof = owner
+            .sign_challenge(manifest_bytes, "selfware-swbk1-manifest-v1")
+            .unwrap();
+        verify_pinned_pq_signature_proof(
+            &owner_proof,
+            owner.public(),
+            manifest_bytes,
+            "selfware-swbk1-manifest-v1",
+        )
+        .expect("pinned owner manifest proof must verify");
+    }
+
+    #[test]
+    fn enrolled_key_biometric_receipts_enforce_crypto_posture_timestamps_and_single_use_nonces() {
+        let now_ms: u64 = 1_766_100_000_000;
+        let max_age_ms: u64 = 120_000;
+        let payload_sha = hex::encode(Sha256::digest(b"pq_export_recovery_key:target-fp"));
+
+        // Enrolled P-256 Secure Enclave key + separate wrong P-256 key + enrolled Ed25519 Seed Vault key.
+        let enrolled_p256_sk = [0x31u8; 32];
+        let wrong_p256_sk = [0x77u8; 32];
+        let enrolled_p256_pk = p256_public_key_uncompressed(&enrolled_p256_sk).unwrap();
+        let enrolled_p256 =
+            EnrolledBiometricVerifyingKey::from_vault_record(&EnrolledHardwareBiometricRecord {
+                device_id: "ios-se-1".to_string(),
+                platform: "ios".to_string(),
+                algorithm: BIOMETRIC_ALG_P256_ECDSA_SHA256.to_string(),
+                biometric_pubkey_uncompressed_hex: hex_encode(&enrolled_p256_pk),
+                attestation_root_pubkey_uncompressed_hex: String::new(),
+                key_provenance: "secure_enclave".to_string(),
+                enrolled_at_ms: now_ms - 10_000,
+            })
+            .expect("valid enrolled P-256 key");
+
+        let enrolled_ed_seed = [0x52u8; 32];
+        let enrolled_ed_pk = ed25519_public_key(&enrolled_ed_seed);
+        let enrolled_ed25519 =
+            EnrolledBiometricVerifyingKey::from_vault_record(&EnrolledHardwareBiometricRecord {
+                device_id: "seeker-sv-1".to_string(),
+                platform: "android".to_string(),
+                algorithm: BIOMETRIC_ALG_ED25519.to_string(),
+                biometric_pubkey_uncompressed_hex: hex_encode(&enrolled_ed_pk),
+                attestation_root_pubkey_uncompressed_hex: String::new(),
+                key_provenance: "seed_vault".to_string(),
+                enrolled_at_ms: now_ms - 10_000,
+            })
+            .expect("valid enrolled Ed25519 key");
+
+        let mut store = BiometricIntentChallengeStore::new();
+        let ch = store.issue_challenge(
+            "pq_export_recovery_key",
+            &payload_sha,
+            None,
+            now_ms - 1_000,
+            120_000,
+        );
+        assert!(ch.challenge_nonce.starts_with("swbio_"));
+        assert!(ch.challenge_nonce.len() >= 38);
+
+        // 1. Arbitrary structural payload with bogus signature MUST fail without burning challenge!
+        let bogus = BiometricApprovalProof {
+            challenge_nonce: ch.challenge_nonce.clone(),
+            intent_sha256: payload_sha.clone(),
+            hsm_posture: "secure_enclave".to_string(),
+            attestation_payload: "a".repeat(64),
+            verified_at_unix: now_ms,
+        };
+        let err_bogus = bogus
+            .validate_for_enrolled_intent(
+                &enrolled_p256,
+                "pq_export_recovery_key",
+                &mut store,
+                &ch.challenge_nonce,
+                &payload_sha,
+                now_ms,
+                max_age_ms,
+            )
+            .expect_err("bogus hex payload must fail");
+        assert_eq!(
+            err_bogus.biometric_error_code(),
+            Some("biometric_signature_invalid")
+        );
+        assert!(
+            bogus
+                .validate_for_intent(&ch.challenge_nonce, &payload_sha, now_ms / 1_000, 120)
+                .is_err(),
+            "stateless validate_for_intent must also reject unpinned structural hex"
+        );
+
+        // 2. Wrong P-256 key MUST fail without burning challenge!
+        let wrong_key_proof = BiometricApprovalProof::sign_with_p256(
+            &wrong_p256_sk,
+            "pq_export_recovery_key",
+            &ch.challenge_nonce,
+            &payload_sha,
+            now_ms,
+            "secure_enclave",
+        )
+        .unwrap();
+        let err_wrong_key = wrong_key_proof
+            .validate_for_enrolled_intent(
+                &enrolled_p256,
+                "pq_export_recovery_key",
+                &mut store,
+                &ch.challenge_nonce,
+                &payload_sha,
+                now_ms,
+                max_age_ms,
+            )
+            .expect_err("wrong key must fail");
+        assert_eq!(
+            err_wrong_key.biometric_error_code(),
+            Some("biometric_signature_invalid")
+        );
+
+        // 3. Simulated / software hsm_posture MUST be rejected!
+        assert!(BiometricApprovalProof::sign_with_p256(
+            &enrolled_p256_sk,
+            "pq_export_recovery_key",
+            &ch.challenge_nonce,
+            &payload_sha,
+            now_ms,
+            "simulated_hsm",
+        )
+        .is_err());
+        let mut forged_posture = wrong_key_proof.clone();
+        forged_posture.hsm_posture = "software_keychain".to_string();
+        assert_eq!(
+            forged_posture
+                .validate_for_enrolled_intent(
+                    &enrolled_p256,
+                    "pq_export_recovery_key",
+                    &mut store,
+                    &ch.challenge_nonce,
+                    &payload_sha,
+                    now_ms,
+                    max_age_ms,
+                )
+                .unwrap_err()
+                .biometric_error_code(),
+            Some("biometric_posture_invalid")
+        );
+
+        // 4. Future timestamps (`now + 60_000` and `u64::MAX`) MUST be strictly rejected!
+        for future_ts in [now_ms + 60_000, u64::MAX] {
+            let future_proof = BiometricApprovalProof::sign_with_p256(
+                &enrolled_p256_sk,
+                "pq_export_recovery_key",
+                &ch.challenge_nonce,
+                &payload_sha,
+                future_ts,
+                "secure_enclave",
+            )
+            .unwrap();
+            let err_future = future_proof
+                .validate_for_enrolled_intent(
+                    &enrolled_p256,
+                    "pq_export_recovery_key",
+                    &mut store,
+                    &ch.challenge_nonce,
+                    &payload_sha,
+                    now_ms,
+                    max_age_ms,
+                )
+                .expect_err("future timestamp must fail");
+            assert_eq!(
+                err_future.biometric_error_code(),
+                Some("biometric_timestamp_invalid")
+            );
+            assert_eq!(
+                future_proof
+                    .validate_for_intent(&ch.challenge_nonce, &payload_sha, now_ms / 1_000, 120)
+                    .unwrap_err()
+                    .biometric_error_code(),
+                Some("biometric_timestamp_invalid")
+            );
+        }
+
+        // 5. Caller-invented nonce MUST be rejected!
+        let invented_nonce = "swbio_deadbeefdeadbeefdeadbeefdeadbeef";
+        let invented_proof = BiometricApprovalProof::sign_with_p256(
+            &enrolled_p256_sk,
+            "pq_export_recovery_key",
+            invented_nonce,
+            &payload_sha,
+            now_ms,
+            "secure_enclave",
+        )
+        .unwrap();
+        assert_eq!(
+            invented_proof
+                .validate_for_enrolled_intent(
+                    &enrolled_p256,
+                    "pq_export_recovery_key",
+                    &mut store,
+                    invented_nonce,
+                    &payload_sha,
+                    now_ms,
+                    max_age_ms,
+                )
+                .unwrap_err()
+                .biometric_error_code(),
+            Some("biometric_nonce_not_issued")
+        );
+
+        // 6. Because failed attempts did NOT burn `ch.challenge_nonce`, the legitimate signed
+        //    receipt now succeeds, AND an immediate replay of the same receipt is rejected!
+        let valid_p256_proof = BiometricApprovalProof::sign_with_p256(
+            &enrolled_p256_sk,
+            "pq_export_recovery_key",
+            &ch.challenge_nonce,
+            &payload_sha,
+            now_ms,
+            "secure_enclave",
+        )
+        .unwrap();
+        let receipt = valid_p256_proof
+            .validate_for_enrolled_intent(
+                &enrolled_p256,
+                "pq_export_recovery_key",
+                &mut store,
+                &ch.challenge_nonce,
+                &payload_sha,
+                now_ms,
+                max_age_ms,
+            )
+            .expect("valid enrolled P-256 receipt must verify");
+        assert_eq!(receipt.key_algorithm, BIOMETRIC_ALG_P256_ECDSA_SHA256);
+
+        let err_replay = valid_p256_proof
+            .validate_for_enrolled_intent(
+                &enrolled_p256,
+                "pq_export_recovery_key",
+                &mut store,
+                &ch.challenge_nonce,
+                &payload_sha,
+                now_ms + 5,
+                max_age_ms,
+            )
+            .expect_err("replayed receipt must fail");
+        assert_eq!(
+            err_replay.biometric_error_code(),
+            Some("biometric_receipt_replayed")
+        );
+
+        // 7. Valid Ed25519 hardware-backed receipt also verifies and enforces single-use replay!
+        let ch_ed = store.issue_challenge("pq_shred_identity", &payload_sha, None, now_ms, 120_000);
+        let valid_ed_proof = BiometricApprovalProof::sign_with_ed25519(
+            &enrolled_ed_seed,
+            "pq_shred_identity",
+            &ch_ed.challenge_nonce,
+            &payload_sha,
+            now_ms,
+            "seed_vault",
+        )
+        .unwrap();
+        let ed_receipt = valid_ed_proof
+            .validate_for_enrolled_intent(
+                &enrolled_ed25519,
+                "pq_shred_identity",
+                &mut store,
+                &ch_ed.challenge_nonce,
+                &payload_sha,
+                now_ms,
+                max_age_ms,
+            )
+            .expect("valid enrolled Ed25519 receipt must verify");
+        assert_eq!(ed_receipt.key_algorithm, BIOMETRIC_ALG_ED25519);
     }
 }

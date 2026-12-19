@@ -184,7 +184,7 @@ public struct SovereignWaitingContext: Equatable, Hashable, Codable, Sendable {
         loadedMiB: Double? = nil,
         totalMiB: Double? = nil,
         elapsedSeconds: Double? = nil,
-        zeroEgressVerified: Bool = true,
+        zeroEgressVerified: Bool = false,
         isCancellable: Bool = false
     ) {
         self.style = style
@@ -202,6 +202,7 @@ public struct SovereignWaitingContext: Equatable, Hashable, Codable, Sendable {
         loadedMiB: Double? = nil,
         totalMiB: Double? = nil,
         elapsedSeconds: Double? = nil,
+        zeroEgressVerified: Bool = false,
         isCancellable: Bool = false
     ) -> SovereignWaitingContext {
         SovereignWaitingContext(
@@ -209,7 +210,7 @@ public struct SovereignWaitingContext: Equatable, Hashable, Codable, Sendable {
             loadedMiB: loadedMiB,
             totalMiB: totalMiB,
             elapsedSeconds: elapsedSeconds,
-            zeroEgressVerified: true,
+            zeroEgressVerified: zeroEgressVerified,
             isCancellable: isCancellable
         )
     }
@@ -238,9 +239,10 @@ public struct SovereignWaitingContext: Equatable, Hashable, Codable, Sendable {
         return "In progress · indeterminate"
     }
 
-    /// Honest egress badge text (never claims green/0 B when `zeroEgressVerified == false`).
+    /// Honest egress badge text (`IO-7` / Mobile `#7`, `#11`: distinguishes `Measured 0 B` when a live byte
+    /// counter receipt is active from `Unmeasured` during loading or unprobed states).
     public var egressBadgeText: String {
-        zeroEgressVerified ? "0 B Cloud Egress · Local" : "Egress Status Unverified"
+        zeroEgressVerified ? "Measured 0 B · Local" : "Unmeasured · Unverified"
     }
 }
 
@@ -296,7 +298,7 @@ public enum SovereignLoadingRouter {
         loadedMiB: Double? = nil,
         totalMiB: Double? = nil,
         elapsedSeconds: Double? = nil,
-        zeroEgressVerified: Bool = true,
+        zeroEgressVerified: Bool = false,
         isCancellable: Bool = false
     ) -> SovereignWaitingContext {
         let resolvedStyle = style(for: phase)
@@ -399,7 +401,7 @@ public enum SovereignLoadingRouter {
         loadedMiB: Double? = nil,
         totalMiB: Double? = nil,
         elapsedSeconds: Double? = nil,
-        zeroEgressVerified: Bool = true,
+        zeroEgressVerified: Bool = false,
         isCancellable: Bool = false
     ) -> SovereignWaitingContext? {
         let trimmedDetail = detailSubtitle?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -477,7 +479,7 @@ public enum SovereignLoadingRouter {
     public static func galleryContexts(
         measuredLoadedMiB: Double? = nil,
         measuredTotalMiB: Double? = nil,
-        zeroEgressVerified: Bool = true
+        zeroEgressVerified: Bool = false
     ) -> [SovereignWaitingContext] {
         SovereignRuntimeWaitingPhase.allCases.map { phase in
             context(
@@ -1244,7 +1246,7 @@ public struct SovereignFlowyLoadingGalleryView: View {
 
     public init(
         initialSelectedStyle: SovereignLoadingCanvasStyle? = nil,
-        zeroEgressVerified: Bool = true,
+        zeroEgressVerified: Bool = false,
         measuredLoadedMiB: Double? = nil,
         measuredTotalMiB: Double? = nil,
         onClose: (() -> Void)? = nil
@@ -1264,7 +1266,11 @@ public struct SovereignFlowyLoadingGalleryView: View {
                         .font(.headline.weight(.bold))
                         .foregroundStyle(SelfwarePalette.textPrimary)
                         .accessibilityAddTraits(.isHeader)
-                    Text("6 Live Native Waiting States · 0\u{00A0}B Cloud")
+                    Text(
+                        zeroEgressVerified
+                            ? "6 Live Native Waiting States · Measured 0\u{00A0}B Cloud"
+                            : "6 Live Native Waiting States · Egress Unmeasured"
+                    )
                         .font(.caption.monospaced())
                         .foregroundStyle(SelfwarePalette.textSecondary)
                 }

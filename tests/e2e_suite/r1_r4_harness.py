@@ -1743,6 +1743,19 @@ class MockCanaryOpenAIServer:
                     ):
                         message = {"role": "assistant", "content": "OK"}
                         finish_reason = "stop"
+                    elif not (isinstance(body, dict) and body.get("tools")) and any(
+                        isinstance(m, dict)
+                        and (
+                            m.get("role") == "tool"
+                            or "<tool_result" in str(m.get("content") or "")
+                        )
+                        for m in (body.get("messages") or [] if isinstance(body, dict) else [])
+                    ):
+                        message = {
+                            "role": "assistant",
+                            "content": "Workspace verified: README.md and Cargo.toml inspected.",
+                        }
+                        finish_reason = "stop"
                     else:
                         message = {
                             "role": "assistant",
@@ -2670,6 +2683,10 @@ def _make_loadable_micro_gemma3_gguf(
         "call:",
         "ping",
         "query",
+        "directory_tree",
+        "max_depth",
+        "README.md",
+        "OK",
         "\n",
         "\t",
     ] + [chr(c) for c in range(32, 127)]
@@ -2744,26 +2761,95 @@ def _make_loadable_micro_gemma3_gguf(
     def f32_ones(n: int) -> bytes:
         return struct.pack("<" + "f" * n, *([1.0] * n))
 
-    ok_id = tokens.index("O")
-    token_embd_bytes = b"".join(
-        struct.pack("<" + "f" * n_embd, *([2.0 if t == ok_id else 1.0] + [0.0] * (n_embd - 1)))
-        for t in range(len(tokens))
+    # Deterministic micro-transformer weights:
+    # - Layer 1 (global causal attention) detects `<start_function_declaration>` (dim 1)
+    #   anywhere in the prompt and injects dim 11 into the residual stream via `post_attention_norm`.
+    # - `output.weight` transitions `<start_of_turn>model\n` into `<start_function_call>call:directory_tree{}<end_function_call>`
+    #   when tools are declared (`dim 11 > 0`), and into `"README.md OK"` when no tools are declared.
+    id_eos = tokens.index("<eos>")
+    id_sfc = tokens.index("<start_function_call>")
+    id_efc = tokens.index("<end_function_call>")
+    id_sfd = tokens.index("<start_function_declaration>")
+    id_call = tokens.index("call:")
+    id_dtree = tokens.index("directory_tree")
+    id_mdepth = tokens.index("max_depth")
+    id_colon = tokens.index(":")
+    id_two = tokens.index("2")
+    id_lbrace = tokens.index("{")
+    id_rbrace = tokens.index("}")
+    id_readme = tokens.index("README.md")
+    id_space = tokens.index(" ")
+    id_ok = tokens.index("OK")
+
+    token_state_dim = {
+        id_sfd: 1,
+        id_sfc: 2,
+        id_call: 3,
+        id_dtree: 4,
+        id_lbrace: 5,
+        id_mdepth: 12,
+        id_colon: 13,
+        id_two: 6,
+        id_rbrace: 14,
+        id_efc: 7,
+        id_readme: 8,
+        id_space: 9,
+        id_ok: 10,
+    }
+    embd_rows: List[bytes] = []
+    for t in range(len(tokens)):
+        row = [0.0] * n_embd
+        row[token_state_dim.get(t, 0)] = 1.0
+        embd_rows.append(struct.pack("<" + "f" * n_embd, *row))
+    token_embd_bytes = b"".join(embd_rows)
+
+    out_mat = [[0.0] * n_embd for _ in range(len(tokens))]
+    out_mat[id_sfc][0] = 2.0
+    out_mat[id_sfc][11] = 3.0
+    out_mat[id_readme][0] = 4.0
+    out_mat[id_readme][11] = -4.0
+    out_mat[id_call][2] = 10.0
+    out_mat[id_dtree][3] = 10.0
+    out_mat[id_lbrace][4] = 10.0
+    out_mat[id_mdepth][5] = 10.0
+    out_mat[id_rbrace][0] = -5.0
+    out_mat[id_rbrace][5] = -5.0
+    out_mat[id_colon][12] = 10.0
+    out_mat[id_two][13] = 10.0
+    out_mat[id_rbrace][6] = 10.0
+    out_mat[id_efc][14] = 10.0
+    out_mat[id_eos][7] = 10.0
+    out_mat[id_space][8] = 10.0
+    out_mat[id_ok][9] = 10.0
+    out_mat[id_eos][10] = 10.0
+    output_weight_bytes = b"".join(
+        struct.pack("<" + "f" * n_embd, *r) for r in out_mat
     )
 
     tensors: List[Tuple[str, List[int], bytes]] = [
         ("token_embd.weight", [n_embd, len(tokens)], token_embd_bytes),
+        ("output.weight", [n_embd, len(tokens)], output_weight_bytes),
         ("output_norm.weight", [n_embd], f32_ones(n_embd)),
     ]
     for layer in range(n_layers):
+        v_mat = [[0.0] * n_embd for _ in range(n_head_kv * head_dim)]
+        o_mat = [[0.0] * (n_head * head_dim) for _ in range(n_embd)]
+        if layer == 1:
+            v_mat[0][1] = 256.0
+            o_mat[11][0] = 256.0
+        v_bytes = b"".join(struct.pack("<" + "f" * n_embd, *r) for r in v_mat)
+        o_bytes = b"".join(
+            struct.pack("<" + "f" * (n_head * head_dim), *r) for r in o_mat
+        )
         tensors.extend(
             [
                 (f"blk.{layer}.attn_norm.weight", [n_embd], f32_ones(n_embd)),
                 (f"blk.{layer}.attn_q.weight", [n_embd, n_head * head_dim], f32_zeros(n_embd * n_head * head_dim)),
                 (f"blk.{layer}.attn_k.weight", [n_embd, n_head_kv * head_dim], f32_zeros(n_embd * n_head_kv * head_dim)),
-                (f"blk.{layer}.attn_v.weight", [n_embd, n_head_kv * head_dim], f32_zeros(n_embd * n_head_kv * head_dim)),
+                (f"blk.{layer}.attn_v.weight", [n_embd, n_head_kv * head_dim], v_bytes),
                 (f"blk.{layer}.attn_q_norm.weight", [head_dim], f32_ones(head_dim)),
                 (f"blk.{layer}.attn_k_norm.weight", [head_dim], f32_ones(head_dim)),
-                (f"blk.{layer}.attn_output.weight", [n_head * head_dim, n_embd], f32_zeros(n_head * head_dim * n_embd)),
+                (f"blk.{layer}.attn_output.weight", [n_head * head_dim, n_embd], o_bytes),
                 (f"blk.{layer}.post_attention_norm.weight", [n_embd], f32_ones(n_embd)),
                 (f"blk.{layer}.ffn_norm.weight", [n_embd], f32_ones(n_embd)),
                 (f"blk.{layer}.ffn_gate.weight", [n_embd, n_ff], f32_zeros(n_embd * n_ff)),

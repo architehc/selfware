@@ -783,8 +783,8 @@ impl ArmQuarantine {
                 out.status.code(),
                 false,
                 out.killed_descendants,
-                redact_output_bytes(out.stdout),
-                redact_output_bytes(out.stderr),
+                redact_output_bytes(out.stdout, out.stdout_truncated),
+                redact_output_bytes(out.stderr, out.stderr_truncated),
                 out.stdout_truncated,
                 out.stderr_truncated,
             )),
@@ -817,22 +817,27 @@ impl ArmQuarantine {
     }
 }
 
-fn redact_output_bytes(raw: Vec<u8>) -> Vec<u8> {
+fn redact_output_bytes(raw: Vec<u8>, byte_truncated: bool) -> Vec<u8> {
     if raw.is_empty() {
         return raw;
     }
-    match std::str::from_utf8(&raw) {
-        Ok(text) => match crate::safety::redact::redact_secrets(text) {
-            std::borrow::Cow::Borrowed(_) => raw,
-            std::borrow::Cow::Owned(redacted) => redacted.into_bytes(),
-        },
-        Err(_) => {
-            let lossy = String::from_utf8_lossy(&raw);
-            match crate::safety::redact::redact_secrets(&lossy) {
-                std::borrow::Cow::Borrowed(_) => raw,
-                std::borrow::Cow::Owned(redacted) => redacted.into_bytes(),
-            }
-        }
+    let lossy = String::from_utf8_lossy(&raw);
+    let pre_scrubbed = if byte_truncated {
+        std::borrow::Cow::Owned(crate::safety::redact::redact_stream_before_truncation(
+            &lossy, true,
+        ))
+    } else {
+        std::borrow::Cow::Borrowed(lossy.as_ref())
+    };
+    let final_scrubbed = crate::safety::redact::redact_secrets(&pre_scrubbed);
+    if (!byte_truncated
+        && matches!(lossy, std::borrow::Cow::Borrowed(_))
+        && matches!(final_scrubbed, std::borrow::Cow::Borrowed(_)))
+        || final_scrubbed.as_ref() == lossy.as_ref()
+    {
+        raw
+    } else {
+        final_scrubbed.into_owned().into_bytes()
     }
 }
 
@@ -1066,5 +1071,36 @@ mod stderr_redaction_tests {
             !msg.contains("ghp_1234567890"),
             "unredacted token in: {msg}"
         );
+    }
+
+    #[test]
+    fn s2_quarantine_redact_output_bytes_scrubs_pass_and_passphrase_vocabulary() {
+        let payload = concat!(
+            "DB_PASS=QuarantineDbPass1\n",
+            "REDIS_PASS=\"QuarantineRedis[Pass2\"\n",
+            "SMTP_PASS='QuarantineSmtpPass3'\n",
+            "PASS=QuarantineBarePass4\n",
+            "SSH_PASSPHRASE=QuarantineSshPassphrase5\n",
+            "PGP_PASSPHRASE=\"Quarantine Pgp Passphrase 6\"\n",
+            "passphrase: QuarantineYamlPassphrase7\n",
+            "API_SECRET=\"TruncatedQuarantineSecret8"
+        );
+        let scrubbed = String::from_utf8(redact_output_bytes(payload.as_bytes().to_vec(), true))
+            .expect("utf8");
+        for leak in [
+            "QuarantineDbPass1",
+            "QuarantineRedis[Pass2",
+            "QuarantineSmtpPass3",
+            "QuarantineBarePass4",
+            "QuarantineSshPassphrase5",
+            "Quarantine Pgp Passphrase 6",
+            "QuarantineYamlPassphrase7",
+            "TruncatedQuarantineSecret8",
+        ] {
+            assert!(
+                !scrubbed.contains(leak),
+                "quarantine::redact_output_bytes leaked `{leak}` in: {scrubbed}"
+            );
+        }
     }
 }

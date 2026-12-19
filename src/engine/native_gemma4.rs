@@ -1017,9 +1017,22 @@ struct MatvecPool {
     workers: Vec<JoinHandle<()>>,
 }
 
+#[cfg(test)]
+thread_local! {
+    static FAIL_GEMMA4_POOL_SPAWN_AT_IDX: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
 impl MatvecPool {
     fn try_new(num_threads: usize) -> Result<Self> {
-        Self::try_new_with_spawner(num_threads, |_worker_idx, name, body| {
+        Self::try_new_with_spawner(num_threads, |worker_idx, name, body| {
+            #[cfg(test)]
+            if FAIL_GEMMA4_POOL_SPAWN_AT_IDX.with(|c| c.get() == Some(worker_idx)) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    format!("injected Gemma4 MatvecPool::try_new EAGAIN on worker {worker_idx}"),
+                ));
+            }
+            let _ = worker_idx;
             thread::Builder::new().name(name).spawn(body)
         })
     }
@@ -1642,6 +1655,7 @@ pub struct NativeGemma4Engine {
     cpu_isa: CpuIsa,
     gpu_min_batch_ops: usize,
     gpu_dispatches_any: bool,
+    gpu_runtime_fallback: AtomicBool,
     gpu_fallback_warned: bool,
     ephemeral_cpu_only: bool,
     gpu_used_in_session: bool,
@@ -2069,6 +2083,7 @@ impl NativeGemma4Engine {
             cpu_isa,
             gpu_min_batch_ops,
             gpu_dispatches_any,
+            gpu_runtime_fallback: AtomicBool::new(false),
             gpu_fallback_warned: false,
             ephemeral_cpu_only: false,
             gpu_used_in_session: false,
@@ -2105,9 +2120,14 @@ impl NativeGemma4Engine {
     }
 
     pub fn compute_backend(&self) -> ComputeBackendKind {
+        if self.gpu_runtime_fallback.load(Ordering::Acquire) {
+            return ComputeBackendKind::CpuSimd;
+        }
         if self.gpu_dispatches_any {
             if let Some(gpu) = &self.gpu {
-                return gpu.kind();
+                if !gpu.has_runtime_fallback() {
+                    return gpu.kind();
+                }
             }
         }
         ComputeBackendKind::CpuSimd
@@ -2485,6 +2505,7 @@ impl NativeGemma4Engine {
         let isa = self.cpu_isa;
 
         let logits_on_gpu = !self.ephemeral_cpu_only
+            && !self.gpu_runtime_fallback.load(Ordering::Acquire)
             && self.gpu_dispatches_any
             && self.gpu.as_ref().is_some_and(|exec| {
                 can_dispatch_gpu_group(exec, self.gpu_min_batch_ops, 1, &[&self.output_weight])
@@ -2511,6 +2532,8 @@ impl NativeGemma4Engine {
                     Ok(()) => done_on_gpu = true,
                     Err(err) => {
                         record_gpu_fallback(
+                            Some(gpu),
+                            &self.gpu_runtime_fallback,
                             &mut self.gpu_fallback_warned,
                             gpu.kind(),
                             "output_weight",
@@ -2583,7 +2606,10 @@ impl NativeGemma4Engine {
             *dst = src * inv_sqrt_embd;
         }
         let mut ple_proj_on_gpu = false;
-        if !self.ephemeral_cpu_only && self.gpu_dispatches_any {
+        if !self.ephemeral_cpu_only
+            && !self.gpu_runtime_fallback.load(Ordering::Acquire)
+            && self.gpu_dispatches_any
+        {
             if let Some(gpu) = self.gpu.as_ref() {
                 if can_dispatch_gpu_group(
                     gpu,
@@ -2603,6 +2629,8 @@ impl NativeGemma4Engine {
                         Ok(()) => ple_proj_on_gpu = true,
                         Err(err) => {
                             record_gpu_fallback(
+                                Some(gpu),
+                                &self.gpu_runtime_fallback,
                                 &mut self.gpu_fallback_warned,
                                 gpu.kind(),
                                 "per_layer_model_proj",
@@ -3203,11 +3231,18 @@ impl NativeGemma4Engine {
         }
 
         // Fast path: fused Apple Metal 42-layer GPU pipeline.
-        if !self.ephemeral_cpu_only && self.gpu_dispatches_any && self.metal_scratch.is_some() {
+        if !self.ephemeral_cpu_only
+            && !self.gpu_runtime_fallback.load(Ordering::Acquire)
+            && self.gpu_dispatches_any
+            && self.metal_scratch.is_some()
+            && self.gpu.as_ref().is_some_and(|g| !g.has_runtime_fallback())
+        {
             match self.forward_layers_step_metal_fused(pos, compute_logits) {
                 Ok(()) => return Ok(()),
                 Err(err) => {
                     record_gpu_fallback(
+                        self.gpu.as_ref(),
+                        &self.gpu_runtime_fallback,
                         &mut self.gpu_fallback_warned,
                         ComputeBackendKind::AppleMetal,
                         "gemma4_metal_fused_step",
@@ -3219,8 +3254,10 @@ impl NativeGemma4Engine {
         }
 
         let raw_file = self.gguf.raw_bytes();
-        let use_generic_gpu =
-            !self.ephemeral_cpu_only && self.gpu_dispatches_any && self.gpu.is_some();
+        let use_generic_gpu = !self.ephemeral_cpu_only
+            && !self.gpu_runtime_fallback.load(Ordering::Acquire)
+            && self.gpu_dispatches_any
+            && self.gpu.as_ref().is_some_and(|g| !g.has_runtime_fallback());
 
         for l in 0..self.config.n_layers {
             let layer = &self.layers[l];
@@ -3282,6 +3319,8 @@ impl NativeGemma4Engine {
                                 match gpu.matvec_quant_batch(&mut jobs) {
                                     Ok(()) => qkv_on_gpu = true,
                                     Err(err) => record_gpu_fallback(
+                                        Some(gpu),
+                                        &self.gpu_runtime_fallback,
                                         &mut self.gpu_fallback_warned,
                                         gpu.kind(),
                                         "attn_qkv",
@@ -3321,6 +3360,8 @@ impl NativeGemma4Engine {
                                     qkv_on_gpu = true;
                                 }
                                 Err(err) => record_gpu_fallback(
+                                    Some(gpu),
+                                    &self.gpu_runtime_fallback,
                                     &mut self.gpu_fallback_warned,
                                     gpu.kind(),
                                     "attn_qk",
@@ -3345,6 +3386,8 @@ impl NativeGemma4Engine {
                         ) {
                             Ok(()) => qkv_on_gpu = true,
                             Err(err) => record_gpu_fallback(
+                                Some(gpu),
+                                &self.gpu_runtime_fallback,
                                 &mut self.gpu_fallback_warned,
                                 gpu.kind(),
                                 "attn_q",
@@ -3486,6 +3529,8 @@ impl NativeGemma4Engine {
                         ) {
                             Ok(()) => attn_out_on_gpu = true,
                             Err(err) => record_gpu_fallback(
+                                Some(gpu),
+                                &self.gpu_runtime_fallback,
                                 &mut self.gpu_fallback_warned,
                                 gpu.kind(),
                                 "attn_output",
@@ -3551,6 +3596,8 @@ impl NativeGemma4Engine {
                         match gpu.matvec_quant_batch(&mut jobs) {
                             Ok(()) => ffn_gu_on_gpu = true,
                             Err(err) => record_gpu_fallback(
+                                Some(gpu),
+                                &self.gpu_runtime_fallback,
                                 &mut self.gpu_fallback_warned,
                                 gpu.kind(),
                                 "ffn_gate_up",
@@ -3594,6 +3641,8 @@ impl NativeGemma4Engine {
                         ) {
                             Ok(()) => ffn_down_on_gpu = true,
                             Err(err) => record_gpu_fallback(
+                                Some(gpu),
+                                &self.gpu_runtime_fallback,
                                 &mut self.gpu_fallback_warned,
                                 gpu.kind(),
                                 "ffn_down",
@@ -3642,6 +3691,8 @@ impl NativeGemma4Engine {
                                 ) {
                                     Ok(()) => ig_on_gpu = true,
                                     Err(err) => record_gpu_fallback(
+                                        Some(gpu),
+                                        &self.gpu_runtime_fallback,
                                         &mut self.gpu_fallback_warned,
                                         gpu.kind(),
                                         "ple_inp_gate",
@@ -3680,6 +3731,8 @@ impl NativeGemma4Engine {
                                 ) {
                                     Ok(()) => pp_on_gpu = true,
                                     Err(err) => record_gpu_fallback(
+                                        Some(gpu),
+                                        &self.gpu_runtime_fallback,
                                         &mut self.gpu_fallback_warned,
                                         gpu.kind(),
                                         "ple_proj",
@@ -3815,7 +3868,10 @@ impl NativeGemma4Engine {
                 }
             }
             let mut prefill_ple_on_gpu = false;
-            if !self.ephemeral_cpu_only && self.gpu_dispatches_any {
+            if !self.ephemeral_cpu_only
+                && !self.gpu_runtime_fallback.load(Ordering::Acquire)
+                && self.gpu_dispatches_any
+            {
                 if let Some(gpu) = self.gpu.as_ref() {
                     if can_dispatch_gpu_group(
                         gpu,
@@ -3835,6 +3891,8 @@ impl NativeGemma4Engine {
                         ) {
                             Ok(()) => prefill_ple_on_gpu = true,
                             Err(err) => record_gpu_fallback(
+                                Some(gpu),
+                                &self.gpu_runtime_fallback,
                                 &mut self.gpu_fallback_warned,
                                 gpu.kind(),
                                 "prefill_per_layer_model_proj",
@@ -3919,8 +3977,10 @@ impl NativeGemma4Engine {
         }
 
         // 2. Transformer layers.
-        let use_prefill_gpu =
-            !self.ephemeral_cpu_only && self.gpu_dispatches_any && self.gpu.is_some();
+        let use_prefill_gpu = !self.ephemeral_cpu_only
+            && !self.gpu_runtime_fallback.load(Ordering::Acquire)
+            && self.gpu_dispatches_any
+            && self.gpu.as_ref().is_some_and(|g| !g.has_runtime_fallback());
         for l in 0..n_layers {
             if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
                 return Err(super::native_server::NativeInferenceError::Cancelled(
@@ -4020,6 +4080,8 @@ impl NativeGemma4Engine {
                         match full_res {
                             Ok(()) => prefill_qkv_on_gpu = true,
                             Err(err) => record_gpu_fallback(
+                                Some(gpu),
+                                &self.gpu_runtime_fallback,
                                 &mut self.gpu_fallback_warned,
                                 gpu.kind(),
                                 "prefill_attn_qkv",
@@ -4173,6 +4235,8 @@ impl NativeGemma4Engine {
                         ) {
                             Ok(()) => prefill_o_on_gpu = true,
                             Err(err) => record_gpu_fallback(
+                                Some(gpu),
+                                &self.gpu_runtime_fallback,
                                 &mut self.gpu_fallback_warned,
                                 gpu.kind(),
                                 "prefill_attn_output",
@@ -4243,6 +4307,8 @@ impl NativeGemma4Engine {
                         match res {
                             Ok(()) => prefill_ffn_gu_on_gpu = true,
                             Err(err) => record_gpu_fallback(
+                                Some(gpu),
+                                &self.gpu_runtime_fallback,
                                 &mut self.gpu_fallback_warned,
                                 gpu.kind(),
                                 "prefill_ffn_gate_up",
@@ -4317,6 +4383,8 @@ impl NativeGemma4Engine {
                         ) {
                             Ok(()) => prefill_ffn_down_on_gpu = true,
                             Err(err) => record_gpu_fallback(
+                                Some(gpu),
+                                &self.gpu_runtime_fallback,
                                 &mut self.gpu_fallback_warned,
                                 gpu.kind(),
                                 "prefill_ffn_down",
@@ -4372,6 +4440,8 @@ impl NativeGemma4Engine {
                                 ) {
                                     Ok(()) => prefill_ig_on_gpu = true,
                                     Err(err) => record_gpu_fallback(
+                                        Some(gpu),
+                                        &self.gpu_runtime_fallback,
                                         &mut self.gpu_fallback_warned,
                                         gpu.kind(),
                                         "prefill_ple_inp_gate",
@@ -4423,6 +4493,8 @@ impl NativeGemma4Engine {
                                 ) {
                                     Ok(()) => prefill_pp_on_gpu = true,
                                     Err(err) => record_gpu_fallback(
+                                        Some(gpu),
+                                        &self.gpu_runtime_fallback,
                                         &mut self.gpu_fallback_warned,
                                         gpu.kind(),
                                         "prefill_ple_proj",
@@ -4602,6 +4674,7 @@ impl NativeGemma4Engine {
     {
         self.last_prefill_batches_executed = 0;
         if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            self.reset_kv();
             return Err(super::native_server::NativeInferenceError::Cancelled(
                 "request cancelled during prompt prefill".to_string(),
             )
@@ -4952,6 +5025,7 @@ impl NativeCausalModel for NativeGemma4Engine {
         on_piece: &mut dyn FnMut(&str) -> bool,
     ) -> Result<(NativeStreamResult, usize)> {
         if grammar_mask.is_some() {
+            self.reset_kv();
             return Err(
                 super::native_server::NativeInferenceError::GrammarMaskFailed(
                     super::native_server::GrammarMaskError::UnsupportedModel {
@@ -5443,6 +5517,9 @@ fn can_dispatch_gpu_group(
     batch_size: usize,
     mats: &[&MatrixRef],
 ) -> bool {
+    if gpu.has_runtime_fallback() {
+        return false;
+    }
     let total_ops = mats
         .iter()
         .fold(0usize, |acc, m| acc.saturating_add(m.ops()))
@@ -5451,11 +5528,17 @@ fn can_dispatch_gpu_group(
 }
 
 fn record_gpu_fallback(
+    gpu: Option<&GpuComputeExecutor>,
+    runtime_fallback: &AtomicBool,
     warned: &mut bool,
     backend: ComputeBackendKind,
     op: &str,
     err: &anyhow::Error,
 ) {
+    if let Some(gpu) = gpu {
+        gpu.latch_runtime_fallback();
+    }
+    runtime_fallback.store(true, Ordering::Release);
     if !*warned {
         tracing::warn!(
             backend = %backend,
@@ -5647,16 +5730,16 @@ fn sample_logits(
     top_p: f32,
     rng: &mut SplitMix64,
 ) -> u32 {
+    if !logits.iter().any(|v| v.is_finite()) {
+        tracing::warn!(
+            vocab_size = logits.len(),
+            temperature,
+            "Gemma 4 sampler received all-non-finite logits; returning EOG halt sentinel instead of token 0"
+        );
+        return super::gguf_loader::NON_FINITE_LOGITS_HALT_ID;
+    }
     if temperature <= 0.0 || !temperature.is_finite() {
-        let mut best_id = 0usize;
-        let mut best_val = f32::NEG_INFINITY;
-        for (idx, &val) in logits.iter().enumerate() {
-            if val > best_val {
-                best_val = val;
-                best_id = idx;
-            }
-        }
-        return best_id as u32;
+        return super::gguf_loader::greedy_argmax_f32(logits);
     }
 
     let inv_temp = 1.0 / temperature;
@@ -5672,7 +5755,11 @@ fn sample_logits(
         })
         .collect();
     if candidates.is_empty() {
-        return 0;
+        tracing::warn!(
+            vocab_size = logits.len(),
+            "Gemma 4 stochastic sampler received all-non-finite logits; returning EOG halt sentinel instead of token 0"
+        );
+        return super::gguf_loader::NON_FINITE_LOGITS_HALT_ID;
     }
     let k = if top_k > 0 && top_k < candidates.len() {
         top_k
@@ -7835,5 +7922,144 @@ mod tests {
         assert_eq!(live_ok.load(Ordering::SeqCst), 2);
         drop(pool);
         assert_eq!(live_ok.load(Ordering::SeqCst), 0);
+
+        // Direct `MatvecPool::try_new` injected worker spawn failure returns Err cleanly
+        // without leaking previously spawned workers, and pre-prefill cancel resets KV.
+        FAIL_GEMMA4_POOL_SPAWN_AT_IDX.with(|c| c.set(Some(2)));
+        let direct_res = MatvecPool::try_new(4);
+        FAIL_GEMMA4_POOL_SPAWN_AT_IDX.with(|c| c.set(None));
+        let direct_err = match direct_res {
+            Ok(_) => panic!("injected MatvecPool::try_new failure must return Err"),
+            Err(e) => e,
+        };
+        assert!(
+            direct_err.to_string().contains("2/4") && direct_err.to_string().contains("EAGAIN"),
+            "unexpected MatvecPool::try_new error: {direct_err:#}"
+        );
+
+        let gguf_bytes = build_micro_gemma4_bytes(true, false, false, false);
+        let gguf = GgufModelFile::from_bytes(gguf_bytes).expect("parse micro gemma4");
+        let mut engine = NativeGemma4Engine::from_gguf_with_kv_and_device(
+            gguf,
+            256,
+            Some(KvPrecision::Q8_0),
+            ComputeDevicePreference::Cpu,
+            usize::MAX,
+        )
+        .expect("load gemma4");
+        let mut noop = |_s: &str| true;
+        let _ = NativeCausalModel::generate_streaming_with_prefix_reuse(
+            &mut engine,
+            "abcde",
+            1,
+            0.0,
+            1,
+            1.0,
+            42,
+            &mut noop,
+        )
+        .expect("seed gemma4 KV");
+        assert!(engine.cached_prefix_len() > 0);
+        let pre_cancelled = AtomicBool::new(true);
+        let pre_err = NativeCausalModel::generate_streaming_cancellable(
+            &mut engine,
+            "abcdef",
+            2,
+            0.0,
+            1,
+            1.0,
+            42,
+            true,
+            &pre_cancelled,
+            None,
+            &mut noop,
+        )
+        .expect_err("pre-prefill cancel must return Cancelled");
+        assert!(matches!(
+            pre_err.downcast_ref::<super::super::native_server::NativeInferenceError>(),
+            Some(super::super::native_server::NativeInferenceError::Cancelled(_))
+        ));
+        assert_eq!(engine.cached_prefix_len(), 0);
+        assert_eq!(engine.kv_stats().seq_len, 0);
+    }
+
+    #[test]
+    fn gemma4_runtime_gpu_fallback_latch_switches_compute_backend_to_cpu_simd_and_stops_gpu_dispatch(
+    ) {
+        let gguf_bytes = build_micro_gemma4_bytes(true, false, false, false);
+        let gguf = GgufModelFile::from_bytes(gguf_bytes).expect("parse micro gemma4");
+        let mut engine = NativeGemma4Engine::from_gguf_with_kv_and_device(
+            gguf,
+            128,
+            Some(KvPrecision::F16),
+            ComputeDevicePreference::Auto,
+            usize::MAX,
+        )
+        .expect("load gemma4");
+
+        // Force `gpu_dispatches_any = true` and verify runtime fallback latch flips `compute_backend()`
+        // cleanly to `CpuSimd` and blocks GPU dispatch (`ME-1`).
+        engine.gpu_dispatches_any = true;
+        if let Some(ref gpu) = engine.gpu {
+            assert!(!gpu.has_runtime_fallback());
+            assert_eq!(engine.compute_backend(), gpu.kind());
+            let mat = engine.output_weight.clone();
+            record_gpu_fallback(
+                engine.gpu.as_ref(),
+                &engine.gpu_runtime_fallback,
+                &mut engine.gpu_fallback_warned,
+                engine.gpu.as_ref().unwrap().kind(),
+                "test_simulated_gpu_fault",
+                &anyhow::anyhow!("simulated GPU command buffer fault"),
+            );
+            assert!(engine.gpu.as_ref().unwrap().has_runtime_fallback());
+            assert!(!can_dispatch_gpu_group(
+                engine.gpu.as_ref().unwrap(),
+                0,
+                1,
+                &[&mat]
+            ));
+        } else {
+            record_gpu_fallback(
+                None,
+                &engine.gpu_runtime_fallback,
+                &mut engine.gpu_fallback_warned,
+                ComputeBackendKind::AppleMetal,
+                "test_simulated_gpu_fault",
+                &anyhow::anyhow!("simulated GPU command buffer fault"),
+            );
+        }
+        assert!(engine.gpu_runtime_fallback.load(Ordering::Acquire));
+        assert_eq!(engine.compute_backend(), ComputeBackendKind::CpuSimd);
+
+        // Inference still succeeds cleanly via CPU SIMD after fallback is latched.
+        let mut noop = |_s: &str| true;
+        let (res, _) = NativeCausalModel::generate_streaming_with_prefix_reuse(
+            &mut engine,
+            "abc",
+            2,
+            0.0,
+            1,
+            1.0,
+            42,
+            &mut noop,
+        )
+        .expect("CPU SIMD fallback generation succeeds");
+        assert!(!res.token_ids.is_empty());
+        assert_eq!(engine.compute_backend(), ComputeBackendKind::CpuSimd);
+    }
+
+    #[test]
+    fn p2_3_gemma4_greedy_sampler_halts_on_all_nan_or_neg_inf_logits() {
+        let mut rng = SplitMix64::new(99);
+        for bad in [[f32::NAN; 16], [f32::NEG_INFINITY; 16], [f32::INFINITY; 16]] {
+            let tok = sample_logits(&bad, 0.0, 40, 0.95, &mut rng);
+            assert_eq!(tok, super::super::gguf_loader::NON_FINITE_LOGITS_HALT_ID);
+            assert_ne!(tok, 0);
+        }
+        let mut partial = [f32::NAN; 16];
+        partial[0] = f32::INFINITY;
+        partial[11] = 0.5;
+        assert_eq!(sample_logits(&partial, 0.0, 40, 0.95, &mut rng), 11);
     }
 }

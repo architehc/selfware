@@ -247,26 +247,57 @@ fn probe_dir() -> Option<std::path::PathBuf> {
 /// version probe never needs `SELFWARE_API_KEY`, and the tool that runs is
 /// only as trustworthy as `PATH`. Runs from [`probe_dir`], and is killed
 /// when the timeout drops the future instead of outliving the report.
+/// Outcome of a bounded local binary probe (`CT-6`), distinguishing a truly
+/// uninstalled binary (`NotFound`) from an installed binary that timed out or
+/// exited non-zero (`TimedOut` / `Failed`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CmdProbeOutcome {
+    Ok(String),
+    NotFound,
+    TimedOut,
+    Failed { status: Option<i32>, detail: String },
+}
+
 async fn run_cmd(program: &str, args: &[&str]) -> Option<String> {
-    run_cmd_with_preserve(program, args, &[]).await
+    match run_cmd_outcome_with_preserve(program, args, &[]).await {
+        CmdProbeOutcome::Ok(out) => Some(out),
+        _ => None,
+    }
+}
+
+async fn run_cmd_outcome(program: &str, args: &[&str]) -> CmdProbeOutcome {
+    run_cmd_outcome_with_preserve(program, args, &[]).await
 }
 
 async fn run_container_probe_cmd(program: &str, args: &[&str]) -> Option<String> {
-    run_cmd_with_preserve(
+    match run_cmd_outcome_with_preserve(
         program,
         args,
         crate::safety::process_env::CONTAINER_RUNTIME_ENV,
     )
     .await
+    {
+        CmdProbeOutcome::Ok(out) => Some(out),
+        _ => None,
+    }
 }
 
-async fn run_cmd_with_preserve(program: &str, args: &[&str], preserve: &[&str]) -> Option<String> {
-    let dir = probe_dir()?;
+async fn run_cmd_outcome_with_preserve(
+    program: &str,
+    args: &[&str],
+    preserve: &[&str],
+) -> CmdProbeOutcome {
+    let Some(dir) = probe_dir() else {
+        return CmdProbeOutcome::Failed {
+            status: None,
+            detail: "probe scratch directory unavailable".to_string(),
+        };
+    };
     let program_owned = program.to_string();
     let args_owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
     let preserve_owned: Vec<String> = preserve.iter().map(|s| (*s).to_string()).collect();
 
-    let result = tokio::task::spawn_blocking(move || {
+    let join_res = tokio::task::spawn_blocking(move || {
         let mut cmd = std::process::Command::new(&program_owned);
         if preserve_owned.is_empty() {
             crate::safety::process_env::sanitize_std_command_env(&mut cmd);
@@ -281,22 +312,55 @@ async fn run_cmd_with_preserve(program: &str, args: &[&str], preserve: &[&str]) 
             DOCTOR_PROBE_MAX_OUTPUT_BYTES,
         )
     })
-    .await
-    .ok()?
-    .ok()?;
+    .await;
+
+    let result = match join_res {
+        Err(join_err) => {
+            return CmdProbeOutcome::Failed {
+                status: None,
+                detail: format!("probe task failed: {join_err}"),
+            };
+        }
+        Ok(Err(io_err)) if io_err.kind() == std::io::ErrorKind::NotFound => {
+            return CmdProbeOutcome::NotFound;
+        }
+        Ok(Err(io_err)) if io_err.kind() == std::io::ErrorKind::TimedOut => {
+            return CmdProbeOutcome::TimedOut;
+        }
+        Ok(Err(io_err)) => {
+            return CmdProbeOutcome::Failed {
+                status: None,
+                detail: crate::safety::redact::redact_secrets(&io_err.to_string()).into_owned(),
+            };
+        }
+        Ok(Ok(out)) => out,
+    };
 
     if !result.status.success() {
-        return None;
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        let raw_line = stderr
+            .lines()
+            .chain(stdout.lines())
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("non-zero exit");
+        let redacted = crate::safety::redact::redact_secrets(raw_line);
+        let preview: String = redacted.chars().take(160).collect();
+        return CmdProbeOutcome::Failed {
+            status: result.status.code(),
+            detail: preview,
+        };
     }
 
     let stdout = String::from_utf8_lossy(&result.stdout);
     let trimmed_stdout = stdout.trim();
     if !trimmed_stdout.is_empty() {
-        Some(trimmed_stdout.to_string())
+        CmdProbeOutcome::Ok(trimmed_stdout.to_string())
     } else {
         // Some tools print version to stderr even on exit 0 (e.g. java -version)
         let stderr = String::from_utf8_lossy(&result.stderr);
-        Some(stderr.trim().to_string())
+        CmdProbeOutcome::Ok(stderr.trim().to_string())
     }
 }
 
@@ -528,20 +592,65 @@ async fn check_tool(
     programs: &[&str],
     version_args: &[&str],
 ) -> DoctorCheck {
-    let fix_hint = install_hint_for(name, programs);
+    let mut first_failure: Option<(&str, CmdProbeOutcome)> = None;
     for program in programs {
-        if let Some(output) = run_cmd(program, version_args).await {
-            let version = extract_version(&output);
-            return DoctorCheck {
-                name: name.to_string(),
-                category,
-                status: CheckStatus::Ok,
-                version,
-                message: format!("Found: {}", output.lines().next().unwrap_or(&output)),
-                fix_hint: None,
-            };
+        match run_cmd_outcome(program, version_args).await {
+            CmdProbeOutcome::Ok(output) => {
+                let version = extract_version(&output);
+                return DoctorCheck {
+                    name: name.to_string(),
+                    category,
+                    status: CheckStatus::Ok,
+                    version,
+                    message: format!("Found: {}", output.lines().next().unwrap_or(&output)),
+                    fix_hint: None,
+                };
+            }
+            CmdProbeOutcome::NotFound => {}
+            failure @ (CmdProbeOutcome::TimedOut | CmdProbeOutcome::Failed { .. }) => {
+                if first_failure.is_none() {
+                    first_failure = Some((*program, failure));
+                }
+            }
         }
     }
+
+    if let Some((program, failure)) = first_failure {
+        let message = match failure {
+            CmdProbeOutcome::TimedOut => format!(
+                "Probe failed / timed out (`{} {}` exceeded {}s)",
+                program,
+                version_args.join(" "),
+                CHECK_TIMEOUT.as_secs()
+            ),
+            CmdProbeOutcome::Failed { status, detail } => {
+                let code_note = status
+                    .map(|c| format!("exit {c}"))
+                    .unwrap_or_else(|| "error".to_string());
+                format!("Probe failed ({code_note}): {detail}")
+            }
+            CmdProbeOutcome::Ok(_) | CmdProbeOutcome::NotFound => unreachable!(),
+        };
+        return DoctorCheck {
+            name: name.to_string(),
+            category,
+            status: if required {
+                CheckStatus::Missing
+            } else {
+                CheckStatus::Warning
+            },
+            version: None,
+            message,
+            fix_hint: Some(format!(
+                "`{}` is present on PATH, but `{} {}` did not succeed. Run it manually to inspect toolchain, shim, or permission configuration.",
+                program,
+                program,
+                version_args.join(" ")
+            )),
+        };
+    }
+
+    let fix_hint = install_hint_for(name, programs);
     DoctorCheck {
         name: name.to_string(),
         category,
@@ -655,12 +764,18 @@ async fn check_xcap() -> DoctorCheck {
         .flatten();
 
     if let Some(backend) = backend {
+        let message = if cfg!(target_os = "macos") {
+            "Display enumerated (macOS Screen Recording TCC permission checked on first capture)"
+                .to_string()
+        } else {
+            backend.doctor_message().to_string()
+        };
         DoctorCheck {
             name: format!("screen capture ({})", backend.doctor_name()),
             category: Category::ComputerControl,
             status: CheckStatus::Ok,
             version: None,
-            message: backend.doctor_message().to_string(),
+            message,
             fix_hint: None,
         }
     } else {
@@ -1987,10 +2102,28 @@ impl DoctorReport {
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(true);
         let ok = self.exit_code() == 0 && llm_healthy;
+        // `CT-7` (`AGENTS.md` Rule 3): Never emit `"health": "healthy"` when `ok` is `false`
+        // or when required / LLM checks failed or degraded.
+        let effective_health = if self.exit_code() != 0 || self.health == OverallHealth::Broken {
+            OverallHealth::Broken
+        } else if !ok {
+            let llm_is_degraded = llm_endpoint
+                .as_ref()
+                .and_then(|v| v.get("status"))
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|s| s == "degraded");
+            if llm_is_degraded {
+                OverallHealth::Degraded
+            } else {
+                OverallHealth::Broken
+            }
+        } else {
+            self.health
+        };
 
         serde_json::json!({
             "ok": ok,
-            "health": self.health,
+            "health": effective_health,
             "exit_code": if ok { 0 } else { 1 },
             "is_rust_workspace": self.languages.contains(&ProjectLanguage::Rust),
             "workspace_languages": self.languages,
@@ -2327,6 +2460,77 @@ mod delivery_contract_tests {
         assert!(
             flood_out.is_none(),
             "runaway >64 KiB version output must be rejected by bounded doctor probe"
+        );
+    }
+
+    #[test]
+    fn to_json_value_never_reports_healthy_when_ok_is_false_or_llm_check_fails() {
+        let report = DoctorReport {
+            checks: vec![DoctorCheck {
+                name: "rustc".to_string(),
+                category: Category::RustTools,
+                status: CheckStatus::Ok,
+                version: Some("1.86.0".to_string()),
+                message: "Found: rustc 1.86.0".to_string(),
+                fix_hint: None,
+            }],
+            health: OverallHealth::Healthy,
+            languages: vec![ProjectLanguage::Rust],
+            skipped_other_languages: 0,
+        };
+
+        let failed_llm = report.to_json_value(Some(serde_json::json!({
+            "healthy": false,
+            "status": "failed",
+            "detail": "connection refused"
+        })));
+        assert_eq!(failed_llm["ok"], false);
+        assert_ne!(failed_llm["health"], "healthy");
+        assert_eq!(failed_llm["health"], "broken");
+        assert_eq!(failed_llm["exit_code"], 1);
+
+        let degraded_llm = report.to_json_value(Some(serde_json::json!({
+            "healthy": false,
+            "status": "degraded",
+            "detail": "models listed, tool calling unverified"
+        })));
+        assert_eq!(degraded_llm["ok"], false);
+        assert_eq!(degraded_llm["health"], "degraded");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn check_tool_distinguishes_not_found_from_nonzero_exit_probe_failure() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let broken_tool = dir.path().join("broken_shim.sh");
+        std::fs::write(
+            &broken_tool,
+            "#!/bin/sh\necho 'pyenv: version not configured' >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&broken_tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let check = check_tool(
+            "python3",
+            Category::Languages,
+            false,
+            &[broken_tool.to_str().unwrap()],
+            &["--version"],
+        )
+        .await;
+        assert_eq!(check.status, CheckStatus::Warning);
+        assert!(
+            check.message.contains("Probe failed (exit 1)")
+                && check.message.contains("pyenv: version not configured"),
+            "installed failing binary must report probe failure instead of Not found: {:?}",
+            check.message
+        );
+        assert!(
+            !check.message.contains("Not found"),
+            "must not claim tool is missing when binary exists: {:?}",
+            check.message
         );
     }
 }

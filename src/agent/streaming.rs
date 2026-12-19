@@ -1697,7 +1697,7 @@ impl Agent {
         let ledger_attempt = stream_attempts.last();
         let stream_accounted_usage = stream_attempts
             .iter()
-            .any(|a| a.reported_fields.is_complete() || a.estimated_usage.is_some())
+            .any(|a| a.usage.is_some() || a.estimated_usage.is_some())
             .then(|| {
                 let mut total = crate::api::types::Usage {
                     cost: Some(0.0),

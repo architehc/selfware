@@ -223,8 +223,20 @@ pub(crate) fn evaluate_round_trip_reply(result: anyhow::Result<String>) -> BootC
     }
 }
 
+#[cfg(test)]
 pub(crate) async fn check_round_trip_against_url(base_url: &str) -> BootCheck {
+    check_round_trip_against_url_with_offline(base_url, false).await
+}
+
+pub(crate) async fn check_round_trip_against_url_with_offline(
+    base_url: &str,
+    config_offline: bool,
+) -> BootCheck {
     let result = async {
+        crate::boot::offline_fallback::ensure_endpoint_allowed_for_offline_state(
+            base_url,
+            config_offline,
+        )?;
         let client = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -239,17 +251,19 @@ pub(crate) async fn check_round_trip_against_url(base_url: &str) -> BootCheck {
 
 /// Check 3: boot the server and ask a canned question; PASS only when the
 /// trimmed reply equals `boot-ok`. Skipped unless checks 1+2 passed.
-async fn check_round_trip(plan: RoundTripPlan) -> BootCheck {
+async fn check_round_trip(plan: RoundTripPlan, config_offline: bool) -> BootCheck {
     let (server, model) = match plan {
         RoundTripPlan::Skip(reason) => return BootCheck::skip("canned round-trip", reason),
         RoundTripPlan::Run { server, model } => (server, model),
     };
     if model::is_boot_server_healthy(model::SERVER_PORT).await {
         let base_url = format!("http://127.0.0.1:{}/v1", model::SERVER_PORT);
-        return check_round_trip_against_url(&base_url).await;
+        return check_round_trip_against_url_with_offline(&base_url, config_offline).await;
     }
     match model::spawn_server(&server, &model, model::SERVER_PORT).await {
-        Ok(guard) => check_round_trip_against_url(&guard.base_url()).await,
+        Ok(guard) => {
+            check_round_trip_against_url_with_offline(&guard.base_url(), config_offline).await
+        }
         Err(e) => BootCheck::fail("canned round-trip", format!("{:#}", e)),
     }
 }
@@ -269,6 +283,7 @@ pub(crate) fn retarget_default_config_to_boot_assistant(effective_config: &mut C
 /// Check 4: the CURRENT config (the one this invocation loaded) passes
 /// llm-doctor.
 async fn check_current_config(config: &Config) -> BootCheck {
+    let offline_forced = crate::boot::offline_fallback::is_offline_forced(config);
     let mut effective_config = config.clone();
     if effective_config.loaded_config_path().is_none()
         && effective_config.source_of("endpoint") == crate::config::ConfigSource::Default
@@ -276,6 +291,12 @@ async fn check_current_config(config: &Config) -> BootCheck {
         && model::find_llama_server().is_some()
     {
         retarget_default_config_to_boot_assistant(&mut effective_config);
+    }
+    if let Err(e) = crate::boot::offline_fallback::ensure_endpoint_allowed_for_offline_state(
+        &effective_config.endpoint,
+        offline_forced,
+    ) {
+        return BootCheck::fail("current config llm-doctor", format!("{:#}", e));
     }
     if model::is_boot_server_endpoint(&effective_config.endpoint) {
         let context_explicit =
@@ -402,11 +423,15 @@ pub async fn run_boot_check(config: &Config) -> (Vec<BootCheck>, bool) {
 /// recovery checks are still available when the current TOML is broken.
 pub async fn run_boot_check_with_config(config: Result<&Config, &str>) -> (Vec<BootCheck>, bool) {
     let boot_dir = model::boot_dir();
+    let config_offline = config
+        .ok()
+        .is_some_and(crate::boot::offline_fallback::is_offline_forced);
     let model_check = check_model_file(&boot_dir);
     let server_check = check_llama_server();
     let resource_check = check_resource_readiness(&boot_dir, config.ok());
     let env_checks = check_environment_preflight(&boot_dir, config.ok());
-    let round_trip = check_round_trip(plan_round_trip(&model_check, &server_check)).await;
+    let round_trip =
+        check_round_trip(plan_round_trip(&model_check, &server_check), config_offline).await;
     let doctor = match config {
         Ok(config) => check_current_config(config).await,
         Err(error) => BootCheck::fail(
@@ -426,3 +451,60 @@ pub async fn run_boot_check_with_config(config: Result<&Config, &str>) -> (Vec<B
 #[cfg(test)]
 #[path = "../../tests/unit/boot/check_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod a_p2_21_offline_boot_check_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn boot_check_refuses_non_loopback_urls_under_process_and_config_offline_mode() {
+        // 1. Process-wide `--offline` latch blocks non-loopback round-trip URL before network I/O.
+        {
+            let _offline = crate::boot::offline_fallback::ScopedProcessOfflineMode::enter(true);
+            let blocked = check_round_trip_against_url("https://llm.selfware.design/v1").await;
+            assert_eq!(blocked.status, BootCheckStatus::Fail);
+            assert!(
+                blocked.detail.contains("offline_egress_blocked"),
+                "detail={}",
+                blocked.detail
+            );
+        }
+
+        // 2. Config `agent.offline_mode = true` blocks non-loopback round-trip AND `check_current_config`
+        //    even when the process-wide offline latch is false.
+        {
+            let _offline = crate::boot::offline_fallback::ScopedProcessOfflineMode::enter(false);
+            let blocked_cfg_rt =
+                check_round_trip_against_url_with_offline("https://api.example.com/v1", true).await;
+            assert_eq!(blocked_cfg_rt.status, BootCheckStatus::Fail);
+            assert!(
+                blocked_cfg_rt.detail.contains("offline_egress_blocked"),
+                "detail={}",
+                blocked_cfg_rt.detail
+            );
+
+            let mut cfg = Config {
+                endpoint: "https://api.example.com/v1".to_string(),
+                model: "remote-model".to_string(),
+                ..Config::default()
+            };
+            cfg.agent.offline_mode = true;
+            cfg.sources.set(
+                "endpoint",
+                crate::config::ConfigSource::ConfigFile(std::path::PathBuf::from("selfware.toml")),
+            );
+            cfg.sources.set(
+                "model",
+                crate::config::ConfigSource::ConfigFile(std::path::PathBuf::from("selfware.toml")),
+            );
+
+            let doctor_check = check_current_config(&cfg).await;
+            assert_eq!(doctor_check.status, BootCheckStatus::Fail);
+            assert!(
+                doctor_check.detail.contains("offline_egress_blocked"),
+                "detail={}",
+                doctor_check.detail
+            );
+        }
+    }
+}

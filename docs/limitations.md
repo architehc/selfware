@@ -28,14 +28,14 @@ Not every feature works with every model. Here's what to expect:
 - **Cannot guarantee correct code** — LLM output is probabilistic, not proven
 - **Cannot replace code review** — generated code should always be reviewed by a human
 - **Cannot understand business context** — it knows code, not your business requirements
-- **Cannot access the internet** (unless you configure MCP servers) — fully local by design
+- **Not air-gapped by default, and `--offline` vs `--sandbox` cover two distinct layers** — unless `--offline` (`SELFWARE_OFFLINE=1` or `[agent] offline_mode = true`) is active, Selfware connects to your configured LLM `endpoint` (which defaults in `Config::default()` to `https://llm.selfware.design/v1` only after explicit interactive consent or explicit endpoint configuration; unattended runs without an explicit endpoint choice refuse before making any network request), performs explicit model/runtime/unpack downloads when invoked (`selfware boot`, `selfware models download`, confirmed `selfware unpack` via `registry.ollama.ai`, explicit non-offline npm/Playwright setup, or opt-in `SELFWARE_ALLOW_HF_TOKENIZER_DOWNLOAD=1`), and exposes permission- and SSRF-gated network and shell tools (`http_request`, `web_search`, `browser_*`, `page_control`, `package_*`, `shell_exec`, plus any configured MCP servers). When `--offline` is active, Selfware enforces a **two-layer loopback-only policy** (see [PRIVACY.md](../PRIVACY.md)): (1) cooperative userspace loopback-only zero-egress refuses non-loopback requests (`offline_egress_blocked`) across all built-in HTTP, readiness, `boot`, `guide`, `auto-config`, `doctor` / `llm-doctor`, endpoint-scout, download, OTLP telemetry, package, browser, interpreter, interactive `!cmd` passthrough, and launcher gates while propagating cooperative offline flags (`CARGO_NET_OFFLINE=true`, `PIP_NO_INDEX=1`, `npm_config_offline=true`, `PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1`, `HF_HUB_OFFLINE=1`, `TRANSFORMERS_OFFLINE=1`); whereas (2) universal kernel-enforced zero-egress (`connect()` syscall isolation) across arbitrary native binaries, unknown launchers, custom `build.rs` / test executables, or third-party local MCP stdio servers requires OS/container `--sandbox` network-namespace containment (`--sandbox` / `container_run --network none` / `deploy/contained/run-contained.sh`) or an OS network firewall/namespace.
 - **No true task decomposition** — the agent runs a ReAct-style tool-use loop with a fixed Plan→Execute template; it does not decompose a goal into a tracked subtask plan. Break large goals into concrete tasks yourself.
 
 ### Safety Limitations
 - **Cannot prevent all prompt injection** — adversarial inputs may influence the agent
 - **Cannot guarantee sandbox escape is impossible** — defense-in-depth, not absolute containment
 - **Cannot detect all malicious patterns** — shell command filtering is regex-based, not a full parser
-- **Shell bypasses file path-denies** — allow/deny path globs govern the *file* tools; `shell_exec` is governed separately (its cwd plus a regex command filter), so a shell command (e.g. `cat`) can read files the file-deny globs would block (`.env`, `~/.ssh`). There is no OS-level sandbox (namespaces/seccomp); containment is cooperative. For unattended runs, stay in Normal mode and keep secrets out of the working tree.
+- **Host shell bypasses file path-denies** — allow/deny path globs govern the *file* tools; host `shell_exec` is governed separately (its cwd plus a regex command filter), so a host shell command (e.g. `cat` or `curl` when not offline) can read files or reach network hosts that file-deny globs or tool gates would block. On the host process there is no OS-level sandbox (namespaces/seccomp); containment is cooperative unless you run inside container isolation (`yolo.sandbox = true` or `deploy/contained/run-contained.sh` with `DOCKER-USER` network lockdown). For unattended host runs, stay in Normal mode, pass `--offline` when internet egress is unwanted, and keep secrets out of the working tree.
 - **Cannot prevent TOCTOU races in all cases** — mitigated but not eliminated
 
 ### Performance Limitations
@@ -45,7 +45,7 @@ Not every feature works with every model. Here's what to expect:
 - **No GPU sharing** — selfware doesn't manage GPU allocation between agents
 
 ### Feature Limitations
-- **Evolution engine is experimental** — feature-gated, requires careful configuration
+- **Evolution engine is experimental** — enabled in default builds (`self-improvement` feature), requires careful configuration
 - **Computer control is platform-dependent** — full support on macOS, limited on Linux/Windows
 - **PTY shell doesn't work on Windows** — uses Unix pseudo-terminals
 - **LSP requires language servers installed** — rust-analyzer, pyright, etc. must be on PATH
@@ -69,7 +69,7 @@ To reproduce the SAB 90/100 score:
 
 ```bash
 # Requirements:
-# - Qwen3-Coder-Next-FP8 on an H100 80GB (or equivalent)
+# - Qwen3-Coder-Next-FP8 on an RTX 6000 Pro 96GB (reference workstation) or H100 80GB / equivalent >=80GB VRAM GPU
 # - sglang with native tool calling
 # - 131072 context length
 
@@ -89,7 +89,7 @@ max_tokens = 65536
 
 [agent]
 native_function_calling = true
-max_iterations = 100
+max_iterations = 400
 step_timeout_secs = 600
 EOF
 
@@ -104,5 +104,5 @@ Results vary by model, quantization, and context length. The 90/100 score was ac
 - Model: Qwen3-Coder-Next-FP8 (FP8 quantization)
 - Context: 131072 tokens
 - Backend: sglang with native tool calling
-- Hardware: RTX 6000 Pro
-- Rounds: 27 rounds, 323 scenario runs
+- Hardware: RTX 6000 Pro (96 GB VRAM workstation; reproducible on equivalent `>= 80 GB` VRAM GPUs such as H100 80 GB)
+- Rounds: 27 rounds, 323 scenario runs (raw per-run logs and screenshots are written locally under `system_tests/projecte2e/reports/<timestamp>/` and live outside the git and crates.io repository)

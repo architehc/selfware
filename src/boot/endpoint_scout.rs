@@ -14,6 +14,7 @@
 //!   fallback endpoints; a candidate only receives a key if it comes from its own
 //!   explicit `[models.<name>]` profile or `SELFWARE_LOCAL_API_KEY`.
 
+use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 
 use super::model::{
@@ -48,6 +49,58 @@ impl PrivacyTier {
             Self::HuggingFaceProvider => "🤗 HUGGINGFACE_PROVIDER (HF Hub / Router)",
             Self::ExternalCloud => "☁️ EXTERNAL_CLOUD (Hosted Provider)",
         }
+    }
+}
+
+/// Recovery-specific locality & privacy classification (`P0.4` / `P1.1`)
+/// surfaced whenever presenting candidate providers or logging [`crate::boot::offline_fallback::BackendChangeEvent`]s.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoveryLocalityTier {
+    /// Loopback (`127.0.0.1`, `[::1]`, `localhost`) — 0 prompt/code bytes leave this device.
+    LocalLoopback,
+    /// Private RFC1918 / CGNAT / `.local` / `.ts.net` LAN compute.
+    PrivateLan,
+    /// Remote tunneled or hosted cloud provider — prompts and workspace context leave local network.
+    HostedCloud,
+}
+
+impl RecoveryLocalityTier {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LocalLoopback => "local_loopback",
+            Self::PrivateLan => "private_lan",
+            Self::HostedCloud => "hosted_cloud",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::LocalLoopback => "LocalLoopback",
+            Self::PrivateLan => "PrivateLan",
+            Self::HostedCloud => "HostedCloud",
+        }
+    }
+
+    pub const fn privacy_disclosure(self) -> &'static str {
+        match self {
+            Self::LocalLoopback => "0 bytes leave this device (on-device loopback)",
+            Self::PrivateLan => "traffic stays on private LAN / Tailscale network",
+            Self::HostedCloud => {
+                "prompts and workspace context transmitted over HTTPS to remote host"
+            }
+        }
+    }
+}
+
+/// Map an endpoint URL to its [`RecoveryLocalityTier`].
+pub fn classify_recovery_locality_tier(endpoint: &str) -> RecoveryLocalityTier {
+    match classify_endpoint_privacy_tier(endpoint) {
+        PrivacyTier::SovereignLoopback => RecoveryLocalityTier::LocalLoopback,
+        PrivacyTier::PrivateLanCompute => RecoveryLocalityTier::PrivateLan,
+        PrivacyTier::TunneledCompute
+        | PrivacyTier::HuggingFaceProvider
+        | PrivacyTier::ExternalCloud => RecoveryLocalityTier::HostedCloud,
     }
 }
 
@@ -260,6 +313,18 @@ pub struct ScoutedEndpoint {
     pub health_verified: bool,
 }
 
+impl ScoutedEndpoint {
+    /// Physical control & privacy tier of this candidate endpoint.
+    pub fn privacy_tier(&self) -> PrivacyTier {
+        classify_endpoint_privacy_tier(&self.endpoint)
+    }
+
+    /// Coarse locality tier (`LocalLoopback`, `PrivateLan`, `HostedCloud`) for recovery approval.
+    pub fn locality_tier(&self) -> RecoveryLocalityTier {
+        classify_recovery_locality_tier(&self.endpoint)
+    }
+}
+
 /// Result of running the FunctionGemma Endpoint Scout when an endpoint is down.
 #[derive(Debug, Clone)]
 pub struct EndpointScoutReport {
@@ -279,6 +344,46 @@ impl EndpointScoutReport {
     /// Return the selected [`ScoutedEndpoint`], if any candidate was reachable.
     pub fn selected(&self) -> Option<&ScoutedEndpoint> {
         self.selected_index.and_then(|idx| self.reachable.get(idx))
+    }
+
+    /// Return all reachable candidates ordered with the recommended/selected candidate first,
+    /// followed by remaining candidates in their deterministic locality/capability rank order.
+    pub fn ordered_candidates(&self) -> Vec<ScoutedEndpoint> {
+        let mut out = Vec::with_capacity(self.reachable.len());
+        if let Some(sel_idx) = self.selected_index {
+            if let Some(chosen) = self.reachable.get(sel_idx) {
+                out.push(chosen.clone());
+            }
+            for (idx, cand) in self.reachable.iter().enumerate() {
+                if idx != sel_idx {
+                    out.push(cand.clone());
+                }
+            }
+        } else {
+            out.extend(self.reachable.iter().cloned());
+        }
+        out
+    }
+
+    /// Honest summary of scouted candidates BEFORE operator approval (never claims a switch happened).
+    pub fn candidate_proposal_summary(&self) -> String {
+        if self.reachable.is_empty() {
+            return format!(
+                "Endpoint `{}` is unreachable and no live fallback endpoints responded.",
+                crate::config::redact_endpoint(&self.failed_endpoint)
+            );
+        }
+        let ordered = self.ordered_candidates();
+        let top = &ordered[0];
+        format!(
+            "Endpoint `{}` is unreachable — {} live recovery candidate(s) found (top ranked: `{}` @ `{}`, {}ms, {}). Operator approval required before switching.",
+            crate::config::redact_endpoint(&self.failed_endpoint),
+            ordered.len(),
+            top.model,
+            crate::config::redact_endpoint(&top.endpoint),
+            top.latency_ms,
+            top.locality_tier().label(),
+        )
     }
 
     /// Concise human-readable summary for TUI chat/log banners.
@@ -499,6 +604,10 @@ pub fn candidate_endpoints_for_config(
         );
     }
 
+    if crate::boot::offline_fallback::is_offline_forced(config) {
+        out.retain(|(_, ep, _, _, _)| crate::boot::offline_fallback::is_offline_loopback_url(ep));
+    }
+
     out
 }
 
@@ -624,6 +733,175 @@ pub(crate) fn boot_model_ids_agree(a: &str, b: &str) -> bool {
     )
 }
 
+/// Shared atomic request + lower-bound HTTP/1.1 byte observer for recovery & readiness probes (`§3.3`).
+///
+/// Note: `estimated_request_bytes_lower_bound` measures the serialized HTTP/1.1 request line,
+/// standard request headers (`Host`, `Accept`, `Authorization`, `Content-Type`, `Content-Length`),
+/// and request body payload sent by the probe client. It is an **estimated HTTP request-header/body
+/// lower bound** (excluding TLS handshake, HTTP/2 HPACK/framing, proxy tunneling, TCP/IP framing,
+/// and server response bytes).
+#[derive(Debug, Default, Clone)]
+pub struct ProbeTrafficObserver {
+    pub requests: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    pub estimated_request_bytes_lower_bound: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl ProbeTrafficObserver {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn record_http11_request(
+        &self,
+        method: &str,
+        raw_url: &str,
+        api_key_included: Option<&str>,
+        body_len: usize,
+    ) {
+        let est =
+            estimate_http11_request_bytes_lower_bound(method, raw_url, api_key_included, body_len);
+        if est > 0 {
+            self.requests
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            self.estimated_request_bytes_lower_bound
+                .fetch_add(est, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+
+    pub fn request_count(&self) -> u64 {
+        self.requests.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn estimated_bytes_lower_bound(&self) -> u64 {
+        self.estimated_request_bytes_lower_bound
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+/// Compute the estimated HTTP/1.1 request-header + body lower-bound byte size for a single
+/// outbound probe request (`GET`/`POST`), returning `0` if `raw_url` fails pre-socket validation.
+pub fn estimate_http11_request_bytes_lower_bound(
+    method: &str,
+    raw_url: &str,
+    api_key: Option<&str>,
+    body_len: usize,
+) -> u64 {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty()
+        || crate::config::endpoint_has_userinfo(trimmed)
+        || crate::safety::functiongemma_guardrail::check_ssrf_metadata_url(trimmed).is_some()
+    {
+        return 0;
+    }
+    let Ok(parsed) = url::Url::parse(trimmed) else {
+        return 0;
+    };
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return 0;
+    }
+    let host = parsed.host_str().unwrap_or("localhost");
+    let host_header = match parsed.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_string(),
+    };
+    let mut path_and_query = if parsed.path().is_empty() {
+        "/".to_string()
+    } else {
+        parsed.path().to_string()
+    };
+    if let Some(q) = parsed.query() {
+        path_and_query.push('?');
+        path_and_query.push_str(q);
+    }
+
+    let mut clean_origin = parsed.clone();
+    clean_origin.set_query(None);
+    clean_origin.set_fragment(None);
+    let normalized_endpoint = clean_origin.as_str().trim_end_matches('/').to_string();
+
+    let mut wire_len =
+        format!("{method} {path_and_query} HTTP/1.1\r\nHost: {host_header}\r\nAccept: */*\r\n")
+            .len() as u64;
+    if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
+        if crate::config::api_key::assert_credential_endpoint_safe(&normalized_endpoint, true)
+            .is_ok()
+        {
+            wire_len += format!("Authorization: Bearer {key}\r\n").len() as u64;
+        }
+    }
+    if body_len > 0 {
+        wire_len += format!("Content-Type: application/json\r\nContent-Length: {body_len}\r\n")
+            .len() as u64;
+    }
+    wire_len += 2 + (body_len as u64);
+    wire_len
+}
+
+/// Return `true` when a `/v1/models` entry advertises a recognized third-party
+/// OpenAI-compatible local inference engine (`Ollama`, `vLLM`, `SGLang`, `LM Studio`,
+/// `MLX`, `Tabby`, `Jan`, `LocalAI`) that serves `/v1/models` and `/v1/chat/completions`
+/// without llama.cpp / Selfware native `/health` metadata (`§3.1`).
+pub(crate) fn has_third_party_openai_local_provider_entry(item: &serde_json::Value) -> bool {
+    if is_stub_json_value(item) {
+        return false;
+    }
+    item.get("owned_by")
+        .and_then(|s| s.as_str())
+        .map(str::trim)
+        .is_some_and(|owner| {
+            matches!(
+                owner.to_ascii_lowercase().as_str(),
+                "ollama"
+                    | "library"
+                    | "vllm"
+                    | "sglang"
+                    | "lmstudio"
+                    | "lm-studio"
+                    | "lm_studio"
+                    | "organization_owner"
+                    | "mlx"
+                    | "mlx-lm"
+                    | "tabby"
+                    | "jan"
+                    | "localai"
+            )
+        })
+}
+
+async fn probe_ollama_root_banner(
+    client: &reqwest::Client,
+    expected_url: &url::Url,
+    timeout: Duration,
+    observer: Option<&ProbeTrafficObserver>,
+) -> bool {
+    let mut root_url = expected_url.clone();
+    root_url.set_query(None);
+    root_url.set_fragment(None);
+    root_url.set_path("/");
+    if let Some(obs) = observer {
+        obs.record_http11_request("GET", root_url.as_str(), None, 0);
+    }
+    let Ok(resp) = client
+        .get(root_url.as_str())
+        .timeout(timeout.min(Duration::from_millis(250)))
+        .send()
+        .await
+    else {
+        return false;
+    };
+    if !resp.status().is_success() {
+        return false;
+    }
+    resp.text()
+        .await
+        .ok()
+        .is_some_and(|body| body.trim().eq_ignore_ascii_case("Ollama is running"))
+}
+
 /// Probe a single OpenAI-compatible `/v1/models` endpoint with a short timeout.
 /// Strictly rejects any endpoint advertising `"is_stub": true` / `"neural_inference": false`
 /// (`EngineKind::StubHarness`) so live tasks never failover onto the non-neural stub.
@@ -636,6 +914,32 @@ pub async fn probe_openai_endpoint(
     profile_name: Option<String>,
     timeout: Duration,
 ) -> Option<ScoutedEndpoint> {
+    probe_openai_endpoint_observed(
+        endpoint,
+        provider,
+        api_key,
+        preferred_model,
+        context_hint,
+        profile_name,
+        timeout,
+        None,
+    )
+    .await
+}
+
+/// Variant of [`probe_openai_endpoint`] recording every outbound HTTP request
+/// (`/models`, `/health`, `/props`, and any Ollama root banner check) in `observer` (`§3.3`).
+#[allow(clippy::too_many_arguments)]
+pub async fn probe_openai_endpoint_observed(
+    endpoint: &str,
+    provider: &str,
+    api_key: Option<&str>,
+    preferred_model: Option<&str>,
+    context_hint: Option<usize>,
+    profile_name: Option<String>,
+    timeout: Duration,
+    observer: Option<&ProbeTrafficObserver>,
+) -> Option<ScoutedEndpoint> {
     probe_openai_endpoint_inner(
         endpoint,
         provider,
@@ -644,10 +948,12 @@ pub async fn probe_openai_endpoint(
         context_hint,
         profile_name,
         timeout,
+        observer,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn probe_openai_endpoint_inner(
     endpoint: &str,
     provider: &str,
@@ -656,8 +962,12 @@ async fn probe_openai_endpoint_inner(
     context_hint: Option<usize>,
     profile_name: Option<String>,
     timeout: Duration,
+    observer: Option<&ProbeTrafficObserver>,
 ) -> Option<ScoutedEndpoint> {
     let trimmed = endpoint.trim();
+    if crate::boot::offline_fallback::ensure_endpoint_allowed_in_offline_mode(trimmed).is_err() {
+        return None;
+    }
     if crate::config::endpoint_has_userinfo(trimmed)
         || crate::safety::functiongemma_guardrail::check_ssrf_metadata_url(trimmed).is_some()
     {
@@ -694,12 +1004,16 @@ async fn probe_openai_endpoint_inner(
     let base_path = request_url.path().trim_end_matches('/').to_string();
     request_url.set_path(&format!("{base_path}/models"));
     let start = Instant::now();
+    let clean_api_key = api_key.map(str::trim).filter(|k| !k.is_empty());
     let req = crate::config::authorize_request(
         client.get(request_url.as_str()),
         &normalized_endpoint,
-        api_key.map(str::trim).filter(|k| !k.is_empty()),
+        clean_api_key,
     )
     .ok()?;
+    if let Some(obs) = observer {
+        obs.record_http11_request("GET", request_url.as_str(), clean_api_key, 0);
+    }
     let resp = req.send().await.ok()?;
     if !resp.status().is_success() {
         return None;
@@ -781,14 +1095,21 @@ async fn probe_openai_endpoint_inner(
     let mut endpoint_health_verified = false;
     if requires_local_neural_proof {
         let entry_has_llama_proof = crate::boot::model::has_llama_model_entry_proof(chosen_entry);
+        let entry_is_bundled_boot_identity = entry_has_llama_proof
+            || crate::boot::model::is_boot_server_endpoint(&normalized_endpoint)
+            || crate::boot::model::find_boot_model_spec(&model_id).is_some();
 
         let mut health_verified = false;
         let mut health_has_llama_slots = false;
         let mut health_has_model = false;
+        let mut health_claimed_llama_or_native = false;
         let mut health_url = expected_url.clone();
         health_url.set_query(None);
         health_url.set_fragment(None);
         health_url.set_path("/health");
+        if let Some(obs) = observer {
+            obs.record_http11_request("GET", health_url.as_str(), None, 0);
+        }
         if let Ok(h_resp) = client
             .get(health_url.as_str())
             .timeout(timeout.min(Duration::from_millis(250)))
@@ -803,6 +1124,13 @@ async fn probe_openai_endpoint_inner(
                     if let Ok(h_json) = serde_json::from_str::<serde_json::Value>(&h_body) {
                         if crate::boot::model::is_stub_json_value(&h_json) {
                             return None;
+                        }
+                        if h_json.get("slots_idle").is_some()
+                            || h_json.get("slots_processing").is_some()
+                            || h_json.get("engine").is_some()
+                            || h_json.get("model").is_some()
+                        {
+                            health_claimed_llama_or_native = true;
                         }
                         if crate::boot::model::is_llama_health_json(&h_body) {
                             let health_model = h_json
@@ -833,6 +1161,9 @@ async fn probe_openai_endpoint_inner(
                                 props_url.set_query(None);
                                 props_url.set_fragment(None);
                                 props_url.set_path("/props");
+                                if let Some(obs) = observer {
+                                    obs.record_http11_request("GET", props_url.as_str(), None, 0);
+                                }
                                 if let Some(props_id) =
                                     crate::boot::model::query_llama_server_props_identity(
                                         &client,
@@ -863,17 +1194,38 @@ async fn probe_openai_endpoint_inner(
         }
 
         let ownership_verified = health_has_model && health_verified;
-        if !ownership_verified {
+        if ownership_verified {
+            endpoint_health_verified = true;
+            if reported_ctx.is_none() && (entry_has_llama_proof || health_has_llama_slots) {
+                let mut props_url = expected_url.clone();
+                props_url.set_query(None);
+                props_url.set_fragment(None);
+                props_url.set_path("/props");
+                if let Some(obs) = observer {
+                    obs.record_http11_request("GET", props_url.as_str(), None, 0);
+                }
+                reported_ctx = crate::boot::model::query_llama_server_props_n_ctx_for_endpoint(
+                    &client,
+                    expected_url.as_str(),
+                )
+                .await;
+            }
+        } else if entry_is_bundled_boot_identity || health_claimed_llama_or_native {
             return None;
-        }
-        endpoint_health_verified = true;
-
-        if reported_ctx.is_none() && (entry_has_llama_proof || health_has_llama_slots) {
-            reported_ctx = crate::boot::model::query_llama_server_props_n_ctx_for_endpoint(
-                &client,
-                expected_url.as_str(),
-            )
-            .await;
+        } else {
+            let has_non_empty_owner = chosen_entry
+                .get("owned_by")
+                .and_then(|s| s.as_str())
+                .is_some_and(|s| !s.trim().is_empty());
+            let third_party_advertised = has_third_party_openai_local_provider_entry(chosen_entry)
+                || ((expected_url.port() == Some(11434)
+                    || has_non_empty_owner
+                    || provider.to_ascii_lowercase().contains("ollama"))
+                    && probe_ollama_root_banner(&client, &expected_url, timeout, observer).await);
+            if !third_party_advertised {
+                return None;
+            }
+            endpoint_health_verified = false;
         }
     }
 
@@ -1323,6 +1675,9 @@ pub async fn select_candidate_with_functiongemma(
         return None;
     }
     let trimmed = gemma_base_url.trim();
+    if crate::boot::offline_fallback::ensure_endpoint_allowed_in_offline_mode(trimmed).is_err() {
+        return None;
+    }
     if crate::config::endpoint_has_userinfo(trimmed)
         || crate::safety::functiongemma_guardrail::check_ssrf_metadata_url(trimmed).is_some()
     {
@@ -1464,12 +1819,19 @@ pub async fn scout_and_select_endpoint_with_gemma_url(
     allow_boot_spawn: bool,
     gemma_url_override: Option<String>,
 ) -> EndpointScoutReport {
+    let offline_active = crate::boot::offline_fallback::is_offline_forced(config);
     let gemma_url = if let Some(explicit_url) = gemma_url_override {
-        Some(explicit_url)
+        if offline_active && !crate::boot::offline_fallback::is_offline_loopback_url(&explicit_url)
+        {
+            None
+        } else {
+            Some(explicit_url)
+        }
     } else if allow_boot_spawn {
-        let allow_dl = std::env::var("SELFWARE_AUTO_DOWNLOAD_FUNCTIONGEMMA")
-            .ok()
-            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes" | "on"));
+        let allow_dl = !offline_active
+            && std::env::var("SELFWARE_AUTO_DOWNLOAD_FUNCTIONGEMMA")
+                .ok()
+                .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes" | "on"));
         ensure_functiongemma_scout_server(allow_dl).await
     } else {
         find_healthy_boot_server_port(Some(SHIPPED_BOOT_MODEL_ID))
@@ -1480,38 +1842,41 @@ pub async fn scout_and_select_endpoint_with_gemma_url(
     let candidates = candidate_endpoints_for_config(config);
     let probe_timeout = Duration::from_millis(1800);
 
-    let probe_futures =
-        candidates
-            .into_iter()
-            .map(|(provider, endpoint, pref_model, ctx_hint, profile_name)| {
-                // Never leak the primary endpoint's API key to an unrelated server.
-                // Attach profile key ONLY to its profile (if non-empty), HF_TOKEN ONLY to exact
-                // `https://router.huggingface.co`, or `SELFWARE_LOCAL_API_KEY` to local loopback.
-                let candidate_key: Option<zeroize::Zeroizing<String>> = profile_name
-                    .as_deref()
-                    .and_then(|name| config.models.get(name))
-                    .and_then(|p| {
-                        p.api_key
-                            .as_ref()
-                            .map(|k| k.expose().trim().to_string())
-                            .filter(|k| !k.is_empty())
-                            .map(zeroize::Zeroizing::new)
-                    })
-                    .or_else(|| fallback_env_api_key_for_endpoint(&endpoint));
+    let probe_futures = candidates
+        .into_iter()
+        .filter(|(_, endpoint, _, _, _)| {
+            !offline_active || crate::boot::offline_fallback::is_offline_loopback_url(endpoint)
+        })
+        .map(|(provider, endpoint, pref_model, ctx_hint, profile_name)| {
+            // Never leak the primary endpoint's API key to an unrelated server.
+            // Attach profile key ONLY to its profile (if non-empty), HF_TOKEN ONLY to exact
+            // `https://router.huggingface.co`, or `SELFWARE_LOCAL_API_KEY` to local loopback.
+            let candidate_key: Option<zeroize::Zeroizing<String>> = profile_name
+                .as_deref()
+                .and_then(|name| config.models.get(name))
+                .and_then(|p| {
+                    p.api_key
+                        .as_ref()
+                        .map(|k| k.expose().trim().to_string())
+                        .filter(|k| !k.is_empty())
+                        .map(zeroize::Zeroizing::new)
+                })
+                .or_else(|| fallback_env_api_key_for_endpoint(&endpoint));
 
-                async move {
-                    probe_openai_endpoint_inner(
-                        &endpoint,
-                        &provider,
-                        candidate_key.as_deref().map(String::as_str),
-                        pref_model.as_deref(),
-                        ctx_hint,
-                        profile_name,
-                        probe_timeout,
-                    )
-                    .await
-                }
-            });
+            async move {
+                probe_openai_endpoint_inner(
+                    &endpoint,
+                    &provider,
+                    candidate_key.as_deref().map(String::as_str),
+                    pref_model.as_deref(),
+                    ctx_hint,
+                    profile_name,
+                    probe_timeout,
+                    None,
+                )
+                .await
+            }
+        });
 
     let mut reachable: Vec<ScoutedEndpoint> = futures::future::join_all(probe_futures)
         .await
@@ -1640,6 +2005,416 @@ pub async fn scout_and_select_endpoint_with_gemma_url(
         selected_index,
         functiongemma_used,
         functiongemma_rationale,
+    }
+}
+
+/// Tool-calling wire protocol verified by [`verify_endpoint_tool_capability`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolCallProtocolKind {
+    /// Native OpenAI `choices[0].message.tool_calls` JSON array.
+    OpenAiToolCalls,
+    /// XML `<tool_call>` or FunctionGemma `<start_function_call>call:...<end_function_call>`.
+    XmlFunctionCall,
+}
+
+/// Result of probing an endpoint's live 1-turn tool-calling capability (`P0.4`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCapabilityProbeResult {
+    /// `true` strictly when the endpoint accepted the tool schema and emitted a valid tool call
+    /// (never `true` for `StubHarness`, HTTP errors, schema refusals, or plain-text-only replies).
+    pub verified: bool,
+    /// `true` when the endpoint actively rejected the tool schema (HTTP 4xx/5xx, JSON `"error"`,
+    /// `StubHarness`, or explicit tool-unsupported error).
+    pub schema_rejected: bool,
+    /// Wire protocol observed when `verified == true`.
+    pub protocol: Option<ToolCallProtocolKind>,
+    /// Round-trip probe latency in milliseconds.
+    pub latency_ms: u64,
+    /// Honest human-readable diagnostic detail.
+    pub detail: String,
+}
+
+impl ToolCapabilityProbeResult {
+    pub fn rejected(latency_ms: u64, detail: impl Into<String>) -> Self {
+        Self {
+            verified: false,
+            schema_rejected: true,
+            protocol: None,
+            latency_ms,
+            detail: detail.into(),
+        }
+    }
+}
+
+fn extract_verified_probe_tool_call(
+    message: &serde_json::Value,
+) -> Option<(ToolCallProtocolKind, String)> {
+    if let Some(calls) = message.get("tool_calls").and_then(|v| v.as_array()) {
+        for call in calls {
+            let Some(func) = call.get("function") else {
+                continue;
+            };
+            let name = func
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            if name.is_empty() {
+                continue;
+            }
+            let args_valid = match func.get("arguments") {
+                Some(serde_json::Value::String(s)) => {
+                    let trimmed = s.trim();
+                    trimmed.is_empty()
+                        || serde_json::from_str::<serde_json::Value>(trimmed)
+                            .is_ok_and(|v| v.is_object())
+                }
+                Some(serde_json::Value::Object(_)) | None => true,
+                _ => false,
+            };
+            if args_valid {
+                return Some((
+                    ToolCallProtocolKind::OpenAiToolCalls,
+                    format!("verified OpenAI tool_calls (`{name}`)"),
+                ));
+            }
+        }
+    }
+
+    let content = message
+        .get("content")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    if content.contains("[NON-NEURAL OFFLINE STUB")
+        || content.contains("\"is_stub\":true")
+        || content.contains("\"is_stub\": true")
+    {
+        return None;
+    }
+    let parsed = crate::tool_parser::parse_tool_calls(content);
+    if !parsed.tool_calls.is_empty() && parsed.rejections.is_empty() {
+        let first_name = &parsed.tool_calls[0].tool_name;
+        return Some((
+            ToolCallProtocolKind::XmlFunctionCall,
+            format!("verified XML/<start_function_call> tool call (`{first_name}`)"),
+        ));
+    }
+    None
+}
+
+/// Live 1-turn tool-capability probe (`P0.4` / `P1.1`):
+/// Sends a real OpenAI `POST {endpoint_v1}/chat/completions` request carrying a
+/// benign `ping_probe` function tool schema (with XML `<start_function_call>`
+/// fallback when appropriate), rejecting `EngineKind::StubHarness` and any
+/// endpoint that errors, refuses tool schemas, or fails to emit a structured tool call.
+pub async fn verify_endpoint_tool_capability(
+    endpoint_v1: &str,
+    model_id: &str,
+    api_key: Option<&str>,
+    timeout: Duration,
+) -> ToolCapabilityProbeResult {
+    verify_endpoint_tool_capability_observed(endpoint_v1, model_id, api_key, timeout, None).await
+}
+
+/// Variant of [`verify_endpoint_tool_capability`] recording every outbound HTTP POST
+/// request (primary OpenAI tool probe + any XML fallback probe) in `observer` (`§3.3`).
+pub async fn verify_endpoint_tool_capability_observed(
+    endpoint_v1: &str,
+    model_id: &str,
+    api_key: Option<&str>,
+    timeout: Duration,
+    observer: Option<&ProbeTrafficObserver>,
+) -> ToolCapabilityProbeResult {
+    let start = Instant::now();
+    let trimmed = endpoint_v1.trim();
+    let model_trimmed = model_id.trim();
+    if trimmed.is_empty() || model_trimmed.is_empty() {
+        return ToolCapabilityProbeResult::rejected(0, "empty endpoint URL or model ID");
+    }
+    if let Err(offline_err) =
+        crate::boot::offline_fallback::ensure_endpoint_allowed_in_offline_mode(trimmed)
+    {
+        return ToolCapabilityProbeResult::rejected(0, offline_err.to_string());
+    }
+    if crate::config::endpoint_has_userinfo(trimmed)
+        || crate::safety::functiongemma_guardrail::check_ssrf_metadata_url(trimmed).is_some()
+    {
+        return ToolCapabilityProbeResult::rejected(
+            0,
+            "endpoint rejected by credential-userinfo or SSRF guardrail",
+        );
+    }
+    let Ok(mut expected_url) = url::Url::parse(trimmed) else {
+        return ToolCapabilityProbeResult::rejected(0, "invalid endpoint URL");
+    };
+    if !matches!(expected_url.scheme(), "http" | "https")
+        || expected_url.host_str().is_none()
+        || !expected_url.username().is_empty()
+        || expected_url.password().is_some()
+    {
+        return ToolCapabilityProbeResult::rejected(0, "unsupported endpoint URL scheme or host");
+    }
+    expected_url.set_query(None);
+    expected_url.set_fragment(None);
+    let normalized_base = expected_url.as_str().trim_end_matches('/').to_string();
+    if let Some(port) = boot_endpoint_port(&normalized_base) {
+        if is_stub_server_healthy(port).await {
+            return ToolCapabilityProbeResult::rejected(
+                start.elapsed().as_millis() as u64,
+                "rejected non-neural EngineKind::StubHarness endpoint",
+            );
+        }
+    }
+
+    let is_local = endpoint_requires_local_neural_proof(&normalized_base);
+    let effective_timeout = timeout.max(Duration::from_millis(250));
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(effective_timeout);
+    if expected_url.scheme() == "https" {
+        builder = builder.https_only(true);
+    }
+    if is_local {
+        builder = builder.no_proxy();
+    }
+    let Ok(client) = builder.build() else {
+        return ToolCapabilityProbeResult::rejected(0, "failed to construct HTTP probe client");
+    };
+
+    let mut request_url = expected_url.clone();
+    let base_path = request_url.path().trim_end_matches('/').to_string();
+    request_url.set_path(&format!("{base_path}/chat/completions"));
+
+    let ping_tool = serde_json::json!({
+        "type": "function",
+        "function": {
+            "name": "ping_probe",
+            "description": "Canary probe verifying structured tool-calling capability.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "echo": {
+                        "type": "string",
+                        "description": "Must be set to 'ready'."
+                    }
+                },
+                "required": ["echo"]
+            }
+        }
+    });
+
+    let openai_body = serde_json::json!({
+        "model": model_trimmed,
+        "messages": [
+            {
+                "role": "system",
+                "content": "You are a tool-capability probe. Invoke the `ping_probe` function with `{\"echo\":\"ready\"}`."
+            },
+            {
+                "role": "user",
+                "content": "Call ping_probe with echo=\"ready\"."
+            }
+        ],
+        "tools": [ping_tool],
+        "tool_choice": "auto",
+        "temperature": 0.0,
+        "max_tokens": 64,
+        "stream": false
+    });
+
+    let clean_key = api_key.map(str::trim).filter(|k| !k.is_empty());
+    let openai_body_len = serde_json::to_vec(&openai_body)
+        .map(|b| b.len())
+        .unwrap_or(0);
+    let req = match crate::config::authorize_request(
+        client.post(request_url.as_str()).json(&openai_body),
+        &normalized_base,
+        clean_key,
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            return ToolCapabilityProbeResult::rejected(
+                start.elapsed().as_millis() as u64,
+                format!("authorization guard rejected endpoint: {e}"),
+            );
+        }
+    };
+    if let Some(obs) = observer {
+        obs.record_http11_request("POST", request_url.as_str(), clean_key, openai_body_len);
+    }
+
+    let resp = match req.send().await {
+        Ok(r) => r,
+        Err(e) => {
+            return ToolCapabilityProbeResult::rejected(
+                start.elapsed().as_millis() as u64,
+                format!("tool-capability probe request failed: {e}"),
+            );
+        }
+    };
+
+    if resp.url().scheme() != expected_url.scheme()
+        || resp.url().host_str() != expected_url.host_str()
+        || resp.url().port_or_known_default() != expected_url.port_or_known_default()
+    {
+        return ToolCapabilityProbeResult::rejected(
+            start.elapsed().as_millis() as u64,
+            "endpoint redirected across origin during tool probe",
+        );
+    }
+
+    let status = resp.status();
+    let raw_text = match resp.text().await {
+        Ok(t) => t,
+        Err(e) => {
+            return ToolCapabilityProbeResult::rejected(
+                start.elapsed().as_millis() as u64,
+                format!("failed reading tool-capability probe response: {e}"),
+            );
+        }
+    };
+    let latency_ms = start.elapsed().as_millis() as u64;
+
+    if !status.is_success() {
+        let snippet: String = raw_text.chars().take(160).collect();
+        return ToolCapabilityProbeResult::rejected(
+            latency_ms,
+            format!(
+                "endpoint rejected tool-call schema with HTTP {}: {}",
+                status.as_u16(),
+                crate::observability::telemetry::redact_secrets(snippet.trim())
+            ),
+        );
+    }
+
+    let json: serde_json::Value = match serde_json::from_str(&raw_text) {
+        Ok(v) => v,
+        Err(e) => {
+            return ToolCapabilityProbeResult::rejected(
+                latency_ms,
+                format!("invalid JSON from /chat/completions tool probe: {e}"),
+            );
+        }
+    };
+
+    if is_stub_json_value(&json) {
+        return ToolCapabilityProbeResult::rejected(
+            latency_ms,
+            "rejected non-neural EngineKind::StubHarness response payload",
+        );
+    }
+    if let Some(err_obj) = json.get("error") {
+        let snippet: String = err_obj.to_string().chars().take(160).collect();
+        return ToolCapabilityProbeResult::rejected(
+            latency_ms,
+            format!(
+                "endpoint returned error payload for tool probe: {}",
+                crate::observability::telemetry::redact_secrets(&snippet)
+            ),
+        );
+    }
+
+    let Some(message) = json
+        .get("choices")
+        .and_then(|c| c.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|choice| choice.get("message"))
+    else {
+        return ToolCapabilityProbeResult::rejected(
+            latency_ms,
+            "missing choices[0].message in tool-capability probe response",
+        );
+    };
+
+    if let Some(content) = message.get("content").and_then(|v| v.as_str()) {
+        if content.contains("[NON-NEURAL OFFLINE STUB") {
+            return ToolCapabilityProbeResult::rejected(
+                latency_ms,
+                "rejected non-neural StubHarness text marker in response",
+            );
+        }
+    }
+
+    if let Some((protocol, detail)) = extract_verified_probe_tool_call(message) {
+        return ToolCapabilityProbeResult {
+            verified: true,
+            schema_rejected: false,
+            protocol: Some(protocol),
+            latency_ms,
+            detail,
+        };
+    }
+
+    // XML `<start_function_call>` fallback probe for prompt-driven local models
+    // (such as FunctionGemma / Gemma3 / XML-prompted GGUF servers) that accepted
+    // the OpenAI tool schema with HTTP 200 OK without erroring, when time remains.
+    let remaining = effective_timeout.saturating_sub(start.elapsed());
+    if remaining >= Duration::from_millis(120) {
+        let xml_body = serde_json::json!({
+            "model": model_trimmed,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": "You are a model that can do function calling with the following functions\n<start_function_declaration>declaration:ping_probe{description:<escape>Canary probe<escape>,parameters:{properties:{echo:{type:<escape>STRING<escape>}},required:[<escape>echo<escape>],type:<escape>OBJECT<escape>}}<end_function_declaration>\nRespond ONLY with <start_function_call>call:ping_probe{echo:<escape>ready<escape>}<end_function_call>."
+                },
+                {
+                    "role": "user",
+                    "content": "Call ping_probe with echo=\"ready\"."
+                }
+            ],
+            "temperature": 0.0,
+            "max_tokens": 64,
+            "stream": false
+        });
+        let xml_body_len = serde_json::to_vec(&xml_body).map(|b| b.len()).unwrap_or(0);
+        if let Ok(xml_req) = crate::config::authorize_request(
+            client
+                .post(request_url.as_str())
+                .timeout(remaining)
+                .json(&xml_body),
+            &normalized_base,
+            clean_key,
+        ) {
+            if let Some(obs) = observer {
+                obs.record_http11_request("POST", request_url.as_str(), clean_key, xml_body_len);
+            }
+            if let Ok(xml_resp) = xml_req.send().await {
+                if xml_resp.status().is_success() {
+                    if let Ok(xml_json) = xml_resp.json::<serde_json::Value>().await {
+                        if !is_stub_json_value(&xml_json) && xml_json.get("error").is_none() {
+                            if let Some(xml_msg) = xml_json
+                                .get("choices")
+                                .and_then(|c| c.as_array())
+                                .and_then(|arr| arr.first())
+                                .and_then(|choice| choice.get("message"))
+                            {
+                                if let Some((protocol, detail)) =
+                                    extract_verified_probe_tool_call(xml_msg)
+                                {
+                                    return ToolCapabilityProbeResult {
+                                        verified: true,
+                                        schema_rejected: false,
+                                        protocol: Some(protocol),
+                                        latency_ms: start.elapsed().as_millis() as u64,
+                                        detail,
+                                    };
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    ToolCapabilityProbeResult {
+        verified: false,
+        schema_rejected: false,
+        protocol: None,
+        latency_ms: start.elapsed().as_millis() as u64,
+        detail: "endpoint returned HTTP 200 OK without emitting OpenAI tool_calls or XML <start_function_call>".to_string(),
     }
 }
 
@@ -3467,5 +4242,288 @@ mod tests {
         assert_eq!(chosen.model, "functiongemma-270m-it");
         assert_eq!(chosen.context_length, Some(32_768));
         assert!(chosen.health_verified);
+    }
+
+    #[tokio::test]
+    async fn p0_4_recovery_locality_tier_and_verify_endpoint_tool_capability_probe() {
+        let _offline = crate::boot::offline_fallback::ScopedProcessOfflineMode::enter(false);
+
+        // 1. Locality tier classification (`LocalLoopback`, `PrivateLan`, `HostedCloud`).
+        assert_eq!(
+            classify_recovery_locality_tier("http://127.0.0.1:11434/v1"),
+            RecoveryLocalityTier::LocalLoopback
+        );
+        assert_eq!(
+            classify_recovery_locality_tier("http://localhost:8000/v1"),
+            RecoveryLocalityTier::LocalLoopback
+        );
+        assert_eq!(
+            classify_recovery_locality_tier("http://[::1]:8080/v1"),
+            RecoveryLocalityTier::LocalLoopback
+        );
+        assert_eq!(
+            classify_recovery_locality_tier("http://192.168.1.42:8000/v1"),
+            RecoveryLocalityTier::PrivateLan
+        );
+        assert_eq!(
+            classify_recovery_locality_tier("http://gpu-box.ts.net:8000/v1"),
+            RecoveryLocalityTier::PrivateLan
+        );
+        assert_eq!(
+            classify_recovery_locality_tier("https://openrouter.ai/api/v1"),
+            RecoveryLocalityTier::HostedCloud
+        );
+        assert_eq!(
+            classify_recovery_locality_tier("https://127.0.0.1.evil.example/v1"),
+            RecoveryLocalityTier::HostedCloud
+        );
+
+        // Helper to spawn a one-or-more-request mock server returning `(status, body)`.
+        async fn spawn_probe_mock(status: &'static str, body: &'static str) -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                for _ in 0..4 {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
+            });
+            format!("http://127.0.0.1:{port}/v1")
+        }
+
+        // 2. Native OpenAI `tool_calls` endpoint -> verified = true (`OpenAiToolCalls`).
+        let openai_ep = spawn_probe_mock(
+            "200 OK",
+            r#"{"id":"p1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"ping_probe","arguments":"{\"echo\":\"ready\"}"}}]},"finish_reason":"tool_calls"}]}"#,
+        )
+        .await;
+        let res_openai = verify_endpoint_tool_capability(
+            &openai_ep,
+            "local-coder",
+            None,
+            Duration::from_secs(2),
+        )
+        .await;
+        assert!(res_openai.verified, "{res_openai:?}");
+        assert!(!res_openai.schema_rejected);
+        assert_eq!(
+            res_openai.protocol,
+            Some(ToolCallProtocolKind::OpenAiToolCalls)
+        );
+
+        // 3. FunctionGemma XML `<start_function_call>` endpoint -> verified = true (`XmlFunctionCall`).
+        let xml_ep = spawn_probe_mock(
+            "200 OK",
+            r#"{"id":"p2","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"<start_function_call>call:ping_probe{echo:<escape>ready<escape>}<end_function_call>"},"finish_reason":"stop"}]}"#,
+        )
+        .await;
+        let res_xml = verify_endpoint_tool_capability(
+            &xml_ep,
+            "functiongemma-270m-it",
+            None,
+            Duration::from_secs(2),
+        )
+        .await;
+        assert!(res_xml.verified, "{res_xml:?}");
+        assert_eq!(
+            res_xml.protocol,
+            Some(ToolCallProtocolKind::XmlFunctionCall)
+        );
+
+        // 4. Endpoint rejecting tool schema with HTTP 400 -> verified = false, schema_rejected = true.
+        let bad_ep = spawn_probe_mock(
+            "400 Bad Request",
+            r#"{"error":{"message":"tools parameter is not supported by this model"}}"#,
+        )
+        .await;
+        let res_bad = verify_endpoint_tool_capability(
+            &bad_ep,
+            "no-tools-model",
+            None,
+            Duration::from_secs(2),
+        )
+        .await;
+        assert!(!res_bad.verified);
+        assert!(res_bad.schema_rejected);
+
+        // 5. Non-neural `StubHarness` payload -> verified = false, schema_rejected = true.
+        let stub_ep = spawn_probe_mock(
+            "200 OK",
+            r#"{"id":"s1","is_stub":true,"neural_inference":false,"choices":[{"index":0,"message":{"role":"assistant","content":"[NON-NEURAL OFFLINE STUB]"}}]}"#,
+        )
+        .await;
+        let res_stub = verify_endpoint_tool_capability(
+            &stub_ep,
+            "boot-assistant",
+            None,
+            Duration::from_secs(2),
+        )
+        .await;
+        assert!(!res_stub.verified);
+        assert!(res_stub.schema_rejected);
+    }
+
+    #[tokio::test]
+    async fn s3_1_generic_ollama_vllm_and_lmstudio_servers_discover_without_llama_health_and_track_probe_bytes(
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        async fn spawn_third_party_mock(
+            models_json: &'static str,
+            health_status: &'static str,
+            health_body: &'static str,
+            root_body: Option<&'static str>,
+        ) -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                for _ in 0..8 {
+                    let Ok((mut s, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let mut buf = [0u8; 2048];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let (status, ct, body) = if req.starts_with("GET /v1/models") {
+                        ("200 OK", "application/json", models_json)
+                    } else if req.starts_with("GET /health") {
+                        (health_status, "text/plain", health_body)
+                    } else if req.starts_with("GET / ") {
+                        if let Some(rb) = root_body {
+                            ("200 OK", "text/plain", rb)
+                        } else {
+                            ("404 Not Found", "text/plain", "")
+                        }
+                    } else {
+                        ("404 Not Found", "text/plain", "")
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                }
+            });
+            format!("http://127.0.0.1:{port}/v1")
+        }
+
+        // 1. Generic Ollama with custom namespace (`owned_by: "myorg"`), 404 `/health`, and `GET /` banner.
+        let ollama_ep = spawn_third_party_mock(
+            r#"{"object":"list","data":[{"id":"myorg/qwen2.5-coder:7b","object":"model","owned_by":"myorg"}]}"#,
+            "404 Not Found",
+            "",
+            Some("Ollama is running"),
+        )
+        .await;
+        let obs_ollama = ProbeTrafficObserver::default();
+        let sc_ollama = probe_openai_endpoint_observed(
+            &ollama_ep,
+            "Local Ollama",
+            None,
+            None,
+            None,
+            None,
+            Duration::from_secs(2),
+            Some(&obs_ollama),
+        )
+        .await
+        .expect("Ollama without llama /health must be discovered");
+        assert_eq!(sc_ollama.model, "myorg/qwen2.5-coder:7b");
+        assert!(!sc_ollama.health_verified);
+        assert!(obs_ollama.request_count() >= 3); // /v1/models + /health + /
+        assert!(obs_ollama.estimated_bytes_lower_bound() > 64);
+
+        // 2. Generic vLLM (`owned_by: "vllm"`, `max_model_len: 32768`, empty `200 OK` `/health`).
+        let vllm_ep = spawn_third_party_mock(
+            r#"{"object":"list","data":[{"id":"Qwen/Qwen3-Coder-30B","object":"model","owned_by":"vllm","max_model_len":32768}]}"#,
+            "200 OK",
+            "",
+            None,
+        )
+        .await;
+        let sc_vllm = probe_openai_endpoint(
+            &vllm_ep,
+            "Local vLLM/SGLang",
+            None,
+            None,
+            None,
+            None,
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("vLLM with empty /health must be discovered");
+        assert_eq!(sc_vllm.model, "Qwen/Qwen3-Coder-30B");
+        assert_eq!(sc_vllm.context_length, Some(32_768));
+        assert!(!sc_vllm.health_verified);
+
+        // 3. Generic LM Studio (`owned_by: "organization_owner"`, 404 `/health`).
+        let lms_ep = spawn_third_party_mock(
+            r#"{"object":"list","data":[{"id":"qwen2.5-coder-7b-instruct","object":"model","owned_by":"organization_owner"}]}"#,
+            "404 Not Found",
+            "",
+            None,
+        )
+        .await;
+        let sc_lms = probe_openai_endpoint(
+            &lms_ep,
+            "Local LM Studio",
+            None,
+            None,
+            None,
+            None,
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("LM Studio without /health must be discovered");
+        assert_eq!(sc_lms.model, "qwen2.5-coder-7b-instruct");
+        assert!(!sc_lms.health_verified);
+    }
+
+    #[test]
+    fn a_p2_21_candidate_endpoints_skip_non_loopback_when_config_offline_mode_is_true() {
+        let mut cfg = Config {
+            endpoint: "https://api.openai.com/v1".to_string(),
+            model: "gpt-4.1".to_string(),
+            ..Config::default()
+        };
+        cfg.agent.offline_mode = true;
+        cfg.models.insert(
+            "lan".to_string(),
+            crate::config::ModelProfile {
+                endpoint: "http://192.168.1.50:8000/v1".to_string(),
+                model: "qwen".to_string(),
+                context_length: 32_768,
+                ..Default::default()
+            },
+        );
+        cfg.models.insert(
+            "loopback".to_string(),
+            crate::config::ModelProfile {
+                endpoint: "http://127.0.0.1:18080/v1".to_string(),
+                model: "local-qwen".to_string(),
+                context_length: 32_768,
+                ..Default::default()
+            },
+        );
+
+        let candidates = candidate_endpoints_for_config(&cfg);
+        assert!(
+            candidates.iter().all(|(_, endpoint, _, _, _)| {
+                classify_endpoint_privacy_tier(endpoint) == PrivacyTier::SovereignLoopback
+            }),
+            "offline_mode config must never include non-loopback scout targets: {candidates:?}"
+        );
+        assert!(candidates
+            .iter()
+            .any(|(_, endpoint, _, _, _)| endpoint == "http://127.0.0.1:18080/v1"));
     }
 }

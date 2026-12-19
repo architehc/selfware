@@ -98,6 +98,16 @@ pub(super) fn routes() -> Router<Arc<EvolveServer>> {
         .route("/api/phi/arena/drill", post(arena_drill))
 }
 
+fn merge_signal_states(a: &str, b: &str) -> &'static str {
+    if a == "degraded" || b == "degraded" {
+        "degraded"
+    } else if a == "warning" || b == "warning" {
+        "warning"
+    } else {
+        "observed_signals"
+    }
+}
+
 async fn activity(
     State(server): State<Arc<EvolveServer>>,
     headers: HeaderMap,
@@ -105,9 +115,22 @@ async fn activity(
     require_session(&headers, &server)?;
     let root = server.project_root.clone();
     let now = now_ms();
-    let body = tokio::task::spawn_blocking(move || read_activity(&root, now))
+    let mut body = tokio::task::spawn_blocking(move || read_activity(&root, now))
         .await
         .unwrap_or_else(|_| empty(now, "capture_read_failed"));
+    let fleet_signal_state =
+        super::phi_panel::summarize_live_supervisor_fleet_signal_state(&server.run_supervisor)
+            .await;
+    if let Some(obj) = body.as_object_mut() {
+        let cur = obj
+            .get("signal_state")
+            .and_then(Value::as_str)
+            .unwrap_or("observed_signals");
+        obj.insert(
+            "signal_state".to_string(),
+            Value::String(merge_signal_states(cur, fleet_signal_state).to_string()),
+        );
+    }
     Ok(Json(body))
 }
 
@@ -669,6 +692,12 @@ fn row_carries_warning_signal(row: &Value) -> bool {
         || row["signal_state"].as_str() == Some("warning")
         || row["trust_state"].as_str() == Some("warning")
         || row["health"].as_str() == Some("warning")
+        || row["warnings"].as_array().is_some_and(|w| !w.is_empty())
+        || row["warning_count"].as_u64().unwrap_or(0) > 0
+        || row["evidence"]["warnings"]
+            .as_array()
+            .is_some_and(|w| !w.is_empty())
+        || row["evidence"]["warning_count"].as_u64().unwrap_or(0) > 0
         || matches!(
             row["phase"].as_str(),
             Some("failed" | "partial" | "abandoned" | "completed_with_caveat" | "warning")
@@ -1923,15 +1952,31 @@ fn synthesize_local_bot_turn(
                 let formal = crate::phi::arena::verify_phi_formal_invariants();
                 let all_passed = formal["all_passed"].as_bool().unwrap_or(false);
                 let verified_rows = formal["verified_rows"].as_u64().unwrap_or(0);
+                let unevaluated_rows = formal["unevaluated_rows"].as_u64().unwrap_or(0);
                 let total_rows = formal["total_rows"].as_u64().unwrap_or(0);
                 let failed_rows = formal["failed_rows"].as_u64().unwrap_or(0);
+                formal_trust_state = Some(match formal["trust_state"].as_str() {
+                    Some("table_conformance_verified") => "table_conformance_verified",
+                    Some("partial_table_conformance_unverified") => {
+                        "partial_table_conformance_unverified"
+                    }
+                    _ => "degraded",
+                });
                 if all_passed && evidence_complete {
                     parts.push(format!(
                         "Lean 4 exported table check (`formal/PhiArenaAndTrustBounds.lean` + `formal/HarnessAndTwinBounds.lean`): {verified_rows}/{total_rows} transition rows passed live table conformance (Lean 4 kernel elaboration runs via `scripts/check_formal.sh`)."
                     ));
+                } else if failed_rows == 0
+                    && verified_rows > 0
+                    && unevaluated_rows > 0
+                    && evidence_complete
+                {
+                    parts.push(format!(
+                        "Lean 4 exported table conformance: `partial_table_conformance_unverified` (`verified_rows={verified_rows}`, `unevaluated_rows={unevaluated_rows}`, `failed_rows=0`, `total_rows={total_rows}`)."
+                    ));
                 } else {
                     parts.push(format!(
-                        "Lean 4 exported table check degraded/incomplete (`verified_rows={verified_rows}`, `failed_rows={failed_rows}`, `total_rows={total_rows}`, `evidence_complete={evidence_complete}`)."
+                        "Lean 4 exported table check degraded/incomplete (`verified_rows={verified_rows}`, `unevaluated_rows={unevaluated_rows}`, `failed_rows={failed_rows}`, `total_rows={total_rows}`, `evidence_complete={evidence_complete}`)."
                     ));
                 }
             }
@@ -2093,7 +2138,7 @@ fn synthesize_local_bot_turn(
     });
     let citations_range_consistent = citations.iter().all(citation_matches_excerpt_range);
     let emotion = derive_signal_emotion(signals, !citations.is_empty());
-    let trust_state = if !evidence_complete
+    let base_trust_state = if !evidence_complete
         || selection_clamped_or_sliced
         || (!citations.is_empty() && !citations_range_consistent)
     {
@@ -2108,6 +2153,23 @@ fn synthesize_local_bot_turn(
         "structural"
     } else {
         signals.signal_state()
+    };
+    let trust_rank = |st: &str| -> u8 {
+        match st {
+            "degraded" => 0,
+            "unverified" => 1,
+            "withheld" => 2,
+            "warning" => 3,
+            "partial_table_conformance_unverified" => 4,
+            "observed_signals" => 5,
+            "structural" => 6,
+            "table_conformance_verified" => 7,
+            _ => 0,
+        }
+    };
+    let trust_state = match formal_trust_state {
+        Some(ft) if trust_rank(ft) < trust_rank(base_trust_state) => ft,
+        _ => base_trust_state,
     };
 
     (
@@ -2252,8 +2314,9 @@ async fn chat(
     }
     let gate_passed = validation.valid;
     let mut signals = summarize_observed_signals(&activity_body, gate_passed, gate_findings);
-    let supervisor_snapshots = server.run_supervisor.list_detailed().await;
-    match super::phi_panel::summarize_supervisor_fleet_signal_state(&supervisor_snapshots) {
+    match super::phi_panel::summarize_live_supervisor_fleet_signal_state(&server.run_supervisor)
+        .await
+    {
         "degraded" => signals.degraded_signal_agents += 1,
         "warning" => signals.warning_signal_agents += 1,
         _ => {}
@@ -2567,8 +2630,8 @@ async fn chat(
 }
 
 use crate::phi::arena::{
-    explain_graded_drill, find_formal_drill_seed, generate_formal_drill,
-    generate_formal_drill_json, generate_graph_drill, load_arena_profile,
+    explain_graded_drill_in_workspace, find_formal_drill_seed, generate_formal_drill_in_workspace,
+    generate_formal_drill_json_in_workspace, generate_graph_drill_in_workspace, load_arena_profile,
     read_rsi_umbrella_summary, update_arena_profile_locked, verify_phi_formal_invariants,
 };
 
@@ -2592,13 +2655,18 @@ async fn arena_status(
     let graph = server.graph_snapshot().map_err(internal_error)?;
     let validation = validate_graph(&graph);
     let mut signals = summarize_observed_signals(&activity_body, validation.valid, Vec::new());
-    let supervisor_snapshots = server.run_supervisor.list_detailed().await;
-    match super::phi_panel::summarize_supervisor_fleet_signal_state(&supervisor_snapshots) {
+    match super::phi_panel::summarize_live_supervisor_fleet_signal_state(&server.run_supervisor)
+        .await
+    {
         "degraded" => signals.degraded_signal_agents += 1,
         "warning" => signals.warning_signal_agents += 1,
         _ => {}
     }
-    let drill = generate_graph_drill(&graph, profile.drills_completed as usize);
+    let drill = generate_graph_drill_in_workspace(
+        &server.project_root,
+        &graph,
+        profile.drills_completed as usize,
+    );
     let rsi_signal_state = rsi_umbrella["signal_state"]
         .as_str()
         .unwrap_or("observed_signals");
@@ -2720,24 +2788,34 @@ async fn arena_drill(
                 .or(body.seed)
                 .ok_or_else(|| bad_request("seed or drill_id is required for answer_drill"))?;
             let server_expected = if is_formal {
-                let formal_q = generate_formal_drill(drill_seed);
+                let formal_q = generate_formal_drill_in_workspace(&server.project_root, drill_seed);
                 let hit = choice == formal_q.correct_index;
                 graded_symbol = Some(formal_q.symbol_name.clone());
-                graded_explanation = Some(explain_graded_drill(&formal_q, hit));
+                graded_explanation = Some(explain_graded_drill_in_workspace(
+                    &server.project_root,
+                    &formal_q,
+                    hit,
+                ));
                 formal_q.correct_index
             } else {
-                let gd = generate_graph_drill(&graph, drill_seed);
+                let gd =
+                    generate_graph_drill_in_workspace(&server.project_root, &graph, drill_seed);
                 let idx = gd["correct_index"]
                     .as_u64()
                     .ok_or_else(|| internal_error("generated graph drill missing correct_index"))?
                     as usize;
                 let sym = gd["symbol_name"].as_str().unwrap_or("symbol");
                 let cite = gd["citation"].as_str().unwrap_or("");
+                let grounded = gd["grounded"].as_bool().unwrap_or(false);
                 graded_symbol = Some(sym.to_string());
                 graded_explanation = Some(format!(
                     "{} `{sym}` is defined at `{cite}`.",
                     if choice == idx {
-                        "Verified:"
+                        if grounded {
+                            "Verified:"
+                        } else {
+                            "Correct:"
+                        }
                     } else {
                         "Incorrect:"
                     }
@@ -2792,9 +2870,9 @@ async fn arena_drill(
     };
 
     let drill = if is_formal {
-        generate_formal_drill_json(next_seed)
+        generate_formal_drill_json_in_workspace(&server.project_root, next_seed)
     } else {
-        generate_graph_drill(&graph, next_seed)
+        generate_graph_drill_in_workspace(&server.project_root, &graph, next_seed)
     };
 
     Ok(Json(json!({
@@ -5367,17 +5445,129 @@ mod tests {
                     .unwrap();
             assert_eq!(ok_json["correct"], true);
             assert_eq!(ok_json["xp_gained"], 50);
+            assert_eq!(
+                fetch_json["drill"]["grounded"], false,
+                "target file is absent from temp workspace_root so grounded must be false"
+            );
             let exp = ok_json["explanation"]
                 .as_str()
                 .unwrap()
                 .to_ascii_lowercase();
             assert!(
-                exp.contains("verified")
+                exp.starts_with("correct ")
+                    && !exp.starts_with("verified ")
                     && exp.contains("input")
                     && exp.contains("upstream")
                     && exp.contains("cumulative"),
-                "unexpected {drill_id} explanation: {exp}"
+                "absent workspace file must emit Correct rather than Verified for {drill_id}: {exp}"
             );
         }
+
+        // 4. Once `src/orchestration/workflows/checkpoint.rs` exists inside `workspace_root`
+        //    as a regular file with `fn step_effective_resume_fingerprint`, `/api/phi/arena/drill`
+        //    resolves its real span via `read_broad_discovery_utf8` and emits `"Verified"`.
+        let cp_dir = root.path().join("src/orchestration/workflows");
+        std::fs::create_dir_all(&cp_dir).unwrap();
+        std::fs::write(
+            cp_dir.join("checkpoint.rs"),
+            "// header\npub fn step_effective_resume_fingerprint() {}\n",
+        )
+        .unwrap();
+        let w4_grounded_fetch = server
+            .router()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/phi/arena/drill")
+                    .header("content-type", "application/json")
+                    .header(super::super::SESSION_HEADER, server.session_token())
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({
+                            "action": "formal_drill",
+                            "drill_id": "W4"
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let w4_grounded_json: Value = serde_json::from_slice(
+            &to_bytes(w4_grounded_fetch.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(w4_grounded_json["drill"]["grounded"], true);
+        assert_eq!(w4_grounded_json["drill"]["start_line"], 2);
+        let w4_idx = w4_grounded_json["drill"]["correct_index"].as_u64().unwrap() as usize;
+        let w4_seed = w4_grounded_json["drill"]["seed"].as_u64().unwrap() as usize;
+        let w4_ans_resp = server
+            .router()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/phi/arena/drill")
+                    .header("content-type", "application/json")
+                    .header(super::super::SESSION_HEADER, server.session_token())
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({
+                            "action": "answer_drill",
+                            "kind": "formal_proof",
+                            "drill_id": "W4",
+                            "seed": w4_seed,
+                            "choice_index": w4_idx
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let w4_ans_json: Value =
+            serde_json::from_slice(&to_bytes(w4_ans_resp.into_body(), 64 * 1024).await.unwrap())
+                .unwrap();
+        assert!(
+            w4_ans_json["explanation"]
+                .as_str()
+                .unwrap()
+                .starts_with("Verified "),
+            "grounded workspace file must emit Verified: {}",
+            w4_ans_json["explanation"]
+        );
+
+        // 5. `asks_formal` chat turn with attached workspace document intersects `"structural"`
+        //    with `formal_trust_state` (`"partial_table_conformance_unverified"`).
+        let asks_formal_resp = server
+            .router()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/phi/chat")
+                    .header("content-type", "application/json")
+                    .header(super::super::SESSION_HEADER, server.session_token())
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({
+                            "message": "Explain W4 formal proof with src/a.rs",
+                            "path": "src/a.rs"
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(asks_formal_resp.status(), 200);
+        let asks_formal_json: Value = serde_json::from_slice(
+            &to_bytes(asks_formal_resp.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            asks_formal_json["trust_state"],
+            "partial_table_conformance_unverified",
+            "asks_formal chat turn must intersect structural citation trust with formal_trust_state: {asks_formal_json}"
+        );
     }
 }

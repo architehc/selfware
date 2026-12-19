@@ -1025,10 +1025,18 @@ impl Agent {
                     continue;
                 }
 
-                if input == "/restore-primary" {
-                    match self.restore_primary_endpoint().await {
-                        Ok(msg) => println!("{msg}"),
-                        Err(err) => println!("⚠️ Restore primary failed: {err:#}"),
+                if input == "/restore-primary" || input.starts_with("/restore-primary ") {
+                    match Self::parse_restore_primary_slash_args(input) {
+                        Ok(discard_queued) => {
+                            match self
+                                .restore_primary_endpoint_with_options(discard_queued)
+                                .await
+                            {
+                                Ok(msg) => println!("{msg}"),
+                                Err(err) => println!("⚠️ Restore primary failed: {err:#}"),
+                            }
+                        }
+                        Err(usage_err) => println!("⚠️ {usage_err}"),
                     }
                     continue;
                 }
@@ -1112,45 +1120,7 @@ impl Agent {
                 }
 
                 if let Some(prefix) = input.strip_prefix("/resume ").map(str::trim) {
-                    let tasks = crate::agent::Agent::list_tasks().unwrap_or_default();
-                    let entry = tasks.iter().find(|t| t.task_id.starts_with(prefix));
-                    match entry {
-                        Some(entry) => {
-                            let task_id = entry.task_id.clone();
-                            let title = format!(
-                                "{}{}",
-                                crate::cli::journal_title(&entry.task_description, 48),
-                                entry.edited_suffix()
-                            );
-                            match Agent::resume(self.config.clone(), &task_id).await {
-                                Ok(resumed) => {
-                                    let count = resumed.message_count();
-                                    let resume_task = resumed.current_checkpoint.is_some();
-                                    self.restore_resumed_state(resumed);
-                                    if resume_task {
-                                        println!(
-                                        "resumed '{title}' ({count} messages) — continuing task"
-                                    );
-                                        match self.continue_execution().await {
-                                            Ok(()) => println!(
-                                                "{}",
-                                                render_interactive_resume_completion(self)
-                                            ),
-                                            Err(e) => {
-                                                println!("/resume: task continuation failed: {e}")
-                                            }
-                                        }
-                                    } else {
-                                        println!(
-                                        "resumed '{title}' ({count} messages) — continue chatting"
-                                    );
-                                    }
-                                }
-                                Err(e) => println!("/resume failed: {e}"),
-                            }
-                        }
-                        None => println!("no journal entry matching '{prefix}'"),
-                    }
+                    self.handle_repl_resume_command(prefix).await;
                     continue;
                 }
 
@@ -1619,10 +1589,13 @@ impl Agent {
                     if name.is_empty() {
                         println!("{} Usage: /chat save <name>", "ℹ".bright_yellow());
                     } else {
-                        match self
-                            .chat_store
-                            .save(name, &self.messages, &self.config.model)
-                        {
+                        let effective_taint = self.effective_session_taint();
+                        match self.chat_store.save_with_taint(
+                            name,
+                            &self.messages,
+                            &self.config.model,
+                            &effective_taint,
+                        ) {
                             Ok(crate::session::chat_store::ChatSaveStatus::Encrypted) => println!(
                                 "{} Chat '{}' saved with encryption",
                                 "💾".bright_green(),
@@ -1647,26 +1620,14 @@ impl Agent {
                     if name.is_empty() {
                         println!("{} Usage: /chat resume <name>", "ℹ".bright_yellow());
                     } else {
-                        match self.chat_store.load(name) {
-                            Ok(mut chat) => {
-                                self.sanitize_restored_tool_messages(&mut chat.messages, &[]);
-                                self.messages = chat.messages;
-
-                                // Restore memory system from recovered messages so that
-                                // memory stats, token counts, and context are consistent.
-                                self.memory.clear();
-                                for msg in &self.messages {
-                                    if msg.role != "system" {
-                                        self.memory.add_message(msg);
-                                    }
-                                }
-
+                        match self.resume_named_session_returning_model(name) {
+                            Ok(model) => {
                                 println!(
                                     "{} Resumed chat '{}' ({} messages, model: {})",
                                     "▶".bright_green(),
                                     name,
                                     self.messages.len(),
-                                    chat.model.bright_white()
+                                    model.bright_white()
                                 );
                             }
                             Err(e) => println!("{} Resume failed: {}", "✗".bright_red(), e),
@@ -2087,7 +2048,7 @@ impl Agent {
             self.esc_pause_token(),
             self.esc_pause_ack_token(),
         );
-        let result = self.run_task(task).await;
+        let mut result = self.run_task(task).await;
         if let Some(line) = self.resource_teardown.as_ref().map(|o| &o.summary) {
             cli_println!("{}", line);
         }
@@ -2096,6 +2057,75 @@ impl Agent {
         for msg in queued {
             self.enqueue_pending_message_entry(msg);
         }
+
+        if let Err(ref err) = result {
+            let err_text = format!("{err:#}");
+            if !self.is_cancelled()
+                && !self.offline_fallback.is_active()
+                && !crate::boot::offline_fallback::is_offline_forced(&self.config)
+                && crate::boot::offline_fallback::is_offline_connectivity_error(&err_text)
+            {
+                if let Ok(report) = self.scout_recovery_candidates(true).await {
+                    let can_prompt = std::io::IsTerminal::is_terminal(&std::io::stdin())
+                        && !self.config.yolo.unattended;
+                    if can_prompt {
+                        let choice_res = {
+                            let mut io = crate::boot::wizard::StdinIo;
+                            self.prompt_recovery_choice_sync_io(
+                                &mut io,
+                                report,
+                                Some(task.to_string()),
+                            )
+                        };
+                        match choice_res {
+                            Ok(Some(answer)) => {
+                                match self
+                                    .apply_staged_recovery_choice(&answer, "repl_mid_run_recovery")
+                                    .await
+                                {
+                                    Ok((decision, _)) => {
+                                        for line in
+                                            Self::format_approved_recovery_decision_lines(&decision)
+                                        {
+                                            println!("{line}");
+                                        }
+                                        if matches!(
+                                            decision,
+                                            crate::agent::ApprovedRecoveryDecision::SwitchedToCandidate { .. }
+                                                | crate::agent::ApprovedRecoveryDecision::ActivatedOfflineFallback { .. }
+                                        ) {
+                                            result = self
+                                                .resume_or_continue_interrupted_task_after_provider_switch(task)
+                                                .await
+                                                .map(|_| ());
+                                        }
+                                    }
+                                    Err(rec_err) => {
+                                        warn!(
+                                            "Interactive provider recovery selection failed: {rec_err:#}"
+                                        );
+                                    }
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(rec_err) => {
+                                warn!("Interactive provider recovery prompt failed: {rec_err:#}");
+                            }
+                        }
+                    } else {
+                        let offer = self.stage_recovery_offer(report, Some(task.to_string()));
+                        if !offer.ordered_candidates.is_empty() || offer.offline_available {
+                            println!("{}", self.format_recovery_candidates_table(&offer));
+                            println!(
+                                "Approve a recovery backend with `/endpoint use <1..={}>`, `/endpoint offline`, or `/endpoint cancel`.",
+                                offer.ordered_candidates.len()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
         self.after_task_run().await;
         result
     }
@@ -3114,10 +3144,13 @@ impl Agent {
                     if name.is_empty() {
                         println!("{} Usage: /chat save <name>", "ℹ".bright_yellow());
                     } else {
-                        match self
-                            .chat_store
-                            .save(name, &self.messages, &self.config.model)
-                        {
+                        let effective_taint = self.effective_session_taint();
+                        match self.chat_store.save_with_taint(
+                            name,
+                            &self.messages,
+                            &self.config.model,
+                            &effective_taint,
+                        ) {
                             Ok(crate::session::chat_store::ChatSaveStatus::Encrypted) => println!(
                                 "{} Chat '{}' saved with encryption",
                                 "💾".bright_green(),
@@ -3142,22 +3175,14 @@ impl Agent {
                     if name.is_empty() {
                         println!("{} Usage: /chat resume <name>", "ℹ".bright_yellow());
                     } else {
-                        match self.chat_store.load(name) {
-                            Ok(mut chat) => {
-                                self.sanitize_restored_tool_messages(&mut chat.messages, &[]);
-                                self.messages = chat.messages;
-                                self.memory.clear();
-                                for msg in &self.messages {
-                                    if msg.role != "system" {
-                                        self.memory.add_message(msg);
-                                    }
-                                }
+                        match self.resume_named_session_returning_model(name) {
+                            Ok(model) => {
                                 println!(
                                     "{} Resumed chat '{}' ({} messages, model: {})",
                                     "▶".bright_green(),
                                     name,
                                     self.messages.len(),
-                                    chat.model.bright_white()
+                                    model.bright_white()
                                 );
                             }
                             Err(e) => println!("{} Resume failed: {}", "✗".bright_red(), e),
@@ -3665,10 +3690,18 @@ impl Agent {
                     continue;
                 }
 
-                if input == "/restore-primary" {
-                    match self.restore_primary_endpoint().await {
-                        Ok(msg) => println!("{msg}"),
-                        Err(err) => println!("⚠️ Restore primary failed: {err:#}"),
+                if input == "/restore-primary" || input.starts_with("/restore-primary ") {
+                    match Self::parse_restore_primary_slash_args(input) {
+                        Ok(discard_queued) => {
+                            match self
+                                .restore_primary_endpoint_with_options(discard_queued)
+                                .await
+                            {
+                                Ok(msg) => println!("{msg}"),
+                                Err(err) => println!("⚠️ Restore primary failed: {err:#}"),
+                            }
+                        }
+                        Err(usage_err) => println!("⚠️ {usage_err}"),
                     }
                     continue;
                 }
@@ -3825,62 +3858,7 @@ impl Agent {
                     continue;
                 }
                 if let Some(prefix) = input.strip_prefix("/resume ").map(str::trim) {
-                    let tasks = crate::agent::Agent::list_tasks().unwrap_or_default();
-                    let entry = tasks.iter().find(|t| t.task_id.starts_with(prefix));
-                    match entry {
-                        Some(entry) => {
-                            let task_id = entry.task_id.clone();
-                            let title = format!(
-                                "{}{}",
-                                crate::cli::journal_title(&entry.task_description, 48),
-                                entry.edited_suffix()
-                            );
-                            match Agent::resume(self.config.clone(), &task_id).await {
-                                Ok(resumed) => {
-                                    let count = resumed.message_count();
-                                    // Agent::resume only returns a checkpoint-backed agent,
-                                    // so the continuation path below is the rule, not the
-                                    // exception (the chat-only branch is defensive).
-                                    let resume_task = resumed.current_checkpoint.is_some();
-                                    // Targeted restore INTO this live session: the
-                                    // checkpoint's task state (messages, loop control,
-                                    // checkpoint, cumulative budgets, guard counters)
-                                    // replaces the pre-resume chat state, but the REPL's
-                                    // own handles survive — the edit-history timeline,
-                                    // TUI event/stream wiring, the session-log file
-                                    // handle, and the Ctrl+C/ESC tokens this loop
-                                    // captured at startup. The old `*self = resumed` swap
-                                    // dropped all of them.
-                                    self.restore_resumed_state(resumed);
-                                    if resume_task {
-                                        println!(
-                                        "resumed '{title}' ({count} messages) — continuing task"
-                                    );
-                                        // Re-arm the stored task through the same public
-                                        // entry point the CLI `--continue` / `resume <id>`
-                                        // paths use: re-bases the task clock, arms the
-                                        // LoopMode::Resume execution loop, and runs the
-                                        // loop to completion before returning to chat.
-                                        match self.continue_execution().await {
-                                            Ok(()) => println!(
-                                                "{}",
-                                                render_interactive_resume_completion(self)
-                                            ),
-                                            Err(e) => {
-                                                println!("/resume: task continuation failed: {e}")
-                                            }
-                                        }
-                                    } else {
-                                        println!(
-                                        "resumed '{title}' ({count} messages) — continue chatting"
-                                    );
-                                    }
-                                }
-                                Err(e) => println!("/resume failed: {e}"),
-                            }
-                        }
-                        None => println!("no journal entry matching '{prefix}'"),
-                    }
+                    self.handle_repl_resume_command(prefix).await;
                     continue;
                 }
                 if input == "/journal" {
@@ -4192,16 +4170,281 @@ impl Agent {
     /// restores lands in the live struct by construction — this method never
     /// needs to be taught the resume list); only the session-bound handles
     /// above are carried over from `self`.
+    pub(crate) fn resolve_repl_resume_target(
+        checkpoint_manager: Option<&crate::session::checkpoint::CheckpointManager>,
+        tasks: &[crate::session::checkpoint::TaskSummary],
+        prefix: &str,
+    ) -> std::result::Result<(String, Option<String>), String> {
+        let prefix = prefix.trim();
+        if prefix.is_empty() {
+            return Err("Usage: /resume <task-id-prefix>".to_string());
+        }
+
+        // 1. Exact `task_id` match wins immediately, even when `prefix` is also a prefix
+        //    of longer task IDs (`P0-D`).
+        if let Some(exact) = tasks.iter().find(|t| t.task_id == prefix) {
+            let title = format!(
+                "{}{}",
+                crate::cli::journal_title(&exact.task_description, 48),
+                exact.edited_suffix()
+            );
+            return Ok((exact.task_id.clone(), Some(title)));
+        }
+
+        // 2. If an exact ID or `.json.bak` / `.delta.jsonl` artifact exists on disk (e.g.
+        //    `RecoveredFromBackup` or `RecoveryRequired`), invoke `Agent::resume` directly so
+        //    backup recovery works and `RecoveryRequired` surfaces its diagnostic!
+        if checkpoint_manager.is_some_and(|mgr| mgr.exists(prefix)) {
+            return Ok((prefix.to_string(), None));
+        }
+
+        // 3. Prefix matching across loaded tasks + any on-disk checkpoint stems (including
+        //    unrecoverable stems omitted from `list_tasks()`), rejecting ambiguous prefixes.
+        let mut matches: Vec<(String, Option<String>)> = tasks
+            .iter()
+            .filter(|t| t.task_id.starts_with(prefix))
+            .map(|t| {
+                let title = format!(
+                    "{}{}",
+                    crate::cli::journal_title(&t.task_description, 48),
+                    t.edited_suffix()
+                );
+                (t.task_id.clone(), Some(title))
+            })
+            .collect();
+
+        if let Some(mgr) = checkpoint_manager {
+            if let Ok(stems) = mgr.list_checkpoint_stems_on_disk() {
+                for stem in stems {
+                    if !stem.starts_with(prefix) {
+                        continue;
+                    }
+                    let already_covered = matches.iter().any(|(tid, _)| {
+                        tid == &stem
+                            || crate::session::checkpoint::sanitize_task_id(tid)
+                                .ok()
+                                .as_deref()
+                                == Some(stem.as_str())
+                    });
+                    if !already_covered {
+                        matches.push((stem, None));
+                    }
+                }
+            }
+        }
+
+        match matches.len() {
+            0 => Err(format!("no journal entry matching '{prefix}'")),
+            1 => Ok(matches.remove(0)),
+            n => {
+                let preview = matches
+                    .iter()
+                    .take(5)
+                    .map(|(id, _)| id.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let ellipsis = if n > 5 { ", ..." } else { "" };
+                Err(format!(
+                    "/resume refused: prefix '{prefix}' is ambiguous and matches {n} tasks ({preview}{ellipsis}); specify a longer prefix or exact task ID."
+                ))
+            }
+        }
+    }
+
+    async fn handle_repl_resume_command(&mut self, prefix: &str) {
+        let prefix = prefix.trim();
+        if prefix.is_empty() {
+            println!("{}", crate::cli::journal_entries_text(10));
+            println!("resume one with: /resume <task-id-prefix>");
+            return;
+        }
+
+        let active_children = self.run_supervisor.active_running_count();
+        if active_children > 0 {
+            println!(
+                "/resume refused: {active_children} background subagent(s) are still active; wait for them to finish or cancel them (`/agents cancel <id>` / `/subagent cancel <id>`) before resuming another task."
+            );
+            return;
+        }
+
+        let default_mgr = crate::session::checkpoint::CheckpointManager::default_path().ok();
+        let tasks = default_mgr
+            .as_ref()
+            .and_then(|mgr| mgr.list_tasks().ok())
+            .unwrap_or_else(|| crate::agent::Agent::list_tasks().unwrap_or_default());
+
+        let (task_id, maybe_title) =
+            match Self::resolve_repl_resume_target(default_mgr.as_ref(), &tasks, prefix) {
+                Ok(target) => target,
+                Err(msg) => {
+                    println!("{msg}");
+                    return;
+                }
+            };
+
+        match Agent::resume(self.config.clone(), &task_id).await {
+            Ok(resumed) => {
+                let count = resumed.message_count();
+                let resume_task = resumed.current_checkpoint.is_some();
+                let title = maybe_title.unwrap_or_else(|| {
+                    resumed
+                        .current_checkpoint
+                        .as_ref()
+                        .map(|cp| {
+                            let summary = cp.to_summary();
+                            format!(
+                                "{}{}",
+                                crate::cli::journal_title(&summary.task_description, 48),
+                                summary.edited_suffix()
+                            )
+                        })
+                        .unwrap_or_else(|| task_id.clone())
+                });
+                self.restore_resumed_state(resumed);
+                if resume_task {
+                    println!("resumed '{title}' ({count} messages) — continuing task");
+                    match self.continue_execution().await {
+                        Ok(()) => println!("{}", render_interactive_resume_completion(self)),
+                        Err(e) => println!("/resume: task continuation failed: {e}"),
+                    }
+                } else {
+                    println!("resumed '{title}' ({count} messages) — continue chatting");
+                }
+            }
+            Err(e) => println!("/resume failed: {e:#}"),
+        }
+    }
+
     #[inline(never)]
     pub(crate) fn restore_resumed_state(&mut self, resumed: crate::agent::Agent) {
         let mut resumed = resumed;
+        let continuing_same_task = match (
+            self.current_checkpoint.as_ref().map(|c| c.task_id.as_str()),
+            resumed
+                .current_checkpoint
+                .as_ref()
+                .map(|c| c.task_id.as_str()),
+        ) {
+            (Some(prev_id), Some(next_id)) => prev_id == next_id,
+            _ => false,
+        };
+
+        // Capture pre-resume live session taint, supervisor + shared SubagentTool taint Arc,
+        // and session-scope token/cost usage BEFORE swapping `self` (`P0-D`, `AG-1`, `AG-2`).
+        let prior_taint = self.effective_session_taint();
+        let prior_sup = std::sync::Arc::clone(&self.run_supervisor);
+        let prior_subagent_taint_handle = self.tools.subagent_taint_handle_for(&prior_sup);
+        let prior_usage = if continuing_same_task {
+            // `AG-2`: When resuming/continuing the SAME `task_id` in-process (e.g.
+            // mid-run provider switch), keep `session_usage_prior` at its pre-task
+            // baseline rather than folding the interrupted partial task's tokens/cost
+            // AND restoring the checkpoint's cumulative task usage on `resumed`.
+            self.session_usage_prior
+        } else {
+            self.session_usage()
+        };
+        let prior_tokens = self
+            .session_main_loop_tokens
+            .load(std::sync::atomic::Ordering::Relaxed);
+
+        if continuing_same_task {
+            // `AG-1`: Preserve live in-process task-integrity, completion-gate,
+            // written-file tracking, and remaining wall-clock budget across an
+            // in-process provider switch so pre-switch edits still enforce the
+            // verification gate and still appear in `run_summary.files_changed`.
+            resumed.has_written_any_file |= self.has_written_any_file;
+            for path in &self.file_tracker.stale_files {
+                resumed.file_tracker.mark_written(path);
+            }
+            if self.mutation_sequence > resumed.mutation_sequence {
+                resumed.mutation_sequence = self.mutation_sequence;
+                resumed.mutating_tool_call_count = resumed
+                    .mutating_tool_call_count
+                    .max(self.mutating_tool_call_count);
+                resumed.total_tool_call_count = resumed
+                    .total_tool_call_count
+                    .max(self.total_tool_call_count);
+                resumed.last_successful_verification_mutation_sequence =
+                    self.last_successful_verification_mutation_sequence;
+                resumed.last_failed_verification_mutation_sequence =
+                    self.last_failed_verification_mutation_sequence;
+                resumed.last_failed_verification_summary =
+                    self.last_failed_verification_summary.clone();
+                resumed.last_not_run_verification_mutation_sequence =
+                    self.last_not_run_verification_mutation_sequence;
+                resumed.verification_failures = self.verification_failures.clone();
+                resumed.consecutive_stale_verification = self.consecutive_stale_verification;
+                resumed.rigor_mode |= self.rigor_mode;
+            }
+            resumed.last_opaque_mutation_sequence = resumed
+                .last_opaque_mutation_sequence
+                .max(self.last_opaque_mutation_sequence);
+            resumed.consecutive_no_action_prompts = resumed
+                .consecutive_no_action_prompts
+                .max(self.consecutive_no_action_prompts);
+            resumed.mutation_gate_rejections = resumed
+                .mutation_gate_rejections
+                .max(self.mutation_gate_rejections);
+            resumed.prefill_400_count = resumed.prefill_400_count.max(self.prefill_400_count);
+            resumed.prefill_breaker_open |=
+                self.prefill_breaker_open || resumed.prefill_400_count >= 3;
+            resumed.progress_guard_fire_count = resumed
+                .progress_guard_fire_count
+                .max(self.progress_guard_fire_count);
+            if self.post_edit_report_mutation_sequence.is_some() {
+                std::mem::swap(&mut resumed.verification_gate, &mut self.verification_gate);
+                resumed.post_edit_report_mutation_sequence =
+                    self.post_edit_report_mutation_sequence;
+            }
+            if self.task_verification_root.is_some() {
+                resumed.task_verification_root = self.task_verification_root.clone();
+            }
+            if resumed.last_green_verification.is_none() {
+                resumed.last_green_verification = self.last_green_verification.take();
+            }
+            std::mem::swap(&mut resumed.best_snapshot, &mut self.best_snapshot);
+
+            let live_task_usage = self.current_task_usage();
+            if live_task_usage.total_tokens > resumed.cumulative_token_usage.total {
+                resumed.cumulative_token_usage.total = live_task_usage.total_tokens;
+                resumed.cumulative_token_usage.input = resumed
+                    .cumulative_token_usage
+                    .input
+                    .max(live_task_usage.prompt_tokens);
+                resumed.cumulative_token_usage.output = resumed
+                    .cumulative_token_usage
+                    .output
+                    .max(live_task_usage.completion_tokens);
+            }
+            if let Some(live_cost) = live_task_usage.cost_usd {
+                if live_cost > resumed.cumulative_cost_usd {
+                    resumed.cumulative_cost_usd = live_cost;
+                }
+            }
+            if !self.client.usage_attempts().is_empty()
+                && self.client.pending_usage().total_tokens == 0
+                && self.cumulative_token_usage.total >= resumed.cumulative_token_usage.total
+            {
+                if let Ok(rebuilt_client) = self.client.rebuild(&resumed.config) {
+                    resumed.client = rebuilt_client;
+                }
+            }
+            let live_elapsed = self.budget_elapsed_secs();
+            resumed.prior_elapsed_secs = resumed.prior_elapsed_secs.max(live_elapsed);
+            resumed
+                .client
+                .restore_wall_budget(resumed.prior_elapsed_secs);
+            resumed.client.ensure_budget_floor(
+                resumed.cumulative_token_usage.total,
+                resumed.cumulative_cost_usd,
+            );
+        }
+
         // Move the LIVE handles into the resumed agent; placeholders stand in
         // `self` only for the instant before the swap below overwrites `self`.
         resumed.edit_history = std::mem::take(&mut self.edit_history);
         resumed.redo_stack = std::mem::take(&mut self.redo_stack);
         resumed.device_journal = std::mem::take(&mut self.device_journal);
-        resumed.session_taint.merge(&self.session_taint);
-        resumed.propagate_session_taint_handles();
         resumed.events = std::mem::replace(
             &mut self.events,
             std::sync::Arc::new(crate::agent::tui_events::NoopEmitter),
@@ -4248,8 +4491,30 @@ impl Agent {
         resumed.dismissed_workdir_mismatches =
             std::mem::take(&mut self.dismissed_workdir_mismatches);
         resumed.r4_persist_overrides = self.r4_persist_overrides.take();
+        resumed.offline_fallback = std::mem::take(&mut self.offline_fallback);
+        resumed.pending_recovery_offer = self.pending_recovery_offer.take();
         resumed.micro_tips = std::mem::take(&mut self.micro_tips);
         *self = resumed;
+
+        if let Some(existing_handle) = prior_subagent_taint_handle {
+            self.tools.configure_subagent_tool_with_taint(
+                std::sync::Arc::clone(&prior_sup),
+                self.config.clone(),
+                self.subagent_depth,
+                self.max_subagent_depth,
+                None,
+                Some(existing_handle),
+            );
+        }
+        self.set_run_supervisor(prior_sup);
+        self.session_taint.merge(&prior_taint);
+        if let Some(ref mut cp) = self.current_checkpoint {
+            cp.session_taint.merge(&prior_taint);
+        }
+        self.propagate_session_taint_handles();
+        self.session_usage_prior = prior_usage;
+        self.session_main_loop_tokens
+            .fetch_add(prior_tokens, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Handle `/endpoint` (`/endpoint`, `/endpoint status`, `/endpoint recover`,
@@ -4339,19 +4604,67 @@ impl Agent {
                     "🦊 Scouting live endpoints with local FunctionGemma 270M recovery…"
                         .to_string(),
                 );
-                match self
-                    .recover_unreachable_endpoint_with_functiongemma(allow_boot_spawn)
-                    .await
-                {
-                    Ok(Some(report)) => {
-                        emit(format!("✅ {}", report.summary_line()));
-                    }
-                    Ok(None) => {
-                        emit("⚠️ Endpoint recovery found no live fallback endpoint.".to_string());
-                        emit(
-                            "  Provision local pure-Rust inference now with `/guide use lfm3` (or `/guide use gemma`), `/endpoint guide`, or exit and run `selfware guide --use lfm3 --yes` / `selfware boot --auto`."
-                                .to_string(),
-                        );
+                match self.scout_recovery_candidates(allow_boot_spawn).await {
+                    Ok(report) => {
+                        let can_prompt = !tui_active
+                            && std::io::IsTerminal::is_terminal(&std::io::stdin())
+                            && !self.config.yolo.unattended;
+                        if can_prompt && !report.reachable.is_empty() {
+                            let choice_res = {
+                                let mut io = crate::boot::wizard::StdinIo;
+                                self.prompt_recovery_choice_sync_io(&mut io, report, None)
+                            };
+                            match choice_res {
+                                Ok(Some(answer)) => {
+                                    match self
+                                        .apply_staged_recovery_choice(
+                                            &answer,
+                                            "repl_endpoint_recover",
+                                        )
+                                        .await
+                                    {
+                                        Ok((decision, _)) => {
+                                            for line in
+                                                Self::format_approved_recovery_decision_lines(
+                                                    &decision,
+                                                )
+                                            {
+                                                println!("{line}");
+                                                lines.push(line);
+                                            }
+                                        }
+                                        Err(e) => {
+                                            emit(format!("⚠️ Endpoint recovery failed: {e}"));
+                                        }
+                                    }
+                                }
+                                Ok(None) => {}
+                                Err(e) => {
+                                    emit(format!("⚠️ Endpoint recovery failed: {e}"));
+                                }
+                            }
+                        } else {
+                            let offer = self.stage_recovery_offer(report, None);
+                            if offer.ordered_candidates.is_empty() && !offer.offline_available {
+                                self.clear_pending_recovery_offer();
+                                emit(
+                                    "⚠️ Endpoint recovery found no live fallback endpoint."
+                                        .to_string(),
+                                );
+                                emit(
+                                    "  Provision local pure-Rust inference now with `/guide use lfm3` (or `/guide use gemma`), `/endpoint guide`, or exit and run `selfware guide --use lfm3 --yes` / `selfware boot --auto`."
+                                        .to_string(),
+                                );
+                            } else {
+                                for line in self.format_recovery_candidates_table(&offer).lines() {
+                                    emit(line.to_string());
+                                }
+                                emit(format!(
+                                    "  Approve a candidate explicitly with `/endpoint use <1..={}>`, `/endpoint offline`, or `/endpoint cancel`.",
+                                    offer.ordered_candidates.len()
+                                ));
+                            }
+                        }
                     }
                     Err(e) => {
                         emit(format!("⚠️ Endpoint recovery failed: {e}"));
@@ -4361,6 +4674,112 @@ impl Agent {
                         );
                     }
                 }
+            }
+            "use" | "select" | "approve" => {
+                emit(
+                    "Usage: `/endpoint use <rank>` (after `/endpoint recover`), `/endpoint offline`, or `/endpoint cancel`."
+                        .to_string(),
+                );
+            }
+            _ if sub_lower.starts_with("use ")
+                || sub_lower.starts_with("select ")
+                || sub_lower.starts_with("approve ") =>
+            {
+                let choice = trimmed
+                    .split_once(char::is_whitespace)
+                    .map(|(_, rest)| rest.trim())
+                    .unwrap_or("");
+                match self
+                    .apply_staged_recovery_choice(choice, "repl_endpoint_use_approved")
+                    .await
+                {
+                    Ok((
+                        crate::agent::ApprovedRecoveryDecision::SwitchedToCandidate {
+                            backend_change,
+                            ..
+                        },
+                        interrupted_task,
+                    )) => {
+                        emit(format!("✅ {}", backend_change.banner_line()));
+                        if let Some(task) = interrupted_task {
+                            match self
+                                .resume_or_continue_interrupted_task_after_provider_switch(&task)
+                                .await
+                            {
+                                Ok(mode) => emit(format!("Resumed interrupted task ({mode:?}).")),
+                                Err(e) => emit(format!("⚠️ Resumed task failed: {e}")),
+                            }
+                        }
+                    }
+                    Ok((
+                        crate::agent::ApprovedRecoveryDecision::ActivatedOfflineFallback {
+                            banner,
+                            ..
+                        },
+                        interrupted_task,
+                    )) => {
+                        emit(banner);
+                        if let Some(task) = interrupted_task {
+                            match self
+                                .resume_or_continue_interrupted_task_after_provider_switch(&task)
+                                .await
+                            {
+                                Ok(mode) => emit(format!("Resumed interrupted task ({mode:?}).")),
+                                Err(e) => emit(format!("⚠️ Resumed task failed: {e}")),
+                            }
+                        }
+                    }
+                    Ok((
+                        crate::agent::ApprovedRecoveryDecision::VerificationFailed {
+                            detail, ..
+                        },
+                        _,
+                    )) => {
+                        emit(format!("⚠️ {detail}"));
+                    }
+                    Ok((crate::agent::ApprovedRecoveryDecision::Cancelled, _)) => {
+                        emit(
+                            "Provider recovery cancelled; active configuration unchanged."
+                                .to_string(),
+                        );
+                    }
+                    Err(e) => emit(format!("⚠️ {e}")),
+                }
+            }
+            "offline" => {
+                let interrupted_task = self
+                    .pending_recovery_offer()
+                    .and_then(|o| o.interrupted_task.clone());
+                self.clear_pending_recovery_offer();
+                match self
+                    .activate_offline_fallback_live_with_reason(
+                        None,
+                        false,
+                        "repl_operator_approved_offline_fallback",
+                        interrupted_task.as_deref(),
+                    )
+                    .await
+                {
+                    Ok(banner) => {
+                        emit(banner);
+                        if let Some(task) = interrupted_task {
+                            if let Err(e) = self
+                                .resume_or_continue_interrupted_task_after_provider_switch(&task)
+                                .await
+                            {
+                                emit(format!("⚠️ Resumed task failed: {e}"));
+                            }
+                        }
+                    }
+                    Err(e) => emit(format!("⚠️ Offline neural fallback unavailable: {e}")),
+                }
+            }
+            "cancel" => {
+                self.clear_pending_recovery_offer();
+                emit(
+                    "Cleared staged provider recovery candidates; active configuration unchanged."
+                        .to_string(),
+                );
             }
             "guide" => {
                 let active = self.config.model.clone();

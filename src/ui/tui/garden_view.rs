@@ -6,8 +6,11 @@
 //! - Growth animation effects on recently changed files
 //! - Health indicators with visual feedback
 
-use super::TuiPalette;
+use super::{tui_border_set, TuiPalette};
 use crate::ui::garden::{DigitalGarden, GardenPlant, GrowthStage, PlantType};
+use crate::ui::theme::{
+    is_ascii_only_enabled, is_reduced_motion_enabled, TerminalAccessibilityProfile,
+};
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Modifier, Style},
@@ -101,6 +104,8 @@ pub struct GardenView {
     last_animation: Instant,
     /// Recently modified paths (for growth animation)
     recent_changes: Vec<String>,
+    /// Explicit reduced-motion latch freezing growth animations at static frame 0
+    reduced_motion: bool,
 }
 
 impl GardenView {
@@ -118,7 +123,27 @@ impl GardenView {
             animation_frame: 0,
             last_animation: Instant::now(),
             recent_changes: Vec::new(),
+            reduced_motion: is_reduced_motion_enabled(),
         }
+    }
+
+    /// Builder setting explicit `reduced_motion` mode on this view.
+    pub fn with_reduced_motion(mut self, reduced_motion: bool) -> Self {
+        self.set_reduced_motion(reduced_motion);
+        self
+    }
+
+    /// Enable or disable reduced-motion mode, freezing at deterministic static frame `0` when active.
+    pub fn set_reduced_motion(&mut self, reduced_motion: bool) {
+        self.reduced_motion = reduced_motion;
+        if self.is_reduced_motion() {
+            self.animation_frame = 0;
+        }
+    }
+
+    /// True when reduced motion is active via view override or global UI accessibility latch.
+    pub fn is_reduced_motion(&self) -> bool {
+        self.reduced_motion || is_reduced_motion_enabled()
     }
 
     /// Set the garden data, preserving any expanded beds and re-selecting
@@ -766,21 +791,44 @@ impl GardenView {
         self.focused = focused;
     }
 
-    /// Update animation state
+    /// Update animation state (frozen at static frame `0` when reduced motion is active).
     pub fn tick(&mut self) {
+        if self.is_reduced_motion() {
+            self.animation_frame = 0;
+            return;
+        }
         if self.last_animation.elapsed().as_millis() > 150 {
             self.animation_frame = (self.animation_frame + 1) % 4;
             self.last_animation = Instant::now();
         }
     }
 
-    /// Get growth animation character
+    /// Get growth animation character (frozen at deterministic frame `0` under reduced motion).
+    #[cfg(test)]
     fn growth_char(&self) -> &'static str {
-        match self.animation_frame {
-            0 => "🌱",
-            1 => "🌿",
-            2 => "🍃",
-            _ => "✨",
+        self.growth_char_for(is_ascii_only_enabled(), self.is_reduced_motion())
+    }
+
+    fn growth_char_for(&self, ascii_only: bool, reduced_motion: bool) -> &'static str {
+        let frame = if reduced_motion {
+            0
+        } else {
+            self.animation_frame % 4
+        };
+        if ascii_only {
+            match frame {
+                0 => "*",
+                1 => "+",
+                2 => "o",
+                _ => ".",
+            }
+        } else {
+            match frame {
+                0 => "🌱",
+                1 => "🌿",
+                2 => "🍃",
+                _ => "✨",
+            }
         }
     }
 
@@ -794,8 +842,28 @@ impl GardenView {
     /// Render the garden view (adapts automatically between compact dashboard
     /// widget and full-screen / zoomed interactive explorer).
     pub fn render(&mut self, frame: &mut Frame, area: Rect) {
+        let mut profile = TerminalAccessibilityProfile::detect();
+        profile.reduced_motion = self.is_reduced_motion();
+        self.render_with_profile(frame, area, &profile);
+    }
+
+    /// Render the garden view honoring an explicit [`TerminalAccessibilityProfile`]
+    /// (pure 7-bit ASCII chrome borders/icons under `ascii_only` while preserving all
+    /// UTF-8 directory and file names byte-for-byte, and static frame invariance under
+    /// `reduced_motion`).
+    pub fn render_with_profile(
+        &mut self,
+        frame: &mut Frame,
+        area: Rect,
+        profile: &TerminalAccessibilityProfile,
+    ) {
         if area.width < 10 || area.height < 3 {
             return;
+        }
+        let ascii = profile.ascii_only || is_ascii_only_enabled();
+        let reduced = profile.reduced_motion || self.is_reduced_motion();
+        if reduced {
+            self.animation_frame = 0;
         }
         frame.render_widget(ratatui::widgets::Clear, area);
 
@@ -814,8 +882,18 @@ impl GardenView {
                         .tended_fraction()
                         .map(|h| (h * 100.0).round() as u8)
                         .unwrap_or(0);
+                    let glyph = if ascii {
+                        match g.season {
+                            crate::ui::garden::Season::Spring => "[spr]",
+                            crate::ui::garden::Season::Summer => "[sum]",
+                            crate::ui::garden::Season::Autumn => "[aut]",
+                            crate::ui::garden::Season::Winter => "[win]",
+                        }
+                    } else {
+                        g.season.glyph()
+                    };
                     (
-                        g.season.glyph(),
+                        glyph,
                         g.season.description(),
                         g.total_plants,
                         g.total_lines,
@@ -823,7 +901,7 @@ impl GardenView {
                         g.scan_truncated,
                     )
                 })
-                .unwrap_or(("🌱", "unknown", 0, 0, 0, false));
+                .unwrap_or((if ascii { "[g]" } else { "🌱" }, "unknown", 0, 0, 0, false));
 
         let cap_suffix = if scan_truncated {
             " (capped at 2,500 files)"
@@ -831,16 +909,18 @@ impl GardenView {
             ""
         };
 
-        let title = select_garden_block_title(
+        let title = select_garden_block_title_for(
             area.width,
             self.focused,
             season_glyph,
             total_plants,
             scan_truncated,
+            ascii,
         );
 
         let block = Block::default()
             .borders(Borders::ALL)
+            .border_set(tui_border_set(profile))
             .border_style(border_style)
             .title(Span::styled(title, TuiPalette::title_style()));
 
@@ -852,10 +932,12 @@ impl GardenView {
         }
 
         if self.items.is_empty() {
-            let empty = Paragraph::new(
-                "  🌱 No garden data scanned yet.\n  Press [r] or run `/garden rescan` in chat.",
-            )
-            .style(TuiPalette::muted_style());
+            let empty_copy = if ascii {
+                "  [*] No garden data scanned yet.\n  Press [r] or run `/garden rescan` in chat."
+            } else {
+                "  🌱 No garden data scanned yet.\n  Press [r] or run `/garden rescan` in chat."
+            };
+            let empty = Paragraph::new(empty_copy).style(TuiPalette::muted_style());
             frame.render_widget(empty, inner);
             return;
         }
@@ -878,6 +960,11 @@ impl GardenView {
                 .constraints(constraints)
                 .split(inner);
 
+            let stats_tail = if ascii {
+                format!(" * {} lines * {}% <=90d", total_lines, tended_pct)
+            } else {
+                format!(" · {} lines · {}% ≤90d", total_lines, tended_pct)
+            };
             let header_line = Line::from(vec![
                 Span::styled(
                     format!(" {} {} files{}", season_glyph, total_plants, cap_suffix),
@@ -885,14 +972,11 @@ impl GardenView {
                         .fg(TuiPalette::AMBER)
                         .add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(
-                    format!(" · {} lines · {}% ≤90d", total_lines, tended_pct),
-                    TuiPalette::muted_style(),
-                ),
+                Span::styled(stats_tail, TuiPalette::muted_style()),
             ]);
             frame.render_widget(Paragraph::new(header_line), vchunks[0]);
 
-            self.render_tree(frame, vchunks[1]);
+            self.render_tree_for(frame, vchunks[1], ascii, reduced);
 
             if has_footer {
                 let selected_summary = match self.selected_item() {
@@ -903,7 +987,8 @@ impl GardenView {
                         expanded,
                         ..
                     }) => format!(
-                        " 📁 {} ({}f, {:.0}%) [{}]",
+                        " {} {} ({}f, {:.0}%) [{}]",
+                        if ascii { "[D]" } else { "📁" },
                         path,
                         plant_count,
                         health * 100.0,
@@ -914,14 +999,21 @@ impl GardenView {
                         }
                     ),
                     Some(GardenItem::Plant { plant, .. }) => format!(
-                        " 📄 {} ({}L, {}) [Enter/i: inspect]",
+                        " {} {} ({}L, {}) [Enter/i: inspect]",
+                        if ascii { "[F]" } else { "📄" },
                         plant.path,
                         plant.lines,
                         plant.growth_stage.description()
                     ),
                     None => " Select a bed or file".to_string(),
                 };
-                let key_hint = if inner.width >= 54 {
+                let key_hint = if ascii {
+                    if inner.width >= 54 {
+                        " ^v/jk move * Enter open/expand * a all * z zoom * i chat"
+                    } else {
+                        " ^v/jk move * Enter open * a all * z zoom"
+                    }
+                } else if inner.width >= 54 {
                     " ↑↓/jk move · Enter open/expand · a all · z zoom · i chat"
                 } else {
                     " ↑↓/jk move · Enter open · a all · z zoom"
@@ -951,21 +1043,46 @@ impl GardenView {
             .split(vchunks[0]);
 
         // Render tree view
-        self.render_tree(frame, chunks[0]);
+        self.render_tree_for(frame, chunks[0], ascii, reduced);
 
         // Render details panel
-        self.render_details(frame, chunks[1], season_desc, total_plants, total_lines);
+        self.render_details_for(
+            frame,
+            chunks[1],
+            season_desc,
+            total_plants,
+            total_lines,
+            profile,
+            ascii,
+        );
 
         // Render interactive key legend at the bottom
+        let controls_label = if ascii {
+            " [G] Garden Controls: "
+        } else {
+            " 🧭 Garden Controls: "
+        };
+        let nav_keys = if ascii { "[^/v/j/k]" } else { "[↑/↓/j/k]" };
+        let ws_summary = if ascii {
+            format!(
+                " [stats] Workspace: {} files{} * {} total lines * {}% changed in last 90 days * Season: {} {}",
+                total_plants, cap_suffix, total_lines, tended_pct, season_glyph, season_desc
+            )
+        } else {
+            format!(
+                " 📊 Workspace: {} files{} · {} total lines · {}% changed in last 90 days · Season: {} {}",
+                total_plants, cap_suffix, total_lines, tended_pct, season_glyph, season_desc
+            )
+        };
         let footer = Paragraph::new(vec![
             Line::from(vec![
                 Span::styled(
-                    " 🧭 Garden Controls: ",
+                    controls_label,
                     Style::default()
                         .fg(TuiPalette::AMBER)
                         .add_modifier(Modifier::BOLD),
                 ),
-                Span::styled("[↑/↓/j/k]", Style::default().fg(TuiPalette::BLOOM)),
+                Span::styled(nav_keys, Style::default().fg(TuiPalette::BLOOM)),
                 Span::raw(" Navigate  "),
                 Span::styled("[Enter]", Style::default().fg(TuiPalette::BLOOM)),
                 Span::raw(" Expand Bed / Inspect File  "),
@@ -978,19 +1095,19 @@ impl GardenView {
                 Span::styled("[z / Ctrl+G / Esc]", Style::default().fg(TuiPalette::AMBER)),
                 Span::raw(" Chat"),
             ]),
-            Line::from(Span::styled(
-                format!(
-                    " 📊 Workspace: {} files{} · {} total lines · {}% changed in last 90 days · Season: {} {}",
-                    total_plants, cap_suffix, total_lines, tended_pct, season_glyph, season_desc
-                ),
-                TuiPalette::muted_style(),
-            )),
+            Line::from(Span::styled(ws_summary, TuiPalette::muted_style())),
         ]);
         frame.render_widget(footer, vchunks[1]);
     }
 
     /// Render the tree view
-    fn render_tree(&mut self, frame: &mut Frame, area: Rect) {
+    fn render_tree_for(
+        &mut self,
+        frame: &mut Frame,
+        area: Rect,
+        ascii: bool,
+        reduced_motion: bool,
+    ) {
         let items: Vec<ListItem> = self
             .items
             .iter()
@@ -1006,8 +1123,26 @@ impl GardenView {
                         expanded,
                         path,
                     } => {
-                        let expand_icon = if *expanded { "▼" } else { "▶" };
-                        let health_icon = if *health > 0.8 {
+                        let expand_icon = if ascii {
+                            if *expanded {
+                                "v"
+                            } else {
+                                ">"
+                            }
+                        } else if *expanded {
+                            "▼"
+                        } else {
+                            "▶"
+                        };
+                        let health_icon = if ascii {
+                            if *health > 0.8 {
+                                "[*]"
+                            } else if *health > 0.5 {
+                                "[~]"
+                            } else {
+                                "[!]"
+                            }
+                        } else if *health > 0.8 {
                             "🌸"
                         } else if *health > 0.5 {
                             "🌿"
@@ -1016,7 +1151,7 @@ impl GardenView {
                         };
 
                         let growth_anim = if self.has_recent_changes(path) {
-                            format!(" {}", self.growth_char())
+                            format!(" {}", self.growth_char_for(ascii, reduced_motion))
                         } else {
                             String::new()
                         };
@@ -1026,25 +1161,32 @@ impl GardenView {
                         } else {
                             Style::default().fg(TuiPalette::AMBER)
                         };
+                        let meta_str = if ascii {
+                            format!(
+                                " ({} files * {:.0}% <=90d){}",
+                                plant_count,
+                                health * 100.0,
+                                growth_anim
+                            )
+                        } else {
+                            format!(
+                                " ({} files · {:.0}% ≤90d){}",
+                                plant_count,
+                                health * 100.0,
+                                growth_anim
+                            )
+                        };
 
                         ListItem::new(Line::from(vec![
                             Span::styled(format!("{} ", expand_icon), TuiPalette::muted_style()),
                             Span::styled(format!("{} ", health_icon), style),
                             Span::styled(name, style.add_modifier(Modifier::BOLD)),
-                            Span::styled(
-                                format!(
-                                    " ({} files · {:.0}% ≤90d){}",
-                                    plant_count,
-                                    health * 100.0,
-                                    growth_anim
-                                ),
-                                TuiPalette::muted_style(),
-                            ),
+                            Span::styled(meta_str, TuiPalette::muted_style()),
                         ]))
                     }
                     GardenItem::Plant { plant, bed_path } => {
                         let indent = "    ";
-                        let type_icon = if crate::ui::style::is_ascii_mode() {
+                        let type_icon = if ascii {
                             match plant.plant_type {
                                 PlantType::Flower => "[*]",
                                 PlantType::Herb => "[^]",
@@ -1078,7 +1220,7 @@ impl GardenView {
                         let growth_anim = if self.has_recent_changes(&plant.path)
                             || self.has_recent_changes(bed_path)
                         {
-                            format!(" {}", self.growth_char())
+                            format!(" {}", self.growth_char_for(ascii, reduced_motion))
                         } else {
                             String::new()
                         };
@@ -1109,29 +1251,42 @@ impl GardenView {
 
         // Render scrollbar if needed
         if self.items.len() > area.height as usize {
-            let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight);
+            let scrollbar = if ascii {
+                Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                    .begin_symbol(Some("^"))
+                    .end_symbol(Some("v"))
+                    .thumb_symbol("#")
+                    .track_symbol(Some("|"))
+            } else {
+                Scrollbar::new(ScrollbarOrientation::VerticalRight)
+            };
             let mut scrollbar_state = ScrollbarState::new(self.items.len()).position(self.selected);
             frame.render_stateful_widget(scrollbar, area, &mut scrollbar_state);
         }
     }
 
     /// Render the details panel
-    fn render_details(
+    #[allow(clippy::too_many_arguments)]
+    fn render_details_for(
         &self,
         frame: &mut Frame,
         area: Rect,
         season: &str,
         total_plants: usize,
         total_lines: usize,
+        profile: &TerminalAccessibilityProfile,
+        ascii: bool,
     ) {
         let block = Block::default()
             .borders(Borders::LEFT)
+            .border_set(tui_border_set(profile))
             .border_style(TuiPalette::border_style())
             .title(Span::styled(" Details ", TuiPalette::muted_style()));
 
         let inner = block.inner(area);
         frame.render_widget(block, area);
 
+        let sep = if ascii { " * " } else { " · " };
         let details = match self.selected_item() {
             Some(GardenItem::Bed {
                 name,
@@ -1140,12 +1295,15 @@ impl GardenView {
                 health,
                 ..
             }) => {
-                let health_bar = self.render_health_bar(*health, 15);
+                let health_bar = self.render_health_bar_for(*health, 15, ascii);
                 let health_pct = format!("{:.0}%", health * 100.0);
 
                 vec![
                     Line::from(vec![
-                        Span::styled("📁 Bed: ", TuiPalette::muted_style()),
+                        Span::styled(
+                            if ascii { "[D] Bed: " } else { "📁 Bed: " },
+                            TuiPalette::muted_style(),
+                        ),
                         Span::styled(name, TuiPalette::title_style()),
                     ]),
                     Line::from(""),
@@ -1161,7 +1319,14 @@ impl GardenView {
                     ]),
                     Line::from(""),
                     Line::from(vec![
-                        Span::styled("Changed ≤90 days: ", TuiPalette::muted_style()),
+                        Span::styled(
+                            if ascii {
+                                "Changed <=90 days: "
+                            } else {
+                                "Changed ≤90 days: "
+                            },
+                            TuiPalette::muted_style(),
+                        ),
                         Span::styled(
                             health_pct,
                             if *health > 0.7 {
@@ -1182,14 +1347,14 @@ impl GardenView {
                                 .fg(TuiPalette::SAGE)
                                 .add_modifier(Modifier::BOLD),
                         ),
-                        Span::styled(" expand/collapse · ", TuiPalette::muted_style()),
+                        Span::styled(format!(" expand/collapse{sep}"), TuiPalette::muted_style()),
                         Span::styled(
                             "a",
                             Style::default()
                                 .fg(TuiPalette::SAGE)
                                 .add_modifier(Modifier::BOLD),
                         ),
-                        Span::styled(" all · ", TuiPalette::muted_style()),
+                        Span::styled(format!(" all{sep}"), TuiPalette::muted_style()),
                         Span::styled(
                             "i",
                             Style::default()
@@ -1215,10 +1380,18 @@ impl GardenView {
                 } else {
                     format!("{} days ago", plant.last_tended_days)
                 };
+                let stage_label = if ascii {
+                    stage_desc.to_string()
+                } else {
+                    format!("{} {}", plant.growth_stage.glyph(), stage_desc)
+                };
 
                 vec![
                     Line::from(vec![
-                        Span::styled("📄 Plant: ", TuiPalette::muted_style()),
+                        Span::styled(
+                            if ascii { "[F] Plant: " } else { "📄 Plant: " },
+                            TuiPalette::muted_style(),
+                        ),
                         Span::styled(&plant.name, TuiPalette::title_style()),
                     ]),
                     Line::from(Span::styled(&plant.path, TuiPalette::path_style())),
@@ -1231,7 +1404,7 @@ impl GardenView {
                     Line::from(vec![
                         Span::styled("Stage: ", TuiPalette::muted_style()),
                         Span::styled(
-                            format!("{} {}", plant.growth_stage.glyph(), stage_desc),
+                            stage_label,
                             match plant.growth_stage {
                                 GrowthStage::Wilting => TuiPalette::warning_style(),
                                 GrowthStage::Ancient => Style::default().fg(TuiPalette::COPPER),
@@ -1279,7 +1452,14 @@ impl GardenView {
             None => {
                 // Show garden summary
                 vec![
-                    Line::from(Span::styled("🌳 Garden Summary", TuiPalette::title_style())),
+                    Line::from(Span::styled(
+                        if ascii {
+                            "[G] Garden Summary"
+                        } else {
+                            "🌳 Garden Summary"
+                        },
+                        TuiPalette::title_style(),
+                    )),
                     Line::from(""),
                     Line::from(vec![
                         Span::styled("Season: ", TuiPalette::muted_style()),
@@ -1302,7 +1482,14 @@ impl GardenView {
                         ),
                     ]),
                     Line::from(""),
-                    Line::from(Span::styled("Navigate with ↑↓", TuiPalette::muted_style())),
+                    Line::from(Span::styled(
+                        if ascii {
+                            "Navigate with ^v"
+                        } else {
+                            "Navigate with ↑↓"
+                        },
+                        TuiPalette::muted_style(),
+                    )),
                     Line::from(Span::styled("Enter to expand", TuiPalette::muted_style())),
                 ]
             }
@@ -1313,10 +1500,19 @@ impl GardenView {
     }
 
     /// Render a health bar
+    #[cfg(test)]
     fn render_health_bar(&self, health: f32, width: usize) -> String {
+        self.render_health_bar_for(health, width, is_ascii_only_enabled())
+    }
+
+    fn render_health_bar_for(&self, health: f32, width: usize, ascii: bool) -> String {
         let filled = ((health * width as f32) as usize).min(width);
         let empty = width - filled;
-        format!("{}{}", "█".repeat(filled), "░".repeat(empty))
+        if ascii {
+            format!("{}{}", "#".repeat(filled), ".".repeat(empty))
+        } else {
+            format!("{}{}", "█".repeat(filled), "░".repeat(empty))
+        }
     }
 }
 
@@ -1335,6 +1531,7 @@ fn truncate_to_display_width(s: &str, max_cols: usize) -> String {
 /// Choose a Garden View block title whose actual Unicode display width fits inside
 /// `area_width.saturating_sub(2)` (accounting for left and right block borders),
 /// preserving focus hints and the `(capped)` / `(cap)` indicator across narrow panes.
+#[allow(dead_code)]
 pub(crate) fn select_garden_block_title(
     area_width: u16,
     focused: bool,
@@ -1342,59 +1539,81 @@ pub(crate) fn select_garden_block_title(
     total_plants: usize,
     scan_truncated: bool,
 ) -> String {
+    select_garden_block_title_for(
+        area_width,
+        focused,
+        season_glyph,
+        total_plants,
+        scan_truncated,
+        false,
+    )
+}
+
+/// Profile-aware Garden View block title selector that measures candidate display width
+/// *after* ASCII chrome substitution when `ascii` is active, preventing post-selection
+/// expansion from overflowing 80-column borders and clipping closing key hints.
+pub(crate) fn select_garden_block_title_for(
+    area_width: u16,
+    focused: bool,
+    season_glyph: &str,
+    total_plants: usize,
+    scan_truncated: bool,
+    ascii: bool,
+) -> String {
     use unicode_width::UnicodeWidthStr;
 
     let max_cols = area_width.saturating_sub(2) as usize;
     if max_cols == 0 {
         return String::new();
     }
+    let icon = if ascii { "[G]" } else { "🌳" };
     let season_glyph = crate::ui::components::tui_safe_text(season_glyph);
 
     let candidates: Vec<String> = match (focused, scan_truncated) {
         (true, true) => vec![
             format!(
-                " 🌳 Garden View {season_glyph} (capped at 2,500 files) [FOCUSED · ↑↓/jk move · Enter open/expand · a all · z zoom · Esc chat] "
+                " {icon} Garden View {season_glyph} (capped at 2,500 files) [FOCUSED · ↑↓/jk move · Enter open/expand · a all · z zoom · Esc chat] "
             ),
             format!(
-                " 🌳 Garden View {season_glyph} (capped 2,500) [FOCUSED · ↑↓/jk · Enter · a all · z zoom · Esc] "
+                " {icon} Garden View {season_glyph} (capped 2,500) [FOCUSED · ↑↓/jk · Enter · a all · z zoom · Esc] "
             ),
             format!(
-                " 🌳 Garden View {season_glyph} (capped) [FOCUSED · ↑↓/jk · Enter · a · z zoom · Esc] "
+                " {icon} Garden View {season_glyph} (capped) [FOCUSED · ↑↓/jk · Enter · a · z zoom · Esc] "
             ),
             format!(
-                " 🌳 Garden View {season_glyph} (capped) [FOCUSED · ↑↓/jk · Enter · z · Esc] "
+                " {icon} Garden View {season_glyph} (capped) [FOCUSED · ↑↓/jk · Enter · z · Esc] "
             ),
-            " 🌳 Garden View (capped) [FOCUSED: ↑↓·Enter·Esc] ".to_string(),
-            " 🌳 Garden (capped) [FOCUSED: ↑↓·Enter·Esc] ".to_string(),
+            format!(" {icon} Garden View (capped) [FOCUSED: ↑↓·Enter·Esc] "),
+            format!(" {icon} Garden (capped) [FOCUSED: ↑↓·Enter·Esc] "),
             "*Garden View (cap) [↑↓·Esc]*".to_string(),
             "*Garden (cap)*".to_string(),
             "*Garden*".to_string(),
         ],
         (true, false) => vec![
             format!(
-                " 🌳 Garden View {season_glyph} [FOCUSED · ↑↓/jk move · Enter open/expand · a all · z zoom · Esc chat] "
+                " {icon} Garden View {season_glyph} [FOCUSED · ↑↓/jk move · Enter open/expand · a all · z zoom · Esc chat] "
             ),
             format!(
-                " 🌳 Garden View {season_glyph} [FOCUSED · ↑↓/jk · Enter open · a all · z zoom · Esc] "
+                " {icon} Garden View {season_glyph} [FOCUSED · ↑↓/jk · Enter open · a all · z zoom · Esc] "
             ),
             format!(
-                " 🌳 Garden View {season_glyph} [FOCUSED · ↑↓/jk · Enter · a · z zoom · Esc] "
+                " {icon} Garden View {season_glyph} [FOCUSED · ↑↓/jk · Enter · a · z zoom · Esc] "
             ),
-            format!(" 🌳 Garden View {season_glyph} [FOCUSED: ↑↓·Enter·z·Esc] "),
-            " 🌳 Garden View [FOCUSED: ↑↓·Enter·z·Esc] ".to_string(),
+            format!(" {icon} Garden View {season_glyph} [FOCUSED: ↑↓·Enter·z·Esc] "),
+            format!(" {icon} Garden View [FOCUSED: ↑↓·Enter·z·Esc] "),
             "*Garden View [↑↓·Enter·Esc]*".to_string(),
             "*Garden [↑↓]*".to_string(),
             "*Garden*".to_string(),
         ],
         (false, true) => vec![
             format!(
-                " 🌳 Garden View {season_glyph} ({total_plants} files (capped at 2,500 files) · Tab or Ctrl+G to explore) "
+                " {icon} Garden View {season_glyph} ({total_plants} files (capped at 2,500 files) · Tab or Ctrl+G to explore) "
             ),
             format!(
-                " 🌳 Garden View {season_glyph} ({total_plants} files, capped at 2,500 · Tab/Ctrl+G) "
+                " {icon} Garden View {season_glyph} ({total_plants} files, capped at 2,500 · Tab/Ctrl+G) "
             ),
-            format!(" 🌳 Garden View {season_glyph} ({total_plants}f, capped · Tab/Ctrl+G) "),
-            format!(" 🌳 Garden {season_glyph} ({total_plants}f, capped · Tab/Ctrl+G) "),
+            format!(" {icon} Garden View {season_glyph} ({total_plants}f, capped · Tab/Ctrl+G) "),
+            format!(" {icon} Garden {season_glyph} ({total_plants}f, capped · Tab/Ctrl+G) "),
             " Garden View (capped·Ctrl+G) ".to_string(),
             format!(" Garden View ({total_plants}f, cap) "),
             " Garden (cap) ".to_string(),
@@ -1402,10 +1621,10 @@ pub(crate) fn select_garden_block_title(
         ],
         (false, false) => vec![
             format!(
-                " 🌳 Garden View {season_glyph} ({total_plants} files · Tab or Ctrl+G to explore) "
+                " {icon} Garden View {season_glyph} ({total_plants} files · Tab or Ctrl+G to explore) "
             ),
-            format!(" 🌳 Garden View {season_glyph} ({total_plants}f · Tab/Ctrl+G) "),
-            format!(" 🌳 Garden View ({total_plants}f · Ctrl+G) "),
+            format!(" {icon} Garden View {season_glyph} ({total_plants}f · Tab/Ctrl+G) "),
+            format!(" {icon} Garden View ({total_plants}f · Ctrl+G) "),
             format!(" Garden View ({total_plants}f · Ctrl+G) "),
             format!(" Garden View ({total_plants}f) "),
             format!(" Garden ({total_plants}f) "),
@@ -1415,6 +1634,13 @@ pub(crate) fn select_garden_block_title(
 
     if let Some(chosen) = candidates
         .into_iter()
+        .map(|cand| {
+            if ascii {
+                crate::ui::theme::sanitize_for_ascii(&cand)
+            } else {
+                cand
+            }
+        })
         .find(|cand| UnicodeWidthStr::width(cand.as_str()) <= max_cols)
     {
         return chosen;
@@ -1426,14 +1652,42 @@ pub(crate) fn select_garden_block_title(
         (false, true) => " Garden (cap) ",
         (false, false) => " Garden ",
     };
-    truncate_to_display_width(fallback, max_cols)
+    let normalized_fallback = if ascii {
+        crate::ui::theme::sanitize_for_ascii(fallback)
+    } else {
+        fallback.to_string()
+    };
+    truncate_to_display_width(&normalized_fallback, max_cols)
 }
 
 /// Render the garden view pane (standalone function for integration)
 pub fn render_garden_view(frame: &mut Frame, area: Rect, view: &mut GardenView, focused: bool) {
     view.set_focused(focused);
-    view.tick();
+    if view.is_reduced_motion() {
+        view.animation_frame = 0;
+    } else {
+        view.tick();
+    }
     view.render(frame, area);
+}
+
+/// Render the garden view pane honoring an explicit [`TerminalAccessibilityProfile`]
+/// (skipping animation ticks under `profile.reduced_motion` and rendering ASCII chrome
+/// while preserving UTF-8 filenames byte-for-byte under `profile.ascii_only`).
+pub fn render_garden_view_with_profile(
+    frame: &mut Frame,
+    area: Rect,
+    view: &mut GardenView,
+    focused: bool,
+    profile: &TerminalAccessibilityProfile,
+) {
+    view.set_focused(focused);
+    if profile.reduced_motion || view.is_reduced_motion() {
+        view.animation_frame = 0;
+    } else {
+        view.tick();
+    }
+    view.render_with_profile(frame, area, profile);
 }
 
 #[cfg(test)]
@@ -1448,35 +1702,65 @@ mod title_width_tests {
         let glyphs = ["🌱", "☀️", "🍂", "❄️"];
         let counts = [0usize, 2, 2_500];
 
-        for &width in &widths {
-            let max_cols = width.saturating_sub(2) as usize;
-            for &focused in &[false, true] {
-                for &scan_truncated in &[false, true] {
-                    for &glyph in &glyphs {
-                        for &count in &counts {
-                            let title = select_garden_block_title(
-                                width,
-                                focused,
-                                glyph,
-                                count,
-                                scan_truncated,
-                            );
-                            let actual_w = UnicodeWidthStr::width(title.as_str());
-                            assert!(
-                                actual_w <= max_cols,
-                                "title {title:?} display width {actual_w} > max_cols {max_cols} (area.width={width}, focused={focused}, scan_truncated={scan_truncated})"
-                            );
-                            if width >= 20 && scan_truncated {
-                                assert!(
-                                    title.contains("cap"),
-                                    "capped garden title at width {width} must retain cap indicator: {title:?}"
+        for &ascii in &[false, true] {
+            let glyphs: &[&str] = if ascii {
+                &["[spr]", "[sum]", "[aut]", "[win]", "[g]"]
+            } else {
+                &glyphs
+            };
+            for &width in &widths {
+                let max_cols = width.saturating_sub(2) as usize;
+                for &focused in &[false, true] {
+                    for &scan_truncated in &[false, true] {
+                        for &glyph in glyphs {
+                            for &count in &counts {
+                                let title = select_garden_block_title_for(
+                                    width,
+                                    focused,
+                                    glyph,
+                                    count,
+                                    scan_truncated,
+                                    ascii,
                                 );
-                            }
-                            if width >= 32 && focused {
+                                let actual_w = UnicodeWidthStr::width(title.as_str());
                                 assert!(
-                                    title.contains("↑↓") && title.contains("Esc"),
-                                    "focused garden title at width {width} must retain unclipped key hints: {title:?}"
+                                    actual_w <= max_cols,
+                                    "title {title:?} display width {actual_w} > max_cols {max_cols} (area.width={width}, focused={focused}, scan_truncated={scan_truncated}, ascii={ascii})"
                                 );
+                                if ascii {
+                                    assert!(
+                                        title.is_ascii(),
+                                        "ascii garden title must be pure 7-bit ASCII: {title:?}"
+                                    );
+                                } else {
+                                    assert_eq!(
+                                        title,
+                                        select_garden_block_title(
+                                            width,
+                                            focused,
+                                            glyph,
+                                            count,
+                                            scan_truncated
+                                        )
+                                    );
+                                }
+                                if width >= 20 && scan_truncated {
+                                    assert!(
+                                        title.contains("cap"),
+                                        "capped garden title at width {width} (ascii={ascii}) must retain cap indicator: {title:?}"
+                                    );
+                                }
+                                if width >= 32 && focused {
+                                    let has_arrows = if ascii {
+                                        title.contains("^v")
+                                    } else {
+                                        title.contains("↑↓")
+                                    };
+                                    assert!(
+                                        has_arrows && title.contains("Esc"),
+                                        "focused garden title at width {width} (ascii={ascii}) must retain unclipped key hints: {title:?}"
+                                    );
+                                }
                             }
                         }
                     }
@@ -1484,7 +1768,8 @@ mod title_width_tests {
             }
         }
 
-        // Verify Ratatui renders the 32-col dashboard pane and 80-col zoom pane without clipping.
+        // Verify Ratatui renders the 32-col dashboard pane and 80-col zoom pane without clipping
+        // across ambient, explicit Unicode, and explicit `--ascii` profiles.
         for &(width, focused, scan_truncated) in &[
             (32u16, false, true),
             (32u16, true, true),
@@ -1513,27 +1798,156 @@ mod title_width_tests {
             });
             garden.beds.insert("src".into(), bed);
 
-            let mut view = GardenView::new();
-            view.set_garden(garden);
-            let mut term = Terminal::new(TestBackend::new(width, 8)).unwrap();
-            term.draw(|f| render_garden_view(f, f.area(), &mut view, focused))
+            for profile_opt in [
+                None,
+                Some(TerminalAccessibilityProfile::for_test(
+                    false,
+                    false,
+                    false,
+                    width as usize,
+                )),
+                Some(TerminalAccessibilityProfile::for_test(
+                    true,
+                    true,
+                    true,
+                    width as usize,
+                )),
+            ] {
+                let mut view = GardenView::new();
+                view.set_garden(garden.clone());
+                let mut term = Terminal::new(TestBackend::new(width, 8)).unwrap();
+                term.draw(|f| match &profile_opt {
+                    Some(prof) => {
+                        render_garden_view_with_profile(f, f.area(), &mut view, focused, prof)
+                    }
+                    None => render_garden_view(f, f.area(), &mut view, focused),
+                })
                 .unwrap();
-            let top_row: String = (0..width)
-                .map(|x| term.backend().buffer()[(x, 0)].symbol())
-                .collect();
-            if scan_truncated {
-                assert!(
-                    top_row.contains("cap"),
-                    "top border at width={width} focused={focused} clipped cap note: {top_row:?}"
-                );
+                let top_row: String = (0..width)
+                    .map(|x| term.backend().buffer()[(x, 0)].symbol())
+                    .collect();
+                if scan_truncated {
+                    assert!(
+                        top_row.contains("cap"),
+                        "top border at width={width} focused={focused} clipped cap note: {top_row:?}"
+                    );
+                }
+                if focused {
+                    assert!(
+                        top_row.contains("Esc]") || top_row.contains("Esc]*"),
+                        "top border at width={width} clipped closing key hint: {top_row:?}"
+                    );
+                }
             }
-            if focused {
-                assert!(
-                    top_row.contains("Esc]") || top_row.contains("Esc]*"),
-                    "top border at width={width} clipped closing key hint: {top_row:?}"
+        }
+    }
+
+    #[test]
+    fn garden_view_reduced_motion_freezes_static_frame_across_ticks_and_ascii_preserves_utf8_filenames(
+    ) {
+        let mut garden = DigitalGarden {
+            project_name: "p".into(),
+            beds: std::collections::HashMap::new(),
+            total_plants: 2,
+            total_lines: 142,
+            season: crate::ui::garden::Season::Spring,
+            scan_truncated: false,
+        };
+        let mut bed = crate::ui::garden::GardenBed::new("src");
+        bed.add_plant(GardenPlant {
+            path: "src/café_日本語.rs".into(),
+            name: "café_日本語.rs".into(),
+            extension: "rs".into(),
+            lines: 100,
+            age_days: 2,
+            last_tended_days: 0,
+            growth_stage: GrowthStage::Established,
+            plant_type: PlantType::Flower,
+        });
+        bed.add_plant(GardenPlant {
+            path: "src/Привет.rs".into(),
+            name: "Привет.rs".into(),
+            extension: "rs".into(),
+            lines: 42,
+            age_days: 1,
+            last_tended_days: 0,
+            growth_stage: GrowthStage::Seedling,
+            plant_type: PlantType::Herb,
+        });
+        garden.beds.insert("src".into(), bed);
+
+        let mut view = GardenView::new().with_reduced_motion(true);
+        view.set_garden(garden);
+        view.expand_selected();
+        view.mark_changed("src/café_日本語.rs");
+
+        let rm_profile = TerminalAccessibilityProfile::for_test(false, false, true, 90);
+        let mut baseline_snapshot = String::new();
+        for step in 0..24usize {
+            view.animation_frame = (step % 4) as u8;
+            view.last_animation = Instant::now() - std::time::Duration::from_millis(500);
+            view.tick();
+            assert_eq!(
+                view.animation_frame, 0,
+                "reduced_motion must freeze animation_frame at 0"
+            );
+
+            let mut term = Terminal::new(TestBackend::new(90, 18)).unwrap();
+            term.draw(|f| {
+                render_garden_view_with_profile(f, f.area(), &mut view, true, &rm_profile)
+            })
+            .unwrap();
+            let snap: String = term
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect();
+            if step == 0 {
+                baseline_snapshot = snap;
+            } else {
+                assert_eq!(
+                    snap, baseline_snapshot,
+                    "rendered GardenView buffer must remain bit-identical across ticks under reduced_motion"
                 );
             }
         }
+
+        // Also verify `ascii_only = true` renders `+ - |` ASCII chrome while preserving UTF-8 filenames byte-for-byte!
+        let ascii_profile = TerminalAccessibilityProfile::for_test(true, true, true, 90);
+        view.select_next(); // focus `café_日本語.rs` so both Tree and Details display it
+        let mut ascii_term = Terminal::new(TestBackend::new(90, 18)).unwrap();
+        ascii_term
+            .draw(|f| render_garden_view_with_profile(f, f.area(), &mut view, true, &ascii_profile))
+            .unwrap();
+        let mut rows = String::new();
+        let buf = ascii_term.backend().buffer();
+        for y in 0..buf.area.height {
+            let mut x = 0u16;
+            while x < buf.area.width {
+                let sym = buf[(x, y)].symbol();
+                rows.push_str(sym);
+                let w = UnicodeWidthStr::width(sym).max(1) as u16;
+                x = x.saturating_add(w);
+            }
+            rows.push('\n');
+        }
+        assert!(
+            rows.contains("café_日本語.rs") && rows.contains("Привет.rs"),
+            "GardenView under ascii_only must preserve UTF-8 filenames byte-for-byte:\n{rows}"
+        );
+        assert!(
+            rows.starts_with('+'),
+            "GardenView under ascii_only must draw `+ - |` ASCII borders:\n{rows}"
+        );
+        let chrome_only = rows
+            .replace("café_日本語.rs", "f1.rs")
+            .replace("Привет.rs", "f2.rs");
+        assert!(
+            chrome_only.is_ascii(),
+            "all GardenView chrome outside filenames must be pure 7-bit ASCII:\n{chrome_only}"
+        );
     }
 }
 

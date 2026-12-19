@@ -848,6 +848,9 @@ async fn r3_web_panel_phi_policy_projects_approvals_and_caveat_verifier_flow() {
         reason: "Outside workspace".to_string(),
         options: vec!["allow_once".to_string(), "deny".to_string()],
         created_at: chrono::Utc::now(),
+        canonical_args_sha256: None,
+        workspace_state_sha256: None,
+        target_snapshots: Vec::new(),
     };
     let waiter = tokio::spawn({
         let b = Arc::clone(&broker);

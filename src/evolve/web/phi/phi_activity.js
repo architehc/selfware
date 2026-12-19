@@ -2,7 +2,8 @@
 // evidence that every required check passed. Nothing here repays mood-model debt.
 export const MAX_ACTIVITY_AGENTS = 64;
 const STATUSES = new Set(['available', 'unavailable', 'incomplete']);
-const ROW_STATUSES = new Set(['available', 'stale', 'incomplete']);
+const ROW_STATUSES = new Set(['available', 'warning', 'stale', 'incomplete']);
+const SIGNAL_STATES = new Set(['observed_signals', 'warning', 'degraded']);
 const PHASES = new Set(['running', 'completed', 'failed', 'partial', 'abandoned']);
 const POSTURE_EMOTIONS = new Set(['greeting', 'thinking', 'working', 'success', 'error', 'idle',
   'curious', 'evolve', 'flow', 'guard', 'spark', 'sleep', 'skeptical', 'unimpressed']);
@@ -12,7 +13,16 @@ const COUNTS = ['outstanding', 'unreviewed_lines', 'untested_lines', 'unknown_si
   'unattributed_mutations', 'possible_unrecorded_mutations', 'observed_runs', 'passed_runs', 'failed_runs', 'unknown_runs'];
 const count = value => Number.isSafeInteger(value) && value >= 0;
 const opaque = value => typeof value === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(value);
-const empty = reason => ({ status: 'unavailable', reason, agents: [], truncated: false, observed_at_ms: null });
+const empty = reason => ({
+  status: 'unavailable',
+  reason,
+  signal_state: reason === 'no_capture' || reason === 'not_connected' || reason === 'connecting' || reason === 'example_mode'
+    ? 'observed_signals'
+    : (reason === 'stale_only' ? 'warning' : 'degraded'),
+  agents: [],
+  truncated: false,
+  observed_at_ms: null
+});
 
 export function parsePolicy(payload) {
   const bulkLines = payload?.bulk_generation_lines ?? payload?.scope_line_limit;
@@ -37,17 +47,23 @@ export function parsePolicy(payload) {
 export function parseActivity(payload) {
   if (!payload || !STATUSES.has(payload.status) || !Array.isArray(payload.agents) ||
       payload.agents.length > MAX_ACTIVITY_AGENTS || !count(payload.observed_at_ms) ||
-      typeof payload.truncated !== 'boolean') throw new Error('invalid_activity');
+      typeof payload.truncated !== 'boolean' ||
+      (payload.signal_state != null && !SIGNAL_STATES.has(payload.signal_state))) throw new Error('invalid_activity');
   const ids = new Set();
   const agents = payload.agents.map(row => {
     if (!row || !opaque(row.agent_id) || !opaque(row.task_id) || !opaque(row.session_id) ||
         ids.has(`${row.session_id}:${row.task_id}`) || !ROW_STATUSES.has(row.status) || !PHASES.has(row.phase) ||
-        !count(row.recorded_at_ms) || !count(row.age_ms)) throw new Error('invalid_activity_agent');
+        !count(row.recorded_at_ms) || !count(row.age_ms) ||
+        (row.signal_state != null && !SIGNAL_STATES.has(row.signal_state))) throw new Error('invalid_activity_agent');
     ids.add(`${row.session_id}:${row.task_id}`);
     let evidence = null;
     if (row.evidence != null) {
       if (COUNTS.some(key => !count(row.evidence[key]))) throw new Error('invalid_activity_evidence');
+      if (row.evidence.removal_obligations !== undefined && !count(row.evidence.removal_obligations)) {
+        throw new Error('invalid_activity_evidence');
+      }
       evidence = Object.fromEntries(COUNTS.map(key => [key, row.evidence[key]]));
+      evidence.removal_obligations = row.evidence.removal_obligations ?? 0;
       if (evidence.passed_runs + evidence.failed_runs + evidence.unknown_runs !== evidence.observed_runs)
         throw new Error('invalid_activity_runs');
       if (typeof row.evidence.latest_run === 'string') {
@@ -68,13 +84,28 @@ export function parseActivity(payload) {
         channel: p.channel
       };
     }
+    const derivedRowSignal = row.status === 'incomplete'
+      ? 'degraded'
+      : (row.status === 'warning' || row.status === 'stale' ||
+         ['failed', 'partial', 'abandoned'].includes(row.phase) ||
+         (evidence && (evidence.failed_runs > 0 || evidence.outstanding > 0 || evidence.removal_obligations > 0 ||
+                       evidence.unreviewed_lines > 0 || evidence.untested_lines > 0))
+          ? 'warning'
+          : 'observed_signals');
+    const rowSignalState = row.signal_state ?? derivedRowSignal;
     return { agent_id: row.agent_id, task_id: row.task_id, session_id: row.session_id,
-      status: row.status, phase: row.phase, recorded_at_ms: row.recorded_at_ms, age_ms: row.age_ms,
+      status: row.status, signal_state: rowSignalState, phase: row.phase,
+      recorded_at_ms: row.recorded_at_ms, age_ms: row.age_ms,
       evidence, fox_posture, reason: typeof row.reason === 'string' ? row.reason.slice(0, 120) : null };
   });
   if (payload.status === 'available' && !agents.length)
     throw new Error('invalid_available_activity');
-  return { status: payload.status, reason: typeof payload.reason === 'string' ? payload.reason.slice(0, 120) : null,
+  const derivedTopSignal = payload.status === 'incomplete' || agents.some(a => a.signal_state === 'degraded')
+    ? 'degraded'
+    : (agents.some(a => a.signal_state === 'warning') ? 'warning' : 'observed_signals');
+  const topSignalState = payload.signal_state ?? derivedTopSignal;
+  return { status: payload.status, signal_state: topSignalState,
+    reason: typeof payload.reason === 'string' ? payload.reason.slice(0, 120) : null,
     observed_at_ms: payload.observed_at_ms, agents, truncated: payload.truncated };
 }
 
@@ -100,9 +131,13 @@ export function activityMood(snapshot) {
     return row.evidence.failed_runs > 0 && row.evidence.passed_runs === 0;
   })) return 'error';
   if (!fresh.length) return null;
-  if (snapshot.status === 'incomplete' || snapshot.truncated || snapshot.agents.some(row => row.status === 'stale') || fresh.some(row =>
-    row.status !== 'available' || !row.evidence || ['partial', 'abandoned'].includes(row.phase) ||
-    row.evidence.outstanding > 0 || row.evidence.unknown_size_obligations > 0 ||
+  if (snapshot.status === 'incomplete' || snapshot.signal_state === 'degraded' ||
+      snapshot.signal_state === 'warning' || snapshot.truncated ||
+      snapshot.agents.some(row => row.status === 'stale') || fresh.some(row =>
+    row.status !== 'available' || row.signal_state === 'degraded' || row.signal_state === 'warning' ||
+    !row.evidence || ['partial', 'abandoned'].includes(row.phase) ||
+    row.evidence.outstanding > 0 || (row.evidence.removal_obligations ?? 0) > 0 ||
+    row.evidence.unknown_size_obligations > 0 ||
     row.evidence.unattributed_mutations > 0 || row.evidence.possible_unrecorded_mutations > 0 ||
     row.evidence.unknown_runs > 0)) return 'guard';
   if (fresh.some(row => row.phase === 'running')) return 'working';
@@ -204,7 +239,8 @@ export class PhiActivity {
     else {
       const running = new Set(snapshot.agents.filter(row => row.status !== 'stale' && row.phase === 'running').map(row => row.agent_id)).size;
       status.textContent = `${running} observed running · ${snapshot.agents.length} captured` +
-        (snapshot.status === 'incomplete' || snapshot.agents.some(row => row.status === 'incomplete') ? ' · Evidence incomplete' : '') +
+        (snapshot.status === 'incomplete' || snapshot.signal_state === 'degraded' || snapshot.agents.some(row => row.status === 'incomplete' || row.signal_state === 'degraded') ? ' · Evidence incomplete' : '') +
+        (snapshot.signal_state === 'warning' || snapshot.agents.some(row => row.status === 'warning' || row.signal_state === 'warning') ? ' · Warnings active' : '') +
         (snapshot.agents.some(row => row.status === 'stale') ? ' · Stale captures present' : '') +
         (snapshot.truncated ? ' · Showing a limited capture set' : '');
     }
@@ -213,16 +249,25 @@ export class PhiActivity {
       const item = node('li', null, 'phi-activity-agent'); item.dataset.agentId = row.agent_id;
       item.dataset.sessionId = row.session_id; item.dataset.taskId = row.task_id;
       item.dataset.phase = row.phase; item.dataset.freshness = row.status;
+      if (row.signal_state) item.dataset.signalState = row.signal_state;
       if (row.fox_posture) item.dataset.foxEmotion = row.fox_posture.emotion;
       const heading = node('div', null, 'phi-activity-agent-heading');
       heading.append(node('span', `Agent ${row.agent_id.slice(0, 10)}`));
       heading.append(node('span', row.phase === 'completed' ? 'Task completed' : row.phase, 'phi-activity-phase'));
       item.append(heading);
       item.append(node('p', `Task ${row.task_id.slice(0, 10)}`, 'deck-hint'));
-      item.append(node('p', `${row.status === 'stale' ? 'Stale capture' : row.status === 'incomplete' ? 'Incomplete capture' : 'Captured'} · ${Math.floor(row.age_ms / 1000)}s ago`, 'deck-hint'));
+      const capLabel = row.status === 'stale'
+        ? 'Stale capture'
+        : row.status === 'incomplete'
+          ? 'Incomplete capture'
+          : row.status === 'warning'
+            ? 'Warning capture'
+            : 'Captured';
+      item.append(node('p', `${capLabel} · ${Math.floor(row.age_ms / 1000)}s ago`, 'deck-hint'));
       if (row.evidence) {
         const e = row.evidence;
-        item.append(node('p', `${e.unreviewed_lines} unreviewed lines · ${e.untested_lines} lines without confirmed coverage`, 'phi-activity-evidence'));
+        const removalNote = e.removal_obligations ? ` · ${e.removal_obligations} removal obligations` : '';
+        item.append(node('p', `${e.unreviewed_lines} unreviewed lines · ${e.untested_lines} lines without confirmed coverage${removalNote}`, 'phi-activity-evidence'));
         item.append(node('p', `Recorded runs: ${e.passed_runs} passed · ${e.failed_runs} failed · ${e.unknown_runs} unknown`, 'phi-activity-evidence'));
         if (e.unknown_size_obligations || e.unattributed_mutations || e.possible_unrecorded_mutations)
           item.append(node('p', `${e.unknown_size_obligations} obligations of unknown size · ${e.unattributed_mutations} unattributed mutations · ${e.possible_unrecorded_mutations} possible unrecorded mutations`, 'phi-activity-evidence'));

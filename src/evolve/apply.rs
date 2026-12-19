@@ -24,15 +24,14 @@
 //! carry a [`StagedDiff`] (digest + stats + capped preview) for the commit
 //! step to bind against.
 //!
-//! Compile gate: a verified diff is NOT enough — before a run becomes
-//! `Staged`, `cargo check` must pass inside the shadow worktree (bounded to
-//! 10 minutes, killed on timeout, environment sanitized). This makes the
-//! build requirement authoritative instead of a prompt-level request the
-//! agent can ignore. Tests are deliberately NOT run here: apply is an
-//! interactive loop and a full test suite is too slow per iteration;
-//! compilation is the authoritative minimum, and deeper verification happens
-//! at commit review and in CI. A shadow that fails to compile is
-//! `Rejected("compile_failed: …")` with a capped stderr excerpt.
+//! Compile & test gate: a verified diff is NOT enough — before a run becomes
+//! `Staged` (and before [`commit_staged`] merges any Cargo candidate), BOTH
+//! `cargo check` AND `cargo test` must pass inside the shadow worktree (bounded
+//! to 10 minutes, killed on timeout, environment sanitized). This makes build
+//! and unit-test verification authoritative instead of a prompt-level request
+//! the agent can ignore. A shadow that fails to compile is
+//! `Rejected("compile_failed: …")` and a shadow whose tests fail is
+//! `Rejected("test_failed: …")` with a capped output excerpt.
 //!
 //! Commit: [`commit_staged`] is the one-use merge endpoint's core. The caller
 //! must present the run id plus the exact [`StagedDiff::digest`]; the live
@@ -151,6 +150,38 @@ static NEXT_APPLY_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 static APPLY_RUN_META: LazyLock<std::sync::Mutex<HashMap<(usize, String), ApplyRunMeta>>> =
     LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
+const MAX_VERIFIED_TEST_DIGESTS: usize = 512;
+static VERIFIED_TEST_DIGESTS: LazyLock<
+    std::sync::Mutex<std::collections::VecDeque<(PathBuf, String)>>,
+> = LazyLock::new(|| std::sync::Mutex::new(std::collections::VecDeque::new()));
+
+fn canonical_or_raw_shadow(shadow_path: &Path) -> PathBuf {
+    std::fs::canonicalize(shadow_path).unwrap_or_else(|_| shadow_path.to_path_buf())
+}
+
+fn record_verified_test_digest(shadow_path: &Path, digest: &str) {
+    let key = (canonical_or_raw_shadow(shadow_path), digest.to_string());
+    let mut queue = VERIFIED_TEST_DIGESTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if queue.iter().any(|existing| existing == &key) {
+        return;
+    }
+    if queue.len() >= MAX_VERIFIED_TEST_DIGESTS {
+        queue.pop_front();
+    }
+    queue.push_back(key);
+}
+
+fn has_verified_test_digest(shadow_path: &Path, digest: &str) -> bool {
+    let canon = canonical_or_raw_shadow(shadow_path);
+    VERIFIED_TEST_DIGESTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|(p, d)| p == &canon && d == digest)
+}
+
 fn registry_meta_key(registry: &ApplyRegistry) -> usize {
     Arc::as_ptr(registry) as usize
 }
@@ -264,6 +295,9 @@ pub enum RejectReason {
     /// The staged diff failed the compile gate (`cargo check` in the shadow);
     /// carries a capped excerpt of cargo's stderr.
     CompileFailed(String),
+    /// The staged diff compiled cleanly (`cargo check` passed) but failed the
+    /// test gate (`cargo test` in the shadow); carries a capped output excerpt.
+    TestFailed(String),
     /// The killswitch is active, rejecting autonomous mutation.
     Killswitch(String),
 }
@@ -274,6 +308,7 @@ impl std::fmt::Display for RejectReason {
             RejectReason::OutOfScope(path) => write!(f, "diff_out_of_scope: {path}"),
             RejectReason::Empty => write!(f, "empty_diff"),
             RejectReason::CompileFailed(stderr) => write!(f, "compile_failed: {stderr}"),
+            RejectReason::TestFailed(output) => write!(f, "test_failed: {output}"),
             RejectReason::Killswitch(reason) => write!(f, "killswitch_active: {reason}"),
         }
     }
@@ -477,18 +512,68 @@ enum CompileGate {
     Unavailable(String),
 }
 
+/// Snapshot `Cargo.lock` inside `shadow_path` before spawning `cargo check` or
+/// `cargo test` so Cargo's own lockfile generation/refresh never dirties the
+/// shadow worktree (which `verify_staged_diff` requires to touch only `src/`
+/// and `docs/`). Never follows symlinks.
+struct ShadowLockfileGuard {
+    lockfile_path: PathBuf,
+    existed_before: bool,
+    prior_regular_bytes: Option<Vec<u8>>,
+}
+
+impl ShadowLockfileGuard {
+    fn capture(shadow_path: &Path) -> Self {
+        let lockfile_path = shadow_path.join("Cargo.lock");
+        match std::fs::symlink_metadata(&lockfile_path) {
+            Ok(meta) => {
+                let prior_regular_bytes = if meta.file_type().is_file() {
+                    std::fs::read(&lockfile_path).ok()
+                } else {
+                    None
+                };
+                Self {
+                    lockfile_path,
+                    existed_before: true,
+                    prior_regular_bytes,
+                }
+            }
+            Err(_) => Self {
+                lockfile_path,
+                existed_before: false,
+                prior_regular_bytes: None,
+            },
+        }
+    }
+}
+
+impl Drop for ShadowLockfileGuard {
+    fn drop(&mut self) {
+        if !self.existed_before {
+            if std::fs::symlink_metadata(&self.lockfile_path).is_ok_and(|m| m.file_type().is_file())
+            {
+                let _ = std::fs::remove_file(&self.lockfile_path);
+            }
+        } else if let Some(ref bytes) = self.prior_regular_bytes {
+            if std::fs::symlink_metadata(&self.lockfile_path).is_ok_and(|m| m.file_type().is_file())
+                && std::fs::read(&self.lockfile_path).ok().as_ref() != Some(bytes)
+            {
+                let _ = std::fs::write(&self.lockfile_path, bytes);
+            }
+        }
+    }
+}
+
 /// Authoritative compile gate: run `cargo check` inside the shadow worktree
-/// with a sanitized environment, bounded to [`CARGO_CHECK_TIMEOUT`].
-///
-/// Tests are deliberately NOT run: apply is an interactive loop and a full
-/// test suite is too slow per iteration; compilation is the authoritative
-/// minimum before a diff may be staged for review/merge.
+/// with a sanitized environment, bounded to [`CARGO_CHECK_TIMEOUT`], before
+/// running [`cargo_test_shadow`].
 ///
 /// `CARGO_TARGET_DIR` points at the live checkout's `target/` so the check is
 /// incremental (warm cache) and no `target/` directory is created inside the
 /// shadow — build artifacts there would change the staged digest the commit
 /// step re-verifies.
 async fn cargo_check_shadow(shadow_path: &Path, project_root: &Path) -> CompileGate {
+    let _lockfile_guard = ShadowLockfileGuard::capture(shadow_path);
     let mut cmd = Command::new(crate::tools::cargo::cargo_program());
     crate::safety::process_env::sanitize_command_env(&mut cmd);
     crate::safety::process_env::pin_rustup_toolchain(&mut cmd);
@@ -542,6 +627,89 @@ async fn cargo_check_shadow(shadow_path: &Path, project_root: &Path) -> CompileG
             "compile gate timed out after {}s (cargo killed)",
             CARGO_CHECK_TIMEOUT.as_secs()
         )),
+    }
+}
+
+/// Authoritative test gate: run `cargo test` inside the shadow worktree with a
+/// sanitized environment, bounded to [`CARGO_CHECK_TIMEOUT`].
+///
+/// Runs unit tests for all crate targets present under `src/` (`--lib` and/or
+/// `--bins`, falling back to default Cargo test targets if neither standard
+/// layout path exists) while pointing `CARGO_TARGET_DIR` at `project_root/target`
+/// so build artifacts never dirty the shadow worktree.
+async fn cargo_test_shadow(shadow_path: &Path, project_root: &Path) -> CompileGate {
+    let _lockfile_guard = ShadowLockfileGuard::capture(shadow_path);
+    let mut cmd = Command::new(crate::tools::cargo::cargo_program());
+    crate::safety::process_env::sanitize_command_env(&mut cmd);
+    crate::safety::process_env::pin_rustup_toolchain(&mut cmd);
+    cmd.arg("test");
+    let has_lib = shadow_path.join("src/lib.rs").is_file();
+    let has_bin = shadow_path.join("src/main.rs").is_file();
+    if has_lib {
+        cmd.arg("--lib");
+    }
+    if has_bin {
+        cmd.arg("--bins");
+    }
+    cmd.current_dir(shadow_path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .env("CARGO_TARGET_DIR", project_root.join("target"));
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            return CompileGate::Unavailable(format!("test gate failed to spawn cargo test: {e}"));
+        }
+    };
+    let mut pg_guard = crate::tools::process_guard::ProcessGroupGuard::new(child.id());
+    let wait_fut = tokio::time::timeout(
+        CARGO_CHECK_TIMEOUT,
+        crate::tools::process_guard::wait_with_output_without_reaping(&mut child),
+    );
+    tokio::pin!(wait_fut);
+    let wait_res = loop {
+        if crate::is_shutdown_requested() {
+            return CompileGate::Unavailable("test gate aborted: shutdown requested".to_string());
+        }
+        tokio::select! {
+            res = &mut wait_fut => break res,
+            _ = tokio::time::sleep(std::time::Duration::from_millis(200)) => {}
+        }
+    };
+    if matches!(wait_res, Ok(Ok(_))) {
+        pg_guard.disarm();
+    }
+    match wait_res {
+        Ok(Ok(output)) if output.status.success() => CompileGate::Passed,
+        Ok(Ok(output)) => {
+            let raw_stdout = String::from_utf8_lossy(&output.stdout);
+            let raw_stderr = String::from_utf8_lossy(&output.stderr);
+            let combined = if raw_stdout.trim().is_empty() {
+                raw_stderr.into_owned()
+            } else if raw_stderr.trim().is_empty() {
+                raw_stdout.into_owned()
+            } else {
+                format!("{}\n{}", raw_stdout.trim_end(), raw_stderr.trim_start())
+            };
+            let redacted = redact_stream_segment(&combined, true);
+            let excerpt: String = redacted.chars().take(MAX_COMPILE_STDERR).collect();
+            CompileGate::Failed(RejectReason::TestFailed(excerpt))
+        }
+        Ok(Err(e)) => CompileGate::Unavailable(format!("test gate cargo wait failed: {e}")),
+        Err(_) => CompileGate::Unavailable(format!(
+            "test gate timed out after {}s (cargo test killed)",
+            CARGO_CHECK_TIMEOUT.as_secs()
+        )),
+    }
+}
+
+async fn verify_shadow_compile_and_tests(shadow_path: &Path, project_root: &Path) -> CompileGate {
+    match cargo_check_shadow(shadow_path, project_root).await {
+        CompileGate::Passed => cargo_test_shadow(shadow_path, project_root).await,
+        other => other,
     }
 }
 
@@ -610,8 +778,9 @@ pub fn apply_exit_verification(
 }
 
 /// The full post-exit verification pipeline: staged-diff verification, then
-/// the compile gate. Separated from the exit watcher so tests can drive it
-/// directly (spawning the agent subprocess is not test-viable).
+/// the authoritative compile + test gate (`cargo check` + `cargo test`).
+/// Separated from the exit watcher so tests can drive it directly (spawning the
+/// agent subprocess is not test-viable).
 pub async fn finalize_run(
     shadow_path: &Path,
     base_revision: &str,
@@ -622,7 +791,10 @@ pub async fn finalize_run(
     }
     match verify_staged_diff(shadow_path, base_revision) {
         Ok(Ok(diff)) => {
-            let gate = cargo_check_shadow(shadow_path, project_root).await;
+            let gate = verify_shadow_compile_and_tests(shadow_path, project_root).await;
+            if matches!(gate, CompileGate::Passed) {
+                record_verified_test_digest(shadow_path, &diff.digest);
+            }
             resolve_run_verification(Ok(Ok(diff)), || gate)
         }
         other => resolve_run_verification(other, || CompileGate::Passed),
@@ -1300,23 +1472,61 @@ static JWT_OPEN_TAIL_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
         .expect("valid open-tail JWT regex")
 });
 
-static QUOTED_SENSITIVE_KV_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+static QUOTED_KV_CANDIDATE_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::RegexBuilder::new(
-        r#"(?i)(["']?(?:[a-z0-9_.-]*[_-])?(?:password|passwd|pwd|secret|api[_-]?key|apikey|token|auth|authorization|private[_-]?key|credential|credentials)["']?\s*[:=]\s*)("(?:\\.|[^"\\\r\n\[]){8,}"|'(?:\\.|[^'\\\r\n\[]){8,}')"#,
+        r#"(^|[^A-Za-z0-9_.'"=-])((?:"([A-Za-z0-9_.-]+)"|'([A-Za-z0-9_.-]+)'|([A-Za-z0-9_.-]+))\s*[:=]\s*)("(?:\\.|[^"\\\r\n]){6,}"|'(?:\\.|[^'\\\r\n]){6,}')"#,
     )
     .size_limit(1 << 20)
     .build()
-    .expect("valid quoted sensitive kv regex")
+    .expect("valid quoted kv candidate regex")
 });
 
-static UNCLOSED_SENSITIVE_VALUE_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+static UNCLOSED_TAIL_CANDIDATE_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::RegexBuilder::new(
-        r#"(?i)(?:(["']?(?:[a-z0-9_.-]*[_-])?(?:password|passwd|pwd|secret|api[_-]?key|apikey|token|auth|authorization|private[_-]?key|credential|credentials)["']?\s*[:=]\s*)(?:"[^\r\n"\[]{16,}|'[^\r\n'\[]{16,}|[A-Za-z0-9+/=._~-]{16,})|(--?(?:[a-z0-9_-]*[-_])?(?:password|passwd|pwd|secret|api[_-]?key|apikey|token|auth|authorization|private[_-]?key|credential|credentials)\s+)(?:"[^\r\n"\[]{16,}|'[^\r\n'\[]{16,}|[A-Za-z0-9+/=._~-]{16,})|(://[^/\s:@]+:)[A-Za-z0-9+/=._~%-]{16,})\z"#,
+        r#"(?:(^|[^A-Za-z0-9_.'"=-])((?:"([A-Za-z0-9_.-]+)"|'([A-Za-z0-9_.-]+)'|([A-Za-z0-9_.-]+))\s*[:=]\s*)(?:"(?:\\.|[^"\\\r\n]){8,}\\?|'(?:\\.|[^'\\\r\n]){8,}\\?|[A-Za-z0-9+/=._~%-]{16,})|(^|\s)(--?([A-Za-z0-9][A-Za-z0-9_-]*)\s+)(?:"(?:\\.|[^"\\\r\n]){8,}\\?|'(?:\\.|[^'\\\r\n]){8,}\\?|[A-Za-z0-9+/=._~%-]{16,})|(://[^/\s:@]+:)[A-Za-z0-9+/=._~%-]{16,})\z"#,
     )
     .size_limit(1 << 20)
     .build()
-    .expect("valid unclosed sensitive value regex")
+    .expect("valid unclosed tail candidate regex")
 });
+
+/// Token-boundary sensitive key classifier (`A-P2-19`): delegates to
+/// [`crate::safety::redact::is_sensitive_subtree_key`] while excluding boolean
+/// flag suffixes so benign keys (`"author"`, `"tokenizer"`, `"session_id"`,
+/// `"bypass"`, `"token_count"`, `"auth_enabled"`, `"token_valid"`) never match.
+fn is_apply_sensitive_kv_key(key: &str) -> bool {
+    let trimmed = key.trim().trim_matches(|c| c == '"' || c == '\'');
+    if trimmed.is_empty() {
+        return false;
+    }
+    let last_seg = trimmed
+        .rsplit(|c: char| !c.is_ascii_alphanumeric())
+        .find(|seg| !seg.is_empty())
+        .unwrap_or(trimmed);
+    if matches!(
+        last_seg.to_ascii_lowercase().as_str(),
+        "enabled"
+            | "disabled"
+            | "valid"
+            | "invalid"
+            | "required"
+            | "supported"
+            | "present"
+            | "active"
+            | "configured"
+            | "estimated"
+    ) {
+        return false;
+    }
+    crate::safety::redact::is_sensitive_subtree_key(trimmed)
+}
+
+fn is_non_secret_boolean_or_null_scalar(raw_val: &str) -> bool {
+    let t = raw_val.trim();
+    t.eq_ignore_ascii_case("true")
+        || t.eq_ignore_ascii_case("false")
+        || t.eq_ignore_ascii_case("null")
+}
 
 fn normalize_pem_label(label: &str) -> String {
     label
@@ -1479,7 +1689,31 @@ fn find_open_pem_info(text: &str) -> Option<OpenPemInfo> {
 }
 
 fn find_unclosed_sensitive_value_start(text: &str) -> Option<usize> {
-    UNCLOSED_SENSITIVE_VALUE_RE.find(text).map(|m| m.start())
+    let caps = UNCLOSED_TAIL_CANDIDATE_RE.captures(text)?;
+    let full = caps.get(0)?;
+    if let Some(kv_lead) = caps.get(1) {
+        let key = caps
+            .get(3)
+            .or_else(|| caps.get(4))
+            .or_else(|| caps.get(5))
+            .map(|m| m.as_str())
+            .unwrap_or("");
+        if !is_apply_sensitive_kv_key(key) {
+            return None;
+        }
+        return Some(full.start() + kv_lead.len());
+    }
+    if let Some(flag_lead) = caps.get(6) {
+        let flag_key = caps.get(8).map(|m| m.as_str()).unwrap_or("");
+        if !is_apply_sensitive_kv_key(flag_key) {
+            return None;
+        }
+        return Some(full.start() + flag_lead.len());
+    }
+    if caps.get(9).is_some() {
+        return Some(full.start());
+    }
+    None
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1489,55 +1723,129 @@ struct UnfinishedUrlAuthority {
     has_colon: bool,
 }
 
-fn is_url_authority_non_slash_terminator(c: char) -> bool {
-    c.is_whitespace()
-        || matches!(
-            c,
-            '?' | '#' | '"' | '\'' | '<' | '>' | '`' | ')' | '[' | ']'
-        )
+fn is_url_token_terminator(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '`')
 }
 
-/// Detect any trailing unfinished URL authority token starting with
-/// `[A-Za-z][A-Za-z0-9+.-]*://` whose authority section (before the first `/`,
-/// `?`, `#`, whitespace, or closing delimiter `"'<>`)[]`) has not yet terminated (`P0 #5a`).
-fn find_unfinished_url_authority(text: &str) -> Option<UnfinishedUrlAuthority> {
+fn is_host_port_authority_without_at(after_sep: &str) -> bool {
+    if after_sep.contains('@') {
+        return false;
+    }
+    if let Some(rest_ipv6) = after_sep.strip_prefix('[') {
+        return match rest_ipv6.split_once(']') {
+            Some((_ipv6, "")) => true,
+            Some((_ipv6, port_s)) => port_s.strip_prefix(':').is_some_and(|p| {
+                (1..=5).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit())
+            }),
+            None => true,
+        };
+    }
+    if let Some((host_s, port_s)) = after_sep.split_once(':') {
+        !host_s.is_empty()
+            && !port_s.contains(':')
+            && (1..=5).contains(&port_s.len())
+            && port_s.bytes().all(|b| b.is_ascii_digit())
+    } else {
+        false
+    }
+}
+
+/// Detect any trailing unfinished URL token starting with `[A-Za-z][A-Za-z0-9+.-]*://` (`P0 #5a`, `P0-G`).
+///
+/// - Restricts `token_floor` terminators to whitespace and `"'<>`` (matching `collect_url_userinfo_spans`).
+/// - Allows `/`, `?`, `#`, `[`, `]`, `)` inside an unfinished password after `scheme://user:` when
+///   a userinfo colon precedes the first `/`/`?`/`#` and no `@host` has closed into path/query/fragment yet.
+/// - When `at_eof` is `true`, treats `scheme://host:port` (1–5 ASCII digits after single `:` with no `@`,
+///   or IPv6 host literals) as `has_colon = false` so `http://127.0.0.1:3000` is not rewritten at EOF.
+fn find_unfinished_url_authority_ext(text: &str, at_eof: bool) -> Option<UnfinishedUrlAuthority> {
     if !text.contains("://") {
         return None;
     }
-    let token_floor = text
-        .rfind(is_url_authority_non_slash_terminator)
-        .map_or(0, |idx| {
-            idx + text[idx..].chars().next().map_or(1, char::len_utf8)
-        });
+    let token_floor = text.rfind(is_url_token_terminator).map_or(0, |idx| {
+        idx + text[idx..].chars().next().map_or(1, char::len_utf8)
+    });
     let tail = &text[token_floor..];
-    let rel_sep = tail.rfind("://")?;
-    let after_sep = &tail[rel_sep + 3..];
-    if after_sep.contains('/') {
-        return None;
-    }
 
-    let before_sep = &tail.as_bytes()[..rel_sep];
-    let mut scheme_rel_start = rel_sep;
-    while scheme_rel_start > 0 {
-        let b = before_sep[scheme_rel_start - 1];
-        if b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.') {
-            scheme_rel_start -= 1;
+    let mut search_from = 0usize;
+    let mut candidate: Option<UnfinishedUrlAuthority> = None;
+    while let Some(rel_in_slice) = tail[search_from..].find("://") {
+        let rel_sep = search_from + rel_in_slice;
+        search_from = rel_sep + 3;
+
+        let before_sep = &tail.as_bytes()[..rel_sep];
+        let mut scheme_rel_start = rel_sep;
+        while scheme_rel_start > 0 {
+            let b = before_sep[scheme_rel_start - 1];
+            if b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.') {
+                scheme_rel_start -= 1;
+            } else {
+                break;
+            }
+        }
+        while scheme_rel_start < rel_sep && !before_sep[scheme_rel_start].is_ascii_alphabetic() {
+            scheme_rel_start += 1;
+        }
+        if scheme_rel_start >= rel_sep {
+            continue;
+        }
+
+        let after_sep = &tail[rel_sep + 3..];
+        let first_delim = after_sep.find(['/', '?', '#']);
+        let before_delim = &after_sep[..first_delim.unwrap_or(after_sep.len())];
+        let user_colon = if before_delim.starts_with('[') {
+            None
         } else {
-            break;
+            before_delim.find(':')
+        };
+
+        if let Some(colon_idx) = user_colon {
+            let after_colon_before_delim = &before_delim[colon_idx + 1..];
+            let port_with_path = first_delim.is_some()
+                && !before_delim.contains('@')
+                && (1..=5).contains(&after_colon_before_delim.len())
+                && after_colon_before_delim.bytes().all(|b| b.is_ascii_digit());
+            if port_with_path {
+                continue;
+            }
+
+            let at_host_closed = after_sep[colon_idx + 1..].rfind('@').is_some_and(|rel_at| {
+                let after_at = &after_sep[colon_idx + 1 + rel_at + 1..];
+                after_at
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '[')
+                    && after_at.contains(['/', '?', '#', ')', ']'])
+            });
+            if at_host_closed {
+                continue;
+            }
+
+            let has_colon = !(at_eof && is_host_port_authority_without_at(after_sep));
+            return Some(UnfinishedUrlAuthority {
+                scheme_start: token_floor + scheme_rel_start,
+                scheme_end: token_floor + rel_sep,
+                has_colon,
+            });
+        } else {
+            if first_delim.is_some() {
+                continue;
+            }
+            if !before_delim.starts_with('[') && after_sep.contains([')', ']']) {
+                continue;
+            }
+            candidate = Some(UnfinishedUrlAuthority {
+                scheme_start: token_floor + scheme_rel_start,
+                scheme_end: token_floor + rel_sep,
+                has_colon: false,
+            });
         }
     }
-    while scheme_rel_start < rel_sep && !before_sep[scheme_rel_start].is_ascii_alphabetic() {
-        scheme_rel_start += 1;
-    }
-    if scheme_rel_start >= rel_sep {
-        return None;
-    }
 
-    Some(UnfinishedUrlAuthority {
-        scheme_start: token_floor + scheme_rel_start,
-        scheme_end: token_floor + rel_sep,
-        has_colon: after_sep.contains(':'),
-    })
+    candidate
+}
+
+fn find_unfinished_url_authority(text: &str) -> Option<UnfinishedUrlAuthority> {
+    find_unfinished_url_authority_ext(text, false)
 }
 
 fn find_oversized_pem_resume_offset(tail: &str, expected_norm_label: &str) -> Option<usize> {
@@ -1658,7 +1966,7 @@ fn redact_stream_segment(text: &str, finalize_unterminated: bool) -> String {
     }
 
     if finalize_unterminated {
-        if let Some(unfinished_url) = find_unfinished_url_authority(&pre_scrubbed) {
+        if let Some(unfinished_url) = find_unfinished_url_authority_ext(&pre_scrubbed, true) {
             if unfinished_url.has_colon {
                 let mut rewritten = String::with_capacity(
                     unfinished_url.scheme_start + 12 + REDACTED_URL_USERINFO.len(),
@@ -1671,29 +1979,79 @@ fn redact_stream_segment(text: &str, finalize_unterminated: bool) -> String {
         }
     }
 
-    let mut redacted = crate::safety::redact::redact_secrets(&pre_scrubbed).into_owned();
-    if QUOTED_SENSITIVE_KV_RE.is_match(&redacted) {
-        redacted = QUOTED_SENSITIVE_KV_RE
-            .replace_all(&redacted, |caps: &regex::Captures<'_>| {
-                let q = if caps[2].starts_with('\'') { '\'' } else { '"' };
-                format!("{}{q}[REDACTED]{q}", &caps[1])
-            })
-            .into_owned();
+    // Scrub quoted sensitive KV pairs (`"api_secret":"..."`, `password="..."`)
+    // BEFORE `redact_secrets` so JSON/TOML structure and quotes stay intact
+    // (`"api_secret":"[REDACTED]"` instead of bare `password=[REDACTED]`).
+    if QUOTED_KV_CANDIDATE_RE.is_match(&pre_scrubbed) {
+        pre_scrubbed = std::borrow::Cow::Owned(
+            QUOTED_KV_CANDIDATE_RE
+                .replace_all(&pre_scrubbed, |caps: &regex::Captures<'_>| {
+                    let key = caps
+                        .get(3)
+                        .or_else(|| caps.get(4))
+                        .or_else(|| caps.get(5))
+                        .map(|m| m.as_str())
+                        .unwrap_or("");
+                    if !is_apply_sensitive_kv_key(key) {
+                        return caps[0].to_string();
+                    }
+                    let quoted = &caps[6];
+                    let inner = &quoted[1..quoted.len() - 1];
+                    if is_non_secret_boolean_or_null_scalar(inner)
+                        || crate::safety::redact::is_already_redacted_marker_value(inner)
+                    {
+                        return caps[0].to_string();
+                    }
+                    let q = if quoted.starts_with('\'') { '\'' } else { '"' };
+                    format!("{}{}{q}[REDACTED]{q}", &caps[1], &caps[2])
+                })
+                .into_owned(),
+        );
     }
-    if finalize_unterminated && UNCLOSED_SENSITIVE_VALUE_RE.is_match(&redacted) {
-        redacted = UNCLOSED_SENSITIVE_VALUE_RE
+    let mut redacted = crate::safety::redact::redact_secrets(&pre_scrubbed).into_owned();
+    if finalize_unterminated && UNCLOSED_TAIL_CANDIDATE_RE.is_match(&redacted) {
+        redacted = UNCLOSED_TAIL_CANDIDATE_RE
             .replace_all(&redacted, |caps: &regex::Captures<'_>| {
-                let prefix = caps
-                    .get(1)
-                    .or_else(|| caps.get(2))
-                    .or_else(|| caps.get(3))
-                    .map(|m| m.as_str())
-                    .unwrap_or("");
-                let rest = &caps[0][prefix.len()..];
-                if let Some(first) = rest.chars().next().filter(|c| matches!(c, '"' | '\'')) {
-                    format!("{prefix}{first}[REDACTED]")
+                let (lead, prefix) = if let Some(kv_prefix) = caps.get(2) {
+                    let key = caps
+                        .get(3)
+                        .or_else(|| caps.get(4))
+                        .or_else(|| caps.get(5))
+                        .map(|m| m.as_str())
+                        .unwrap_or("");
+                    if !is_apply_sensitive_kv_key(key) {
+                        return caps[0].to_string();
+                    }
+                    (
+                        caps.get(1).map(|m| m.as_str()).unwrap_or(""),
+                        kv_prefix.as_str(),
+                    )
+                } else if let Some(flag_prefix) = caps.get(7) {
+                    let flag_key = caps.get(8).map(|m| m.as_str()).unwrap_or("");
+                    if !is_apply_sensitive_kv_key(flag_key) {
+                        return caps[0].to_string();
+                    }
+                    (
+                        caps.get(6).map(|m| m.as_str()).unwrap_or(""),
+                        flag_prefix.as_str(),
+                    )
+                } else if let Some(url_prefix) = caps.get(9) {
+                    ("", url_prefix.as_str())
                 } else {
-                    format!("{prefix}[REDACTED]")
+                    return caps[0].to_string();
+                };
+                let rest = &caps[0][lead.len() + prefix.len()..];
+                let inner = rest.strip_prefix(['"', '\'']).unwrap_or(rest);
+                if is_non_secret_boolean_or_null_scalar(inner)
+                    || inner.starts_with("[REDACTED")
+                    || crate::safety::redact::is_already_redacted_marker_value(inner)
+                {
+                    return caps[0].to_string();
+                }
+                if let Some(first) = rest.chars().next().filter(|c| matches!(c, '"' | '\'')) {
+                    format!("{lead}{prefix}{first}[REDACTED]")
+                } else {
+                    format!("{lead}{prefix}[REDACTED]")
                 }
             })
             .into_owned();
@@ -1730,6 +2088,39 @@ fn push_unique_candidate(cands: &mut Vec<usize>, pos: usize, upper: usize) {
 /// with full-window redaction (`redact(left) + redact(right) == redact(whole)`).
 /// Each pipe (`stdout` and `stderr`) owns a separate `StreamingOutputRedactor`
 /// so interleaved writes never split a single stream's credential.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum OversizedTokenDiscardMode {
+    #[default]
+    UntilDelimiter,
+    UntilClosingQuote {
+        quote: char,
+        escaped: bool,
+    },
+}
+
+fn detect_unclosed_quote_at_tail(text: &str) -> Option<(char, bool)> {
+    let scan_start = find_unclosed_sensitive_value_start(text)
+        .unwrap_or_else(|| text.rfind(['\n', '\r']).map_or(0, |i| i + 1));
+    let line = &text[scan_start..];
+    let mut open_quote: Option<char> = None;
+    let mut escaped = false;
+    for ch in line.chars() {
+        if let Some(q) = open_quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                open_quote = None;
+            }
+        } else if ch == '"' || ch == '\'' {
+            open_quote = Some(ch);
+            escaped = false;
+        }
+    }
+    open_quote.map(|q| (q, escaped))
+}
+
 #[derive(Debug, Default)]
 struct StreamingOutputRedactor {
     raw_carry: String,
@@ -1737,6 +2128,7 @@ struct StreamingOutputRedactor {
     discarding_oversized_pem_label: Option<String>,
     discarding_oversized_pem: bool,
     discarding_oversized_token: bool,
+    discarding_oversized_token_mode: OversizedTokenDiscardMode,
 }
 
 impl StreamingOutputRedactor {
@@ -1769,9 +2161,28 @@ impl StreamingOutputRedactor {
 
         self.raw_carry.clear();
         self.discarding_oversized_token = false;
+        self.discarding_oversized_token_mode = OversizedTokenDiscardMode::UntilDelimiter;
         self.discarding_oversized_pem = true;
         self.discarding_oversized_pem_label = Some(normalized_label);
         self.discarding_oversized_pem_tail = seeded_tail;
+    }
+
+    fn force_flush_oversized_token(&mut self, output: &mut String) {
+        let open_quote = detect_unclosed_quote_at_tail(&self.raw_carry);
+        let mut forced = redact_stream_segment(&self.raw_carry, true);
+        if let Some((q, escaped)) = open_quote {
+            if !forced.ends_with(q) {
+                forced.push(q);
+            }
+            self.discarding_oversized_token_mode =
+                OversizedTokenDiscardMode::UntilClosingQuote { quote: q, escaped };
+        } else {
+            self.discarding_oversized_token_mode = OversizedTokenDiscardMode::UntilDelimiter;
+        }
+        output.push_str(&forced);
+        cap_run_output(output);
+        self.raw_carry.clear();
+        self.discarding_oversized_token = true;
     }
 
     fn push_chunk(&mut self, chunk: &str, output: &mut String) {
@@ -1809,12 +2220,49 @@ impl StreamingOutputRedactor {
         }
 
         if self.discarding_oversized_token {
-            match active.find(['\n', '\r', ' ', '\t', '"', '\'']) {
-                Some(delim_idx) => {
-                    self.discarding_oversized_token = false;
-                    active = &active[delim_idx..];
+            match self.discarding_oversized_token_mode {
+                OversizedTokenDiscardMode::UntilDelimiter => {
+                    match active.find(['\n', '\r', ' ', '\t', '"', '\'']) {
+                        Some(delim_idx) => {
+                            self.discarding_oversized_token = false;
+                            active = &active[delim_idx..];
+                        }
+                        None => return,
+                    }
                 }
-                None => return,
+                OversizedTokenDiscardMode::UntilClosingQuote { quote, mut escaped } => {
+                    let mut closed_after = None;
+                    for (idx, ch) in active.char_indices() {
+                        if escaped {
+                            escaped = false;
+                            continue;
+                        }
+                        if ch == '\\' {
+                            escaped = true;
+                            continue;
+                        }
+                        if ch == quote {
+                            closed_after = Some(idx + ch.len_utf8());
+                            break;
+                        }
+                    }
+                    match closed_after {
+                        Some(resume_idx) => {
+                            self.discarding_oversized_token = false;
+                            self.discarding_oversized_token_mode =
+                                OversizedTokenDiscardMode::UntilDelimiter;
+                            active = &active[resume_idx..];
+                            if active.is_empty() {
+                                return;
+                            }
+                        }
+                        None => {
+                            self.discarding_oversized_token_mode =
+                                OversizedTokenDiscardMode::UntilClosingQuote { quote, escaped };
+                            return;
+                        }
+                    }
+                }
             }
         }
 
@@ -1913,11 +2361,7 @@ impl StreamingOutputRedactor {
                         }
                     }
                 } else if self.raw_carry.len() > MAX_SINGLE_SECRET_CARRY_BYTES {
-                    let forced = redact_stream_segment(&self.raw_carry, true);
-                    output.push_str(&forced);
-                    cap_run_output(output);
-                    self.raw_carry.clear();
-                    self.discarding_oversized_token = true;
+                    self.force_flush_oversized_token(output);
                 }
                 break;
             }
@@ -2059,11 +2503,7 @@ impl StreamingOutputRedactor {
                         }
                     }
                 } else {
-                    let forced = redact_stream_segment(&self.raw_carry, true);
-                    output.push_str(&forced);
-                    cap_run_output(output);
-                    self.raw_carry.clear();
-                    self.discarding_oversized_token = true;
+                    self.force_flush_oversized_token(output);
                 }
             }
             break;
@@ -2099,6 +2539,7 @@ impl StreamingOutputRedactor {
         self.discarding_oversized_pem_label = None;
         self.discarding_oversized_pem = false;
         self.discarding_oversized_token = false;
+        self.discarding_oversized_token_mode = OversizedTokenDiscardMode::UntilDelimiter;
         if !self.raw_carry.is_empty() {
             let final_redacted = redact_stream_segment(&self.raw_carry, true);
             output.push_str(&final_redacted);
@@ -2333,6 +2774,50 @@ pub async fn commit_staged(
     let tree_oid = recomputed_tree_oid
         .or_else(|| diff.tree_oid.clone())
         .ok_or_else(|| CommitError::Git("verified staged diff missing tree OID".to_string()))?;
+
+    // Defense-in-depth full test gate before merge: for any Cargo project whose
+    // exact `recomputed_digest` was not already verified by `finalize_run`, run
+    // `cargo check` + `cargo test` now and fail closed if compilation or tests fail.
+    if (shadow.join("Cargo.toml").is_file() || project_root.join("Cargo.toml").is_file())
+        && !has_verified_test_digest(shadow, &recomputed_digest)
+    {
+        match verify_shadow_compile_and_tests(shadow, project_root).await {
+            CompileGate::Passed => {
+                record_verified_test_digest(shadow, &recomputed_digest);
+            }
+            CompileGate::Failed(reason) => {
+                let rejected_status = ApplyStatus::Rejected(reason.to_string());
+                let shadow_to_clean = shadow.clone();
+                if let Some(entry) = registry.lock().await.get_mut(run_id) {
+                    entry.status = rejected_status.clone();
+                    entry.diff = None;
+                }
+                match cleanup_terminal_shadow(project_root, &shadow_to_clean) {
+                    None => {
+                        if let Some(entry) = registry.lock().await.get_mut(run_id) {
+                            entry.shadow_path = None;
+                        }
+                        set_worktree_cleanup_error(registry, run_id, None);
+                    }
+                    Some(err_msg) => {
+                        if let Some(entry) = registry.lock().await.get_mut(run_id) {
+                            entry
+                                .output
+                                .push_str(&format!("\n[worktree_cleanup_failed] {err_msg}\n"));
+                            cap_run_output(&mut entry.output);
+                        }
+                        set_worktree_cleanup_error(registry, run_id, Some(err_msg));
+                    }
+                }
+                return Err(CommitError::NotStaged(rejected_status));
+            }
+            CompileGate::Unavailable(note) => {
+                return Err(CommitError::Git(format!(
+                    "test verification unavailable before merge: {note}"
+                )));
+            }
+        }
+    }
 
     let files_changed = diff.files_changed;
     let new_head = merge_shadow(shadow, project_root, base, run_id, &run.prompt, &tree_oid)?;
@@ -4341,5 +4826,309 @@ mod tests {
         );
         red_benign.finish(&mut out_benign);
         assert_eq!(out_benign, long_path);
+    }
+
+    #[test]
+    fn p0_g_streaming_redactor_url_special_chars_host_port_eof_until_closing_quote_and_8char_floor()
+    {
+        // 1. Password containing `/`, `?`, `#`, `[`, `]`, `)` after `scheme://user:` held across
+        //    chunks until `@host` closes, never flushing secret prefix mid-stream!
+        let mut red_url = StreamingOutputRedactor::new();
+        let mut out_url = String::new();
+        let head = "log-entry-0123456789abcdefghijklmnop\n".repeat(1_200);
+        let special_pw = "Sec/ret?Part#One[Two]Three)Four99".repeat(600);
+        let stream = format!(
+            "{head}dsn=postgres://svc_user:{special_pw}@db.internal:5432/app\nAFTER_SPECIAL_URL\n"
+        );
+        for chunk in stream.as_bytes().chunks(4_096) {
+            red_url.push_chunk(std::str::from_utf8(chunk).unwrap(), &mut out_url);
+            assert!(
+                !out_url.contains("Sec/ret?Part") && !out_url.contains("Three)Four99"),
+                "special-char URL password leaked mid-stream: {out_url}"
+            );
+        }
+        red_url.finish(&mut out_url);
+        assert!(out_url.contains("AFTER_SPECIAL_URL"), "{out_url}");
+        assert!(
+            !out_url.contains("Sec/ret?Part") && !out_url.contains("Three)Four99"),
+            "special-char URL password leaked after finish: {out_url}"
+        );
+
+        // 2. `http://127.0.0.1:3000` (and IPv6 `http://[::1]:3000`) at EOF is NOT rewritten to
+        //    `http://[REDACTED_URL_USERINFO]`!
+        for benign_eof in [
+            "Server listening on http://127.0.0.1:3000",
+            "Ready at https://localhost:8443",
+            "Bound to http://[::1]:3000",
+        ] {
+            let mut r = StreamingOutputRedactor::new();
+            let mut o = String::new();
+            r.push_chunk(benign_eof, &mut o);
+            r.finish(&mut o);
+            assert_eq!(
+                o, benign_eof,
+                "benign host:port at EOF must not be rewritten: {o}"
+            );
+        }
+
+        // 3. Oversized (> 128 KiB) space-containing quoted secret with `\"` escapes:
+        //    `UntilClosingQuote` emits closing quote on forced 128 KiB flush and discards past
+        //    spaces and `\"` escapes until the real unescaped closing quote!
+        let mut red_qspace = StreamingOutputRedactor::new();
+        let mut out_qspace = String::new();
+        red_qspace.push_chunk("{\"api_secret\":\"", &mut out_qspace);
+        let huge_with_spaces = "ChunkSecretWith Spaces And \\\"EscapedQuote\\\" ".repeat(3_200); // ~140 KiB
+        assert!(huge_with_spaces.len() > MAX_SINGLE_SECRET_CARRY_BYTES + 4_096);
+        for part in huge_with_spaces.as_bytes().chunks(PIPE_READ_CHUNK_BYTES) {
+            red_qspace.push_chunk(std::str::from_utf8(part).unwrap(), &mut out_qspace);
+        }
+        assert!(red_qspace.discarding_oversized_token);
+        // Split a `\"` escape directly across a chunk boundary!
+        red_qspace.push_chunk("still secret before split backslash \\", &mut out_qspace);
+        red_qspace.push_chunk(
+            "\" and secret after escaped quote until real close\",\"ok\":true}\nAFTER_SPACE_QUOTE_OK\n",
+            &mut out_qspace,
+        );
+        red_qspace.finish(&mut out_qspace);
+        assert!(
+            out_qspace.contains("{\"api_secret\":\"[REDACTED]\",\"ok\":true}"),
+            "expected well-formed closed quote JSON after >128 KiB space secret: {out_qspace}"
+        );
+        assert!(out_qspace.contains("AFTER_SPACE_QUOTE_OK"), "{out_qspace}");
+        for forbidden in [
+            "ChunkSecretWith",
+            "EscapedQuote",
+            "still secret before split",
+            "secret after escaped quote",
+        ] {
+            assert!(
+                !out_qspace.contains(forbidden),
+                "oversized space-containing quoted secret leaked `{forbidden}`: {out_qspace}"
+            );
+        }
+
+        // 4. `UNCLOSED_SENSITIVE_VALUE_RE` quoted-value floor lowered to `{8,}` with `\.` escapes at EOF.
+        for (eof_unclosed, leaked) in [
+            ("password=\"Short8Ch", "Short8Ch"),
+            ("api_key='NineChars", "NineChars"),
+            ("secret=\"Esc\\\"Quo99", "Quo99"),
+        ] {
+            let mut r = StreamingOutputRedactor::new();
+            let mut o = String::new();
+            r.push_chunk(eof_unclosed, &mut o);
+            r.finish(&mut o);
+            assert!(
+                !o.contains(leaked) && o.contains("[REDACTED]"),
+                "8+ char unclosed quoted secret `{eof_unclosed}` leaked at EOF: {o}"
+            );
+        }
+
+        // 5. `P1 #3`: Short and oversized (> 128 KiB) bracketed quoted sensitive values (`[` / `]`)
+        //    never bypass `QUOTED_SENSITIVE_KV_RE` / `UNCLOSED_SENSITIVE_VALUE_RE`, never leak up to
+        //    128 KiB of prefix secret bytes before `UntilClosingQuote`, and stay strictly idempotent!
+        let short_bracket_json = "{\"api_secret\":\"ABCDEFGH[IJKLMNOPQRSTUVWX\",\"ok\":true}\n";
+        let mut r_short = StreamingOutputRedactor::new();
+        let mut o_short = String::new();
+        r_short.push_chunk(short_bracket_json, &mut o_short);
+        r_short.finish(&mut o_short);
+        assert!(
+            !o_short.contains("ABCDEFGH[IJKLMNOPQRSTUVWX") && o_short.contains("[REDACTED]"),
+            "short bracketed secret leaked in apply redactor: {o_short}"
+        );
+        // Second pass idempotency on `redact_stream_segment`.
+        let o_short_again = redact_stream_segment(&o_short, true);
+        assert_eq!(
+            o_short_again, o_short,
+            "redact_stream_segment must remain idempotent after bracketed secret redaction"
+        );
+
+        let mut r_big_bracket = StreamingOutputRedactor::new();
+        let mut o_big_bracket = String::new();
+        r_big_bracket.push_chunk(
+            "[warn] couldn't auth: {\"api_secret\":\"",
+            &mut o_big_bracket,
+        );
+        let big_bracket_secret = "BracketSecretPrefix[Chunk99]WithSpaces ".repeat(3_800); // ~148 KiB (> 128 KiB)
+        assert!(big_bracket_secret.len() > MAX_SINGLE_SECRET_CARRY_BYTES + 8_192);
+        for part in big_bracket_secret.as_bytes().chunks(PIPE_READ_CHUNK_BYTES) {
+            r_big_bracket.push_chunk(std::str::from_utf8(part).unwrap(), &mut o_big_bracket);
+            assert!(
+                !o_big_bracket.contains("BracketSecretPrefix")
+                    && !o_big_bracket.contains("[Chunk99]"),
+                "oversized bracketed secret leaked prefix bytes before UntilClosingQuote: {o_big_bracket}"
+            );
+        }
+        assert!(r_big_bracket.discarding_oversized_token);
+        r_big_bracket.push_chunk(
+            "tail[still_secret]until_quote\",\"after\":1}\nAFTER_BIG_BRACKET_OK\n",
+            &mut o_big_bracket,
+        );
+        r_big_bracket.finish(&mut o_big_bracket);
+        assert!(
+            !o_big_bracket.contains("BracketSecretPrefix")
+                && !o_big_bracket.contains("still_secret")
+                && o_big_bracket.contains("AFTER_BIG_BRACKET_OK"),
+            "oversized bracketed secret leaked: {o_big_bracket}"
+        );
+    }
+
+    #[tokio::test]
+    async fn compiling_candidate_with_failing_unit_test_is_rejected_before_stage_and_merge() {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(project.path().join("src")).unwrap();
+        std::fs::write(
+            project.path().join("Cargo.toml"),
+            "[package]\nname = \"apply-test-gate-fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        let initial_lib = "pub fn compute() -> u32 { 42 }\n";
+        std::fs::write(project.path().join("src/lib.rs"), initial_lib).unwrap();
+
+        let repo = git2::Repository::init(project.path()).unwrap();
+        let sig = git2::Signature::now("Apply Test", "apply@example.test").unwrap();
+        let mut idx = repo.index().unwrap();
+        idx.add_path(Path::new("Cargo.toml")).unwrap();
+        idx.add_path(Path::new("src/lib.rs")).unwrap();
+        idx.write().unwrap();
+        let tree_id = idx.write_tree().unwrap();
+        let tree = repo.find_tree(tree_id).unwrap();
+        let base_oid = repo
+            .commit(Some("HEAD"), &sig, &sig, "init crate", &tree, &[])
+            .unwrap()
+            .to_string();
+
+        // 1. `finalize_run` rejects a diff that compiles (`cargo check` passes)
+        //    but fails a unit test (`#[test] fn fail() { panic!() }`) with `test_failed:`.
+        let registry = new_registry();
+        let staged = stage_run(
+            "introduce failing test".to_string(),
+            project.path().to_path_buf(),
+            registry.clone(),
+        )
+        .await
+        .expect("stage_run must succeed");
+        let broken_test_src = concat!(
+            "pub fn compute() -> u32 { 42 }\n",
+            "#[cfg(test)]\n",
+            "mod tests {\n",
+            "    #[test]\n",
+            "    fn fail() {\n",
+            "        panic!(\"unit_test_gate_canary_panic\");\n",
+            "    }\n",
+            "}\n",
+        );
+        std::fs::write(staged.shadow_path.join("src/lib.rs"), broken_test_src).unwrap();
+
+        // Confirm `cargo check` alone passes on this candidate!
+        assert!(matches!(
+            cargo_check_shadow(&staged.shadow_path, project.path()).await,
+            CompileGate::Passed
+        ));
+
+        let verification =
+            finalize_run(&staged.shadow_path, &staged.base_revision, project.path()).await;
+        match verification {
+            RunVerification::Rejected(ref reason) => {
+                assert!(
+                    reason.starts_with("test_failed: "),
+                    "expected test_failed rejection, got: {reason}"
+                );
+                assert!(
+                    reason.contains("fail"),
+                    "expected failing test details in rejection, got: {reason}"
+                );
+            }
+            other => panic!("expected Rejected(test_failed), got: {other:?}"),
+        }
+        let shadow1 = staged.shadow_path.clone();
+        drop(staged.guard);
+        finalize_exit_with_cleanup(
+            &registry,
+            &staged.id,
+            Some(0),
+            Some(verification),
+            project.path(),
+        )
+        .await;
+        assert!(!shadow1.exists());
+
+        // 2. Defense-in-depth at `commit_staged` (`:2505`): even if a caller manually marks
+        //    an unverified `Staged` run in `registry` bypassing `finalize_run`, `commit_staged`
+        //    executes the test gate and REJECTS the candidate before `merge_shadow`!
+        let staged2 = stage_run(
+            "bypass finalize_run attempt".to_string(),
+            project.path().to_path_buf(),
+            registry.clone(),
+        )
+        .await
+        .expect("second stage_run must succeed");
+        std::fs::write(staged2.shadow_path.join("src/lib.rs"), broken_test_src).unwrap();
+        let raw_diff = verify_staged_diff(&staged2.shadow_path, &staged2.base_revision)
+            .unwrap()
+            .unwrap();
+        let bypass_digest = raw_diff.digest.clone();
+        let bypass_id = staged2.id.clone();
+        if let Some(run) = registry.lock().await.get_mut(&bypass_id) {
+            run.status = ApplyStatus::Staged;
+            run.exit_code = Some(0);
+            run.diff = Some(raw_diff);
+        }
+        drop(staged2.guard);
+
+        let merge_err = commit_staged(&registry, &bypass_id, &bypass_digest, project.path())
+            .await
+            .expect_err("commit_staged must reject candidate failing unit tests before merge");
+        match merge_err {
+            CommitError::NotStaged(ApplyStatus::Rejected(reason)) => {
+                assert!(
+                    reason.starts_with("test_failed: "),
+                    "expected test_failed rejection from commit_staged, got: {reason}"
+                );
+            }
+            other => {
+                panic!("expected CommitError::NotStaged(Rejected(test_failed)), got: {other:?}")
+            }
+        }
+        assert_eq!(
+            std::fs::read_to_string(project.path().join("src/lib.rs")).unwrap(),
+            initial_lib,
+            "live checkout src/lib.rs must remain untouched when test gate rejects merge"
+        );
+        assert_eq!(read_head_oid(project.path()).unwrap(), base_oid);
+    }
+
+    #[test]
+    fn apply_redactor_uses_token_boundary_key_matching_and_preserves_non_secret_booleans() {
+        let benign_payload = concat!(
+            "{\"author\":\"Jane Developer\",\"co_author\":\"Alex Builder\",",
+            "\"tokenizer\":\"cl100k_base_ calibrated\",\"session_id\":\"session-9876543210\",",
+            "\"bypass\":\"fast_local_route_enabled\",\"token_count\":4096,",
+            "\"auth_enabled\":true,\"token_valid\":false,\"has_credentials\":false}\n"
+        );
+        let mut redactor = StreamingOutputRedactor::new();
+        let mut out = String::new();
+        redactor.push_chunk(benign_payload, &mut out);
+        redactor.finish(&mut out);
+        assert_eq!(
+            out, benign_payload,
+            "benign token-boundary keys and boolean flags must never be replaced with [REDACTED]: {out}"
+        );
+
+        let mixed = "{\"author\":\"Jane Developer\",\"api_secret\":\"SuperSecretValue9988\",\"auth_enabled\":true,\"access_token\":\"tok_live_abcdefghijklmnop\"}\n";
+        let scrubbed = redact_stream_segment(mixed, true);
+        assert!(
+            scrubbed.contains("\"author\":\"Jane Developer\""),
+            "{scrubbed}"
+        );
+        assert!(scrubbed.contains("\"auth_enabled\":true"), "{scrubbed}");
+        assert!(
+            scrubbed.contains("\"api_secret\":\"[REDACTED]\""),
+            "{scrubbed}"
+        );
+        assert!(!scrubbed.contains("SuperSecretValue9988"), "{scrubbed}");
+        assert!(
+            !scrubbed.contains("tok_live_abcdefghijklmnop"),
+            "{scrubbed}"
+        );
     }
 }

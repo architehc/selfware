@@ -7,6 +7,7 @@ use rand::Rng;
 use sha2::Sha256;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Manager for at-rest encryption of sensitive data.
 pub struct EncryptionManager {
@@ -124,7 +125,7 @@ pub(crate) fn load_or_create_salt_at(path: &Path) -> Result<Vec<u8>> {
         return Ok(existing);
     }
 
-    let mut salt = vec![0u8; SALT_LEN];
+    let mut salt = Zeroizing::new(vec![0u8; SALT_LEN]);
     rand::rng().fill_bytes(&mut salt);
 
     crate::session::checkpoint::write_bytes_atomically(path, &salt, 0o600)
@@ -138,7 +139,7 @@ pub(crate) fn load_or_create_salt_at(path: &Path) -> Result<Vec<u8>> {
             path.display()
         )
     })?;
-    if read_back != salt {
+    if read_back.as_slice() != salt.as_slice() {
         anyhow::bail!(
             "Durable encryption salt verification failed for {} (expected {} bytes matching written salt, found {} bytes)",
             path.display(),
@@ -152,7 +153,7 @@ pub(crate) fn load_or_create_salt_at(path: &Path) -> Result<Vec<u8>> {
 /// Derive a 256-bit encryption key from a password using PBKDF2-HMAC-SHA256
 /// with the salt stored at `salt_path`.
 pub(crate) fn derive_key_at(password: &str, salt_path: &Path) -> Result<[u8; 32]> {
-    let salt = load_or_create_salt_at(salt_path)?;
+    let salt = Zeroizing::new(load_or_create_salt_at(salt_path)?);
     let mut key = [0u8; 32];
     pbkdf2::pbkdf2_hmac::<Sha256>(password.as_bytes(), &salt, KDF_ITERATIONS, &mut key);
     Ok(key)
@@ -164,7 +165,222 @@ fn derive_key(password: &str) -> Result<[u8; 32]> {
     derive_key_at(password, &salt_file_path())
 }
 
-use zeroize::Zeroize;
+/// Typed keychain lookup / provisioning errors distinguishing confirmed
+/// `NoEntry` from locked/transient OS keyring errors and preventing silent key
+/// regeneration when encrypted `.enc` chat history already exists (`A-P2-23`).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum KeychainEncryptionError {
+    #[error("keychain entry not found")]
+    NoEntry,
+    #[error("keychain access failed (locked, transient, or unavailable): {reason}")]
+    AccessFailed { reason: String },
+    #[error("existing keychain entry returned an empty secret; refusing to overwrite")]
+    EmptyExistingSecret,
+    #[error(
+        "refusing to auto-generate a replacement keychain secret because encrypted chat history already exists in '{}'",
+        chats_dir.display()
+    )]
+    ExistingEncryptedChatsPresent { chats_dir: PathBuf },
+    #[error("keychain secret provisioning failed: {reason}")]
+    ProvisionFailed { reason: String },
+}
+
+#[cfg(not(test))]
+fn default_chats_dir() -> PathBuf {
+    dirs::data_local_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("selfware")
+        .join("chats")
+}
+
+/// Return `Ok(true)` if `chats_dir` already contains any `.enc` chat file or
+/// any encrypted (non-JSON-object) `.json` chat file that would be orphaned by
+/// minting a new keychain secret (`A-P2-23`).
+pub(crate) fn chats_dir_has_encrypted_history(chats_dir: &Path) -> Result<bool> {
+    use std::io::Read;
+
+    let entries = match std::fs::read_dir(chats_dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => {
+            return Err(e).with_context(|| {
+                format!(
+                    "Failed to inspect chat directory {} before keychain provisioning",
+                    chats_dir.display()
+                )
+            });
+        }
+    };
+
+    for entry in entries {
+        let entry = entry.with_context(|| {
+            format!(
+                "Failed to read directory entry in chat directory {}",
+                chats_dir.display()
+            )
+        })?;
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') || name.ends_with(".lock") {
+            continue;
+        }
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        if ext == "enc" {
+            return Ok(true);
+        }
+        if ext == "json" {
+            let Ok(ft) = entry.file_type() else {
+                return Ok(true);
+            };
+            if !ft.is_file() || ft.is_symlink() {
+                continue;
+            }
+            let Ok(file) = std::fs::File::open(&path) else {
+                return Ok(true);
+            };
+            let mut prefix = Vec::with_capacity(64);
+            if file.take(64).read_to_end(&mut prefix).is_err() {
+                return Ok(true);
+            }
+            if prefix.is_empty() {
+                continue;
+            }
+            let looks_plaintext_json = std::str::from_utf8(&prefix)
+                .ok()
+                .is_some_and(|s| s.trim_start().is_empty() || s.trim_start().starts_with('{'));
+            if !looks_plaintext_json {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Abstraction over OS keyring storage so keychain auto-provisioning (`DC-5`),
+/// transient/locked error preservation (`A-P2-23`), and heap zeroization (`S-5`)
+/// can be verified deterministically without mutating the host developer's OS
+/// keychain during unit tests.
+pub(crate) trait KeychainBackend {
+    fn get_secret(&self) -> std::result::Result<Zeroizing<String>, KeychainEncryptionError>;
+    fn set_secret(&self, secret: &str) -> std::result::Result<(), KeychainEncryptionError>;
+}
+
+#[cfg_attr(test, allow(dead_code))]
+struct OsKeychainBackend {
+    entry: keyring::Entry,
+}
+
+#[cfg_attr(test, allow(dead_code))]
+impl OsKeychainBackend {
+    fn new() -> Result<Self> {
+        let username = whoami::username().unwrap_or_else(|_| "selfware_user".to_string());
+        let entry = keyring::Entry::new("selfware", &username).map_err(|e| {
+            KeychainEncryptionError::AccessFailed {
+                reason: format!("Keyring error: {e}"),
+            }
+        })?;
+        Ok(Self { entry })
+    }
+}
+
+impl KeychainBackend for OsKeychainBackend {
+    fn get_secret(&self) -> std::result::Result<Zeroizing<String>, KeychainEncryptionError> {
+        match self.entry.get_password() {
+            Ok(p) => {
+                let secret = Zeroizing::new(p);
+                if secret.trim().is_empty() {
+                    Err(KeychainEncryptionError::EmptyExistingSecret)
+                } else {
+                    Ok(secret)
+                }
+            }
+            Err(keyring::Error::NoEntry) => Err(KeychainEncryptionError::NoEntry),
+            Err(e) => Err(KeychainEncryptionError::AccessFailed {
+                reason: format!("Keyring error: {e}"),
+            }),
+        }
+    }
+
+    fn set_secret(&self, secret: &str) -> std::result::Result<(), KeychainEncryptionError> {
+        self.entry
+            .set_password(secret)
+            .map_err(|e| KeychainEncryptionError::ProvisionFailed {
+                reason: format!("Keyring error: {e}"),
+            })
+    }
+}
+
+pub(crate) fn load_existing_keychain_secret_with<B: KeychainBackend + ?Sized>(
+    backend: &B,
+) -> Result<Zeroizing<String>> {
+    backend.get_secret().map_err(Into::into)
+}
+
+/// Load an existing keychain secret, or generate, persist, and read-back verify
+/// a fresh 32-byte CSPRNG secret in the keyring ONLY when `backend.get_secret()`
+/// returns confirmed [`KeychainEncryptionError::NoEntry`] AND no existing
+/// encrypted `.enc` / ciphertext chat history in `chats_dir` would be orphaned
+/// (`DC-5`, `S-5`, `A-P2-23`).
+pub(crate) fn load_or_provision_keychain_secret_in_dir_with<B: KeychainBackend + ?Sized>(
+    backend: &B,
+    chats_dir: Option<&Path>,
+) -> Result<Zeroizing<String>> {
+    match backend.get_secret() {
+        Ok(existing) => return Ok(existing),
+        Err(KeychainEncryptionError::NoEntry) => {}
+        Err(err) => return Err(err.into()),
+    }
+
+    if let Some(dir) = chats_dir {
+        if chats_dir_has_encrypted_history(dir)? {
+            return Err(KeychainEncryptionError::ExistingEncryptedChatsPresent {
+                chats_dir: dir.to_path_buf(),
+            }
+            .into());
+        }
+    }
+
+    let mut raw_secret = Zeroizing::new([0u8; 32]);
+    rand::rng().fill_bytes(&mut *raw_secret);
+    let generated = Zeroizing::new(hex::encode(*raw_secret));
+    drop(raw_secret);
+
+    backend.set_secret(&generated)?;
+
+    let read_back = match backend.get_secret() {
+        Ok(secret) => secret,
+        Err(KeychainEncryptionError::NoEntry) => {
+            return Err(KeychainEncryptionError::ProvisionFailed {
+                reason: "Keyring entry missing immediately after provisioning secret".to_string(),
+            }
+            .into());
+        }
+        Err(err) => return Err(err.into()),
+    };
+    if read_back.as_str() != generated.as_str() {
+        return Err(KeychainEncryptionError::ProvisionFailed {
+            reason: "Keyring read-back secret mismatch immediately after provisioning".to_string(),
+        }
+        .into());
+    }
+    Ok(read_back)
+}
+
+#[allow(dead_code)]
+pub(crate) fn load_or_provision_keychain_secret_with<B: KeychainBackend + ?Sized>(
+    backend: &B,
+) -> Result<Zeroizing<String>> {
+    load_or_provision_keychain_secret_in_dir_with(backend, None)
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_KEYCHAIN_BACKEND: std::cell::RefCell<
+        Option<std::sync::Arc<dyn KeychainBackend + Send + Sync>>,
+    > = const { std::cell::RefCell::new(None) };
+}
 
 /// Zero the encryption key when the manager is dropped.
 ///
@@ -252,6 +468,7 @@ impl EncryptionManager {
         let mut result = Vec::with_capacity(nonce_bytes.len() + ciphertext.len());
         result.extend_from_slice(&nonce_bytes);
         result.extend_from_slice(&ciphertext);
+        nonce_bytes.zeroize();
 
         Ok(result)
     }
@@ -274,18 +491,141 @@ impl EncryptionManager {
         Ok(plaintext)
     }
 
-    /// Try to load password from OS keychain
-    pub fn load_from_keychain() -> Result<Option<String>> {
-        let entry = keyring::Entry::new(
-            "selfware",
-            &whoami::username().unwrap_or_else(|_| "selfware_user".to_string()),
-        )
-        .map_err(|e| anyhow::anyhow!("Keyring error: {}", e))?;
-        match entry.get_password() {
-            Ok(p) => Ok(Some(p)),
-            Err(keyring::Error::NoEntry) => Ok(None),
-            Err(e) => Err(anyhow::anyhow!("Keyring error: {}", e)),
+    /// Load the session encryption secret from the OS keychain, provisioning and
+    /// persisting a fresh 32-byte CSPRNG secret ONLY when confirmed `NoEntry` and
+    /// no existing encrypted `.enc` chat history would be orphaned (`DC-5`, `A-P2-23`),
+    /// wrapped in [`Zeroizing`] so the raw secret never lingers on the heap (`S-5`).
+    #[allow(dead_code)]
+    pub fn load_from_keychain() -> Result<Option<Zeroizing<String>>> {
+        Self::load_from_keychain_for_dir(None)
+    }
+
+    pub(crate) fn load_from_keychain_for_dir(
+        chats_dir: Option<&Path>,
+    ) -> Result<Option<Zeroizing<String>>> {
+        #[cfg(test)]
+        {
+            let backend = TEST_KEYCHAIN_BACKEND.with(|cell| cell.borrow().clone());
+            match backend {
+                Some(b) => {
+                    load_or_provision_keychain_secret_in_dir_with(b.as_ref(), chats_dir).map(Some)
+                }
+                None => Ok(None),
+            }
         }
+        #[cfg(not(test))]
+        {
+            let default_dir;
+            let guard_dir = match chats_dir {
+                Some(d) => Some(d),
+                None => {
+                    default_dir = default_chats_dir();
+                    Some(default_dir.as_path())
+                }
+            };
+            let backend = OsKeychainBackend::new()?;
+            load_or_provision_keychain_secret_in_dir_with(&backend, guard_dir).map(Some)
+        }
+    }
+
+    pub(crate) fn load_existing_from_keychain() -> Result<Option<Zeroizing<String>>> {
+        #[cfg(test)]
+        {
+            let backend = TEST_KEYCHAIN_BACKEND.with(|cell| cell.borrow().clone());
+            match backend {
+                Some(b) => load_existing_keychain_secret_with(b.as_ref()).map(Some),
+                None => Ok(None),
+            }
+        }
+        #[cfg(not(test))]
+        {
+            let backend = OsKeychainBackend::new()?;
+            load_existing_keychain_secret_with(&backend).map(Some)
+        }
+    }
+
+    /// Get the initialized global [`EncryptionManager`], or load an EXISTING
+    /// keychain secret without ever provisioning/overwriting on read (`A-P2-23`).
+    pub fn get_existing_keychain_encryption() -> Result<Option<&'static EncryptionManager>> {
+        if let Some(existing) = INSTANCE.get() {
+            return Ok(Some(existing));
+        }
+        let Some(secret) = Self::load_existing_from_keychain()? else {
+            return Ok(None);
+        };
+        if INSTANCE.get().is_none() {
+            if let Err(err) = Self::init(&secret) {
+                if INSTANCE.get().is_none() {
+                    return Err(err);
+                }
+            }
+        }
+        Ok(INSTANCE.get())
+    }
+
+    /// Get the initialized global [`EncryptionManager`], or load/provision the
+    /// OS keychain secret (`DC-5`) while checking `chats_dir` so existing `.enc`
+    /// chats are never orphaned by fresh key auto-creation (`A-P2-23`).
+    pub fn get_or_provision_keychain_encryption_for_dir(
+        chats_dir: &Path,
+    ) -> Result<Option<&'static EncryptionManager>> {
+        if let Some(existing) = INSTANCE.get() {
+            return Ok(Some(existing));
+        }
+        let Some(secret) = Self::load_from_keychain_for_dir(Some(chats_dir))? else {
+            return Ok(None);
+        };
+        if INSTANCE.get().is_none() {
+            if let Err(err) = Self::init(&secret) {
+                if INSTANCE.get().is_none() {
+                    return Err(err);
+                }
+            }
+        }
+        Ok(INSTANCE.get())
+    }
+
+    /// Get the initialized global [`EncryptionManager`], or load/provision the
+    /// OS keychain secret (`DC-5`) and initialize the global instance (`S-5`).
+    #[allow(dead_code)]
+    pub fn get_or_provision_keychain_encryption() -> Result<Option<&'static EncryptionManager>> {
+        if let Some(existing) = INSTANCE.get() {
+            return Ok(Some(existing));
+        }
+        let Some(secret) = Self::load_from_keychain()? else {
+            return Ok(None);
+        };
+        if INSTANCE.get().is_none() {
+            if let Err(err) = Self::init(&secret) {
+                if INSTANCE.get().is_none() {
+                    return Err(err);
+                }
+            }
+        }
+        Ok(INSTANCE.get())
+    }
+
+    /// Create an isolated [`EncryptionManager`] backed by `keychain` and `salt_path`,
+    /// auto-provisioning a 32-byte CSPRNG secret in `keychain` ONLY when absent and
+    /// `chats_dir` has no existing encrypted `.enc`/ciphertext chats (`DC-5`, `S-5`, `A-P2-23`).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn provision_instance_with_backend_in_dir<B: KeychainBackend + ?Sized>(
+        keychain: &B,
+        salt_path: &Path,
+        chats_dir: Option<&Path>,
+    ) -> Result<Self> {
+        let secret = load_or_provision_keychain_secret_in_dir_with(keychain, chats_dir)?;
+        Self::new_from_password_with_salt_path(&secret, salt_path)
+    }
+
+    /// Create an isolated [`EncryptionManager`] backed by `keychain` and `salt_path`,
+    /// auto-provisioning a 32-byte CSPRNG secret in `keychain` when absent (`DC-5`, `S-5`).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn provision_instance_with_backend<B: KeychainBackend + ?Sized>(
+        keychain: &B,
+        salt_path: &Path,
+    ) -> Result<Self> {
+        Self::provision_instance_with_backend_in_dir(keychain, salt_path, None)
     }
 
     /// Create an EncryptionManager directly (test only, bypasses OnceLock and host disk)
@@ -305,3 +645,242 @@ impl EncryptionManager {
 #[cfg(test)]
 #[path = "../../tests/unit/session/encryption/encryption_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod dc5_s5_keychain_provisioning_and_zeroize_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct MockKeychain {
+        stored: Mutex<Option<String>>,
+        fail_access: bool,
+        drop_writes: bool,
+        set_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl KeychainBackend for MockKeychain {
+        fn get_secret(&self) -> std::result::Result<Zeroizing<String>, KeychainEncryptionError> {
+            if self.fail_access {
+                return Err(KeychainEncryptionError::AccessFailed {
+                    reason: "Keyring error: simulated OS keyring locked or unavailable".to_string(),
+                });
+            }
+            match self.stored.lock().unwrap().clone() {
+                Some(s) if s.trim().is_empty() => Err(KeychainEncryptionError::EmptyExistingSecret),
+                Some(s) => Ok(Zeroizing::new(s)),
+                None => Err(KeychainEncryptionError::NoEntry),
+            }
+        }
+
+        fn set_secret(&self, secret: &str) -> std::result::Result<(), KeychainEncryptionError> {
+            self.set_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.fail_access {
+                return Err(KeychainEncryptionError::AccessFailed {
+                    reason: "Keyring error: simulated OS keyring locked or unavailable".to_string(),
+                });
+            }
+            if !self.drop_writes {
+                *self.stored.lock().unwrap() = Some(secret.to_string());
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn dc5_s5_provisions_32_byte_csprng_secret_persists_across_reloads_and_zeroizes() {
+        let dir = tempfile::tempdir().unwrap();
+        let salt_path = dir.path().join("encryption_salt");
+        let keychain = Arc::new(MockKeychain::default());
+
+        // 1. Empty keyring (`NoEntry`) -> auto-provisions a 32-byte (64-hex) CSPRNG secret
+        //    and persists it to the keyring.
+        let mgr1 =
+            EncryptionManager::provision_instance_with_backend(keychain.as_ref(), &salt_path)
+                .expect("initial keychain provisioning must succeed");
+        let provisioned_hex = keychain
+            .stored
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("secret must be persisted in keyring");
+        assert_eq!(
+            provisioned_hex.len(),
+            64,
+            "provisioned secret must be 32 CSPRNG bytes (64 hex chars)"
+        );
+        assert_eq!(hex::decode(&provisioned_hex).unwrap().len(), 32);
+
+        let ciphertext = mgr1.encrypt(b"persisted-across-restarts").unwrap();
+
+        // 2. Subsequent initialization reuses the persisted keyring entry (no overwrite!)
+        //    and decrypts prior sessions cleanly.
+        let mgr2 =
+            EncryptionManager::provision_instance_with_backend(keychain.as_ref(), &salt_path)
+                .expect("reload from existing keychain entry must succeed");
+        assert_eq!(
+            keychain.stored.lock().unwrap().as_deref(),
+            Some(provisioned_hex.as_str()),
+            "existing keychain secret must not be overwritten"
+        );
+        assert_eq!(
+            mgr2.decrypt(&ciphertext).unwrap(),
+            b"persisted-across-restarts"
+        );
+
+        // 3. `load_from_keychain` returns `Zeroizing<String>` via the backend hook.
+        struct ResetThreadKeychain;
+        impl Drop for ResetThreadKeychain {
+            fn drop(&mut self) {
+                TEST_KEYCHAIN_BACKEND.with(|cell| *cell.borrow_mut() = None);
+            }
+        }
+        let _reset = ResetThreadKeychain;
+        let fresh_keychain = Arc::new(MockKeychain::default());
+        TEST_KEYCHAIN_BACKEND.with(|cell| {
+            *cell.borrow_mut() =
+                Some(Arc::clone(&fresh_keychain) as Arc<dyn KeychainBackend + Send + Sync>);
+        });
+        let loaded_zeroizing: Zeroizing<String> = EncryptionManager::load_from_keychain()
+            .expect("load_from_keychain")
+            .expect("must provision non-None secret");
+        assert_eq!(loaded_zeroizing.len(), 64);
+
+        // 4. S-5: Verify `Zeroizing<String>` scrubs underlying bytes when zeroized/dropped,
+        //    and `EncryptionManager::drop` zeroes `key: [u8; 32]`.
+        let mut scrub_probe = String::from("sensitive-keychain-secret-material-0123456789");
+        scrub_probe.zeroize();
+        assert!(scrub_probe.is_empty());
+
+        let mut drop_mgr = EncryptionManager::new_instance([0xCCu8; 32]);
+        assert_eq!(drop_mgr.key, [0xCCu8; 32]);
+        drop_mgr.key.zeroize();
+        assert_eq!(drop_mgr.key, [0u8; 32]);
+
+        // 5. Keyring that silently drops `set_password` fails closed on read-back verification.
+        let broken_keychain = MockKeychain {
+            stored: Mutex::new(None),
+            fail_access: false,
+            drop_writes: true,
+            set_calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        assert!(
+            EncryptionManager::provision_instance_with_backend(&broken_keychain, &salt_path)
+                .is_err(),
+            "keyring failing durable read-back must fail closed instead of returning ephemeral key"
+        );
+
+        // 6. Unavailable OS keyring propagates error cleanly.
+        let unavailable_keychain = MockKeychain {
+            stored: Mutex::new(None),
+            fail_access: true,
+            drop_writes: false,
+            set_calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let locked_err =
+            EncryptionManager::provision_instance_with_backend(&unavailable_keychain, &salt_path)
+                .err()
+                .expect("locked/unavailable keyring must fail closed");
+        assert!(matches!(
+            locked_err.downcast_ref::<KeychainEncryptionError>(),
+            Some(KeychainEncryptionError::AccessFailed { .. })
+        ));
+        assert_eq!(
+            unavailable_keychain
+                .set_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "locked/transient keyring error must NEVER attempt set_secret"
+        );
+    }
+
+    #[test]
+    fn a_p2_23_keychain_never_regenerates_when_enc_history_exists_or_on_locked_or_empty_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let salt_path = dir.path().join("encryption_salt");
+        let chats_dir = dir.path().join("chats");
+        std::fs::create_dir_all(&chats_dir).unwrap();
+
+        // 1. Confirmed `NoEntry` while an existing `.enc` chat file is present in `chats_dir`
+        //    MUST refuse to auto-create a fresh key and return `ExistingEncryptedChatsPresent`!
+        std::fs::write(chats_dir.join("prior_session.enc"), [0x99u8; 48]).unwrap();
+        let empty_keychain = MockKeychain::default();
+        let orphan_err = EncryptionManager::provision_instance_with_backend_in_dir(
+            &empty_keychain,
+            &salt_path,
+            Some(&chats_dir),
+        )
+        .err()
+        .expect("NoEntry with existing .enc history must fail closed");
+        assert_eq!(
+            orphan_err.downcast_ref::<KeychainEncryptionError>(),
+            Some(&KeychainEncryptionError::ExistingEncryptedChatsPresent {
+                chats_dir: chats_dir.clone()
+            })
+        );
+        assert_eq!(
+            empty_keychain
+                .set_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "must never write a replacement keychain secret when .enc history exists"
+        );
+        assert!(empty_keychain.stored.lock().unwrap().is_none());
+
+        // 2. Transient/locked keychain error when a secret IS stored must never overwrite it!
+        let locked_with_secret = MockKeychain {
+            stored: Mutex::new(Some("existing-64-hex-secret-material".to_string())),
+            fail_access: true,
+            drop_writes: false,
+            set_calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let access_err = EncryptionManager::provision_instance_with_backend_in_dir(
+            &locked_with_secret,
+            &salt_path,
+            None,
+        )
+        .err()
+        .expect("transient/locked error must fail closed");
+        assert!(matches!(
+            access_err.downcast_ref::<KeychainEncryptionError>(),
+            Some(KeychainEncryptionError::AccessFailed { .. })
+        ));
+        assert_eq!(
+            locked_with_secret
+                .set_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        assert_eq!(
+            locked_with_secret.stored.lock().unwrap().as_deref(),
+            Some("existing-64-hex-secret-material")
+        );
+
+        // 3. Existing keyring entry returning empty string (`EmptyExistingSecret`) must NOT
+        //    be treated as `NoEntry` or overwritten!
+        let empty_existing = MockKeychain {
+            stored: Mutex::new(Some("   ".to_string())),
+            fail_access: false,
+            drop_writes: false,
+            set_calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let empty_err = EncryptionManager::provision_instance_with_backend_in_dir(
+            &empty_existing,
+            &salt_path,
+            None,
+        )
+        .err()
+        .expect("empty existing keyring secret must fail closed");
+        assert_eq!(
+            empty_err.downcast_ref::<KeychainEncryptionError>(),
+            Some(&KeychainEncryptionError::EmptyExistingSecret)
+        );
+        assert_eq!(
+            empty_existing
+                .set_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+    }
+}

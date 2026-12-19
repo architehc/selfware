@@ -1710,7 +1710,11 @@ class SelfwareSubstrateClient(
     fun probeDevice(): DeviceProbeReport = withHandle { h ->
         val json = SelfwareCoreJni.nativeProbeDeviceJson(h)
             ?: error("sw_mobile_probe_device_json returned null")
-        SelfwareJsonParser.parseDeviceProbeReport(json)
+        val report = SelfwareJsonParser.parseDeviceProbeReport(json)
+        if (!report.ok) {
+            throw IllegalStateException(report.error ?: "sw_mobile_probe_device_json reported ok=false")
+        }
+        report
     }
 
     /** Discovers, SHA-256 verifies, and loads on-device FunctionGemma 270M + LFM3-1.7B GSQ-RCO weights. */
@@ -2490,22 +2494,53 @@ class SelfwareSubstrateClient(
     }
 
     /**
-     * Executes a single decisive cryptographic panic-wipe across Rust vault files, KV/ephemeral buffers,
-     * and Android StrongBox/Keystore + `noBackupFilesDir/selfware_vault_key_v1.gcm`.
+     * Executes a single decisive fail-closed cryptographic panic-wipe across Rust vault files,
+     * KV/ephemeral buffers, Android StrongBox/Keystore (all managed + `design.selfware.substrate.*`
+     * aliases including `BIOMETRIC_GATE_KEY_ALIAS`), wrapped `noBackupFilesDir` key/receipt blobs,
+     * and residual vault/cache files.
+     *
+     * Never preserves `ok = true` if ANY keystore alias remains or ANY non-lockfile vault/wrapped/cache
+     * artifact survives deletion (`AGENTS.md` Rule 3).
      */
-    fun wipeAllHealthRecords(): HealthWipeResult = withHandle { h ->
-        val raw = SelfwareCoreJni.nativeHealthWipeAllJson(h)
-            ?: error("sw_mobile_health_wipe_all_json returned null")
-        val parsed = HealthJsonParser.parseWipeResult(raw)
-        val platformKeyDeleted = if (parsed.ok && parsed.requiresPlatformKeyDelete) {
-            keystoreManager.deleteAllHardwareKeys()
-        } else {
-            false
+    fun wipeAllHealthRecords(
+        biometricVerified: Boolean = false,
+        requireBiometricVerification: Boolean = false
+    ): HealthWipeResult {
+        if (requireBiometricVerification && !biometricVerified) {
+            return HealthWipeResult(
+                ok = false,
+                filesWiped = 0,
+                keyZeroized = false,
+                kvZeroized = false,
+                requiresPlatformKeyDelete = true,
+                offlinePqKeyNotice = "Vault untouched: Class 3 biometric verification required before cryptographic wipe.",
+                egressCloudBytes = 0L,
+                platformKeyDeleted = false,
+                keystoreVerifiedEmpty = false,
+                residualArtifacts = -1,
+                failedSubsystems = listOf("Class 3 Biometric Authentication Required"),
+                biometricVerified = false,
+                error = "Wipe Blocked: Class 3 Biometric Authentication Required"
+            )
         }
-        if (parsed.ok && parsed.keyZeroized) {
-            vaultWipedPendingReinit = true
+        return withHandle { h ->
+            val raw = SelfwareCoreJni.nativeHealthWipeAllJson(h)
+                ?: error("sw_mobile_health_wipe_all_json returned null")
+            val parsed = HealthJsonParser.parseWipeResult(raw)
+            val keystoreReport = keystoreManager.deleteAllHardwareKeysDetailed()
+            val residualVaultOrCacheCount = sweepAndCountResidualVaultAndCacheArtifacts(vaultDir)
+            val reconciled = reconcileWholeVaultCryptographicWipe(
+                nativeResult = parsed,
+                keystoreReport = keystoreReport,
+                residualVaultOrCacheArtifacts = residualVaultOrCacheCount,
+                biometricVerified = biometricVerified || !requireBiometricVerification,
+                requireBiometricVerification = requireBiometricVerification
+            )
+            if (parsed.keyZeroized || keystoreReport.keystoreVerifiedEmpty || keystoreReport.remainingWrappedFiles.isEmpty()) {
+                vaultWipedPendingReinit = true
+            }
+            reconciled
         }
-        parsed.copy(platformKeyDeleted = platformKeyDeleted)
     }
 
     /**
@@ -2910,7 +2945,16 @@ class SelfwareSubstrateClient(
     fun panicWipeSocialAirlock(): JSONObject = withHandle { h ->
         val raw = SelfwareCoreJni.nativeSocialPanicWipeJson(h)
             ?: error("sw_mobile_social_panic_wipe returned null")
-        JSONObject(raw)
+        val obj = JSONObject(raw)
+        val byoDeleted = runCatching { keystoreManager.deleteSocialByoToken() }.getOrDefault(false)
+        obj.put("platform_byo_token_deleted", byoDeleted)
+        if (!byoDeleted) {
+            obj.put("ok", false)
+            if (obj.optString("error").isBlank()) {
+                obj.put("error", "Wipe Incomplete: Hardware Keystore Social BYO Token Deletion Failed")
+            }
+        }
+        obj
     }
 
     /** Load or provision persistent NIST FIPS 203 (`ML-KEM-768`) + FIPS 204 (`ML-DSA-65`) identity. */
@@ -2986,7 +3030,19 @@ class SelfwareSubstrateClient(
             ?: error("sw_mobile_pq_shred_identity_json returned null")
         val obj = JSONObject(raw)
         if (alsoDeleteHardwareKeys) {
-            obj.put("platform_hardware_keys_deleted", keystoreManager.deleteAllHardwareKeys())
+            val ksReport = keystoreManager.deleteAllHardwareKeysDetailed()
+            obj.put("platform_hardware_keys_deleted", ksReport.ok)
+            obj.put("keystore_verified_empty", ksReport.keystoreVerifiedEmpty)
+            if (ksReport.ok || ksReport.keystoreVerifiedEmpty) {
+                vaultWipedPendingReinit = true
+            }
+            if (!ksReport.ok) {
+                obj.put("ok", false)
+                obj.put(
+                    "error",
+                    "Wipe Incomplete: ${ksReport.failureReason ?: "Hardware Keystore Deletion Failed"}"
+                )
+            }
         }
         obj
     }
@@ -5996,6 +6052,7 @@ class DeviceMeshHubClient(
                 biometricKeyMaterial = bioKey
             )
             val pairUrl = handshake.pairUrl.ifBlank { "${handshake.endpoint.trimEnd('/')}/api/mesh/pair" }
+            validateAndroidPairingEndpointTransportOrThrow(pairUrl)
             val httpResp = networkController.performMeshRequest(
                 url = pairUrl,
                 method = "POST",
@@ -6108,7 +6165,13 @@ class DeviceMeshHubClient(
                 }
             )
         }
-        val envelope = SelfwareJsonParser.parseMeshPollApprovalsEnvelope(httpResp.bodyUtf8)
+        val envelope = SelfwareJsonParser.parseMeshPollApprovalsEnvelope(
+            json = httpResp.bodyUtf8,
+            expectedDesktopPubkeyHex = active.qrPinnedDesktopPubkeyHex,
+            expectedDeviceId = active.deviceId,
+            expectedRequestTimestampMs = signedHeaders.timestampMs,
+            requireDesktopSignatures = true
+        )
         return envelope.approvals
     }
 
@@ -6127,6 +6190,13 @@ class DeviceMeshHubClient(
         decision: String,
         session: PairedMeshSession? = activePairedSession
     ): TransactionalDecisionOutcome {
+        if (card.isPreviewFixture) {
+            return TransactionalDecisionOutcome.keepPendingFailure(
+                approvalId = card.approvalId,
+                errorCode = "preview_fixture_rejected",
+                errorMessage = "Refused preview/demo fixture approval card at live /decide boundary."
+            )
+        }
         val committed = activePairedSession
         val active = session ?: return TransactionalDecisionOutcome.keepPendingFailure(
             approvalId = card.approvalId,
@@ -6292,7 +6362,11 @@ class DeviceMeshHubClient(
                 requestedDecision = canonicalDecision,
                 approvalExpiresAtUnixMs = card.expiresAtUnixMs,
                 approvalCreatedAtUnixMs = card.createdAtMs.takeIf { it > 0L },
-                nowUnixMs = verifyNowMs
+                nowUnixMs = verifyNowMs,
+                expectedDesktopPubkeyHex = active.qrPinnedDesktopPubkeyHex,
+                expectedDeviceId = active.deviceId,
+                expectedChallengeNonce = card.biometricChallengeNonce,
+                requireDesktopSignature = true
             )
             if (!serverAck.toctouVerified) {
                 return TransactionalDecisionOutcome.keepPendingFailure(
@@ -6381,6 +6455,7 @@ class DeviceMeshHubClient(
             if (endpoint.isBlank()) {
                 throw IllegalStateException("QR-pinned pairing URI missing LAN endpoint ('ep=').")
             }
+            validateAndroidPairingEndpointTransportOrThrow(endpoint)
             val fpPrefix = params["fp"]?.trim()?.lowercase(Locale.US)?.takeIf {
                 it.length in 8..64 && it.all { ch -> ch in '0'..'9' || ch in 'a'..'f' }
             }
@@ -6393,6 +6468,210 @@ class DeviceMeshHubClient(
                 stagedAtMs = stagedAtMs
             )
         }
+
+        const val DEFAULT_DESKTOP_PAIRING_TLS_ENDPOINT: String = "https://192.168.1.42:8443"
+        const val DEFAULT_EMULATOR_LOOPBACK_PAIRING_ENDPOINT: String = "http://10.0.2.2:8787"
+        val PERMITTED_CLEARTEXT_LOOPBACK_HOSTS: Set<String> = setOf(
+            "127.0.0.1",
+            "localhost",
+            "::1",
+            "10.0.2.2"
+        )
+
+        /**
+         * AN-1: Aligns Android desktop pairing transport with `res/xml/network_security_config.xml`.
+         * Requires `https://` TLS for all remote/RFC-1918 LAN endpoints, permitting `http://`
+         * strictly for local/emulator loopback (`127.0.0.1`, `localhost`, `::1`, `10.0.2.2`),
+         * and fails closed with an actionable TLS pairing message instead of an opaque OS cleartext error.
+         */
+        fun validateAndroidPairingEndpointTransportOrThrow(endpointUrl: String): String {
+            val cleaned = endpointUrl.trim()
+            val parsed = try {
+                URI(cleaned)
+            } catch (err: Exception) {
+                throw IllegalArgumentException("Malformed pairing endpoint URL '$cleaned': ${err.message}", err)
+            }
+            val scheme = parsed.scheme?.lowercase(Locale.US)
+                ?: throw IllegalStateException("Blocked: Pairing endpoint '$cleaned' is missing https:// scheme.")
+            val host = (parsed.host ?: "").removeSurrounding("[", "]").trim().lowercase(Locale.US)
+            if (host.isBlank()) {
+                throw IllegalStateException("Blocked: Pairing endpoint '$cleaned' is missing a valid host.")
+            }
+            if (scheme == "https") {
+                return cleaned
+            }
+            if (scheme == "http") {
+                if (host in PERMITTED_CLEARTEXT_LOOPBACK_HOSTS) {
+                    return cleaned
+                }
+                throw IllegalStateException(
+                    "Blocked: Plain http:// LAN pairing to '$host' is rejected by Android cleartext policy (network_security_config.xml). " +
+                        "Enable https:// TLS on your desktop Selfware server (e.g. https://$host:8443), " +
+                        "or use http://127.0.0.1 / http://10.0.2.2 strictly for local/emulator loopback."
+                )
+            }
+            throw IllegalStateException(
+                "Blocked: Unsupported pairing scheme '$scheme://'; use https:// TLS for LAN pairing."
+            )
+        }
     }
 }
+
+private val PERMITTED_VAULT_LOCK_FILENAMES: Set<String> = setOf(
+    ".vault.lock",
+    ".keystore_provision.lock"
+)
+
+/**
+ * Best-effort overwrites and unlinks any stray non-lockfile files/subdirectories remaining under
+ * [vaultDir] (plus any ephemeral `selfware_tts_verify_*` / `selfware_health_*` cache artifacts in
+ * sibling `cache` directory) and returns the exact count of non-lockfile artifacts that still exist.
+ */
+internal fun sweepAndCountResidualVaultAndCacheArtifacts(
+    vaultDir: File,
+    extraCacheDirs: List<File> = emptyList()
+): Int {
+    fun overwriteAndDeletePath(target: File) {
+        runCatching {
+            val p = target.toPath()
+            if (java.nio.file.Files.isSymbolicLink(p)) {
+                java.nio.file.Files.deleteIfExists(p)
+                return
+            }
+            if (target.isDirectory) {
+                target.listFiles()?.forEach { child -> overwriteAndDeletePath(child) }
+                target.delete()
+            } else if (target.isFile) {
+                val len = target.length().coerceIn(0L, 1_048_576L).toInt()
+                if (len > 0) {
+                    java.io.RandomAccessFile(target, "rws").use { raf ->
+                        raf.seek(0L)
+                        raf.write(ByteArray(len))
+                    }
+                }
+                if (!target.delete()) {
+                    java.nio.file.Files.deleteIfExists(p)
+                }
+            }
+        }
+    }
+
+    if (vaultDir.exists()) {
+        vaultDir.listFiles()?.forEach { child ->
+            if (child.name !in PERMITTED_VAULT_LOCK_FILENAMES) {
+                overwriteAndDeletePath(child)
+            }
+        }
+    }
+
+    val inferredAppCache = vaultDir.parentFile?.parentFile?.let { appRoot ->
+        File(appRoot, "cache").takeIf { it.isDirectory }
+    }
+    val cacheDirs = buildList {
+        inferredAppCache?.let { add(it) }
+        addAll(extraCacheDirs)
+    }.distinct()
+    for (cacheDir in cacheDirs) {
+        cacheDir.listFiles()?.forEach { f ->
+            if (f.name.startsWith("selfware_tts_verify_") ||
+                f.name.startsWith("selfware_health_") ||
+                f.name.startsWith("selfware_pcm_")
+            ) {
+                overwriteAndDeletePath(f)
+            }
+        }
+    }
+
+    var residual = 0
+    fun countRemainingInVault(dir: File) {
+        dir.listFiles()?.forEach { child ->
+            if (dir == vaultDir && child.name in PERMITTED_VAULT_LOCK_FILENAMES && child.isFile) {
+                return@forEach
+            }
+            if (child.isDirectory) {
+                residual += 1
+                countRemainingInVault(child)
+            } else {
+                residual += 1
+            }
+        }
+    }
+    if (vaultDir.exists()) {
+        countRemainingInVault(vaultDir)
+    }
+    for (cacheDir in cacheDirs) {
+        cacheDir.listFiles()?.forEach { f ->
+            if (f.exists() && (
+                    f.name.startsWith("selfware_tts_verify_") ||
+                        f.name.startsWith("selfware_health_") ||
+                        f.name.startsWith("selfware_pcm_")
+                    )
+            ) {
+                residual += 1
+            }
+        }
+    }
+    return residual
+}
+
+/**
+ * Pure fail-closed reconciliation of native vault zeroization, Android hardware Keystore alias
+ * deletion, and residual artifact verification (`§2.6` / `AGENTS.md` Rule 3).
+ */
+internal fun reconcileWholeVaultCryptographicWipe(
+    nativeResult: HealthWipeResult,
+    keystoreReport: StrongBoxKeystoreManager.KeystoreWipeVerificationReport,
+    residualVaultOrCacheArtifacts: Int,
+    biometricVerified: Boolean = true,
+    requireBiometricVerification: Boolean = false
+): HealthWipeResult {
+    val totalResidualArtifacts =
+        residualVaultOrCacheArtifacts.coerceAtLeast(0) + keystoreReport.remainingWrappedFiles.size
+    val failed = mutableListOf<String>()
+    if (requireBiometricVerification && !biometricVerified) {
+        failed += "Class 3 Biometric Authentication Required"
+    }
+    if (!nativeResult.ok || !nativeResult.keyZeroized) {
+        failed += (nativeResult.error?.takeIf { it.isNotBlank() } ?: "Native Vault Zeroization Failed")
+    }
+    if (!keystoreReport.keystoreVerifiedEmpty) {
+        val aliasDetail = if (keystoreReport.remainingAliases.isNotEmpty()) {
+            " (${keystoreReport.remainingAliases.joinToString(",")})"
+        } else {
+            ""
+        }
+        failed += "Hardware Keystore Deletion Failed$aliasDetail"
+    }
+    if (!keystoreReport.ok && keystoreReport.keystoreVerifiedEmpty && keystoreReport.remainingWrappedFiles.isNotEmpty()) {
+        failed += "Wrapped Key Blob Deletion Failed (${keystoreReport.remainingWrappedFiles.joinToString(",")})"
+    }
+    if (residualVaultOrCacheArtifacts > 0) {
+        failed += "Residual Vault/Cache Artifacts Remain ($residualVaultOrCacheArtifacts)"
+    }
+
+    val overallOk = (!requireBiometricVerification || biometricVerified) &&
+        nativeResult.ok &&
+        nativeResult.keyZeroized &&
+        keystoreReport.ok &&
+        keystoreReport.keystoreVerifiedEmpty &&
+        totalResidualArtifacts == 0 &&
+        failed.isEmpty()
+
+    val combinedError = if (overallOk) {
+        null
+    } else {
+        "Wipe Incomplete: ${failed.joinToString("; ")}"
+    }
+
+    return nativeResult.copy(
+        ok = overallOk,
+        platformKeyDeleted = keystoreReport.ok && keystoreReport.keystoreVerifiedEmpty,
+        keystoreVerifiedEmpty = keystoreReport.keystoreVerifiedEmpty,
+        residualArtifacts = totalResidualArtifacts,
+        failedSubsystems = failed,
+        biometricVerified = biometricVerified,
+        error = combinedError
+    )
+}
+
 

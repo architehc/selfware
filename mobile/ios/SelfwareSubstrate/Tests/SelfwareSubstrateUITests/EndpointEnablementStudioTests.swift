@@ -74,16 +74,46 @@ final class EndpointEnablementStudioTests: XCTestCase {
         XCTAssertFalse(refusedWildcard.spawner.isRunning)
         XCTAssertTrue(refusedWildcard.spawner.summary.contains(EndpointEnablementConstants.loopbackWildcardRefusalCode))
 
-        // Select MLX Server + Ouro-1.4B Looped and spawn on 127.0.0.1 -> /health READY
+        // Select MLX Server + Ouro-1.4B Looped: unverified spawn without a /health receipt MUST NOT reach READY
         state = EndpointEnablementEvaluator.selectRuntime(.mlxServer, on: state)
         state = EndpointEnablementEvaluator.selectModel(.ouro1_4bLooped, on: state)
         XCTAssertTrue(state.spawner.jetsamAdmissionFitsLocally)
 
-        state = EndpointEnablementEvaluator.spawnLocalStack(state)
+        let unverifiedSpawn = EndpointEnablementEvaluator.spawnLocalStack(state)
+        XCTAssertFalse(unverifiedSpawn.spawner.isRunning)
+        XCTAssertEqual(unverifiedSpawn.spawner.healthState, .unverifiedNoReceipt)
+        XCTAssertTrue(unverifiedSpawn.spawner.summary.contains("UNVERIFIED[missing_health_receipt]"))
+
+        let errorReceiptSpawn = EndpointEnablementEvaluator.spawnLocalStack(
+            state,
+            healthReceipt: LocalStackHealthReceipt(
+                verified: false,
+                bindHost: "127.0.0.1",
+                port: 8080,
+                httpStatusCode: 503,
+                measuredLatencyMs: 3.1,
+                receiptSource: "loopback_health_probe",
+                errorDetail: "Connection refused on 127.0.0.1:8080"
+            )
+        )
+        XCTAssertFalse(errorReceiptSpawn.spawner.isRunning)
+        XCTAssertEqual(errorReceiptSpawn.spawner.healthState, .unverifiedNoReceipt)
+
+        // Verified non-error /health 200 receipt on 127.0.0.1:8080 advances to READY with measured latency
+        let verifiedMlxReceipt = LocalStackHealthReceipt(
+            verified: true,
+            bindHost: "127.0.0.1",
+            port: 8080,
+            httpStatusCode: 200,
+            measuredLatencyMs: 4.75,
+            receiptSource: "loopback_http_health_200"
+        )
+        state = EndpointEnablementEvaluator.spawnLocalStack(state, healthReceipt: verifiedMlxReceipt)
         XCTAssertTrue(state.spawner.isRunning)
         XCTAssertEqual(state.spawner.healthState, .ready)
         XCTAssertEqual(state.spawner.bindHost, "127.0.0.1")
         XCTAssertTrue(state.spawner.kvFourBitLocked)
+        XCTAssertEqual(state.spawner.bootLatencyMs, 4.75, accuracy: 0.001)
         XCTAssertEqual(state.spawner.activeHealthUrl, "http://127.0.0.1:8080/health")
         XCTAssertTrue(state.spawner.healthState.badgeLabel.contains("READY"))
         XCTAssertTrue(state.spawner.summary.contains("/health READY"))
@@ -204,7 +234,17 @@ final class EndpointEnablementStudioTests: XCTestCase {
         XCTAssertTrue(state.routing.statusBadgeLabel.contains("swcfg_undo_0001"))
 
         state = EndpointEnablementEvaluator.selectModel(.functionGemma270mV5_1, on: state)
-        state = EndpointEnablementEvaluator.spawnLocalStack(state)
+        state = EndpointEnablementEvaluator.spawnLocalStack(
+            state,
+            healthReceipt: LocalStackHealthReceipt(
+                verified: true,
+                bindHost: "127.0.0.1",
+                port: state.spawner.selectedRuntime.defaultPort,
+                httpStatusCode: 200,
+                measuredLatencyMs: 2.1,
+                receiptSource: "ffi_in_process_probe_and_ledger"
+            )
+        )
         state = EndpointEnablementEvaluator.registerInSelfwareToml(state)
         XCTAssertEqual(state.routing.undoDepth, 2)
         XCTAssertEqual(state.routing.lastUndoToken, "swcfg_undo_0002")
@@ -304,7 +344,21 @@ final class EndpointEnablementStudioTests: XCTestCase {
         let vm = EndpointEnablementStudioViewModel(airGapHardLock: true)
         vm.scanEndpoints()
         XCTAssertEqual(vm.state.radarScanCount, 1)
+        // Without a live FFI client or /health receipt, spawnStack holds in .unverifiedNoReceipt
         vm.spawnStack()
+        XCTAssertFalse(vm.state.spawner.isRunning)
+        XCTAssertEqual(vm.state.spawner.healthState, .unverifiedNoReceipt)
+        // Supplying a real verified health receipt transitions spawner to .ready
+        vm.spawnStack(
+            explicitReceipt: LocalStackHealthReceipt(
+                verified: true,
+                bindHost: "127.0.0.1",
+                port: vm.state.spawner.selectedRuntime.defaultPort,
+                httpStatusCode: 200,
+                measuredLatencyMs: 1.85,
+                receiptSource: "ffi_in_process_probe_and_ledger"
+            )
+        )
         XCTAssertTrue(vm.state.spawner.isRunning)
         vm.connectOpenRouter()
         XCTAssertEqual(vm.state.openRouter.connectionStatus, .refusedAirGapBlocked)

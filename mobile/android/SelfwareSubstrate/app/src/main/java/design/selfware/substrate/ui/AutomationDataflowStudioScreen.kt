@@ -82,6 +82,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import design.selfware.substrate.bridge.PrivacyLedger
 import java.security.MessageDigest
 import java.util.Locale
 
@@ -1612,7 +1613,7 @@ object AutomationDataflowEngine {
                     else -> {
                         statusByNode[nodeId] = DryRunStepStatus.PASS
                         val kvTag = if (node.peakRamMb > 0) " · ${node.kvPrecision.displayLabel}" else ""
-                        reasonByNode[nodeId] = "Executed locally in ${node.peakRamMb} MB$kvTag."
+                        reasonByNode[nodeId] = "Dry-Run simulated locally in ${node.peakRamMb} MB$kvTag (foreground simulation only)."
                         ramByNode[nodeId] = node.peakRamMb
                         taintByNode[nodeId] = node.emittedTaint
                     }
@@ -1770,7 +1771,9 @@ data class AutomationDataflowStudioState(
     val showHeartbeatMarkdown: Boolean = false,
     val isCompactDrawerExpanded: Boolean = true,
     val isChromeCollapsed: Boolean = false,
-    val statusBanner: String = "SADG v1 ready · 4 permanent blueprints · ${AutomationDataflowTokens.ZERO_BYTES_CLOUD_NBSP}"
+    val statusBanner: String = "SADG v1 ready · ${design.selfware.substrate.bridge.SovereignBackgroundSchedulerTokens.MANUAL_FOREGROUND_ONLY_LABEL} · ${AutomationDataflowTokens.ZERO_BYTES_CLOUD_NBSP}",
+    val osSchedulerReceipt: design.selfware.substrate.bridge.SovereignOsSchedulerRegistrationReceipt =
+        design.selfware.substrate.bridge.SovereignOsSchedulerRegistrationReceipt.UNREGISTERED_MANUAL_ONLY
 ) {
     companion object {
         fun sampleDeterministicState(
@@ -1846,12 +1849,17 @@ data class AutomationDataflowStudioState(
 
     fun toggleGlobalKillSwitch(): AutomationDataflowStudioState {
         val next = !globalKillSwitchActive
+        val releasedNote = if (osSchedulerReceipt.hasSubmittedOsJob) {
+            "Global Kill-Switch released — ${osSchedulerReceipt.honestStatusLabel} (${AutomationDataflowTokens.ZERO_BYTES_CLOUD_NBSP})."
+        } else {
+            "Global Kill-Switch released — ${design.selfware.substrate.bridge.SovereignBackgroundSchedulerTokens.MANUAL_FOREGROUND_ONLY_LABEL} (${AutomationDataflowTokens.ZERO_BYTES_CLOUD_NBSP})."
+        }
         return copy(
             globalKillSwitchActive = next,
             statusBanner = if (next) {
-                "Global Kill-Switch ARMED — all crons & triggers paused unconditionally (ADG5)."
+                "Global Kill-Switch ON — all crons & triggers paused unconditionally (ADG5)."
             } else {
-                "Global Kill-Switch released — active flows armed locally (${AutomationDataflowTokens.ZERO_BYTES_CLOUD_NBSP})."
+                releasedNote
             }
         )
     }
@@ -2001,13 +2009,23 @@ data class AutomationDataflowStudioState(
 fun AutomationDataflowStudioScreen(
     initialState: AutomationDataflowStudioState = AutomationDataflowStudioState.sampleDeterministicState(),
     onClose: (() -> Unit)? = null,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    hasMeasuredZeroEgressReceipt: Boolean = false,
+    ledgerSnapshot: PrivacyLedgerSnapshot? = null,
+    privacyLedger: PrivacyLedger? = null
 ) {
     var state by remember { mutableStateOf(initialState) }
     val isLargeFont = LocalDensity.current.fontScale >= 1.5f
     val activeGraph = state.activeGraph
     val manifest = state.activeRequirements
     val trace = state.activeDryRun
+    val egressBadge = resolveHonestZeroEgressBadge(
+        hasMeasuredZeroEgressReceipt = hasMeasuredZeroEgressReceipt,
+        ledgerSnapshot = ledgerSnapshot,
+        privacyLedger = privacyLedger,
+        verifiedLabel = MEASURED_ZERO_BYTES_NBSP,
+        unmeasuredLabel = UNMEASURED_ZERO_BYTES_CLOUD_NBSP
+    )
 
     // Lifecycle-scoped FLAG_SECURE whenever sensitive L3 wallet/treasury flow is open
     FlagSecureEffect(enabled = activeGraph.isSensitiveWalletFlow)
@@ -2026,6 +2044,7 @@ fun AutomationDataflowStudioScreen(
                 SadgHeaderSection(
                     state = state,
                     isLargeFont = isLargeFont,
+                    egressBadge = egressBadge,
                     onClose = onClose,
                     onToggleKillSwitch = { state = state.toggleGlobalKillSwitch() },
                     onSelectGraph = { id -> state = state.selectGraph(id) }
@@ -2067,6 +2086,7 @@ fun AutomationDataflowStudioScreen(
                                 state = state,
                                 trace = trace,
                                 isLargeFont = isLargeFont,
+                                egressBadge = egressBadge,
                                 onSelectNode = { id -> state = state.copy(selectedNodeId = id) },
                                 onTogglePause = { state = state.toggleActiveGraphPaused() },
                                 onClone = { state = state.cloneActiveGraph() },
@@ -2089,6 +2109,8 @@ fun AutomationDataflowStudioScreen(
                                 manifest = manifest,
                                 trace = trace,
                                 isLargeFont = isLargeFont,
+                                egressBadge = egressBadge,
+                                hasMeasuredZeroEgressReceipt = egressBadge.isMeasuredVerified,
                                 onStateChange = { state = it }
                             )
                         }
@@ -2098,6 +2120,7 @@ fun AutomationDataflowStudioScreen(
                         state = state,
                         trace = trace,
                         isLargeFont = isLargeFont,
+                        egressBadge = egressBadge,
                         onSelectNode = { id -> state = state.copy(selectedNodeId = id) },
                         onTogglePause = { state = state.toggleActiveGraphPaused() },
                         onClone = { state = state.cloneActiveGraph() },
@@ -2115,6 +2138,8 @@ fun AutomationDataflowStudioScreen(
                         manifest = manifest,
                         trace = trace,
                         isLargeFont = isLargeFont,
+                        egressBadge = egressBadge,
+                        hasMeasuredZeroEgressReceipt = egressBadge.isMeasuredVerified,
                         onStateChange = { state = it }
                     )
                 }
@@ -2124,6 +2149,7 @@ fun AutomationDataflowStudioScreen(
                 state = state,
                 trace = trace,
                 isLargeFont = isLargeFont,
+                egressBadge = egressBadge,
                 onToggleChrome = { state = state.copy(isChromeCollapsed = !state.isChromeCollapsed) },
                 onClose = onClose
             )
@@ -2136,6 +2162,7 @@ fun AutomationDataflowStudioScreen(
 private fun SadgHeaderSection(
     state: AutomationDataflowStudioState,
     isLargeFont: Boolean,
+    egressBadge: HonestZeroEgressBadgeSpec,
     onClose: (() -> Unit)?,
     onToggleKillSwitch: () -> Unit,
     onSelectGraph: (String) -> Unit
@@ -2171,12 +2198,12 @@ private fun SadgHeaderSection(
                     }
                 }
                 Text(
-                    text = ltrToken("SADG v1 · Typed DAG · 4-bit KV Locked · ${AutomationDataflowTokens.ZERO_BYTES_CLOUD_NBSP}"),
+                    text = ltrToken("SADG v1 · Typed DAG · 4-bit KV Locked · ${egressBadge.label}"),
                     fontFamily = FontFamily.Monospace,
                     fontSize = 11.sp,
                     color = SelfwareColors.TextMuted
                 )
-                HonestStatusBadge(AutomationDataflowTokens.ZERO_BYTES_CLOUD_NBSP, HonestStatusLevel.VERIFIED)
+                HonestStatusBadge(egressBadge.label, egressBadge.level)
             }
         } else {
             Row(
@@ -2193,13 +2220,13 @@ private fun SadgHeaderSection(
                         modifier = Modifier.semantics { heading() }
                     )
                     Text(
-                        text = ltrToken("SADG v1 · Typed DAG · 4-bit KV Locked · ${AutomationDataflowTokens.ZERO_BYTES_CLOUD_NBSP}"),
+                        text = ltrToken("SADG v1 · Typed DAG · 4-bit KV Locked · ${egressBadge.label}"),
                         fontFamily = FontFamily.Monospace,
                         fontSize = 11.sp,
                         color = SelfwareColors.TextMuted
                     )
                 }
-                HonestStatusBadge(AutomationDataflowTokens.ZERO_BYTES_CLOUD_NBSP, HonestStatusLevel.VERIFIED)
+                HonestStatusBadge(egressBadge.label, egressBadge.level)
                 if (onClose != null) {
                     IconButton(
                         onClick = onClose,
@@ -2210,6 +2237,11 @@ private fun SadgHeaderSection(
                 }
             }
         }
+
+        HonestStatusBadge(
+            state.osSchedulerReceipt.honestStatusLabel,
+            if (state.osSchedulerReceipt.isOsRegistered) HonestStatusLevel.VERIFIED else HonestStatusLevel.INFO
+        )
 
         // Global Kill-Switch Button ("Pause All Cron & Triggers")
         Surface(
@@ -2345,6 +2377,7 @@ private fun SadgGraphCanvasCard(
     state: AutomationDataflowStudioState,
     trace: DryRunTraceReport,
     isLargeFont: Boolean,
+    egressBadge: HonestZeroEgressBadgeSpec,
     onSelectNode: (String) -> Unit,
     onTogglePause: () -> Unit,
     onClone: () -> Unit,
@@ -2456,7 +2489,7 @@ private fun SadgGraphCanvasCard(
                         verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         outgoing.forEach { edge ->
-                            SadgWireBadge(edge = edge, edgeTrace = trace.traceForEdge(edge.id))
+                            SadgWireBadge(edge = edge, edgeTrace = trace.traceForEdge(edge.id), egressBadge = egressBadge)
                         }
                     }
                 }
@@ -2591,7 +2624,11 @@ private fun SadgNodeRow(
 }
 
 @Composable
-private fun SadgWireBadge(edge: DataFlowEdge, edgeTrace: DryRunEdgeTrace?) {
+private fun SadgWireBadge(
+    edge: DataFlowEdge,
+    edgeTrace: DryRunEdgeTrace?,
+    egressBadge: HonestZeroEgressBadgeSpec
+) {
     val status = edgeTrace?.status ?: DryRunStepStatus.PASS
     val wireColor = sadgStatusColor(status)
     val inkLevel = when {
@@ -2609,7 +2646,7 @@ private fun SadgWireBadge(edge: DataFlowEdge, edgeTrace: DryRunEdgeTrace?) {
     ) {
         Icon(Icons.Default.ArrowDownward, contentDescription = null, tint = wireColor, modifier = Modifier.size(14.dp))
         Text(
-            text = ltrToken("${edge.wireBadgeText} · ${AutomationDataflowTokens.ZERO_BYTES_CLOUD_NBSP}"),
+            text = ltrToken("${edge.wireBadgeText} · ${egressBadge.label}"),
             fontFamily = FontFamily.Monospace,
             fontSize = 11.sp,
             fontWeight = FontWeight.SemiBold,
@@ -2625,11 +2662,16 @@ private fun SadgRightInspectorColumn(
     manifest: AutomationRequirementsManifest,
     trace: DryRunTraceReport,
     isLargeFont: Boolean,
+    egressBadge: HonestZeroEgressBadgeSpec,
+    hasMeasuredZeroEgressReceipt: Boolean,
     onStateChange: (AutomationDataflowStudioState) -> Unit
 ) {
     val graph = state.activeGraph
     val node = state.activeNode ?: graph.nodes.first()
     val nodeTrace = trace.traceForNode(node.id)
+    val graphCloudBytes = graph.nodes.sumOf { it.cloudEgressBytes.toLong().coerceAtLeast(0L) }
+    val graphBiometricBytes = graph.nodes.sumOf { it.biometricEgressBytes.toLong().coerceAtLeast(0L) }
+    val graphSeedBytes = graph.nodes.sumOf { it.seedEgressBytes.toLong().coerceAtLeast(0L) }
 
     // 1. Live Node Inspector
     SadgSectionCard(borderColor = SelfwareColors.Accent.copy(alpha = 0.55f)) {
@@ -2824,9 +2866,39 @@ private fun SadgRightInspectorColumn(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                HonestStatusBadge(AutomationDataflowTokens.ZERO_BYTES_CLOUD_NBSP, HonestStatusLevel.VERIFIED)
-                HonestStatusBadge(AutomationDataflowTokens.ZERO_BYTES_BIOMETRIC_NBSP, HonestStatusLevel.VERIFIED)
-                HonestStatusBadge(AutomationDataflowTokens.ZERO_BYTES_SEED_NBSP, HonestStatusLevel.VERIFIED)
+                if (graphCloudBytes > 0L) {
+                    HonestStatusBadge("${formatNonBreakingBytes(graphCloudBytes)} Cloud", HonestStatusLevel.BLOCKED)
+                } else {
+                    HonestStatusBadge(egressBadge.label, egressBadge.level)
+                }
+                when {
+                    graphBiometricBytes > 0L -> HonestStatusBadge(
+                        "${formatNonBreakingBytes(graphBiometricBytes)} Biometric",
+                        HonestStatusLevel.BLOCKED
+                    )
+                    hasMeasuredZeroEgressReceipt -> HonestStatusBadge(
+                        "Measured ${AutomationDataflowTokens.ZERO_BYTES_BIOMETRIC_NBSP}",
+                        HonestStatusLevel.VERIFIED
+                    )
+                    else -> HonestStatusBadge(
+                        "${AutomationDataflowTokens.ZERO_BYTES_BIOMETRIC_NBSP} (Unmeasured)",
+                        HonestStatusLevel.PARTIAL
+                    )
+                }
+                when {
+                    graphSeedBytes > 0L -> HonestStatusBadge(
+                        "${formatNonBreakingBytes(graphSeedBytes)} Seed",
+                        HonestStatusLevel.BLOCKED
+                    )
+                    hasMeasuredZeroEgressReceipt -> HonestStatusBadge(
+                        "Measured ${AutomationDataflowTokens.ZERO_BYTES_SEED_NBSP}",
+                        HonestStatusLevel.VERIFIED
+                    )
+                    else -> HonestStatusBadge(
+                        "${AutomationDataflowTokens.ZERO_BYTES_SEED_NBSP} (Unmeasured)",
+                        HonestStatusLevel.PARTIAL
+                    )
+                }
                 HonestStatusBadge("Cooldown >= ${manifest.cooldownFloorSeconds}s", HonestStatusLevel.INFO)
                 if (manifest.reversibleUndoGuaranteed) {
                     HonestStatusBadge("Reversible Undo", HonestStatusLevel.VERIFIED)
@@ -3001,6 +3073,7 @@ private fun SadgBottomCapsuleBar(
     state: AutomationDataflowStudioState,
     trace: DryRunTraceReport,
     isLargeFont: Boolean,
+    egressBadge: HonestZeroEgressBadgeSpec,
     onToggleChrome: () -> Unit,
     onClose: (() -> Unit)?
 ) {
@@ -3025,7 +3098,7 @@ private fun SadgBottomCapsuleBar(
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(dotColor))
                     Text(
-                        text = ltrToken("${state.activeGraph.blueprintId.shortTitle} · ${AutomationDataflowTokens.ZERO_BYTES_NBSP}"),
+                        text = ltrToken("${state.activeGraph.blueprintId.shortTitle} · ${egressBadge.label}"),
                         fontFamily = FontFamily.Monospace,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Bold,
@@ -3050,7 +3123,7 @@ private fun SadgBottomCapsuleBar(
             ) {
                 Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(dotColor))
                 Text(
-                    text = ltrToken("${state.activeGraph.blueprintId.shortTitle} · ${AutomationDataflowTokens.ZERO_BYTES_NBSP}"),
+                    text = ltrToken("${state.activeGraph.blueprintId.shortTitle} · ${egressBadge.label}"),
                     fontFamily = FontFamily.Monospace,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Bold,

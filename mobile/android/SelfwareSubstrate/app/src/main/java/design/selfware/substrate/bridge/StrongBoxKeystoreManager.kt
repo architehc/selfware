@@ -1013,41 +1013,177 @@ class StrongBoxKeystoreManager(
         return SocialByoTokenKeystoreStore(context).deleteToken()
     }
 
+    data class KeystoreWipeVerificationReport(
+        val ok: Boolean,
+        val keystoreVerifiedEmpty: Boolean,
+        val remainingAliases: List<String>,
+        val remainingWrappedFiles: List<String>,
+        val failureReason: String? = null
+    )
+
     /**
-     * 1-tap Account Shred / Delete All Hardware Keys: wipes the vault wrapping key, Social Airlock
-     * BYO key, remote approval signing keys (`APPROVAL_SIGN_KEY_ALIAS` + `MESH_BIOMETRIC_KEY_ALIAS`),
-     * and any Post-Quantum identity key aliases (`design.selfware.substrate.*`) along with all
-     * wrapped `.gcm` blobs in `noBackupFilesDir`.
+     * Canonical list of all AndroidKeyStore aliases managed anywhere across `mobile/android/SelfwareSubstrate`
+     * (including `AndroidBiometricGateManager.BIOMETRIC_KEY_ALIAS` and custom `keyAlias` instances).
      */
-    fun deleteAllHardwareKeys(): Boolean = withProvisioningLock(lockDir) {
-        val vaultDeleted = deleteVaultKey()
-        val socialDeleted = deleteSocialByoToken()
-        val pqFilesDeleted = listOf(
+    fun managedKeystoreAliases(): Set<String> = linkedSetOf(
+        keyAlias,
+        KEY_ALIAS,
+        MESH_BIOMETRIC_KEY_ALIAS,
+        APPROVAL_SIGN_KEY_ALIAS,
+        PQ_KEM_KEY_ALIAS,
+        PQ_DSA_KEY_ALIAS,
+        PQ_ATTESTATION_KEY_ALIAS,
+        SocialByoTokenKeystoreStore.SOCIAL_BYO_KEY_ALIAS,
+        BIOMETRIC_GATE_KEY_ALIAS
+    )
+
+    /**
+     * Canonical list of all wrapped key/seed/receipt artifacts stored under `noBackupFilesDir`.
+     */
+    fun managedNoBackupArtifactFiles(): List<File> {
+        val baseDir = wrappedKeyFile.parentFile ?: context.noBackupFilesDir
+        val names = linkedSetOf(
+            wrappedKeyFilename,
+            "$wrappedKeyFilename.tmp",
+            "$wrappedKeyFilename.provenance",
+            "$wrappedKeyFilename.provenance.tmp",
+            WRAPPED_KEY_FILENAME,
+            "$WRAPPED_KEY_FILENAME.tmp",
+            "$WRAPPED_KEY_FILENAME.provenance",
+            "$WRAPPED_KEY_FILENAME.provenance.tmp",
+            "selfware_vault_key_pending.gcm",
+            "selfware_vault_key_pending.gcm.tmp",
+            "selfware_vault_key_pending.gcm.provenance",
+            "selfware_vault_key_pending.gcm.provenance.tmp",
+            SocialByoTokenKeystoreStore.SOCIAL_BYO_FILENAME,
+            "${SocialByoTokenKeystoreStore.SOCIAL_BYO_FILENAME}.tmp",
             "selfware_pq_kem_seed_v2.gcm",
             "selfware_pq_kem_seed_v2.gcm.tmp",
             "selfware_pq_dsa_seed_v2.gcm",
-            "selfware_pq_dsa_seed_v2.gcm.tmp"
-        ).all { name -> overwriteAndDelete(File(context.noBackupFilesDir, name)) }
+            "selfware_pq_dsa_seed_v2.gcm.tmp",
+            "sovereign_os_job_wake_receipt.json",
+            "sovereign_os_job_wake_receipt.json.tmp"
+        )
+        return names.map { File(baseDir, it) }
+    }
 
-        val aliasesDeleted = runCatching {
-            val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-            val extraAliases = listOf(
-                PQ_KEM_KEY_ALIAS,
-                PQ_DSA_KEY_ALIAS,
-                PQ_ATTESTATION_KEY_ALIAS,
-                APPROVAL_SIGN_KEY_ALIAS,
-                MESH_BIOMETRIC_KEY_ALIAS,
-                SocialByoTokenKeystoreStore.SOCIAL_BYO_KEY_ALIAS
-            )
-            for (alias in extraAliases) {
-                if (keyStore.containsAlias(alias)) {
-                    keyStore.deleteEntry(alias)
+    /**
+     * 1-tap Account Shred / Delete All Hardware Keys (Fail-Closed):
+     * Wipes the vault wrapping key, Social Airlock BYO key, remote approval signing keys
+     * (`APPROVAL_SIGN_KEY_ALIAS` + `MESH_BIOMETRIC_KEY_ALIAS`), `BIOMETRIC_GATE_KEY_ALIAS`,
+     * all Post-Quantum identity key aliases, and any additional `design.selfware.substrate.*`
+     * keystore entries, verifies `keyStore.containsAlias(alias) == false` for EVERY alias,
+     * and zero-overwrites + unlinks all wrapped `.gcm` / `.tmp` / `.provenance` blobs in `noBackupFilesDir`.
+     */
+    fun deleteAllHardwareKeysDetailed(
+        keyStoreProvider: () -> KeyStore = { KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) } }
+    ): KeystoreWipeVerificationReport = withProvisioningLock(lockDir) {
+        val vaultFilesDeleted = deleteVaultKeyFilesOnlyLocked()
+        val socialDeleted = runCatching { deleteSocialByoToken() }.getOrDefault(false)
+        val targets = managedNoBackupArtifactFiles()
+        for (target in targets) {
+            overwriteAndDelete(target)
+        }
+        // Sweep any stray *.gcm / *.gcm.tmp / *.provenance files directly in noBackupFilesDir
+        runCatching {
+            context.noBackupFilesDir.listFiles()?.forEach { f ->
+                if (f.isFile && (
+                        f.name.endsWith(".gcm") ||
+                            f.name.endsWith(".gcm.tmp") ||
+                            f.name.endsWith(".provenance") ||
+                            f.name.endsWith(".provenance.tmp")
+                        )
+                ) {
+                    overwriteAndDelete(f)
                 }
             }
-            extraAliases.none { keyStore.containsAlias(it) }
-        }.getOrDefault(false)
+        }
+        val remainingFiles = buildList {
+            for (target in targets) {
+                if (target.exists()) add(target.name)
+            }
+            context.noBackupFilesDir.listFiles()?.forEach { f ->
+                if (f.isFile && f.name !in this && (
+                        f.name.endsWith(".gcm") ||
+                            f.name.endsWith(".gcm.tmp") ||
+                            f.name.endsWith(".provenance") ||
+                            f.name.endsWith(".provenance.tmp")
+                        )
+                ) {
+                    add(f.name)
+                }
+            }
+        }
 
-        vaultDeleted && socialDeleted && pqFilesDeleted && aliasesDeleted
+        val remainingAliases = mutableListOf<String>()
+        var keystoreError: String? = null
+        val keystoreVerifiedEmpty = try {
+            val keyStore = keyStoreProvider()
+            val aliasesToWipe = LinkedHashSet<String>(managedKeystoreAliases())
+            runCatching {
+                val enumeration = keyStore.aliases()
+                while (enumeration != null && enumeration.hasMoreElements()) {
+                    val discovered = enumeration.nextElement()
+                    if (discovered != null && discovered.startsWith(SELFWARE_ALIAS_PREFIX)) {
+                        aliasesToWipe.add(discovered)
+                    }
+                }
+            }
+            for (alias in aliasesToWipe) {
+                runCatching {
+                    if (keyStore.containsAlias(alias)) {
+                        keyStore.deleteEntry(alias)
+                    }
+                }.onFailure { err ->
+                    if (keystoreError == null) {
+                        keystoreError = err.message ?: err.javaClass.simpleName
+                    }
+                }
+            }
+            for (alias in aliasesToWipe) {
+                val stillPresent = runCatching { keyStore.containsAlias(alias) }.getOrDefault(true)
+                if (stillPresent) {
+                    remainingAliases.add(alias)
+                }
+            }
+            keystoreError == null && remainingAliases.isEmpty()
+        } catch (err: Throwable) {
+            keystoreError = err.message ?: err.javaClass.simpleName
+            remainingAliases.addAll(managedKeystoreAliases())
+            false
+        }
+
+        val filesOk = vaultFilesDeleted && (socialDeleted || remainingFiles.none { it.startsWith("selfware_social_byo") }) && remainingFiles.isEmpty()
+        val overallOk = keystoreVerifiedEmpty && filesOk
+        val reason = when {
+            overallOk -> null
+            !keystoreVerifiedEmpty && remainingFiles.isNotEmpty() ->
+                "Hardware Keystore Deletion Failed (remaining aliases: ${remainingAliases.joinToString(",")}) and Residual Key Files Remain (${remainingFiles.joinToString(",")})"
+            !keystoreVerifiedEmpty ->
+                "Hardware Keystore Deletion Failed${keystoreError?.let { ": $it" }.orEmpty()}${if (remainingAliases.isNotEmpty()) " (remaining: ${remainingAliases.joinToString(",")})" else ""}"
+            else ->
+                "Residual Wrapped Key Files Remain (${remainingFiles.joinToString(",")})"
+        }
+        KeystoreWipeVerificationReport(
+            ok = overallOk,
+            keystoreVerifiedEmpty = keystoreVerifiedEmpty,
+            remainingAliases = remainingAliases,
+            remainingWrappedFiles = remainingFiles,
+            failureReason = reason
+        )
+    }
+
+    fun deleteAllHardwareKeys(): Boolean = deleteAllHardwareKeysDetailed().ok
+
+    private fun deleteVaultKeyFilesOnlyLocked(): Boolean {
+        val file = wrappedKeyFile
+        val tmpFile = File(file.parentFile ?: context.noBackupFilesDir, "$wrappedKeyFilename.tmp")
+        val marker = provenanceMarkerFile
+        val markerTmp = File(marker.parentFile ?: context.noBackupFilesDir, "${marker.name}.tmp")
+        return overwriteAndDelete(file) &&
+            overwriteAndDelete(tmpFile) &&
+            overwriteAndDelete(marker) &&
+            overwriteAndDelete(markerTmp)
     }
 
     /**
@@ -1326,12 +1462,15 @@ class StrongBoxKeystoreManager(
 
     companion object {
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
-        private const val KEY_ALIAS = "design.selfware.substrate.vault.wrap.v1"
+        const val SELFWARE_ALIAS_PREFIX = "design.selfware.substrate."
+        const val DEFAULT_VAULT_WRAP_KEY_ALIAS = "design.selfware.substrate.vault.wrap.v1"
+        private const val KEY_ALIAS = DEFAULT_VAULT_WRAP_KEY_ALIAS
         const val MESH_BIOMETRIC_KEY_ALIAS = "design.selfware.substrate.mesh.biometric.p256.v1"
         const val APPROVAL_SIGN_KEY_ALIAS = "design.selfware.substrate.control.approval.ec.v1"
         const val PQ_KEM_KEY_ALIAS = "design.selfware.substrate.pq.kem.v2"
         const val PQ_DSA_KEY_ALIAS = "design.selfware.substrate.pq.dsa.v2"
         const val PQ_ATTESTATION_KEY_ALIAS = "design.selfware.substrate.pq.attest.v2"
+        const val BIOMETRIC_GATE_KEY_ALIAS = "design.selfware.substrate.biometric.gate.v1"
         const val ANDROID_KEY_ATTESTATION_FORMAT_V1 = "android_key_attestation_x509_v1"
         const val ANDROID_KEY_ATTESTATION_OID = "1.3.6.1.4.1.11129.2.1.17"
         const val ATTESTATION_SECURITY_LEVEL_SOFTWARE = 0

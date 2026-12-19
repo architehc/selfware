@@ -369,6 +369,7 @@ pub fn run_selfware(
     log_path: &Path,
     result_dir: &Path,
 ) -> Result<RunOutcome> {
+    crate::boot::offline_fallback::ensure_endpoint_allowed_in_offline_mode(endpoint)?;
     crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(result_dir)
         .with_context(|| format!("validating result dir {}", result_dir.display()))?;
     std::fs::create_dir_all(result_dir)
@@ -391,6 +392,9 @@ pub fn run_selfware(
     // reach its model endpoint; drop the operator's other secrets. The explicit
     // SELFWARE_* .env() calls below still set the bench-specific vars.
     apply_env_allowlist(&mut cmd);
+    if crate::boot::offline_fallback::is_process_offline_mode() {
+        cmd.arg("--offline").env("SELFWARE_OFFLINE", "1");
+    }
     cmd.arg("-p")
         .arg(prompt)
         .arg("-C")
@@ -450,13 +454,18 @@ fn write_bench_selfware_config(path: &Path, endpoint: &str, alias: &str) -> Resu
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(parent)?;
+    let offline_line = if crate::boot::offline_fallback::is_process_offline_mode() {
+        "offline_mode = true\n"
+    } else {
+        ""
+    };
     let content = format!(
         "endpoint = {}\n\
          model = {}\n\
          temperature = 0.7\n\
          max_tokens = 32768\n\n\
          [agent]\n\
-         native_function_calling = false\n\
+         {offline_line}native_function_calling = false\n\
          streaming = true\n\
          read_loop_policy = \"force_mutation\"\n\
          disable_turn_artifacts = false\n",
@@ -584,6 +593,9 @@ pub fn clone_instance(repo: &str, base_commit: &str, dest: &Path) -> Result<()> 
         );
     }
 
+    let url = format!("https://github.com/{}.git", repo);
+    crate::boot::offline_fallback::ensure_endpoint_allowed_in_offline_mode(&url)?;
+
     if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
         crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(parent)
             .with_context(|| format!("validating {}", parent.display()))?;
@@ -601,8 +613,6 @@ pub fn clone_instance(repo: &str, base_commit: &str, dest: &Path) -> Result<()> 
         crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(parent)
             .with_context(|| format!("re-validating {}", parent.display()))?;
     }
-
-    let url = format!("https://github.com/{}.git", repo);
 
     use crate::safety::git_exec::{GitScope, SanitizedGitExt};
     // First strategy: init + fetch a single SHA.
@@ -741,5 +751,37 @@ mod symlink_safety_tests {
             std::fs::read(&outside_file).unwrap(),
             b"OUTSIDE_LOG_SENTINEL"
         );
+    }
+
+    #[test]
+    fn a_p2_21_swebench_harness_refuses_remote_endpoint_and_github_clone_in_offline_mode() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _offline = crate::boot::offline_fallback::ScopedProcessOfflineMode::enter(true);
+
+        let clone_err = clone_instance(
+            "architehc/selfware",
+            "0123456789abcdef0123456789abcdef01234567",
+            &tmp.path().join("cloned"),
+        )
+        .expect_err("GitHub clone must fail closed in --offline mode");
+        assert!(clone_err.to_string().contains("offline_egress_blocked"));
+        assert!(!tmp.path().join("cloned").exists());
+
+        let workdir = tmp.path().join("work");
+        let res_dir = tmp.path().join("res");
+        std::fs::create_dir_all(&workdir).unwrap();
+        std::fs::create_dir_all(&res_dir).unwrap();
+        let run_err = run_selfware(
+            Path::new("/usr/bin/true"),
+            &workdir,
+            "noop",
+            "q1",
+            "https://api.example.com/v1",
+            Duration::from_secs(2),
+            &res_dir.join("agent.log"),
+            &res_dir,
+        )
+        .expect_err("remote endpoint must fail closed in --offline mode");
+        assert!(run_err.to_string().contains("offline_egress_blocked"));
     }
 }

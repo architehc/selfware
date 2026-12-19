@@ -330,6 +330,219 @@ pub fn build_approval_decision_transcript(
     format!("{approval_id}:{digest}:{dec}:{timestamp_ms}:{modality}")
 }
 
+/// Build the canonical transcript signed by a paired device's transport Ed25519 key
+/// during `POST /api/mesh/pair` to enroll its dedicated hardware-biometric P-256 public key.
+pub fn build_biometric_key_bind_transcript(
+    device_id: &str,
+    device_public_key_hex: &str,
+    biometric_pubkey_hex: &str,
+    timestamp_ms: u64,
+) -> String {
+    let dev = device_id.trim();
+    let pk = device_public_key_hex.trim().to_ascii_lowercase();
+    let bio_pk = biometric_pubkey_hex.trim().to_ascii_lowercase();
+    format!("selfware-mesh-biometric-bind:v1:{dev}:{pk}:{bio_pk}:{timestamp_ms}")
+}
+
+/// Build the canonical transcript signed by the paired device's dedicated hardware-biometric
+/// NIST P-256 key (Secure Enclave / StrongBox) over the server-issued `biometric_challenge_nonce`
+/// for `POST /api/mesh/approvals/:id/decide` (`1:1` with Desktop `device_mesh.rs`).
+pub fn build_biometric_assertion_transcript(
+    device_id: &str,
+    approval_id: &str,
+    biometric_challenge_nonce: &str,
+    payload_sha256: &str,
+    decision: &str,
+    timestamp_ms: u64,
+    biometric_modality: &str,
+) -> String {
+    let dev = device_id.trim();
+    let appr = approval_id.trim();
+    let nonce = biometric_challenge_nonce.trim().to_ascii_lowercase();
+    let digest = payload_sha256.trim().to_ascii_lowercase();
+    let dec = decision.trim().to_ascii_lowercase();
+    let modality = biometric_modality.trim().to_ascii_lowercase();
+    format!(
+        "selfware-mesh-biometric-assertion:v1:{dev}:{appr}:{nonce}:{digest}:{dec}:{timestamp_ms}:{modality}"
+    )
+}
+
+/// Build the authoritative 11-field canonical v1 transcript signed by the desktop mesh hub's
+/// Ed25519 identity key over every security-relevant field of a staged `PendingApprovalCard`
+/// (`1:1` with Desktop `src/evolve/server/device_mesh.rs:build_approval_card_transcript`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_approval_card_transcript(
+    hub_id: &str,
+    approval_id: &str,
+    tool_name: &str,
+    risk_label: &str,
+    summary: &str,
+    diff_or_preview: &str,
+    payload_sha256: &str,
+    biometric_challenge_nonce: &str,
+    toctou_mode: MeshApprovalToctouMode,
+    created_at_ms: u64,
+    expires_at_ms: u64,
+) -> String {
+    let summary_sha = sha256_hex(summary.as_bytes());
+    let preview_sha = sha256_hex(diff_or_preview.as_bytes());
+    let payload_digest = payload_sha256.trim().to_ascii_lowercase();
+    let nonce = biometric_challenge_nonce.trim().to_ascii_lowercase();
+    format!(
+        "selfware-mesh-approval-card:v1:{}:{}:{}:{}:{summary_sha}:{preview_sha}:{payload_digest}:{nonce}:{}:{created_at_ms}:{expires_at_ms}",
+        hub_id.trim(),
+        approval_id.trim(),
+        tool_name.trim(),
+        risk_label.trim(),
+        toctou_mode.as_str(),
+    )
+}
+
+/// Build the authoritative canonical v1 transcript signed by the desktop mesh hub's Ed25519
+/// identity key over the `GET /api/mesh/approvals` poll response envelope
+/// (`1:1` with Desktop `src/evolve/server/device_mesh.rs:build_poll_approvals_response_transcript`).
+pub fn build_poll_approvals_response_transcript(
+    hub_id: &str,
+    device_id: &str,
+    request_timestamp_ms: u64,
+    cards_digest_sha256: &str,
+) -> String {
+    let digest = cards_digest_sha256.trim().to_ascii_lowercase();
+    format!(
+        "selfware-mesh-approvals-list:v1:{}:{}:{request_timestamp_ms}:{digest}",
+        hub_id.trim(),
+        device_id.trim(),
+    )
+}
+
+/// Build the authoritative 7-field canonical v1 transcript signed by the desktop mesh hub's
+/// Ed25519 identity key in `POST /api/mesh/approvals/:id/decide` acknowledgment responses
+/// (`1:1` with Desktop `src/evolve/server/device_mesh.rs:build_approval_decide_ack_transcript`).
+pub fn build_approval_decide_ack_transcript(
+    hub_id: &str,
+    approval_id: &str,
+    device_id: &str,
+    decision: &str,
+    payload_sha256: &str,
+    biometric_challenge_nonce: &str,
+    server_commit_timestamp_ms: u64,
+) -> String {
+    let dec_lower = decision.trim().to_ascii_lowercase();
+    let dec = match dec_lower.as_str() {
+        "once" | "approve_once" => "once",
+        "deny" | "reject" => "deny",
+        other => other,
+    };
+    let digest = payload_sha256.trim().to_ascii_lowercase();
+    let nonce = biometric_challenge_nonce.trim().to_ascii_lowercase();
+    format!(
+        "selfware-mesh-approval-decide-ack:v1:{}:{}:{}:{dec}:{digest}:{nonce}:{server_commit_timestamp_ms}",
+        hub_id.trim(),
+        approval_id.trim(),
+        device_id.trim(),
+    )
+}
+
+/// Build the authoritative canonical v1 TOCTOU-binding transcript signed by the desktop mesh hub's
+/// Ed25519 identity key (`desktop_toctou_signature_hex`) over `/decide` TOCTOU mode and
+/// verification booleans (`1:1` with Desktop `build_approval_decide_ack_toctou_transcript`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_approval_decide_ack_toctou_transcript(
+    hub_id: &str,
+    approval_id: &str,
+    device_id: &str,
+    decision: &str,
+    payload_sha256: &str,
+    biometric_challenge_nonce: &str,
+    toctou_mode: MeshApprovalToctouMode,
+    toctou_verified: bool,
+    workspace_toctou_verified: bool,
+    closure_toctou_verified: bool,
+    biometric_verified: bool,
+    server_commit_timestamp_ms: u64,
+) -> String {
+    let dec_lower = decision.trim().to_ascii_lowercase();
+    let dec = match dec_lower.as_str() {
+        "once" | "approve_once" => "once",
+        "deny" | "reject" => "deny",
+        other => other,
+    };
+    let digest = payload_sha256.trim().to_ascii_lowercase();
+    let nonce = biometric_challenge_nonce.trim().to_ascii_lowercase();
+    format!(
+        "selfware-mesh-approval-decide-ack-toctou:v1:{}:{}:{}:{dec}:{digest}:{nonce}:{}:{toctou_verified}:{workspace_toctou_verified}:{closure_toctou_verified}:{biometric_verified}:{server_commit_timestamp_ms}",
+        hub_id.trim(),
+        approval_id.trim(),
+        device_id.trim(),
+        toctou_mode.as_str(),
+    )
+}
+
+/// Legacy compatibility builder retained for FFI signature stability; rejected by
+/// [`parse_and_verify_signed_mesh_decide_response`], which requires Desktop's full canonical
+/// [`build_approval_decide_ack_transcript`] (`hub_id` + `biometric_challenge_nonce`).
+pub fn build_decide_ack_transcript(
+    device_id: &str,
+    approval_id: &str,
+    decision: &str,
+    payload_sha256: &str,
+    decided_at_ms: u64,
+) -> String {
+    let dev = device_id.trim();
+    let appr = approval_id.trim();
+    let dec_lower = decision.trim().to_ascii_lowercase();
+    let dec = match dec_lower.as_str() {
+        "once" | "approve_once" => "once",
+        "deny" | "reject" => "deny",
+        other => other,
+    };
+    let digest = payload_sha256.trim().to_ascii_lowercase();
+    format!("selfware-mesh-decide-ack:v1:{dev}:{appr}:{dec}:{digest}:{decided_at_ms}")
+}
+
+/// Legacy compatibility builder retained for FFI signature stability; rejected by
+/// [`parse_and_verify_signed_mesh_decide_response`], which requires Desktop's full canonical
+/// [`build_approval_decide_ack_transcript`] and [`build_approval_decide_ack_toctou_transcript`].
+pub fn build_decide_ack_transcript_with_toctou(
+    device_id: &str,
+    approval_id: &str,
+    decision: &str,
+    payload_sha256: &str,
+    toctou_mode: MeshApprovalToctouMode,
+    decided_at_ms: u64,
+) -> String {
+    let dev = device_id.trim();
+    let appr = approval_id.trim();
+    let dec_lower = decision.trim().to_ascii_lowercase();
+    let dec = match dec_lower.as_str() {
+        "once" | "approve_once" => "once",
+        "deny" | "reject" => "deny",
+        other => other,
+    };
+    let digest = payload_sha256.trim().to_ascii_lowercase();
+    let mode = toctou_mode.as_str();
+    format!("selfware-mesh-decide-ack:v1:{dev}:{appr}:{dec}:{digest}:{mode}:{decided_at_ms}")
+}
+
+/// Legacy 6-field compatibility builder retained for FFI signature stability; rejected by
+/// [`parse_and_verify_mesh_pending_approval_card`], which strictly requires Desktop's full
+/// 11-field [`build_approval_card_transcript`].
+pub fn build_pending_approval_card_transcript(
+    approval_id: &str,
+    tool_name: &str,
+    payload_sha256: &str,
+    biometric_challenge_nonce: &str,
+    toctou_mode: MeshApprovalToctouMode,
+    created_at_ms: u64,
+) -> String {
+    let appr = approval_id.trim();
+    let tool = tool_name.trim();
+    let digest = payload_sha256.trim().to_ascii_lowercase();
+    let nonce = biometric_challenge_nonce.trim().to_ascii_lowercase();
+    let mode = toctou_mode.as_str();
+    format!("selfware-mesh-approval-card:v1:{appr}:{tool}:{digest}:{nonce}:{mode}:{created_at_ms}")
+}
+
 /// Explicit TOCTOU verification scope reported by desktop `DeviceMeshHub` on remote
 /// approval cards and `POST /api/mesh/approvals/:id/decide` acknowledgments (`P1 #7b`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -391,6 +604,446 @@ pub struct VerifiedMeshApprovalDecisionAck {
     pub decided_by_device_id: String,
     /// Authoritative desktop commit timestamp in Unix milliseconds (preserved across idempotent replays).
     pub server_commit_timestamp_ms: u64,
+    /// `true` ONLY when an enrolled desktop Ed25519 signature over the canonical `/decide` ack transcript was verified.
+    #[serde(default)]
+    pub desktop_signature_verified: bool,
+}
+
+/// Parsed and authenticated `PendingApprovalCard` from `GET /api/mesh/approvals` (`CM-1` / Mobile `#3`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifiedMeshPendingApprovalCard {
+    /// Unique approval identifier (`approval_id`).
+    pub approval_id: String,
+    /// Tool or capability name gated by this approval card.
+    pub tool_name: String,
+    /// Lowercase 64-char `SHA-256` digest of the staged payload.
+    pub payload_sha256: String,
+    /// Lowercase server-issued biometric challenge nonce bound to this card.
+    pub biometric_challenge_nonce: String,
+    /// Advertised TOCTOU verification scope (`WorkspaceFiles` or `Closure`).
+    pub toctou_mode: MeshApprovalToctouMode,
+    /// Card creation timestamp in Unix milliseconds.
+    pub created_at_ms: u64,
+    /// Optional card expiration timestamp in Unix milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<u64>,
+    /// Lowercase 128-char hex desktop Ed25519 signature when present on the wire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop_signature_hex: Option<String>,
+    /// `true` ONLY when `desktop_signature_hex` verified against a pinned enrolled desktop Ed25519 root.
+    pub signature_verified: bool,
+}
+
+fn current_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+#[derive(Deserialize)]
+struct RawPendingCardWire {
+    #[serde(default)]
+    hub_id: Option<String>,
+    approval_id: String,
+    #[serde(default, alias = "tool")]
+    tool_name: String,
+    #[serde(default)]
+    risk_label: Option<String>,
+    #[serde(default)]
+    summary: Option<String>,
+    #[serde(default, alias = "diff_preview")]
+    diff_or_preview: Option<String>,
+    payload_sha256: String,
+    #[serde(default, alias = "challenge_nonce")]
+    biometric_challenge_nonce: String,
+    #[serde(default)]
+    toctou_mode: Option<String>,
+    #[serde(default, alias = "issued_at_ms", alias = "timestamp_ms")]
+    created_at_ms: Option<u64>,
+    #[serde(default)]
+    expires_at_ms: Option<u64>,
+    #[serde(default)]
+    desktop_public_key_hex: Option<String>,
+    #[serde(default)]
+    card_transcript_sha256: Option<String>,
+    #[serde(default, alias = "card_signature_hex", alias = "signature_hex")]
+    desktop_signature_hex: Option<String>,
+}
+
+fn parse_and_verify_mesh_pending_approval_card_inner(
+    card_json: &str,
+    enrolled_desktop_public_key: Option<&[u8; ED25519_PUBLIC_KEY_LEN]>,
+    now_ms: u64,
+) -> Result<(VerifiedMeshPendingApprovalCard, String, String), String> {
+    let raw: RawPendingCardWire = serde_json::from_str(card_json)
+        .map_err(|e| format!("invalid PendingApprovalCard JSON: {e}"))?;
+
+    let hub_id = raw
+        .hub_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.contains(':'))
+        .ok_or_else(|| "PendingApprovalCard missing or colon-tainted hub_id".to_string())?
+        .to_string();
+    let approval_id = raw.approval_id.trim().to_string();
+    if approval_id.is_empty() || approval_id.contains(':') {
+        return Err("PendingApprovalCard missing or colon-tainted approval_id".to_string());
+    }
+    let tool_name = raw.tool_name.trim().to_string();
+    if tool_name.is_empty() || tool_name.contains(':') {
+        return Err("PendingApprovalCard missing or colon-tainted tool_name".to_string());
+    }
+    let risk_label = raw
+        .risk_label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.contains(':'))
+        .ok_or_else(|| "PendingApprovalCard missing or colon-tainted risk_label".to_string())?;
+    let summary = raw
+        .summary
+        .as_deref()
+        .ok_or_else(|| "PendingApprovalCard missing signed summary field".to_string())?;
+    let diff_or_preview = raw
+        .diff_or_preview
+        .as_deref()
+        .ok_or_else(|| "PendingApprovalCard missing signed diff_or_preview field".to_string())?;
+
+    let payload_bytes = hex_decode_exact::<32>(&raw.payload_sha256)
+        .map_err(|e| format!("invalid PendingApprovalCard payload_sha256: {e}"))?;
+    let payload_sha256 = hex_encode(&payload_bytes);
+
+    let nonce = raw.biometric_challenge_nonce.trim().to_ascii_lowercase();
+    if nonce.len() < 8 || nonce.len() > 128 || nonce.contains(':') {
+        return Err("PendingApprovalCard missing or invalid biometric_challenge_nonce".to_string());
+    }
+
+    let toctou_mode = match raw
+        .toctou_mode
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("workspace_files") => MeshApprovalToctouMode::WorkspaceFiles,
+        Some("closure") => MeshApprovalToctouMode::Closure,
+        None | Some("") | Some("none") => {
+            return Err(
+                "PendingApprovalCard missing verified toctou_mode ('workspace_files' or 'closure' required)"
+                    .to_string(),
+            );
+        }
+        Some(other) => {
+            return Err(format!("unknown PendingApprovalCard toctou_mode '{other}'"));
+        }
+    };
+
+    let created_at_ms = raw
+        .created_at_ms
+        .filter(|&ts| ts > 0)
+        .ok_or_else(|| "PendingApprovalCard missing non-zero created_at_ms".to_string())?;
+    let expires_at_ms = raw
+        .expires_at_ms
+        .filter(|&exp| exp > 0)
+        .ok_or_else(|| "PendingApprovalCard missing non-zero expires_at_ms".to_string())?;
+    if expires_at_ms <= created_at_ms {
+        return Err(
+            "PendingApprovalCard expires_at_ms must strictly exceed created_at_ms".to_string(),
+        );
+    }
+    if expires_at_ms <= now_ms {
+        return Err(format!(
+            "PendingApprovalCard expired (expires_at_ms={expires_at_ms} <= now_ms={now_ms})"
+        ));
+    }
+
+    let transcript = build_approval_card_transcript(
+        &hub_id,
+        &approval_id,
+        &tool_name,
+        risk_label,
+        summary,
+        diff_or_preview,
+        &payload_sha256,
+        &nonce,
+        toctou_mode,
+        created_at_ms,
+        expires_at_ms,
+    );
+    let expected_tx_sha = sha256_hex(transcript.as_bytes());
+    if let Some(supplied_tx_sha) = raw
+        .card_transcript_sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !ct_eq(
+            supplied_tx_sha.to_ascii_lowercase().as_bytes(),
+            expected_tx_sha.as_bytes(),
+        ) {
+            return Err(
+                "PendingApprovalCard card_transcript_sha256 mismatches canonical v1 transcript"
+                    .to_string(),
+            );
+        }
+    }
+
+    let clean_sig = raw
+        .desktop_signature_hex
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+
+    let signature_verified = if let Some(desktop_pk) = enrolled_desktop_public_key {
+        if let Some(pk_hex) = raw
+            .desktop_public_key_hex
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let card_pk = hex_decode_exact::<ED25519_PUBLIC_KEY_LEN>(pk_hex)
+                .map_err(|e| format!("invalid PendingApprovalCard desktop_public_key_hex: {e}"))?;
+            if !ct_eq(&card_pk, desktop_pk) {
+                return Err(
+                    "PendingApprovalCard desktop_public_key_hex mismatches enrolled desktop root"
+                        .to_string(),
+                );
+            }
+        }
+        let sig_hex = clean_sig.as_deref().ok_or_else(|| {
+            "PendingApprovalCard missing desktop_signature_hex while paired with enrolled desktop root"
+                .to_string()
+        })?;
+        let sig_bytes = hex_decode_exact::<ED25519_SIGNATURE_LEN>(sig_hex)
+            .map_err(|e| format!("invalid PendingApprovalCard desktop_signature_hex: {e}"))?;
+        if !ed25519_verify(desktop_pk, transcript.as_bytes(), &sig_bytes) {
+            return Err(
+                "PendingApprovalCard Ed25519 signature verification failed against enrolled desktop root"
+                    .to_string(),
+            );
+        }
+        true
+    } else {
+        false
+    };
+
+    Ok((
+        VerifiedMeshPendingApprovalCard {
+            approval_id,
+            tool_name,
+            payload_sha256,
+            biometric_challenge_nonce: nonce,
+            toctou_mode,
+            created_at_ms,
+            expires_at_ms: Some(expires_at_ms),
+            desktop_signature_hex: clean_sig,
+            signature_verified,
+        },
+        hub_id,
+        expected_tx_sha,
+    ))
+}
+
+/// Parse and verify a `PendingApprovalCard` JSON object against Desktop's full canonical v1
+/// transcript (`build_approval_card_transcript`) at explicit reference time `now_ms`.
+pub fn parse_and_verify_mesh_pending_approval_card_at(
+    card_json: &str,
+    enrolled_desktop_public_key: Option<&[u8; ED25519_PUBLIC_KEY_LEN]>,
+    now_ms: u64,
+) -> Result<VerifiedMeshPendingApprovalCard, String> {
+    let (card, _hub_id, _tx_sha) = parse_and_verify_mesh_pending_approval_card_inner(
+        card_json,
+        enrolled_desktop_public_key,
+        now_ms,
+    )?;
+    Ok(card)
+}
+
+/// Parse and verify a `PendingApprovalCard` JSON object (`CM-1` / §4.1 canonical v1 alignment).
+///
+/// - Requires all 11 signed canonical v1 fields (`hub_id`, `approval_id`, `tool_name`,
+///   `risk_label`, `summary`, `diff_or_preview`, `payload_sha256`, `biometric_challenge_nonce`,
+///   `toctou_mode`, `created_at_ms`, and `expires_at_ms > now_ms`), rejecting truncated legacy
+///   cards or expired cards fail-closed.
+/// - When `enrolled_desktop_public_key` is `Some(desktop_pk)`, requires a valid 64-byte Ed25519
+///   `desktop_signature_hex` over [`build_approval_card_transcript`].
+/// - When `enrolled_desktop_public_key` is `None`, never claims authentication (`signature_verified: false`).
+pub fn parse_and_verify_mesh_pending_approval_card(
+    card_json: &str,
+    enrolled_desktop_public_key: Option<&[u8; ED25519_PUBLIC_KEY_LEN]>,
+) -> Result<VerifiedMeshPendingApprovalCard, String> {
+    parse_and_verify_mesh_pending_approval_card_at(
+        card_json,
+        enrolled_desktop_public_key,
+        current_unix_ms(),
+    )
+}
+
+/// Verified `GET /api/mesh/approvals` poll response envelope authenticated against the pinned
+/// desktop Ed25519 public key (`1:1` with Desktop `build_poll_approvals_response_transcript`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifiedMeshApprovalsPollEnvelope {
+    /// Authenticated desktop `hub_id`.
+    pub hub_id: String,
+    /// Verified pending approval cards in envelope order.
+    pub approvals: Vec<VerifiedMeshPendingApprovalCard>,
+    /// Verified card count (`count == approvals.len()`).
+    pub count: usize,
+    /// Lowercase 64-hex `SHA-256` digest over `<card_transcript_sha256>\n` entries.
+    pub cards_digest_sha256: String,
+    /// Lowercase 64-hex `SHA-256` digest of [`build_poll_approvals_response_transcript`].
+    pub approvals_transcript_sha256: String,
+    /// Always `true` when envelope + every card Ed25519 signature verified against `desktop_public_key`.
+    pub desktop_signature_verified: bool,
+}
+
+#[derive(Deserialize)]
+struct RawPollApprovalsEnvelopeWire {
+    approvals: Vec<serde_json::Value>,
+    count: usize,
+    #[serde(default)]
+    cloud_bytes_sent: u64,
+    hub_id: String,
+    #[serde(default)]
+    desktop_public_key_hex: Option<String>,
+    #[serde(default)]
+    approvals_transcript_sha256: Option<String>,
+    desktop_signature_hex: String,
+}
+
+/// Parse and verify a `GET /api/mesh/approvals` poll response envelope and every embedded card
+/// against the pinned `desktop_public_key` at explicit reference timestamp `now_ms`.
+pub fn parse_and_verify_mesh_approvals_poll_response_at(
+    poll_json: &str,
+    desktop_public_key: &[u8; ED25519_PUBLIC_KEY_LEN],
+    expected_device_id: &str,
+    expected_request_timestamp_ms: u64,
+    now_ms: u64,
+) -> Result<VerifiedMeshApprovalsPollEnvelope, String> {
+    let dev = expected_device_id.trim();
+    if dev.is_empty() || dev.contains(':') {
+        return Err("poll approvals verification requires valid expected_device_id".to_string());
+    }
+    if expected_request_timestamp_ms == 0 {
+        return Err(
+            "poll approvals verification requires non-zero expected_request_timestamp_ms"
+                .to_string(),
+        );
+    }
+    let raw: RawPollApprovalsEnvelopeWire = serde_json::from_str(poll_json)
+        .map_err(|e| format!("invalid GET /api/mesh/approvals JSON: {e}"))?;
+    if raw.cloud_bytes_sent != 0 {
+        return Err(format!(
+            "zero-cloud invariant violated in GET /api/mesh/approvals: cloud_bytes_sent={}",
+            raw.cloud_bytes_sent
+        ));
+    }
+    let hub_id = raw.hub_id.trim().to_string();
+    if hub_id.is_empty() || hub_id.contains(':') {
+        return Err("GET /api/mesh/approvals missing or colon-tainted hub_id".to_string());
+    }
+    if raw.count != raw.approvals.len() {
+        return Err(format!(
+            "GET /api/mesh/approvals count={} mismatches approvals.len()={}",
+            raw.count,
+            raw.approvals.len()
+        ));
+    }
+    if let Some(pk_hex) = raw
+        .desktop_public_key_hex
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let env_pk = hex_decode_exact::<ED25519_PUBLIC_KEY_LEN>(pk_hex)
+            .map_err(|e| format!("invalid poll envelope desktop_public_key_hex: {e}"))?;
+        if !ct_eq(&env_pk, desktop_public_key) {
+            return Err(
+                "GET /api/mesh/approvals desktop_public_key_hex mismatches enrolled desktop root"
+                    .to_string(),
+            );
+        }
+    }
+
+    let mut cards_hasher = Sha256::new();
+    let mut verified_cards = Vec::with_capacity(raw.approvals.len());
+    for (idx, card_val) in raw.approvals.iter().enumerate() {
+        let card_str = serde_json::to_string(card_val)
+            .map_err(|e| format!("failed serializing approvals[{idx}]: {e}"))?;
+        let (card, card_hub_id, card_tx_sha) = parse_and_verify_mesh_pending_approval_card_inner(
+            &card_str,
+            Some(desktop_public_key),
+            now_ms,
+        )?;
+        if card_hub_id != hub_id {
+            return Err(format!(
+                "approvals[{idx}] hub_id '{card_hub_id}' mismatches poll envelope hub_id '{hub_id}'"
+            ));
+        }
+        cards_hasher.update(card_tx_sha.as_bytes());
+        cards_hasher.update(b"\n");
+        verified_cards.push(card);
+    }
+    let mut cards_digest_bytes = [0u8; 32];
+    cards_digest_bytes.copy_from_slice(&cards_hasher.finalize());
+    let cards_digest_sha256 = hex_encode(&cards_digest_bytes);
+
+    let list_tx = build_poll_approvals_response_transcript(
+        &hub_id,
+        dev,
+        expected_request_timestamp_ms,
+        &cards_digest_sha256,
+    );
+    let expected_list_tx_sha = sha256_hex(list_tx.as_bytes());
+    if let Some(supplied_list_sha) = raw
+        .approvals_transcript_sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !ct_eq(
+            supplied_list_sha.to_ascii_lowercase().as_bytes(),
+            expected_list_tx_sha.as_bytes(),
+        ) {
+            return Err(
+                "GET /api/mesh/approvals approvals_transcript_sha256 mismatches canonical v1 transcript"
+                    .to_string(),
+            );
+        }
+    }
+    let list_sig = hex_decode_exact::<ED25519_SIGNATURE_LEN>(raw.desktop_signature_hex.trim())
+        .map_err(|e| format!("invalid poll envelope desktop_signature_hex: {e}"))?;
+    if !ed25519_verify(desktop_public_key, list_tx.as_bytes(), &list_sig) {
+        return Err(
+            "GET /api/mesh/approvals Ed25519 envelope signature verification failed".to_string(),
+        );
+    }
+
+    Ok(VerifiedMeshApprovalsPollEnvelope {
+        hub_id,
+        count: verified_cards.len(),
+        approvals: verified_cards,
+        cards_digest_sha256,
+        approvals_transcript_sha256: expected_list_tx_sha,
+        desktop_signature_verified: true,
+    })
+}
+
+/// Parse and verify a `GET /api/mesh/approvals` poll response envelope and every embedded card
+/// against the pinned `desktop_public_key` using live wall-clock time for card expiry checks.
+pub fn parse_and_verify_mesh_approvals_poll_response(
+    poll_json: &str,
+    desktop_public_key: &[u8; ED25519_PUBLIC_KEY_LEN],
+    expected_device_id: &str,
+    expected_request_timestamp_ms: u64,
+) -> Result<VerifiedMeshApprovalsPollEnvelope, String> {
+    parse_and_verify_mesh_approvals_poll_response_at(
+        poll_json,
+        desktop_public_key,
+        expected_device_id,
+        expected_request_timestamp_ms,
+        current_unix_ms(),
+    )
 }
 
 #[derive(Deserialize)]
@@ -420,6 +1073,8 @@ pub fn parse_mesh_pending_approval_card_toctou_mode(
 
 #[derive(Deserialize)]
 struct RawDecideAckWire {
+    #[serde(default)]
+    hub_id: Option<String>,
     status: String,
     #[serde(default)]
     idempotent_replay: bool,
@@ -428,6 +1083,8 @@ struct RawDecideAckWire {
     #[serde(default)]
     permission_answer: Option<String>,
     payload_sha256: String,
+    #[serde(default, alias = "challenge_nonce")]
+    biometric_challenge_nonce: Option<String>,
     #[serde(default)]
     toctou_mode: Option<String>,
     toctou_verified: bool,
@@ -442,32 +1099,55 @@ struct RawDecideAckWire {
     decided_by_device_id: String,
     #[serde(default)]
     server_commit_timestamp_ms: Option<u64>,
-    #[serde(default)]
+    #[serde(default, alias = "decided_at")]
     decided_at_ms: Option<u64>,
+    #[serde(default)]
+    desktop_public_key_hex: Option<String>,
+    #[serde(default)]
+    ack_transcript_sha256: Option<String>,
+    #[serde(default, alias = "decide_ack_signature_hex", alias = "signature_hex")]
+    desktop_signature_hex: Option<String>,
+    #[serde(default)]
+    desktop_toctou_signature_hex: Option<String>,
     #[serde(default)]
     cloud_bytes_sent: u64,
 }
 
-/// Parse and verify a desktop `POST /api/mesh/approvals/:id/decide` JSON response (`P1 #7b`).
-///
-/// Enforces:
-/// - `status == "decided"`, `cloud_bytes_sent == 0`, `biometric_verified == true`, and
-///   `hardware_attestation_verified == true`.
-/// - `toctou_mode` is `"workspace_files"` or `"closure"` (rejecting `"none"` or unknown modes)
-///   and `toctou_verified == true`.
-/// - Honest verification scope: `"workspace_files"` requires `workspace_toctou_verified == true`,
-///   whereas `"closure"` requires `closure_toctou_verified == true` and strictly
-///   `workspace_toctou_verified == false` (never claiming workspace file verification for a closure).
-/// - Optional caller-pinned `expected_approval_id`, `expected_device_id`, `expected_decision`, and
-///   `expected_payload_sha256` match in constant time (`ct_eq` for digest), supporting both initial
-///   commits and `"idempotent_replay": true` network-retry reconciliations.
-pub fn parse_and_verify_mesh_decide_response(
+#[allow(clippy::too_many_arguments)]
+fn parse_and_verify_mesh_decide_response_inner(
     response_json: &str,
+    enrolled_desktop_public_key: Option<&[u8; ED25519_PUBLIC_KEY_LEN]>,
     expected_approval_id: Option<&str>,
     expected_device_id: Option<&str>,
     expected_decision: Option<&str>,
     expected_payload_sha256: Option<&str>,
+    expected_biometric_challenge_nonce: Option<&str>,
+    expected_toctou_mode: Option<MeshApprovalToctouMode>,
 ) -> Result<VerifiedMeshApprovalDecisionAck, String> {
+    let exp_id = expected_approval_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            "/decide verification requires non-empty expected_approval_id".to_string()
+        })?;
+    let exp_dev = expected_device_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "/decide verification requires non-empty expected_device_id".to_string())?;
+    let exp_dec = expected_decision
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "/decide verification requires non-empty expected_decision".to_string())?;
+    let exp_sha = expected_payload_sha256
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            "/decide verification requires non-empty expected_payload_sha256".to_string()
+        })?;
+    let exp_sha_bytes = hex_decode_exact::<32>(&exp_sha)
+        .map_err(|e| format!("invalid expected_payload_sha256: {e}"))?;
+    let exp_sha_norm = hex_encode(&exp_sha_bytes);
+
     let wire: RawDecideAckWire = serde_json::from_str(response_json)
         .map_err(|e| format!("invalid /decide response JSON: {e}"))?;
 
@@ -498,26 +1178,15 @@ pub fn parse_and_verify_mesh_decide_response(
     {
         Some("workspace_files") => MeshApprovalToctouMode::WorkspaceFiles,
         Some("closure") => MeshApprovalToctouMode::Closure,
-        Some("none") => MeshApprovalToctouMode::None,
+        Some("none") | None => MeshApprovalToctouMode::None,
         Some(other) => {
             return Err(format!("unsupported /decide toctou_mode '{other}'"));
-        }
-        None => {
-            if wire.workspace_toctou_verified == Some(true)
-                || (wire.toctou_verified && !closure_flag)
-            {
-                MeshApprovalToctouMode::WorkspaceFiles
-            } else if closure_flag {
-                MeshApprovalToctouMode::Closure
-            } else {
-                MeshApprovalToctouMode::None
-            }
         }
     };
 
     if mode == MeshApprovalToctouMode::None {
         return Err(
-            "/decide response reported toctou_mode 'none': refusing unverified decision"
+            "/decide response reported missing or 'none' toctou_mode: refusing unverified decision"
                 .to_string(),
         );
     }
@@ -527,7 +1196,7 @@ pub fn parse_and_verify_mesh_decide_response(
 
     let (workspace_verified, closure_verified) = match mode {
         MeshApprovalToctouMode::WorkspaceFiles => {
-            let ws_ok = wire.workspace_toctou_verified.unwrap_or(true);
+            let ws_ok = wire.workspace_toctou_verified.unwrap_or(false);
             if !ws_ok {
                 return Err(
                     "/decide response toctou_mode 'workspace_files' requires workspace_toctou_verified == true"
@@ -555,24 +1224,25 @@ pub fn parse_and_verify_mesh_decide_response(
     };
 
     let approval_id = wire.approval_id.trim().to_string();
-    if let Some(exp_id) = expected_approval_id
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        if approval_id != exp_id {
-            return Err(format!(
-                "/decide response approval_id '{approval_id}' mismatches expected '{exp_id}'"
-            ));
-        }
+    if approval_id.is_empty() || approval_id.contains(':') {
+        return Err("/decide response contains empty or colon-tainted approval_id".to_string());
+    }
+    if approval_id != exp_id {
+        return Err(format!(
+            "/decide response approval_id '{approval_id}' mismatches expected '{exp_id}'"
+        ));
     }
 
     let decided_by = wire.decided_by_device_id.trim().to_string();
-    if let Some(exp_dev) = expected_device_id.map(str::trim).filter(|s| !s.is_empty()) {
-        if decided_by != exp_dev {
-            return Err(format!(
-                "/decide response decided_by_device_id '{decided_by}' mismatches expected '{exp_dev}'"
-            ));
-        }
+    if decided_by.is_empty() || decided_by.contains(':') {
+        return Err(
+            "/decide response contains empty or colon-tainted decided_by_device_id".to_string(),
+        );
+    }
+    if decided_by != exp_dev {
+        return Err(format!(
+            "/decide response decided_by_device_id '{decided_by}' mismatches expected '{exp_dev}'"
+        ));
     }
 
     let decision = match wire.decision.trim().to_ascii_lowercase().as_str() {
@@ -596,32 +1266,29 @@ pub fn parse_and_verify_mesh_decide_response(
         }
         None => decision.clone(),
     };
-    if let Some(exp_dec) = expected_decision.map(str::trim).filter(|s| !s.is_empty()) {
-        let exp_lower = exp_dec.to_ascii_lowercase();
-        let exp_norm = match exp_lower.as_str() {
-            "once" | "approve_once" => "once",
-            "deny" | "reject" => "deny",
-            other => other,
-        };
-        if decision != exp_norm {
+    let exp_lower = exp_dec.to_ascii_lowercase();
+    let exp_norm = match exp_lower.as_str() {
+        "once" | "approve_once" => "once",
+        "deny" | "reject" => "deny",
+        other => {
             return Err(format!(
-                "/decide response decision '{decision}' mismatches expected '{exp_norm}'"
-            ));
+                "invalid expected_decision '{other}' (expected 'once' or 'deny')"
+            ))
         }
+    };
+    if decision != exp_norm {
+        return Err(format!(
+            "/decide response decision '{decision}' mismatches expected '{exp_norm}'"
+        ));
     }
 
     let payload_bytes = hex_decode_exact::<32>(&wire.payload_sha256)
         .map_err(|e| format!("invalid /decide payload_sha256: {e}"))?;
     let payload_sha256 = hex_encode(&payload_bytes);
-    if let Some(exp_sha) = expected_payload_sha256
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
-    {
-        if !ct_eq(payload_sha256.as_bytes(), exp_sha.as_bytes()) {
-            return Err(
-                "/decide response payload_sha256 mismatches expected staged digest".to_string(),
-            );
-        }
+    if !ct_eq(payload_sha256.as_bytes(), exp_sha_norm.as_bytes()) {
+        return Err(
+            "/decide response payload_sha256 mismatches expected staged digest".to_string(),
+        );
     }
 
     let server_commit_ts = wire
@@ -631,6 +1298,146 @@ pub fn parse_and_verify_mesh_decide_response(
         .ok_or_else(|| {
             "/decide response missing non-zero server_commit_timestamp_ms".to_string()
         })?;
+
+    if let Some(exp_mode) = expected_toctou_mode {
+        if mode != exp_mode {
+            return Err(format!(
+                "/decide response toctou_mode '{}' mismatches expected signed card toctou_mode '{}'",
+                mode.as_str(),
+                exp_mode.as_str()
+            ));
+        }
+    }
+
+    let desktop_signature_verified = if let Some(desktop_pk) = enrolled_desktop_public_key {
+        let hub_id = wire
+            .hub_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.contains(':'))
+            .ok_or_else(|| {
+                "/decide response missing required hub_id for canonical v1 desktop signature verification"
+                    .to_string()
+            })?;
+        let nonce = wire
+            .biometric_challenge_nonce
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| (8..=128).contains(&s.len()) && !s.contains(':'))
+            .ok_or_else(|| {
+                "/decide response missing required biometric_challenge_nonce for canonical v1 desktop signature verification"
+                    .to_string()
+            })?;
+        if let Some(exp_nonce_raw) = expected_biometric_challenge_nonce
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+        {
+            if !ct_eq(nonce.as_bytes(), exp_nonce_raw.as_bytes()) {
+                return Err(
+                    "/decide response biometric_challenge_nonce mismatches expected card nonce"
+                        .to_string(),
+                );
+            }
+        }
+        if let Some(pk_hex) = wire
+            .desktop_public_key_hex
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let ack_pk = hex_decode_exact::<ED25519_PUBLIC_KEY_LEN>(pk_hex)
+                .map_err(|e| format!("invalid /decide desktop_public_key_hex: {e}"))?;
+            if !ct_eq(&ack_pk, desktop_pk) {
+                return Err(
+                    "/decide response desktop_public_key_hex mismatches enrolled desktop root"
+                        .to_string(),
+                );
+            }
+        }
+        let raw_sig = wire
+            .desktop_signature_hex
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                "/decide response missing required Ed25519 desktop_signature_hex".to_string()
+            })?;
+        let sig_bytes = hex_decode_exact::<ED25519_SIGNATURE_LEN>(raw_sig)
+            .map_err(|e| format!("invalid /decide desktop_signature_hex: {e}"))?;
+        let canonical_tx = build_approval_decide_ack_transcript(
+            hub_id,
+            &approval_id,
+            &decided_by,
+            &decision,
+            &payload_sha256,
+            &nonce,
+            server_commit_ts,
+        );
+        let expected_tx_sha = sha256_hex(canonical_tx.as_bytes());
+        if let Some(supplied_tx_sha) = wire
+            .ack_transcript_sha256
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !ct_eq(
+                supplied_tx_sha.to_ascii_lowercase().as_bytes(),
+                expected_tx_sha.as_bytes(),
+            ) {
+                return Err(
+                    "/decide response ack_transcript_sha256 mismatches canonical v1 transcript"
+                        .to_string(),
+                );
+            }
+        }
+        if !ed25519_verify(desktop_pk, canonical_tx.as_bytes(), &sig_bytes) {
+            return Err(
+                "/decide response Ed25519 desktop_signature_hex verification failed over canonical v1 transcript"
+                    .to_string(),
+            );
+        }
+
+        // Prevent forging `toctou_mode` or verification flags (`Mobile P2 #5`): verify the
+        // desktop TOCTOU signature when present, and require either `desktop_toctou_signature_hex`
+        // or caller-pinned `expected_toctou_mode` from the verified card.
+        if let Some(raw_toctou_sig) = wire
+            .desktop_toctou_signature_hex
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let toctou_sig_bytes = hex_decode_exact::<ED25519_SIGNATURE_LEN>(raw_toctou_sig)
+                .map_err(|e| format!("invalid /decide desktop_toctou_signature_hex: {e}"))?;
+            let toctou_tx = build_approval_decide_ack_toctou_transcript(
+                hub_id,
+                &approval_id,
+                &decided_by,
+                &decision,
+                &payload_sha256,
+                &nonce,
+                mode,
+                wire.toctou_verified,
+                workspace_verified,
+                closure_verified,
+                wire.biometric_verified,
+                server_commit_ts,
+            );
+            if !ed25519_verify(desktop_pk, toctou_tx.as_bytes(), &toctou_sig_bytes) {
+                return Err(
+                    "/decide response Ed25519 desktop_toctou_signature_hex verification failed (tampered toctou_mode or verification flags)"
+                        .to_string(),
+                );
+            }
+        } else if expected_toctou_mode.is_none() {
+            return Err(
+                "/decide response missing desktop_toctou_signature_hex and caller expected_toctou_mode: refusing unauthenticated toctou_mode"
+                    .to_string(),
+            );
+        }
+        true
+    } else {
+        false
+    };
 
     Ok(VerifiedMeshApprovalDecisionAck {
         status: "decided".to_string(),
@@ -647,7 +1454,87 @@ pub fn parse_and_verify_mesh_decide_response(
         hardware_attestation_verified: true,
         decided_by_device_id: decided_by,
         server_commit_timestamp_ms: server_commit_ts,
+        desktop_signature_verified,
     })
+}
+
+/// Parse and verify a desktop `POST /api/mesh/approvals/:id/decide` JSON response (`P1 #7b`, `CM-1`).
+///
+/// Requires all caller-pinned expectations (`expected_approval_id`, `expected_device_id`,
+/// `expected_decision`, and `expected_payload_sha256`) to be present and non-empty by default,
+/// failing closed if any expectation is omitted or mismatched. Sets `desktop_signature_verified = false`
+/// unless verified against an enrolled desktop Ed25519 public key via
+/// [`parse_and_verify_signed_mesh_decide_response`].
+pub fn parse_and_verify_mesh_decide_response(
+    response_json: &str,
+    expected_approval_id: Option<&str>,
+    expected_device_id: Option<&str>,
+    expected_decision: Option<&str>,
+    expected_payload_sha256: Option<&str>,
+) -> Result<VerifiedMeshApprovalDecisionAck, String> {
+    parse_and_verify_mesh_decide_response_inner(
+        response_json,
+        None,
+        expected_approval_id,
+        expected_device_id,
+        expected_decision,
+        expected_payload_sha256,
+        None,
+        None,
+    )
+}
+
+/// Parse and cryptographically authenticate a desktop `POST /api/mesh/approvals/:id/decide` JSON
+/// response against the QR-pinned `desktop_public_key` (`CM-1` / §4.1 canonical v1 alignment).
+///
+/// Requires `hub_id`, `biometric_challenge_nonce`, `desktop_signature_hex` over
+/// [`build_approval_decide_ack_transcript`], and authenticated `toctou_mode` via
+/// `desktop_toctou_signature_hex` over [`build_approval_decide_ack_toctou_transcript`] (rejecting
+/// legacy `/decide` acks lacking `hub_id`, `biometric_challenge_nonce`, or TOCTOU authentication).
+pub fn parse_and_verify_signed_mesh_decide_response(
+    response_json: &str,
+    desktop_public_key: &[u8; ED25519_PUBLIC_KEY_LEN],
+    expected_approval_id: Option<&str>,
+    expected_device_id: Option<&str>,
+    expected_decision: Option<&str>,
+    expected_payload_sha256: Option<&str>,
+) -> Result<VerifiedMeshApprovalDecisionAck, String> {
+    parse_and_verify_mesh_decide_response_inner(
+        response_json,
+        Some(desktop_public_key),
+        expected_approval_id,
+        expected_device_id,
+        expected_decision,
+        expected_payload_sha256,
+        None,
+        None,
+    )
+}
+
+/// Parse and cryptographically authenticate a desktop `POST /api/mesh/approvals/:id/decide` JSON
+/// response against `desktop_public_key`, additionally pinning the card's `biometric_challenge_nonce`
+/// and `expected_toctou_mode`.
+#[allow(clippy::too_many_arguments)]
+pub fn parse_and_verify_signed_mesh_decide_response_with_card_pin(
+    response_json: &str,
+    desktop_public_key: &[u8; ED25519_PUBLIC_KEY_LEN],
+    expected_approval_id: Option<&str>,
+    expected_device_id: Option<&str>,
+    expected_decision: Option<&str>,
+    expected_payload_sha256: Option<&str>,
+    expected_biometric_challenge_nonce: Option<&str>,
+    expected_toctou_mode: Option<MeshApprovalToctouMode>,
+) -> Result<VerifiedMeshApprovalDecisionAck, String> {
+    parse_and_verify_mesh_decide_response_inner(
+        response_json,
+        Some(desktop_public_key),
+        expected_approval_id,
+        expected_device_id,
+        expected_decision,
+        expected_payload_sha256,
+        expected_biometric_challenge_nonce,
+        expected_toctou_mode,
+    )
 }
 
 const MASK51: u64 = (1u64 << 51) - 1;
@@ -1195,8 +2082,9 @@ pub fn is_valid_ed25519_public_key(pk: &[u8; 32]) -> bool {
 /// Verify an RFC 8032 Ed25519 64-byte signature `sig` on `msg` against 32-byte public key `pk`.
 ///
 /// Enforces strict scalar canonicality (`0 <= S < L`), canonical field encoding (`y < p`),
-/// rejection of small-order public keys (`[8]A != O`), and the cofactored verification
-/// equation `[8][S]B == [8]R + [8][k]A`.
+/// rejection of small-order public keys (`[8]A != O`) and small-order nonces (`[8]R != O`), and
+/// the strict cofactorless verification equation `[S]B == R + [k]A` (rejecting torsion-shifted
+/// signatures).
 pub fn ed25519_verify(pk: &[u8; 32], msg: &[u8], sig: &[u8; 64]) -> bool {
     let mut r_bytes = [0u8; 32];
     let mut s_bytes = [0u8; 32];
@@ -1215,6 +2103,9 @@ pub fn ed25519_verify(pk: &[u8; 32], msg: &[u8], sig: &[u8; 64]) -> bool {
     let Some(r_point) = point_decompress(&r_bytes) else {
         return false;
     };
+    if point_is_identity(point_mul8(r_point)) {
+        return false;
+    }
 
     let mut k_hasher = Sha512::new();
     k_hasher.update(r_bytes);
@@ -1224,8 +2115,8 @@ pub fn ed25519_verify(pk: &[u8; 32], msg: &[u8], sig: &[u8; 64]) -> bool {
     k_wide.copy_from_slice(&k_hasher.finalize());
     let k_scalar = sc_reduce_512(&k_wide);
 
-    let lhs = point_mul8(scalar_mul_ct(&s_bytes, ExtPoint::BASE));
-    let rhs = point_mul8(point_add(r_point, scalar_mul_ct(&k_scalar, a_point)));
+    let lhs = scalar_mul_ct(&s_bytes, ExtPoint::BASE);
+    let rhs = point_add(r_point, scalar_mul_ct(&k_scalar, a_point));
     point_eq(lhs, rhs)
 }
 
@@ -1646,7 +2537,7 @@ fn p256_decode_pubkey_point(pubkey: &[u8]) -> Option<P256Point> {
             yb.copy_from_slice(&raw[33..65]);
             let x = u256_from_be_bytes(&xb);
             let y = u256_from_be_bytes(&yb);
-            if !p256_is_on_curve(x, y) {
+            if !u256_lt(x, P256_P) || !u256_lt(y, P256_P) || !p256_is_on_curve(x, y) {
                 return None;
             }
             Some(P256Point {
@@ -3681,17 +4572,16 @@ fn verify_x509_chain_against_policy(
         }
     }
 
-    let anchor = if policy.require_enrolled_root {
-        effective_anchor.ok_or_else(|| {
-            "X.509 attestation root is not enrolled in DeviceMeshHub trusted attestation roots"
-                .to_string()
-        })?
-    } else {
-        if chain.len() < 2 && effective_anchor.is_none() {
-            return Err("X.509 attestation chain requires at least leaf + issuer CA".to_string());
-        }
-        effective_anchor.unwrap_or_else(|| top.clone())
-    };
+    if !policy.require_enrolled_root {
+        return Err(
+            "unverified_ephemeral_test: X.509 attestation verification requires require_enrolled_root == true with enrolled trust roots"
+                .to_string(),
+        );
+    }
+    let anchor = effective_anchor.ok_or_else(|| {
+        "X.509 attestation root is not enrolled in DeviceMeshHub trusted attestation roots"
+            .to_string()
+    })?;
 
     if ct_eq(&chain[0].spki_raw, &anchor.spki_raw) {
         return Err("self-signed leaf SPKI matching root SPKI rejected".to_string());
@@ -4187,21 +5077,25 @@ impl HardwareBiometricAttestationProof {
                 }
                 let root_spki_der = p256_spki_der_from_uncompressed(&root_uncompressed);
                 let root_spki_sha = sha256_bytes(&root_spki_der);
-                if policy.require_enrolled_root {
-                    let trusted = policy
-                        .trusted_roots_p256
+                if !policy.require_enrolled_root {
+                    return Err(
+                        "unverified_ephemeral_test: hardware attestation verification requires require_enrolled_root == true with enrolled trust roots"
+                            .to_string(),
+                    );
+                }
+                let trusted = policy
+                    .trusted_roots_p256
+                    .iter()
+                    .any(|r| ct_eq(r, &root_uncompressed))
+                    || policy
+                        .trusted_roots_spki_sha256
                         .iter()
-                        .any(|r| ct_eq(r, &root_uncompressed))
-                        || policy
-                            .trusted_roots_spki_sha256
-                            .iter()
-                            .any(|pin| ct_eq(pin, &root_spki_sha));
-                    if !trusted {
-                        return Err(
-                            "attestation_root_pubkey_hex is not enrolled in trusted hardware attestation roots"
-                                .to_string(),
-                        );
-                    }
+                        .any(|pin| ct_eq(pin, &root_spki_sha));
+                if !trusted {
+                    return Err(
+                        "attestation_root_pubkey_hex is not enrolled in trusted hardware attestation roots"
+                            .to_string(),
+                    );
                 }
 
                 let cert_sig = hex_decode(&self.attestation_cert_signature_hex)
@@ -4419,13 +5313,17 @@ impl HardwareBiometricAttestationProof {
                 if ct_eq(rp_id_hash, &[0u8; 32]) {
                     return Err("Apple App Attest authData rpIdHash is all zeros".to_string());
                 }
-                if let Some(ref expected_rp) = policy.expected_apple_rp_id_hash {
-                    if !ct_eq(rp_id_hash, expected_rp) {
-                        return Err(
-                            "Apple App Attest authData rpIdHash mismatches expected bundle/app ID hash"
-                                .to_string(),
-                        );
-                    }
+                let Some(ref expected_rp) = policy.expected_apple_rp_id_hash else {
+                    return Err(
+                        "Apple App Attest verification requires expected_apple_rp_id_hash in AttestationVerificationPolicy"
+                            .to_string(),
+                    );
+                };
+                if !ct_eq(rp_id_hash, expected_rp) {
+                    return Err(
+                        "Apple App Attest authData rpIdHash mismatches expected bundle/app ID hash"
+                            .to_string(),
+                    );
                 }
                 let sign_count = u32::from_be_bytes([
                     parsed_cbor.auth_data[33],
@@ -4606,22 +5504,43 @@ impl HardwareBiometricAttestationProof {
         }
     }
 
-    /// Cryptographically verify this hardware biometric attestation proof for `(device_id, platform)`,
-    /// returning the normalized `65`-byte uncompressed biometric P-256 public key and root identifier
-    /// (`65`-byte uncompressed P-256 root point for P-256 roots, or `0x00 || root_spki_sha256 || root_spki_sha256`
-    /// for P-384 / RSA X.509 roots).
+    /// Unanchored convenience verification without enrolled trust roots is disabled in production
+    /// (`§4.1` / `Mobile P1 #2`): always fails closed with `unverified_ephemeral_test`.
+    ///
+    /// Call [`Self::verify_for_device_with_enrolled_roots`] or [`Self::verify_for_device_with_policy`]
+    /// with explicit pinned/enrolled attestation roots instead.
     pub fn verify_for_device(
+        &self,
+        _device_id: &str,
+        _platform: &str,
+    ) -> Result<([u8; 65], [u8; 65]), String> {
+        Err(
+            "unverified_ephemeral_test: verify_for_device without enrolled trust roots is rejected; provide pinned attestation roots via verify_for_device_with_enrolled_roots or verify_for_device_with_policy"
+                .to_string(),
+        )
+    }
+
+    /// Cryptographically verify this hardware biometric attestation proof against an explicit
+    /// non-empty slice of enrolled NIST P-256 attestation roots (`require_enrolled_root: true`).
+    pub fn verify_for_device_with_enrolled_roots(
         &self,
         device_id: &str,
         platform: &str,
+        trusted_roots_p256: &[[u8; 65]],
     ) -> Result<([u8; 65], [u8; 65]), String> {
+        if trusted_roots_p256.is_empty() {
+            return Err(
+                "unverified_ephemeral_test: trusted_roots_p256 must contain at least one enrolled attestation root"
+                    .to_string(),
+            );
+        }
         let empty_revoked = BTreeSet::new();
         let policy = AttestationVerificationPolicy {
             now_unix_secs: current_unix_secs(),
-            trusted_roots_p256: &[],
+            trusted_roots_p256,
             trusted_roots_spki_sha256: &[],
             trusted_root_certs_der: &[],
-            require_enrolled_root: false,
+            require_enrolled_root: true,
             revoked_serials: &empty_revoked,
             expected_apple_rp_id_hash: None,
         };
@@ -5169,18 +6088,38 @@ mod tests {
             hardware_backed: true,
             ..Default::default()
         };
-        let (norm_bio, norm_root) = proof
+        // Unanchored `verify_for_device` must fail closed (`unverified_ephemeral_test`).
+        let unanchored_err = proof
             .verify_for_device("iphone-16", "ios")
-            .expect("valid hardware attestation");
+            .expect_err("unanchored verify_for_device must fail closed");
+        assert!(
+            unanchored_err.contains("unverified_ephemeral_test"),
+            "{unanchored_err}"
+        );
+        assert!(proof
+            .verify_for_device_with_enrolled_roots("iphone-16", "ios", &[])
+            .is_err());
+
+        // Enrolled-root verification passes when `root_pk` is pinned and fails against unenrolled roots.
+        let (norm_bio, norm_root) = proof
+            .verify_for_device_with_enrolled_roots("iphone-16", "ios", &[root_pk])
+            .expect("valid enrolled-root hardware attestation");
         assert_eq!(norm_bio, pk_uncomp);
         assert_eq!(norm_root, root_pk);
 
+        let other_root_pk = p256_public_key_uncompressed(&[0x38u8; 32]).expect("other root pk");
+        assert!(proof
+            .verify_for_device_with_enrolled_roots("iphone-16", "ios", &[other_root_pk])
+            .is_err());
+
         // Wrong device_id, software provenance, or self-signed biometric key must fail closed.
-        assert!(proof.verify_for_device("other-phone", "ios").is_err());
+        assert!(proof
+            .verify_for_device_with_enrolled_roots("other-phone", "ios", &[root_pk])
+            .is_err());
         let mut software_proof = proof.clone();
         software_proof.key_provenance = "software_keystore".to_string();
         assert!(software_proof
-            .verify_for_device("iphone-16", "ios")
+            .verify_for_device_with_enrolled_roots("iphone-16", "ios", &[root_pk])
             .is_err());
     }
 
@@ -5908,5 +6847,719 @@ mod tests {
         assert!(proof
             .verify_for_device_with_policy("iphone-16-pro", "ios", &wrong_rp_policy)
             .is_err());
+    }
+
+    #[test]
+    fn parse_and_verify_mesh_decide_response_fails_closed_on_omitted_toctou_mode_or_workspace_flag()
+    {
+        let payload_sha = "11".repeat(32);
+        let valid_ws = serde_json::json!({
+            "status": "decided",
+            "idempotent_replay": false,
+            "approval_id": "appr_ws_01",
+            "decision": "once",
+            "permission_answer": "once",
+            "payload_sha256": payload_sha,
+            "toctou_mode": "workspace_files",
+            "toctou_verified": true,
+            "workspace_toctou_verified": true,
+            "closure_toctou_verified": false,
+            "biometric_key_signature_valid": true,
+            "hardware_attestation_verified": true,
+            "biometric_verified": true,
+            "decided_by_device_id": "seeker-01",
+            "server_commit_timestamp_ms": 1_780_000_000_000u64,
+            "cloud_bytes_sent": 0,
+        });
+        let ok = parse_and_verify_mesh_decide_response(
+            &valid_ws.to_string(),
+            Some("appr_ws_01"),
+            Some("seeker-01"),
+            Some("once"),
+            Some(&payload_sha),
+        )
+        .expect("explicit workspace_files + workspace_toctou_verified == true must pass");
+        assert_eq!(ok.toctou_mode, MeshApprovalToctouMode::WorkspaceFiles);
+        assert!(ok.workspace_toctou_verified);
+
+        // Omitted / null `toctou_mode` MUST fail closed (`MeshApprovalToctouMode::None`),
+        // never fabricating `WorkspaceFiles` or `Closure` from boolean flags.
+        let mut omitted_mode = valid_ws.clone();
+        omitted_mode.as_object_mut().unwrap().remove("toctou_mode");
+        let err_omitted = parse_and_verify_mesh_decide_response(
+            &omitted_mode.to_string(),
+            Some("appr_ws_01"),
+            Some("seeker-01"),
+            Some("once"),
+            Some(&payload_sha),
+        )
+        .expect_err("omitted toctou_mode must fail closed");
+        assert!(err_omitted.contains("toctou_mode"), "{err_omitted}");
+
+        let mut null_mode = valid_ws.clone();
+        null_mode["toctou_mode"] = serde_json::Value::Null;
+        assert!(parse_and_verify_mesh_decide_response(
+            &null_mode.to_string(),
+            Some("appr_ws_01"),
+            Some("seeker-01"),
+            Some("once"),
+            Some(&payload_sha),
+        )
+        .is_err());
+
+        // `toctou_mode == "workspace_files"` with omitted or null `workspace_toctou_verified`
+        // MUST fail closed (`unwrap_or(false)`).
+        let mut omitted_ws_flag = valid_ws.clone();
+        omitted_ws_flag
+            .as_object_mut()
+            .unwrap()
+            .remove("workspace_toctou_verified");
+        let err_ws = parse_and_verify_mesh_decide_response(
+            &omitted_ws_flag.to_string(),
+            Some("appr_ws_01"),
+            Some("seeker-01"),
+            Some("once"),
+            Some(&payload_sha),
+        )
+        .expect_err("omitted workspace_toctou_verified must fail closed");
+        assert!(
+            err_ws.contains("workspace_toctou_verified == true"),
+            "{err_ws}"
+        );
+    }
+
+    #[test]
+    fn cm1_signed_decide_ack_and_pending_approval_card_reject_missing_expectations_and_tampering() {
+        let desktop_sk = [0x5au8; 32];
+        let desktop_pk = ed25519_public_key(&desktop_sk);
+        let desktop_pk_hex = hex_encode(&desktop_pk);
+        let hub_id = &desktop_pk_hex[..16];
+        let attacker_sk = [0x9bu8; 32];
+        let payload_sha = "22".repeat(32);
+        let challenge_nonce = "feedfacecafebeef0123456789abcdef";
+
+        // 1. Missing any `expected_*` field on `/decide` verification MUST fail closed.
+        let now_ms = current_unix_ms();
+        let decided_at = now_ms + 500;
+        let ack_tx = build_approval_decide_ack_transcript(
+            hub_id,
+            "appr_cm1_01",
+            "seeker-01",
+            "once",
+            &payload_sha,
+            challenge_nonce,
+            decided_at,
+        );
+        let ack_tx_sha = sha256_hex(ack_tx.as_bytes());
+        let ack_sig = hex_encode(&ed25519_sign(&desktop_sk, ack_tx.as_bytes()));
+        let toctou_tx = build_approval_decide_ack_toctou_transcript(
+            hub_id,
+            "appr_cm1_01",
+            "seeker-01",
+            "once",
+            &payload_sha,
+            challenge_nonce,
+            MeshApprovalToctouMode::WorkspaceFiles,
+            true,
+            true,
+            false,
+            true,
+            decided_at,
+        );
+        let toctou_sig = hex_encode(&ed25519_sign(&desktop_sk, toctou_tx.as_bytes()));
+        let signed_ack = serde_json::json!({
+            "hub_id": hub_id,
+            "desktop_public_key_hex": desktop_pk_hex,
+            "status": "decided",
+            "idempotent_replay": false,
+            "approval_id": "appr_cm1_01",
+            "decision": "once",
+            "permission_answer": "once",
+            "payload_sha256": payload_sha,
+            "biometric_challenge_nonce": challenge_nonce,
+            "toctou_mode": "workspace_files",
+            "toctou_verified": true,
+            "workspace_toctou_verified": true,
+            "closure_toctou_verified": false,
+            "biometric_verified": true,
+            "hardware_attestation_verified": true,
+            "decided_by_device_id": "seeker-01",
+            "server_commit_timestamp_ms": decided_at,
+            "ack_transcript_sha256": ack_tx_sha,
+            "desktop_signature_hex": ack_sig,
+            "desktop_toctou_signature_hex": toctou_sig,
+            "cloud_bytes_sent": 0,
+        });
+
+        let verified_ack = parse_and_verify_signed_mesh_decide_response(
+            &signed_ack.to_string(),
+            &desktop_pk,
+            Some("appr_cm1_01"),
+            Some("seeker-01"),
+            Some("once"),
+            Some(&payload_sha),
+        )
+        .expect("valid canonical v1 signed /decide ack must pass");
+        assert!(verified_ack.desktop_signature_verified);
+
+        // Legacy 5-field `/decide` ack omitting `hub_id`/`biometric_challenge_nonce` MUST fail closed.
+        let legacy_ack_tx = build_decide_ack_transcript(
+            "seeker-01",
+            "appr_cm1_01",
+            "once",
+            &payload_sha,
+            decided_at,
+        );
+        let mut legacy_ack = signed_ack.clone();
+        legacy_ack.as_object_mut().unwrap().remove("hub_id");
+        legacy_ack
+            .as_object_mut()
+            .unwrap()
+            .remove("biometric_challenge_nonce");
+        legacy_ack
+            .as_object_mut()
+            .unwrap()
+            .remove("desktop_toctou_signature_hex");
+        legacy_ack
+            .as_object_mut()
+            .unwrap()
+            .remove("ack_transcript_sha256");
+        legacy_ack["desktop_signature_hex"] = serde_json::json!(hex_encode(&ed25519_sign(
+            &desktop_sk,
+            legacy_ack_tx.as_bytes()
+        )));
+        assert!(
+            parse_and_verify_signed_mesh_decide_response(
+                &legacy_ack.to_string(),
+                &desktop_pk,
+                Some("appr_cm1_01"),
+                Some("seeker-01"),
+                Some("once"),
+                Some(&payload_sha),
+            )
+            .is_err(),
+            "legacy 5-field /decide ack without hub_id/nonce must be rejected"
+        );
+
+        for (exp_id, exp_dev, exp_dec, exp_sha, label) in [
+            (
+                None,
+                Some("seeker-01"),
+                Some("once"),
+                Some(payload_sha.as_str()),
+                "missing expected_approval_id",
+            ),
+            (
+                Some(""),
+                Some("seeker-01"),
+                Some("once"),
+                Some(payload_sha.as_str()),
+                "empty expected_approval_id",
+            ),
+            (
+                Some("appr_cm1_01"),
+                None,
+                Some("once"),
+                Some(payload_sha.as_str()),
+                "missing expected_device_id",
+            ),
+            (
+                Some("appr_cm1_01"),
+                Some("seeker-01"),
+                None,
+                Some(payload_sha.as_str()),
+                "missing expected_decision",
+            ),
+            (
+                Some("appr_cm1_01"),
+                Some("seeker-01"),
+                Some("once"),
+                None,
+                "missing expected_payload_sha256",
+            ),
+        ] {
+            assert!(
+                parse_and_verify_signed_mesh_decide_response(
+                    &signed_ack.to_string(),
+                    &desktop_pk,
+                    exp_id,
+                    exp_dev,
+                    exp_dec,
+                    exp_sha,
+                )
+                .is_err(),
+                "{label} must fail closed"
+            );
+        }
+
+        // 2. Forged or unsigned `/decide` acks MUST fail closed.
+        let mut unsigned_ack = signed_ack.clone();
+        unsigned_ack
+            .as_object_mut()
+            .unwrap()
+            .remove("desktop_signature_hex");
+        assert!(parse_and_verify_signed_mesh_decide_response(
+            &unsigned_ack.to_string(),
+            &desktop_pk,
+            Some("appr_cm1_01"),
+            Some("seeker-01"),
+            Some("once"),
+            Some(&payload_sha),
+        )
+        .is_err());
+
+        let mut forged_ack = signed_ack.clone();
+        forged_ack["desktop_signature_hex"] =
+            serde_json::json!(hex_encode(&ed25519_sign(&attacker_sk, ack_tx.as_bytes())));
+        assert!(parse_and_verify_signed_mesh_decide_response(
+            &forged_ack.to_string(),
+            &desktop_pk,
+            Some("appr_cm1_01"),
+            Some("seeker-01"),
+            Some("once"),
+            Some(&payload_sha),
+        )
+        .is_err());
+
+        // Tampering with timestamp (`decided_at`) invalidates the desktop signature.
+        let mut tampered_ts_ack = signed_ack.clone();
+        tampered_ts_ack["server_commit_timestamp_ms"] = serde_json::json!(decided_at + 1);
+        assert!(parse_and_verify_signed_mesh_decide_response(
+            &tampered_ts_ack.to_string(),
+            &desktop_pk,
+            Some("appr_cm1_01"),
+            Some("seeker-01"),
+            Some("once"),
+            Some(&payload_sha),
+        )
+        .is_err());
+
+        // 3. Approval card verification requires Desktop's full 11-field canonical v1 transcript,
+        //    enforces `expires_at_ms > now_ms`, rejects truncated legacy 6-field cards, and marks
+        //    unpinned cards `signature_verified == false`.
+        let card_created_ms = now_ms;
+        let card_expires_ms = now_ms + 60_000;
+        let card_tx = build_approval_card_transcript(
+            hub_id,
+            "appr_cm1_01",
+            "shell_exec",
+            "[writes workspace]",
+            "sed -i src/lib.rs",
+            "+pub fn verified() {}",
+            &payload_sha,
+            challenge_nonce,
+            MeshApprovalToctouMode::WorkspaceFiles,
+            card_created_ms,
+            card_expires_ms,
+        );
+        let card_tx_sha = sha256_hex(card_tx.as_bytes());
+        let card_sig = hex_encode(&ed25519_sign(&desktop_sk, card_tx.as_bytes()));
+        let signed_card = serde_json::json!({
+            "hub_id": hub_id,
+            "desktop_public_key_hex": desktop_pk_hex,
+            "approval_id": "appr_cm1_01",
+            "tool_name": "shell_exec",
+            "risk_label": "[writes workspace]",
+            "summary": "sed -i src/lib.rs",
+            "diff_or_preview": "+pub fn verified() {}",
+            "payload_sha256": payload_sha,
+            "biometric_challenge_nonce": challenge_nonce,
+            "toctou_mode": "workspace_files",
+            "created_at_ms": card_created_ms,
+            "expires_at_ms": card_expires_ms,
+            "card_transcript_sha256": card_tx_sha,
+            "desktop_signature_hex": card_sig,
+        });
+
+        let verified_card = parse_and_verify_mesh_pending_approval_card(
+            &signed_card.to_string(),
+            Some(&desktop_pk),
+        )
+        .expect("valid canonical v1 signed approval card must verify");
+        assert!(verified_card.signature_verified);
+        assert_eq!(verified_card.expires_at_ms, Some(card_expires_ms));
+
+        // Truncated legacy 6-field card (missing hub_id/risk_label/summary/diff_or_preview/expires_at_ms) MUST fail closed!
+        let legacy_card_tx = build_pending_approval_card_transcript(
+            "appr_cm1_01",
+            "shell_exec",
+            &payload_sha,
+            challenge_nonce,
+            MeshApprovalToctouMode::WorkspaceFiles,
+            card_created_ms,
+        );
+        let legacy_card = serde_json::json!({
+            "approval_id": "appr_cm1_01",
+            "tool_name": "shell_exec",
+            "payload_sha256": payload_sha,
+            "biometric_challenge_nonce": challenge_nonce,
+            "toctou_mode": "workspace_files",
+            "created_at_ms": card_created_ms,
+            "desktop_signature_hex": hex_encode(&ed25519_sign(&desktop_sk, legacy_card_tx.as_bytes())),
+        });
+        assert!(
+            parse_and_verify_mesh_pending_approval_card(
+                &legacy_card.to_string(),
+                Some(&desktop_pk),
+            )
+            .is_err(),
+            "truncated legacy 6-field card must be rejected"
+        );
+
+        let unpinned_card =
+            parse_and_verify_mesh_pending_approval_card(&signed_card.to_string(), None)
+                .expect("unpinned card parse");
+        assert!(
+            !unpinned_card.signature_verified,
+            "without an enrolled desktop root, signature_verified must remain false"
+        );
+
+        let mut unsigned_card = signed_card.clone();
+        unsigned_card
+            .as_object_mut()
+            .unwrap()
+            .remove("desktop_signature_hex");
+        assert!(parse_and_verify_mesh_pending_approval_card(
+            &unsigned_card.to_string(),
+            Some(&desktop_pk)
+        )
+        .is_err());
+
+        let mut tampered_card = signed_card.clone();
+        tampered_card["payload_sha256"] = serde_json::json!("33".repeat(32));
+        assert!(parse_and_verify_mesh_pending_approval_card(
+            &tampered_card.to_string(),
+            Some(&desktop_pk)
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn canonical_v1_desktop_mobile_card_poll_and_decide_ack_full_tamper_matrix_and_expiry() {
+        let desktop_sk = [0x71u8; 32];
+        let desktop_pk = ed25519_public_key(&desktop_sk);
+        let desktop_pk_hex = hex_encode(&desktop_pk);
+        let hub_id = &desktop_pk_hex[..16];
+        let payload_sha = "44".repeat(32);
+        let nonce = "00112233445566778899aabbccddeeff";
+        let now_ms = 1_800_000_000_000u64;
+        let created_ms = now_ms - 1_000;
+        let expires_ms = now_ms + 59_000;
+
+        // Verify exact Desktop v1 format strings 1:1.
+        let card_tx = build_approval_card_transcript(
+            hub_id,
+            "appr_v1_99",
+            "file_write",
+            "[writes workspace]",
+            "src/main.rs",
+            "@@ -1 +1 @@\n-old\n+new",
+            &payload_sha,
+            nonce,
+            MeshApprovalToctouMode::WorkspaceFiles,
+            created_ms,
+            expires_ms,
+        );
+        assert!(card_tx.starts_with(&format!(
+            "selfware-mesh-approval-card:v1:{hub_id}:appr_v1_99:file_write:[writes workspace]:"
+        )));
+        let card_sig = hex_encode(&ed25519_sign(&desktop_sk, card_tx.as_bytes()));
+        let card_tx_sha = sha256_hex(card_tx.as_bytes());
+        let card_val = serde_json::json!({
+            "hub_id": hub_id,
+            "desktop_public_key_hex": desktop_pk_hex,
+            "approval_id": "appr_v1_99",
+            "tool_name": "file_write",
+            "risk_label": "[writes workspace]",
+            "summary": "src/main.rs",
+            "diff_or_preview": "@@ -1 +1 @@\n-old\n+new",
+            "payload_sha256": payload_sha,
+            "biometric_challenge_nonce": nonce,
+            "toctou_mode": "workspace_files",
+            "created_at_ms": created_ms,
+            "expires_at_ms": expires_ms,
+            "card_transcript_sha256": card_tx_sha,
+            "desktop_signature_hex": card_sig,
+        });
+
+        assert!(parse_and_verify_mesh_pending_approval_card_at(
+            &card_val.to_string(),
+            Some(&desktop_pk),
+            now_ms,
+        )
+        .is_ok());
+
+        // Expired card (`now_ms >= expires_at_ms`) MUST fail closed!
+        let exp_err = parse_and_verify_mesh_pending_approval_card_at(
+            &card_val.to_string(),
+            Some(&desktop_pk),
+            expires_ms,
+        )
+        .expect_err("card at expires_at_ms <= now_ms must fail closed");
+        assert!(exp_err.contains("expired"), "{exp_err}");
+
+        // Tampering with ANY signed card field MUST fail verification (even if `card_transcript_sha256`
+        // is stripped so signature verification itself is exercised).
+        for (field, bad_val) in [
+            ("hub_id", serde_json::json!("0000000000000000")),
+            ("risk_label", serde_json::json!("[read only]")),
+            ("summary", serde_json::json!("evil_other_file.rs")),
+            (
+                "diff_or_preview",
+                serde_json::json!("@@ -1 +1 @@\n+rm -rf /"),
+            ),
+            ("expires_at_ms", serde_json::json!(expires_ms + 1_000)),
+            (
+                "biometric_challenge_nonce",
+                serde_json::json!("ffeeddccbbaa99887766554433221100"),
+            ),
+            ("toctou_mode", serde_json::json!("closure")),
+            ("payload_sha256", serde_json::json!("55".repeat(32))),
+        ] {
+            let mut m = card_val.clone();
+            m.as_object_mut().unwrap().remove("card_transcript_sha256");
+            m[field] = bad_val;
+            assert!(
+                parse_and_verify_mesh_pending_approval_card_at(
+                    &m.to_string(),
+                    Some(&desktop_pk),
+                    now_ms,
+                )
+                .is_err(),
+                "tampering with card `{field}` must fail Ed25519 verification"
+            );
+        }
+
+        // Poll envelope round-trip & tamper verification (`selfware-mesh-approvals-list:v1:...`).
+        let mut cards_hasher = Sha256::new();
+        cards_hasher.update(card_tx_sha.as_bytes());
+        cards_hasher.update(b"\n");
+        let mut cards_digest_bytes = [0u8; 32];
+        cards_digest_bytes.copy_from_slice(&cards_hasher.finalize());
+        let cards_digest_hex = hex_encode(&cards_digest_bytes);
+        let poll_req_ts = now_ms - 100;
+        let list_tx = build_poll_approvals_response_transcript(
+            hub_id,
+            "iphone-16",
+            poll_req_ts,
+            &cards_digest_hex,
+        );
+        let list_sig = hex_encode(&ed25519_sign(&desktop_sk, list_tx.as_bytes()));
+        let poll_env = serde_json::json!({
+            "approvals": [card_val],
+            "count": 1,
+            "cloud_bytes_sent": 0,
+            "hub_id": hub_id,
+            "desktop_public_key_hex": desktop_pk_hex,
+            "approvals_transcript_sha256": sha256_hex(list_tx.as_bytes()),
+            "desktop_signature_hex": list_sig,
+        });
+        let verified_poll = parse_and_verify_mesh_approvals_poll_response_at(
+            &poll_env.to_string(),
+            &desktop_pk,
+            "iphone-16",
+            poll_req_ts,
+            now_ms,
+        )
+        .expect("Desktop canonical v1 poll envelope must verify");
+        assert_eq!(verified_poll.count, 1);
+        assert!(verified_poll.desktop_signature_verified);
+
+        // Replay of poll envelope against a different request_timestamp_ms or empty list splice fails closed!
+        assert!(parse_and_verify_mesh_approvals_poll_response_at(
+            &poll_env.to_string(),
+            &desktop_pk,
+            "iphone-16",
+            poll_req_ts + 1,
+            now_ms,
+        )
+        .is_err());
+        let mut empty_splice = poll_env.clone();
+        empty_splice["approvals"] = serde_json::json!([]);
+        empty_splice["count"] = serde_json::json!(0);
+        assert!(parse_and_verify_mesh_approvals_poll_response_at(
+            &empty_splice.to_string(),
+            &desktop_pk,
+            "iphone-16",
+            poll_req_ts,
+            now_ms,
+        )
+        .is_err());
+
+        // `/decide` acknowledgment tamper matrix across ALL fields (including `approve_once` -> `once`
+        // normalization and `toctou_mode` downgrade attack!).
+        let commit_ts = now_ms + 250;
+        let ack_tx = build_approval_decide_ack_transcript(
+            hub_id,
+            "appr_v1_99",
+            "iphone-16",
+            "approve_once",
+            &payload_sha,
+            nonce,
+            commit_ts,
+        );
+        assert_eq!(
+            ack_tx,
+            format!("selfware-mesh-approval-decide-ack:v1:{hub_id}:appr_v1_99:iphone-16:once:{payload_sha}:{nonce}:{commit_ts}")
+        );
+        let toctou_tx = build_approval_decide_ack_toctou_transcript(
+            hub_id,
+            "appr_v1_99",
+            "iphone-16",
+            "once",
+            &payload_sha,
+            nonce,
+            MeshApprovalToctouMode::WorkspaceFiles,
+            true,
+            true,
+            false,
+            true,
+            commit_ts,
+        );
+        let ack_val = serde_json::json!({
+            "hub_id": hub_id,
+            "desktop_public_key_hex": desktop_pk_hex,
+            "status": "decided",
+            "idempotent_replay": false,
+            "approval_id": "appr_v1_99",
+            "decision": "once",
+            "permission_answer": "once",
+            "payload_sha256": payload_sha,
+            "biometric_challenge_nonce": nonce,
+            "toctou_mode": "workspace_files",
+            "toctou_verified": true,
+            "workspace_toctou_verified": true,
+            "closure_toctou_verified": false,
+            "biometric_verified": true,
+            "hardware_attestation_verified": true,
+            "decided_by_device_id": "iphone-16",
+            "server_commit_timestamp_ms": commit_ts,
+            "ack_transcript_sha256": sha256_hex(ack_tx.as_bytes()),
+            "desktop_signature_hex": hex_encode(&ed25519_sign(&desktop_sk, ack_tx.as_bytes())),
+            "desktop_toctou_signature_hex": hex_encode(&ed25519_sign(&desktop_sk, toctou_tx.as_bytes())),
+            "cloud_bytes_sent": 0,
+        });
+        assert!(parse_and_verify_signed_mesh_decide_response_with_card_pin(
+            &ack_val.to_string(),
+            &desktop_pk,
+            Some("appr_v1_99"),
+            Some("iphone-16"),
+            Some("approve_once"),
+            Some(&payload_sha),
+            Some(nonce),
+            Some(MeshApprovalToctouMode::WorkspaceFiles),
+        )
+        .is_ok());
+
+        for (label, mutator) in [
+            (
+                "hub_id",
+                (|v: &mut serde_json::Value| v["hub_id"] = serde_json::json!("deadbeefdeadbeef"))
+                    as fn(&mut serde_json::Value),
+            ),
+            ("nonce", |v| {
+                v["biometric_challenge_nonce"] =
+                    serde_json::json!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+            }),
+            ("server_commit_timestamp_ms", |v| {
+                let old = v["server_commit_timestamp_ms"].as_u64().unwrap_or(0);
+                v["server_commit_timestamp_ms"] = serde_json::json!(old + 1);
+            }),
+            ("payload_sha256", |v| {
+                v["payload_sha256"] = serde_json::json!("66".repeat(32))
+            }),
+            ("decision", |v| {
+                v["decision"] = serde_json::json!("deny");
+                v["permission_answer"] = serde_json::json!("deny");
+            }),
+            ("toctou_mode downgrade to closure", |v| {
+                v["toctou_mode"] = serde_json::json!("closure");
+                v["workspace_toctou_verified"] = serde_json::json!(false);
+                v["closure_toctou_verified"] = serde_json::json!(true);
+            }),
+        ] {
+            let mut tampered = ack_val.clone();
+            tampered
+                .as_object_mut()
+                .unwrap()
+                .remove("ack_transcript_sha256");
+            mutator(&mut tampered);
+            assert!(
+                parse_and_verify_signed_mesh_decide_response(
+                    &tampered.to_string(),
+                    &desktop_pk,
+                    Some("appr_v1_99"),
+                    Some("iphone-16"),
+                    Some("once"),
+                    Some(&payload_sha),
+                )
+                .is_err(),
+                "tampering with /decide ack `{label}` must fail verification"
+            );
+        }
+
+        // Verify mobile biometric assertion transcript matches Desktop 1:1.
+        let bio_tx = build_biometric_assertion_transcript(
+            "iphone-16",
+            "appr_v1_99",
+            nonce,
+            &payload_sha,
+            "once",
+            commit_ts,
+            "face_id",
+        );
+        assert_eq!(
+            bio_tx,
+            format!("selfware-mesh-biometric-assertion:v1:iphone-16:appr_v1_99:{nonce}:{payload_sha}:once:{commit_ts}:face_id")
+        );
+    }
+
+    #[test]
+    fn p256_uncompressed_pubkey_rejects_coordinates_ge_p_and_ed25519_rejects_torsion() {
+        // 1. P-256 uncompressed public keys with `x >= p` or `y >= p` must be rejected!
+        let p_be = u256_to_be_bytes(P256_P);
+        let valid_pk = p256_public_key_uncompressed(&[0x42u8; 32]).expect("valid pk");
+
+        let mut x_eq_p = valid_pk;
+        x_eq_p[1..33].copy_from_slice(&p_be);
+        assert!(!is_valid_p256_public_key(&x_eq_p));
+        assert!(p256_decode_pubkey_point(&x_eq_p).is_none());
+
+        let mut y_eq_p = valid_pk;
+        y_eq_p[33..65].copy_from_slice(&p_be);
+        assert!(!is_valid_p256_public_key(&y_eq_p));
+        assert!(p256_decode_pubkey_point(&y_eq_p).is_none());
+
+        let mut xy_max = [0xffu8; 65];
+        xy_max[0] = 0x04;
+        assert!(!is_valid_p256_public_key(&xy_max));
+
+        // 2. Ed25519 strict verification rejects small-order `R` and 2-torsion-shifted `R' = R + T_2`.
+        let seed = [0x63u8; 32];
+        let pk = ed25519_public_key(&seed);
+        let msg = b"strict-rfc8032-mobile-test";
+        let sig = ed25519_sign(&seed, msg);
+        assert!(ed25519_verify(&pk, msg, &sig));
+
+        let mut small_order_r_sig = sig;
+        small_order_r_sig[..32].fill(0);
+        small_order_r_sig[0] = 1; // identity R = (0, 1)
+        assert!(!ed25519_verify(&pk, msg, &small_order_r_sig));
+
+        let mut r_bytes = [0u8; 32];
+        r_bytes.copy_from_slice(&sig[..32]);
+        let r_pt = point_decompress(&r_bytes).expect("valid R");
+        let mut order2_bytes = [0xffu8; 32];
+        order2_bytes[0] = 0xec; // y = p - 1 = 2^255 - 20 (order-2 torsion point (0, -1))
+        order2_bytes[31] = 0x7f;
+        let t2_pt = point_decompress(&order2_bytes).expect("order-2 torsion point");
+        let shifted_r = point_encode(point_add(r_pt, t2_pt));
+        let mut torsion_sig = sig;
+        torsion_sig[..32].copy_from_slice(&shifted_r);
+        assert_ne!(torsion_sig[..32], sig[..32]);
+        assert!(
+            !ed25519_verify(&pk, msg, &torsion_sig),
+            "torsion-shifted Ed25519 signature must be rejected by strict cofactorless verifier"
+        );
     }
 }

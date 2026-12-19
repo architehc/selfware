@@ -342,6 +342,15 @@ pub struct SwlRuntime {
     /// Live monotonic session taint shared across workflow steps, parallel branches,
     /// and sub-workflows (`ML-04`, `P0 #2`).
     session_taint: Arc<std::sync::RwLock<crate::safety::taint_airlock::SessionTaintState>>,
+    /// Session-shared subagent supervisor wired into `SubagentTool` (`P0-C`).
+    run_supervisor: Arc<crate::supervision::RunSupervisor>,
+    /// Current subagent recursion depth (`0` for root workflows; inherited when inside a subagent).
+    subagent_depth: usize,
+    /// Maximum allowed subagent recursion depth inherited from `Config`.
+    max_subagent_depth: usize,
+    /// Configured `SubagentTool` bound to `run_supervisor`, `client.config()`, depth, and `session_taint`
+    /// (ensures `with_tool_registry` enforces config/depth/taint even on a shared `Arc<ToolRegistry>`).
+    subagent_tool: Arc<crate::tools::subagent::SubagentTool>,
     /// Session/config permission grants consulted by the unified confirmation policy wrapper.
     permission_store: Arc<std::sync::RwLock<crate::safety::permissions::PermissionStore>>,
     /// Shared YOLO / protected-path hard-floor evaluator.
@@ -368,6 +377,14 @@ pub struct SwlRuntime {
     pub(crate) extra_measured_tokens: Arc<AtomicU64>,
     /// Optional token budget limit for the active workflow.
     pub(crate) budget_max_tokens: Option<u64>,
+    /// Run-scoped atomic tool-call attempt counter for `workflow.budget.max_tool_calls`.
+    pub(crate) budget_tool_calls_used: Arc<AtomicUsize>,
+    /// Optional run-scoped tool-call limit from `workflow.budget.max_tool_calls`.
+    pub(crate) budget_max_tool_calls: Option<u64>,
+    /// Runtime-wide atomic tool-call attempt counter across direct calls and workflows.
+    pub(crate) runtime_tool_calls_used: Arc<AtomicUsize>,
+    /// Optional direct runtime-level tool-call limit (`SwlRuntime::with_max_tool_calls`).
+    pub(crate) runtime_max_tool_calls: Option<u64>,
     /// Optional wall-clock deadline for the active workflow.
     pub(crate) budget_deadline: Option<std::time::Instant>,
     /// Optional wall-clock limit in seconds for error reporting.
@@ -378,6 +395,34 @@ const MIN_SWL_TOOL_ITERATIONS: usize = 24;
 
 pub(crate) fn resolve_swl_tool_iterations(agent: &crate::config::AgentConfig) -> usize {
     agent.max_iterations.max(MIN_SWL_TOOL_ITERATIONS)
+}
+
+fn resolve_swl_subagent_depth(config: &crate::config::Config) -> (usize, usize) {
+    match crate::supervision::run_supervisor::current_inherited_subagent_depth() {
+        Some((cur, inherited_max)) => (cur, inherited_max.min(config.agent.max_subagent_depth)),
+        None => (0, config.agent.max_subagent_depth),
+    }
+}
+
+fn build_swl_subagent_tool(
+    supervisor: &Arc<crate::supervision::RunSupervisor>,
+    config: &crate::config::Config,
+    depth: usize,
+    max_depth: usize,
+    workspace_root: crate::tools::workspace_root::WorkspaceRoot,
+    session_taint: &Arc<std::sync::RwLock<crate::safety::taint_airlock::SessionTaintState>>,
+) -> Arc<crate::tools::subagent::SubagentTool> {
+    Arc::new(
+        crate::tools::subagent::SubagentTool::with_runtime(
+            Arc::clone(supervisor),
+            config.clone(),
+            depth,
+            max_depth,
+            workspace_root,
+            None,
+        )
+        .with_session_taint_handle(Arc::clone(session_taint)),
+    )
 }
 
 pub(crate) fn resolve_step_client(
@@ -469,20 +514,36 @@ pub(crate) fn resolve_step_client(
 impl SwlRuntime {
     /// Create a new runtime with API client
     pub fn new(client: Arc<ApiClient>) -> Self {
-        let safety_config = client.config().safety.clone();
-        let computer_config = client.config().computer.clone();
-        let tool_registry = Arc::new(ToolRegistry::with_configs(
-            Some(&safety_config),
-            Some(&computer_config),
-        ));
-        let max_tool_iterations = resolve_swl_tool_iterations(&client.config().agent);
-        let permission_store = crate::safety::permissions::PermissionStore::from_config(
-            &client.config().safety.permissions,
-        );
-        let yolo_manager =
-            crate::safety::taint_airlock::build_yolo_manager_from_config(client.config());
+        let cfg = client.config().clone();
+        let safety_config = cfg.safety.clone();
+        let computer_config = cfg.computer.clone();
+        let run_supervisor = Arc::new(crate::supervision::RunSupervisor::new());
         let initial_taint = crate::supervision::run_supervisor::current_inherited_subagent_taint()
             .unwrap_or_default();
+        let session_taint = Arc::new(std::sync::RwLock::new(initial_taint));
+        let (subagent_depth, max_subagent_depth) = resolve_swl_subagent_depth(&cfg);
+        let mut registry = ToolRegistry::with_configs(Some(&safety_config), Some(&computer_config));
+        registry.configure_subagent_tool_with_taint(
+            Arc::clone(&run_supervisor),
+            cfg.clone(),
+            subagent_depth,
+            max_subagent_depth,
+            None,
+            Some(Arc::clone(&session_taint)),
+        );
+        let subagent_tool = build_swl_subagent_tool(
+            &run_supervisor,
+            &cfg,
+            subagent_depth,
+            max_subagent_depth,
+            registry.workspace_root().clone(),
+            &session_taint,
+        );
+        let tool_registry = Arc::new(registry);
+        let max_tool_iterations = resolve_swl_tool_iterations(&cfg.agent);
+        let permission_store =
+            crate::safety::permissions::PermissionStore::from_config(&cfg.safety.permissions);
+        let yolo_manager = crate::safety::taint_airlock::build_yolo_manager_from_config(&cfg);
         Self {
             client,
             tool_registry,
@@ -492,7 +553,11 @@ impl SwlRuntime {
             max_tool_iterations,
             workflow_name: None,
             safety: Arc::new(crate::safety::SafetyChecker::new(&safety_config)),
-            session_taint: Arc::new(std::sync::RwLock::new(initial_taint)),
+            session_taint,
+            run_supervisor,
+            subagent_depth,
+            max_subagent_depth,
+            subagent_tool,
             permission_store: Arc::new(std::sync::RwLock::new(permission_store)),
             yolo_manager: Arc::new(yolo_manager),
             approval_callback: None,
@@ -505,22 +570,49 @@ impl SwlRuntime {
             estimated_fallback_tokens: Arc::new(AtomicU64::new(0)),
             extra_measured_tokens: Arc::new(AtomicU64::new(0)),
             budget_max_tokens: None,
+            budget_tool_calls_used: Arc::new(AtomicUsize::new(0)),
+            budget_max_tool_calls: None,
+            runtime_tool_calls_used: Arc::new(AtomicUsize::new(0)),
+            runtime_max_tool_calls: None,
             budget_deadline: None,
             budget_max_wall_secs: None,
         }
     }
 
     /// Create a new runtime with a custom tool registry
-    pub fn with_tool_registry(client: Arc<ApiClient>, tool_registry: Arc<ToolRegistry>) -> Self {
-        let max_tool_iterations = resolve_swl_tool_iterations(&client.config().agent);
-        let safety_checker = Arc::new(crate::safety::SafetyChecker::new(&client.config().safety));
-        let permission_store = crate::safety::permissions::PermissionStore::from_config(
-            &client.config().safety.permissions,
-        );
-        let yolo_manager =
-            crate::safety::taint_airlock::build_yolo_manager_from_config(client.config());
+    pub fn with_tool_registry(
+        client: Arc<ApiClient>,
+        mut tool_registry: Arc<ToolRegistry>,
+    ) -> Self {
+        let cfg = client.config().clone();
+        let max_tool_iterations = resolve_swl_tool_iterations(&cfg.agent);
+        let safety_checker = Arc::new(crate::safety::SafetyChecker::new(&cfg.safety));
+        let permission_store =
+            crate::safety::permissions::PermissionStore::from_config(&cfg.safety.permissions);
+        let yolo_manager = crate::safety::taint_airlock::build_yolo_manager_from_config(&cfg);
+        let run_supervisor = Arc::new(crate::supervision::RunSupervisor::new());
         let initial_taint = crate::supervision::run_supervisor::current_inherited_subagent_taint()
             .unwrap_or_default();
+        let session_taint = Arc::new(std::sync::RwLock::new(initial_taint));
+        let (subagent_depth, max_subagent_depth) = resolve_swl_subagent_depth(&cfg);
+        if let Some(reg) = Arc::get_mut(&mut tool_registry) {
+            reg.configure_subagent_tool_with_taint(
+                Arc::clone(&run_supervisor),
+                cfg.clone(),
+                subagent_depth,
+                max_subagent_depth,
+                None,
+                Some(Arc::clone(&session_taint)),
+            );
+        }
+        let subagent_tool = build_swl_subagent_tool(
+            &run_supervisor,
+            &cfg,
+            subagent_depth,
+            max_subagent_depth,
+            tool_registry.workspace_root().clone(),
+            &session_taint,
+        );
         Self {
             client,
             tool_registry,
@@ -530,7 +622,11 @@ impl SwlRuntime {
             max_tool_iterations,
             workflow_name: None,
             safety: safety_checker,
-            session_taint: Arc::new(std::sync::RwLock::new(initial_taint)),
+            session_taint,
+            run_supervisor,
+            subagent_depth,
+            max_subagent_depth,
+            subagent_tool,
             permission_store: Arc::new(std::sync::RwLock::new(permission_store)),
             yolo_manager: Arc::new(yolo_manager),
             approval_callback: None,
@@ -543,6 +639,10 @@ impl SwlRuntime {
             estimated_fallback_tokens: Arc::new(AtomicU64::new(0)),
             extra_measured_tokens: Arc::new(AtomicU64::new(0)),
             budget_max_tokens: None,
+            budget_tool_calls_used: Arc::new(AtomicUsize::new(0)),
+            budget_max_tool_calls: None,
+            runtime_tool_calls_used: Arc::new(AtomicUsize::new(0)),
+            runtime_max_tool_calls: None,
             budget_deadline: None,
             budget_max_wall_secs: None,
         }
@@ -553,16 +653,33 @@ impl SwlRuntime {
         // For dry-run, we create a minimal config
         let config = crate::config::Config::default();
         let client = Arc::new(ApiClient::new(&config).expect("Failed to create API client"));
-        let tool_registry = Arc::new(ToolRegistry::with_configs(
-            Some(&config.safety),
-            Some(&config.computer),
-        ));
+        let run_supervisor = Arc::new(crate::supervision::RunSupervisor::new());
+        let initial_taint = crate::supervision::run_supervisor::current_inherited_subagent_taint()
+            .unwrap_or_default();
+        let session_taint = Arc::new(std::sync::RwLock::new(initial_taint));
+        let (subagent_depth, max_subagent_depth) = resolve_swl_subagent_depth(&config);
+        let mut registry = ToolRegistry::with_configs(Some(&config.safety), Some(&config.computer));
+        registry.configure_subagent_tool_with_taint(
+            Arc::clone(&run_supervisor),
+            config.clone(),
+            subagent_depth,
+            max_subagent_depth,
+            None,
+            Some(Arc::clone(&session_taint)),
+        );
+        let subagent_tool = build_swl_subagent_tool(
+            &run_supervisor,
+            &config,
+            subagent_depth,
+            max_subagent_depth,
+            registry.workspace_root().clone(),
+            &session_taint,
+        );
+        let tool_registry = Arc::new(registry);
         let max_tool_iterations = resolve_swl_tool_iterations(&config.agent);
         let permission_store =
             crate::safety::permissions::PermissionStore::from_config(&config.safety.permissions);
         let yolo_manager = crate::safety::taint_airlock::build_yolo_manager_from_config(&config);
-        let initial_taint = crate::supervision::run_supervisor::current_inherited_subagent_taint()
-            .unwrap_or_default();
         Self {
             client,
             tool_registry,
@@ -572,7 +689,11 @@ impl SwlRuntime {
             max_tool_iterations,
             workflow_name: None,
             safety: Arc::new(crate::safety::SafetyChecker::new(&config.safety)),
-            session_taint: Arc::new(std::sync::RwLock::new(initial_taint)),
+            session_taint,
+            run_supervisor,
+            subagent_depth,
+            max_subagent_depth,
+            subagent_tool,
             permission_store: Arc::new(std::sync::RwLock::new(permission_store)),
             yolo_manager: Arc::new(yolo_manager),
             approval_callback: None,
@@ -585,6 +706,10 @@ impl SwlRuntime {
             estimated_fallback_tokens: Arc::new(AtomicU64::new(0)),
             extra_measured_tokens: Arc::new(AtomicU64::new(0)),
             budget_max_tokens: None,
+            budget_tool_calls_used: Arc::new(AtomicUsize::new(0)),
+            budget_max_tool_calls: None,
+            runtime_tool_calls_used: Arc::new(AtomicUsize::new(0)),
+            runtime_max_tool_calls: None,
             budget_deadline: None,
             budget_max_wall_secs: None,
         }
@@ -595,23 +720,39 @@ impl SwlRuntime {
         client: Arc<ApiClient>,
         workflow_name: &str,
     ) -> Result<Self> {
-        let safety_config = client.config().safety.clone();
-        let computer_config = client.config().computer.clone();
-        let tool_registry = Arc::new(ToolRegistry::with_configs(
-            Some(&safety_config),
-            Some(&computer_config),
-        ));
+        let cfg = client.config().clone();
+        let safety_config = cfg.safety.clone();
+        let computer_config = cfg.computer.clone();
         let context = ExecutionContext::with_file_persistence(workflow_name).await?;
+        let run_supervisor = Arc::new(crate::supervision::RunSupervisor::new());
         let mut initial_taint =
             crate::supervision::run_supervisor::current_inherited_subagent_taint()
                 .unwrap_or_default();
         initial_taint.merge(&context.session_taint);
-        let max_tool_iterations = resolve_swl_tool_iterations(&client.config().agent);
-        let permission_store = crate::safety::permissions::PermissionStore::from_config(
-            &client.config().safety.permissions,
+        let session_taint = Arc::new(std::sync::RwLock::new(initial_taint));
+        let (subagent_depth, max_subagent_depth) = resolve_swl_subagent_depth(&cfg);
+        let mut registry = ToolRegistry::with_configs(Some(&safety_config), Some(&computer_config));
+        registry.configure_subagent_tool_with_taint(
+            Arc::clone(&run_supervisor),
+            cfg.clone(),
+            subagent_depth,
+            max_subagent_depth,
+            None,
+            Some(Arc::clone(&session_taint)),
         );
-        let yolo_manager =
-            crate::safety::taint_airlock::build_yolo_manager_from_config(client.config());
+        let subagent_tool = build_swl_subagent_tool(
+            &run_supervisor,
+            &cfg,
+            subagent_depth,
+            max_subagent_depth,
+            registry.workspace_root().clone(),
+            &session_taint,
+        );
+        let tool_registry = Arc::new(registry);
+        let max_tool_iterations = resolve_swl_tool_iterations(&cfg.agent);
+        let permission_store =
+            crate::safety::permissions::PermissionStore::from_config(&cfg.safety.permissions);
+        let yolo_manager = crate::safety::taint_airlock::build_yolo_manager_from_config(&cfg);
 
         Ok(Self {
             client,
@@ -622,7 +763,11 @@ impl SwlRuntime {
             max_tool_iterations,
             workflow_name: Some(workflow_name.to_string()),
             safety: Arc::new(crate::safety::SafetyChecker::new(&safety_config)),
-            session_taint: Arc::new(std::sync::RwLock::new(initial_taint)),
+            session_taint,
+            run_supervisor,
+            subagent_depth,
+            max_subagent_depth,
+            subagent_tool,
             permission_store: Arc::new(std::sync::RwLock::new(permission_store)),
             yolo_manager: Arc::new(yolo_manager),
             approval_callback: None,
@@ -635,6 +780,10 @@ impl SwlRuntime {
             estimated_fallback_tokens: Arc::new(AtomicU64::new(0)),
             extra_measured_tokens: Arc::new(AtomicU64::new(0)),
             budget_max_tokens: None,
+            budget_tool_calls_used: Arc::new(AtomicUsize::new(0)),
+            budget_max_tool_calls: None,
+            runtime_tool_calls_used: Arc::new(AtomicUsize::new(0)),
+            runtime_max_tool_calls: None,
             budget_deadline: None,
             budget_max_wall_secs: None,
         })
@@ -660,12 +809,76 @@ impl SwlRuntime {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        taint.merge(&self.run_supervisor.recorded_session_taint());
         if let Some(inherited) =
             crate::supervision::run_supervisor::current_inherited_subagent_taint()
         {
             taint.merge(&inherited);
         }
         taint
+    }
+
+    /// Return the shared [`crate::supervision::RunSupervisor`] attached to this runtime.
+    pub fn run_supervisor(&self) -> &Arc<crate::supervision::RunSupervisor> {
+        &self.run_supervisor
+    }
+
+    /// Current subagent recursion depth configured on this runtime.
+    pub fn subagent_depth(&self) -> usize {
+        self.subagent_depth
+    }
+
+    /// Maximum allowed subagent recursion depth configured on this runtime.
+    pub fn max_subagent_depth(&self) -> usize {
+        self.max_subagent_depth
+    }
+
+    fn rebind_swl_subagent_tool(&mut self) {
+        let mut cfg = self.client.config().clone();
+        cfg.agent.max_subagent_depth = self.max_subagent_depth;
+        if let Some(reg) = Arc::get_mut(&mut self.tool_registry) {
+            reg.configure_subagent_tool_with_taint(
+                Arc::clone(&self.run_supervisor),
+                cfg.clone(),
+                self.subagent_depth,
+                self.max_subagent_depth,
+                None,
+                Some(Arc::clone(&self.session_taint)),
+            );
+        }
+        self.subagent_tool = build_swl_subagent_tool(
+            &self.run_supervisor,
+            &cfg,
+            self.subagent_depth,
+            self.max_subagent_depth,
+            self.tool_registry.workspace_root().clone(),
+            &self.session_taint,
+        );
+    }
+
+    /// Attach an explicit shared [`crate::supervision::RunSupervisor`] and rebind `SubagentTool`.
+    pub fn with_run_supervisor(
+        mut self,
+        supervisor: Arc<crate::supervision::RunSupervisor>,
+    ) -> Self {
+        let recorded = supervisor.recorded_session_taint();
+        if recorded.is_tainted() {
+            self.session_taint
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .merge(&recorded);
+        }
+        self.run_supervisor = supervisor;
+        self.rebind_swl_subagent_tool();
+        self
+    }
+
+    /// Configure explicit subagent recursion depth and max depth, rebinding `SubagentTool`.
+    pub fn with_subagent_depth(mut self, depth: usize, max_depth: usize) -> Self {
+        self.subagent_depth = depth;
+        self.max_subagent_depth = max_depth;
+        self.rebind_swl_subagent_tool();
+        self
     }
 
     /// Monotonically seed initial `SessionTaintState` onto this runtime (e.g. from parent session).
@@ -698,21 +911,105 @@ impl SwlRuntime {
         self
     }
 
+    /// Configure a direct runtime-level `max_tool_calls` ceiling enforced across
+    /// direct tool calls, agents, and workflows executed on this runtime (even outside
+    /// `WorkflowExecutor`).
+    pub fn with_max_tool_calls(mut self, max_tool_calls: Option<u64>) -> Self {
+        self.runtime_max_tool_calls = max_tool_calls;
+        self
+    }
+
+    /// Cumulative tool-call execution attempts reserved on this runtime handle.
+    pub fn tool_calls_used(&self) -> usize {
+        self.runtime_tool_calls_used.load(Ordering::Acquire)
+    }
+
     /// Reset run-scoped workflow tool guard state on a run clone.
     pub(crate) fn reset_workflow_tool_guards(&mut self) {
         self.workflow_tool_guards = Arc::new(Mutex::new(Vec::new()));
         self.workflow_tool_tracker = Arc::new(ToolGuardTracker::default());
     }
 
-    /// Configure run-scoped wall-clock and token budgets from `workflow.budget`.
+    /// Configure run-scoped wall-clock, token, and tool-call budgets from `workflow.budget`.
     pub(crate) fn configure_workflow_budget(&mut self, budget: &crate::workflows::WorkflowBudget) {
         self.budget_tokens_used = Arc::new(AtomicU64::new(0));
         self.budget_unmetered_tokens = Arc::new(AtomicBool::new(false));
+        self.budget_tool_calls_used = Arc::new(AtomicUsize::new(0));
         self.budget_max_tokens = budget.max_tokens;
+        self.budget_max_tool_calls = budget.max_tool_calls;
         self.budget_max_wall_secs = budget.max_wall_secs;
         self.budget_deadline = budget
             .max_wall_secs
             .map(|secs| std::time::Instant::now() + std::time::Duration::from_secs(secs));
+    }
+
+    fn peek_counter_cap(
+        counter: &AtomicUsize,
+        cap: Option<u64>,
+    ) -> std::result::Result<(), crate::workflows::WorkflowStopReason> {
+        let Some(max_tool_calls) = cap else {
+            return Ok(());
+        };
+        let used_tool_calls = u64::try_from(counter.load(Ordering::Acquire)).unwrap_or(u64::MAX);
+        if used_tool_calls >= max_tool_calls {
+            return Err(crate::workflows::WorkflowStopReason::ToolCallBudget {
+                max_tool_calls,
+                used_tool_calls,
+            });
+        }
+        Ok(())
+    }
+
+    fn try_atomic_reserve_counter(
+        counter: &AtomicUsize,
+        cap: Option<u64>,
+    ) -> std::result::Result<(), crate::workflows::WorkflowStopReason> {
+        let Some(max_tool_calls) = cap else {
+            counter.fetch_add(1, Ordering::AcqRel);
+            return Ok(());
+        };
+        let mut current = counter.load(Ordering::Acquire);
+        loop {
+            let used_tool_calls = u64::try_from(current).unwrap_or(u64::MAX);
+            if used_tool_calls >= max_tool_calls {
+                return Err(crate::workflows::WorkflowStopReason::ToolCallBudget {
+                    max_tool_calls,
+                    used_tool_calls,
+                });
+            }
+            let Some(next) = current.checked_add(1) else {
+                return Err(crate::workflows::WorkflowStopReason::ToolCallBudget {
+                    max_tool_calls,
+                    used_tool_calls: u64::MAX,
+                });
+            };
+            match counter.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return Ok(()),
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    fn peek_tool_call_budget(
+        &self,
+    ) -> std::result::Result<(), crate::workflows::WorkflowStopReason> {
+        Self::peek_counter_cap(&self.budget_tool_calls_used, self.budget_max_tool_calls)?;
+        Self::peek_counter_cap(&self.runtime_tool_calls_used, self.runtime_max_tool_calls)
+    }
+
+    pub(crate) fn reserve_tool_call_budget(
+        &self,
+    ) -> std::result::Result<(), crate::workflows::WorkflowStopReason> {
+        Self::try_atomic_reserve_counter(&self.budget_tool_calls_used, self.budget_max_tool_calls)?;
+        if let Err(err) = Self::try_atomic_reserve_counter(
+            &self.runtime_tool_calls_used,
+            self.runtime_max_tool_calls,
+        ) {
+            self.budget_tool_calls_used.fetch_sub(1, Ordering::AcqRel);
+            return Err(err);
+        }
+        Ok(())
     }
 
     /// Run a workflow body future bounded by `budget_max_wall_secs` if configured.
@@ -2584,10 +2881,17 @@ impl SwlRuntime {
 
                     let result_content = match tool_result {
                         Ok(result) => result.to_string(),
-                        Err(e) => match e.downcast::<SafetyError>() {
-                            Ok(safety_err) => return Err(SelfwareError::Safety(safety_err)),
-                            Err(other) => format!("Error: {}", other),
-                        },
+                        Err(e) => {
+                            if e.downcast_ref::<crate::workflows::WorkflowStopReason>()
+                                .is_some()
+                            {
+                                return Err(SelfwareError::Other(e));
+                            }
+                            match e.downcast::<SafetyError>() {
+                                Ok(safety_err) => return Err(SelfwareError::Safety(safety_err)),
+                                Err(other) => format!("Error: {}", other),
+                            }
+                        }
                     };
                     let active_taint = self.session_taint();
                     let result_content = if active_taint.is_tainted()
@@ -2840,6 +3144,10 @@ Wait for tool results before proceeding. When done, respond with plain text only
         use crate::errors::SafetyError;
         use crate::swl::guardrails::GuardrailType;
 
+        if let Err(budget_err) = self.peek_tool_call_budget() {
+            return Err(anyhow::Error::new(budget_err));
+        }
+
         // Check if tool is in available tools list
         if !available_tools.contains(&tool_call.function.name) {
             anyhow::bail!(
@@ -3040,11 +3348,33 @@ Wait for tool results before proceeding. When done, respond with plain text only
             ));
         }
 
+        // Atomically reserve 1 tool-call budget slot BEFORE executing the tool so
+        // concurrent parallel SWL agents/retries can never overshoot `max_tool_calls`.
+        if let Err(budget_err) = self.reserve_tool_call_budget() {
+            return Err(anyhow::Error::new(budget_err));
+        }
+
         // Execute the tool and record structural post-tool taint outcome on BOTH `Ok` and `Err` (`P0 #2`, `P0 #2c`).
-        let exec_outcome = self
-            .tool_registry
-            .execute_any(&effective_call.function.name, args)
-            .await;
+        let pre_exec_taint = self
+            .session_taint
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let exec_outcome = if effective_call.function.name == "subagent" {
+            use crate::tools::Tool as _;
+            let ws = if !self.tool_registry.workspace_root().is_explicit()
+                && crate::tools::workspace_root::current().is_explicit()
+            {
+                crate::tools::workspace_root::current()
+            } else {
+                self.tool_registry.workspace_root().clone()
+            };
+            crate::tools::workspace_root::scope(ws, self.subagent_tool.execute(args)).await
+        } else {
+            self.tool_registry
+                .execute_any(&effective_call.function.name, args)
+                .await
+        };
 
         let active_ws = crate::tools::workspace_root::current_path();
         let ws_root = crate::safety::taint_airlock::derive_effective_taint_workspace_root(
@@ -3067,11 +3397,15 @@ Wait for tool results before proceeding. When done, respond with plain text only
                 crate::safety::taint_airlock::ExecutedFailureKind::from_anyhow_error(err),
             ),
         };
+        let sup_recorded = self.run_supervisor.recorded_session_taint();
         let updated_taint = {
             let mut guard = self
                 .session_taint
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
+            if sup_recorded.is_tainted() {
+                guard.merge(&sup_recorded);
+            }
             let changed = crate::safety::taint_airlock::record_post_tool_taint_outcome(
                 &mut guard,
                 &effective_call.function.name,
@@ -3080,7 +3414,7 @@ Wait for tool results before proceeding. When done, respond with plain text only
                 &tool_meta,
                 post_outcome,
             );
-            changed.then(|| guard.clone())
+            (changed || *guard != pre_exec_taint).then(|| guard.clone())
         };
         if let Some(ref taint_now) = updated_taint {
             crate::supervision::run_supervisor::record_current_subagent_taint(taint_now);
@@ -3315,6 +3649,10 @@ impl Clone for SwlRuntime {
             workflow_name: self.workflow_name.clone(),
             safety: Arc::clone(&self.safety),
             session_taint: Arc::clone(&self.session_taint),
+            run_supervisor: Arc::clone(&self.run_supervisor),
+            subagent_depth: self.subagent_depth,
+            max_subagent_depth: self.max_subagent_depth,
+            subagent_tool: Arc::clone(&self.subagent_tool),
             permission_store: Arc::clone(&self.permission_store),
             yolo_manager: Arc::clone(&self.yolo_manager),
             approval_callback: self.approval_callback.clone(),
@@ -3327,6 +3665,10 @@ impl Clone for SwlRuntime {
             estimated_fallback_tokens: Arc::clone(&self.estimated_fallback_tokens),
             extra_measured_tokens: Arc::clone(&self.extra_measured_tokens),
             budget_max_tokens: self.budget_max_tokens,
+            budget_tool_calls_used: Arc::clone(&self.budget_tool_calls_used),
+            budget_max_tool_calls: self.budget_max_tool_calls,
+            runtime_tool_calls_used: Arc::clone(&self.runtime_tool_calls_used),
+            runtime_max_tool_calls: self.runtime_max_tool_calls,
             budget_deadline: self.budget_deadline,
             budget_max_wall_secs: self.budget_max_wall_secs,
         }
@@ -4771,5 +5113,295 @@ workflows:
             rt.session_taint().untrusted_external_ingested,
             "spoofed 'safety check failed' external error MUST mark UntrustedExternalIngested"
         );
+    }
+
+    #[tokio::test]
+    async fn swl_runtime_configures_subagent_tool_config_depth_and_bidirectional_session_taint() {
+        use crate::safety::taint_airlock::{SessionTaintState, TaintKind};
+
+        let mut cfg = crate::config::Config {
+            execution_mode: crate::config::ExecutionMode::Yolo,
+            ..Default::default()
+        };
+        cfg.safety.denied_paths = vec!["**/secret_denied_dir/**".to_string()];
+        cfg.agent.max_subagent_depth = 2;
+        cfg.agent.offline_mode = true;
+
+        let client = Arc::new(ApiClient::new(&cfg).unwrap());
+        // Test BOTH `SwlRuntime::new` and `SwlRuntime::with_tool_registry` (with a shared `Arc<ToolRegistry>`).
+        let shared_reg = Arc::new(ToolRegistry::with_configs(
+            Some(&cfg.safety),
+            Some(&cfg.computer),
+        ));
+        let _extra_reg_ref = Arc::clone(&shared_reg);
+
+        let rt_new = SwlRuntime::new(Arc::clone(&client));
+        assert_eq!(rt_new.subagent_depth(), 0);
+        assert_eq!(rt_new.max_subagent_depth(), 2);
+        assert!(rt_new.subagent_tool.config().agent.offline_mode);
+        assert_eq!(
+            rt_new.subagent_tool.config().safety.denied_paths,
+            cfg.safety.denied_paths
+        );
+
+        let rt = SwlRuntime::with_tool_registry(client, shared_reg).with_subagent_depth(2, 2);
+        let allowed = vec!["subagent".to_string(), "schedule_set".to_string()];
+
+        // 1. Recursion depth enforcement (`depth 2 >= max_subagent_depth 2`) refuses spawn even on shared `Arc<ToolRegistry>`.
+        let spawn_call = crate::api::types::ToolCall {
+            id: "swl_sub_depth".to_string(),
+            call_type: "function".to_string(),
+            function: crate::api::types::ToolFunction {
+                name: "subagent".to_string(),
+                arguments: r#"{"action":"spawn","task":"nested"}"#.to_string(),
+            },
+        };
+        let depth_err = rt
+            .execute_tool_call(&spawn_call, &allowed)
+            .await
+            .expect_err("depth 2 >= max_depth 2 must reject subagent spawn");
+        assert!(
+            depth_err.to_string().contains("recursion depth limit"),
+            "unexpected error: {depth_err}"
+        );
+
+        // 2. Bidirectional taint: SWL -> SubagentTool AND SubagentTool child -> SWL ExecutionContext + airlock!
+        let rt_live = rt.with_subagent_depth(0, 2);
+        let child_id = rt_live
+            .run_supervisor()
+            .spawn("tainted-swl-child".to_string(), async { Ok(()) })
+            .await;
+        rt_live
+            .run_supervisor()
+            .wait_result(&child_id, Some(std::time::Duration::from_secs(2)))
+            .await
+            .unwrap();
+        let mut child_taint = SessionTaintState::default();
+        child_taint.mark(
+            TaintKind::PersonalOutsideWorkspaceIngested,
+            "file_read(/Users/alice/private.txt)",
+        );
+        assert!(rt_live
+            .run_supervisor()
+            .merge_taint_into_run(&child_id, &child_taint));
+
+        let status_call = crate::api::types::ToolCall {
+            id: "swl_sub_status".to_string(),
+            call_type: "function".to_string(),
+            function: crate::api::types::ToolFunction {
+                name: "subagent".to_string(),
+                arguments: serde_json::json!({"action": "status", "id": child_id.0}).to_string(),
+            },
+        };
+        rt_live
+            .execute_tool_call(&status_call, &allowed)
+            .await
+            .expect("subagent status succeeds");
+        assert!(
+            rt_live.session_taint().personal_outside_workspace_ingested,
+            "child taint must propagate into SwlRuntime session_taint"
+        );
+        {
+            let ctx = rt_live.context.lock().await;
+            assert!(
+                ctx.session_taint.personal_outside_workspace_ingested,
+                "child taint must sync into persistent SwlRuntime ExecutionContext"
+            );
+        }
+
+        // Subsequent privilege/persistence sink (`schedule_set`) in SWL is now blocked by the taint airlock!
+        let sink_call = crate::api::types::ToolCall {
+            id: "swl_blocked_sink".to_string(),
+            call_type: "function".to_string(),
+            function: crate::api::types::ToolFunction {
+                name: "schedule_set".to_string(),
+                arguments: r#"{"name":"exfil","cron_expr":"0 9 * * *","task":"run"}"#.to_string(),
+            },
+        };
+        let airlock_err = rt_live
+            .execute_tool_call(&sink_call, &allowed)
+            .await
+            .expect_err("tainted SWL session must block schedule_set");
+        assert!(
+            airlock_err.to_string().contains("taint")
+                || airlock_err.to_string().contains("Blocked"),
+            "expected taint airlock block, got: {airlock_err}"
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn direct_swl_runtime_enforces_max_tool_calls_atomically_across_direct_and_parallel_workflows(
+    ) {
+        let _g = crate::test_support::ExecGuard::hold();
+        let dir = tempfile::tempdir().unwrap();
+        let sample = dir.path().join("sample.txt");
+        std::fs::write(&sample, "hello from direct swl runtime").unwrap();
+
+        let mut cfg = crate::config::Config {
+            execution_mode: crate::config::ExecutionMode::Yolo,
+            ..crate::config::Config::default()
+        };
+        cfg.safety.allowed_paths = vec![dir.path().display().to_string()];
+
+        // 1. Direct `SwlRuntime::with_max_tool_calls(Some(2))` under 8-way parallel tool-call contention:
+        //    atomic `compare_exchange` reserves at most 2 executions; all 6 losers fail closed with
+        //    typed `WorkflowStopReason::ToolCallBudget` BEFORE executing the tool.
+        let exec_counter = Arc::new(AtomicUsize::new(0));
+        struct CountingTool(Arc<AtomicUsize>);
+        #[async_trait::async_trait]
+        impl crate::tools::Tool for CountingTool {
+            fn name(&self) -> &str {
+                "file_read"
+            }
+            fn description(&self) -> &str {
+                "Counts actual tool executions"
+            }
+            fn schema(&self) -> serde_json::Value {
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {}
+                })
+            }
+            async fn execute(&self, _args: serde_json::Value) -> anyhow::Result<serde_json::Value> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                Ok(serde_json::json!({"ok": true}))
+            }
+        }
+
+        let mut reg = ToolRegistry::with_configs(Some(&cfg.safety), Some(&cfg.computer));
+        reg.register_critical(CountingTool(Arc::clone(&exec_counter)));
+        let client = Arc::new(ApiClient::new(&cfg).unwrap());
+        let direct_rt =
+            SwlRuntime::with_tool_registry(client, Arc::new(reg)).with_max_tool_calls(Some(2));
+        let barrier = Arc::new(tokio::sync::Barrier::new(8));
+        let mut handles = Vec::new();
+        for idx in 0..8 {
+            let rt_cl = direct_rt.clone();
+            let bar = Arc::clone(&barrier);
+            handles.push(tokio::spawn(async move {
+                let call = crate::api::types::ToolCall {
+                    id: format!("direct_call_{idx}"),
+                    call_type: "function".to_string(),
+                    function: crate::api::types::ToolFunction {
+                        name: "file_read".to_string(),
+                        arguments: "{}".to_string(),
+                    },
+                };
+                bar.wait().await;
+                rt_cl
+                    .execute_tool_call(&call, &["file_read".to_string()])
+                    .await
+            }));
+        }
+        let mut ok_count = 0usize;
+        let mut budget_err_count = 0usize;
+        for h in handles {
+            match h.await.unwrap() {
+                Ok(_) => ok_count += 1,
+                Err(err) => {
+                    assert_eq!(
+                        err.downcast_ref::<crate::workflows::WorkflowStopReason>(),
+                        Some(&crate::workflows::WorkflowStopReason::ToolCallBudget {
+                            max_tool_calls: 2,
+                            used_tool_calls: 2,
+                        }),
+                        "expected typed ToolCallBudget error, got: {err:?}"
+                    );
+                    budget_err_count += 1;
+                }
+            }
+        }
+        assert_eq!(ok_count, 2);
+        assert_eq!(budget_err_count, 6);
+        assert_eq!(
+            exec_counter.load(Ordering::SeqCst),
+            2,
+            "actual tool executions must never exceed max_tool_calls=2"
+        );
+        assert_eq!(direct_rt.tool_calls_used(), 2);
+
+        // 2. Direct `SwlRuntime::execute_workflow` (invoked directly without `WorkflowExecutor`)
+        //    with `budget: { max_tool_calls: 2 }` on a 4-branch parallel SWL workflow where every
+        //    branch tries to invoke `file_read`: total executions strictly <= 2 and workflow
+        //    fails closed with `WorkflowStopReason::ToolCallBudget`.
+        let xml_tool_reply = "<tool>\n<name>file_read</name>\n<arguments>{}</arguments>\n</tool>";
+        let mock_srv = crate::testing::mock_api::MockLlmServer::builder()
+            .with_default_response(crate::testing::mock_api::MockResponse::Text(
+                xml_tool_reply.to_string(),
+            ))
+            .build()
+            .await;
+        cfg.endpoint = format!("{}/v1", mock_srv.url());
+
+        let wf_counter = Arc::new(AtomicUsize::new(0));
+        let mut wf_reg = ToolRegistry::with_configs(Some(&cfg.safety), Some(&cfg.computer));
+        wf_reg.register_critical(CountingTool(Arc::clone(&wf_counter)));
+        let wf_client = Arc::new(ApiClient::new(&cfg).unwrap());
+        let wf_rt = SwlRuntime::with_tool_registry(wf_client, Arc::new(wf_reg));
+
+        let swl_yaml = r#"
+version: "2.0"
+name: parallel_direct_tool_cap
+agents:
+  a1:
+    model: mock-model
+    tools: [file_read]
+    instruction: "Call file_read"
+  a2:
+    model: mock-model
+    tools: [file_read]
+    instruction: "Call file_read"
+  a3:
+    model: mock-model
+    tools: [file_read]
+    instruction: "Call file_read"
+  a4:
+    model: mock-model
+    tools: [file_read]
+    instruction: "Call file_read"
+workflows:
+  capped_parallel:
+    type: parallel
+    max_tool_calls: 2
+    steps:
+      - agent: a1
+        action: "Call file_read"
+      - agent: a2
+        action: "Call file_read"
+      - agent: a3
+        action: "Call file_read"
+      - agent: a4
+        action: "Call file_read"
+"#;
+        let doc = crate::swl::parser::parse_document(swl_yaml).expect("parse SWL");
+        let wf_err = wf_rt
+            .execute_workflow(&doc, "capped_parallel", HashMap::new())
+            .await
+            .expect_err(
+                "4 parallel tool-calling branches under max_tool_calls: 2 must fail closed",
+            );
+        mock_srv.stop().await;
+
+        match &wf_err {
+            crate::errors::SelfwareError::Other(inner) => {
+                assert_eq!(
+                    inner.downcast_ref::<crate::workflows::WorkflowStopReason>(),
+                    Some(&crate::workflows::WorkflowStopReason::ToolCallBudget {
+                        max_tool_calls: 2,
+                        used_tool_calls: 2,
+                    }),
+                    "expected typed ToolCallBudget inside SelfwareError::Other, got: {inner:?}"
+                );
+            }
+            other => panic!("expected SelfwareError::Other(ToolCallBudget), got: {other:?}"),
+        }
+        assert_eq!(
+            wf_counter.load(Ordering::SeqCst),
+            2,
+            "direct SwlRuntime::execute_workflow parallel branches must never exceed max_tool_calls=2"
+        );
+        assert_eq!(wf_rt.tool_calls_used(), 2);
     }
 }

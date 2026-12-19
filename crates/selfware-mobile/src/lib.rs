@@ -201,17 +201,20 @@ pub use device_probe::{
     KV_BENCHMARK_TOKENS,
 };
 pub use ed25519_mesh::{
-    build_approval_decision_transcript, build_hardware_biometric_attestation_transcript,
+    build_approval_decision_transcript, build_decide_ack_transcript,
+    build_decide_ack_transcript_with_toctou, build_hardware_biometric_attestation_transcript,
     build_offload_transcript, build_pair_transcript, build_paired_ack_transcript,
-    build_poll_approvals_transcript, build_vault_sync_transcript,
-    canonicalize_hardware_key_provenance, ct_eq, ed25519_fingerprint_hex, ed25519_public_key,
-    ed25519_sign, ed25519_verify, hmac_sha256, is_supported_p256_biometric_algorithm,
-    is_valid_ed25519_public_key, is_valid_p256_public_key, p256_encode_der_signature,
-    p256_normalize_uncompressed_pubkey, p256_public_key_compressed, p256_public_key_uncompressed,
-    p256_sign_sha256_rfc6979, p256_verify_sha256, parse_and_verify_mesh_decide_response,
-    parse_mesh_pending_approval_card_toctou_mode, totp_6digit, verify_totp_window,
-    HardwareBiometricAttestationProof, MeshApprovalToctouMode, MeshCryptoError, MeshPairingUri,
-    VerifiedMeshApprovalDecisionAck, ALLOWED_HARDWARE_KEY_PROVENANCE,
+    build_pending_approval_card_transcript, build_poll_approvals_transcript,
+    build_vault_sync_transcript, canonicalize_hardware_key_provenance, ct_eq,
+    ed25519_fingerprint_hex, ed25519_public_key, ed25519_sign, ed25519_verify, hmac_sha256,
+    is_supported_p256_biometric_algorithm, is_valid_ed25519_public_key, is_valid_p256_public_key,
+    p256_encode_der_signature, p256_normalize_uncompressed_pubkey, p256_public_key_compressed,
+    p256_public_key_uncompressed, p256_sign_sha256_rfc6979, p256_verify_sha256,
+    parse_and_verify_mesh_decide_response, parse_and_verify_mesh_pending_approval_card,
+    parse_and_verify_signed_mesh_decide_response, parse_mesh_pending_approval_card_toctou_mode,
+    totp_6digit, verify_totp_window, HardwareBiometricAttestationProof, MeshApprovalToctouMode,
+    MeshCryptoError, MeshPairingUri, VerifiedMeshApprovalDecisionAck,
+    VerifiedMeshPendingApprovalCard, ALLOWED_HARDWARE_KEY_PROVENANCE,
     BIOMETRIC_ALG_P256_ECDSA_SHA256, DEFAULT_TOTP_SKEW_STEPS, DEFAULT_TOTP_STEP_SECS,
     ED25519_PUBLIC_KEY_LEN, ED25519_SEED_LEN, ED25519_SIGNATURE_LEN, MESH_PAIRING_URI_PREFIX,
     MESH_PAIRING_URI_VERSION, P256_COMPRESSED_PUBLIC_KEY_LEN, P256_RAW_SIGNATURE_LEN,
@@ -1488,10 +1491,47 @@ mod tests {
         };
         assert!(!handle.is_null(), "sw_mobile_init must succeed");
 
-        // 2. Probe device capabilities & verify RotatedQ4_0 KV plan.
+        // 2. Probe device capabilities & verify exact deterministic KV tier for the probed profile
+        //    plus deterministic 4 GB and 16 GB fixture profiles (no `A || B` tautology).
         let probe = take_c_json(unsafe { ffi::sw_mobile_probe_device_json(handle) });
         assert_eq!(probe["ok"], true);
-        assert_eq!(probe["plan"]["kv_precision"], "RotatedQ4_0");
+        let probed_profile: MobileDeviceProfile =
+            serde_json::from_value(probe["profile"].clone()).expect("probe device profile");
+        let exact_expected_kv = if !probed_profile.ram_measured
+            || probed_profile.total_ram_mb <= 6_144
+            || probed_profile.available_ram_mb < 3_584
+            || probed_profile.low_power_mode
+            || matches!(
+                probed_profile.thermal_state,
+                ThermalState::Serious | ThermalState::Critical
+            ) {
+            "TurboQuantK3V2"
+        } else {
+            "RotatedQ4_0"
+        };
+        assert_eq!(probe["plan"]["kv_precision"], exact_expected_kv);
+
+        let mut constrained_4gb_fixture = probed_profile.clone();
+        constrained_4gb_fixture.total_ram_mb = 4_096;
+        constrained_4gb_fixture.available_ram_mb = 2_200;
+        constrained_4gb_fixture.ram_measured = true;
+        constrained_4gb_fixture.low_power_mode = false;
+        constrained_4gb_fixture.thermal_state = ThermalState::Nominal;
+        assert_eq!(
+            plan_mobile_runtime(&constrained_4gb_fixture).kv_precision,
+            "TurboQuantK3V2"
+        );
+
+        let mut flagship_16gb_fixture = probed_profile;
+        flagship_16gb_fixture.total_ram_mb = 16_384;
+        flagship_16gb_fixture.available_ram_mb = 10_240;
+        flagship_16gb_fixture.ram_measured = true;
+        flagship_16gb_fixture.low_power_mode = false;
+        flagship_16gb_fixture.thermal_state = ThermalState::Nominal;
+        assert_eq!(
+            plan_mobile_runtime(&flagship_16gb_fixture).kv_precision,
+            "RotatedQ4_0"
+        );
         assert_eq!(probe["plan"]["router_model_id"], TIER1_ROUTER_MODEL_ID);
         assert_eq!(probe["lifecycle"]["last_event"], "foreground");
 
@@ -5389,9 +5429,90 @@ mod tests {
         let dir2_c = CString::new(tmp2.path().to_str().unwrap()).unwrap();
         let key1 = [0x11u8; 32];
         let key2 = [0x22u8; 32];
+        let root_sk = [0x33u8; 32];
+        let root_pk = ed25519_mesh::p256_public_key_uncompressed(&root_sk).expect("root pk");
+        let root_pk_hex = ed25519_mesh::hex_encode(&root_pk);
+        for (dir, key) in [(tmp1.path(), key1), (tmp2.path(), key2)] {
+            let v = EncryptedVault::open_with_zeroizing_key(dir, key.into()).expect("open vault");
+            ffi::seed_trusted_p256_attestation_root_for_vault(&v, &root_pk_hex)
+                .expect("seed trusted root");
+        }
         let h1 = unsafe { ffi::sw_mobile_init(dir1_c.as_ptr(), key1.as_ptr(), 32, 0) };
         let h2 = unsafe { ffi::sw_mobile_init(dir2_c.as_ptr(), key2.as_ptr(), 32, 0) };
         assert!(!h1.is_null() && !h2.is_null());
+
+        let bio_sk = [0x44u8; 32];
+        let bio_pk = ed25519_mesh::p256_public_key_uncompressed(&bio_sk).expect("bio pk");
+        let bio_pk_hex = ed25519_mesh::hex_encode(&bio_pk);
+        for (h, dev_id) in [(h1, "ios-dev-1"), (h2, "ios-dev-2")] {
+            let attest_tx = ed25519_mesh::build_hardware_biometric_attestation_transcript(
+                dev_id,
+                "ios",
+                &bio_pk_hex,
+                true,
+            );
+            let attest_sig = ed25519_mesh::p256_encode_der_signature(
+                &ed25519_mesh::p256_sign_sha256_rfc6979(&root_sk, attest_tx.as_bytes())
+                    .expect("attest sign"),
+            );
+            let cmd_c = CString::new("enroll_hardware_biometric").unwrap();
+            let payload_c = CString::new(
+                json!({
+                    "device_id": dev_id,
+                    "platform": "ios",
+                    "hardware_attestation": {
+                        "algorithm": "p256_ecdsa_sha256",
+                        "biometric_pubkey_hex": bio_pk_hex,
+                        "attestation_root_pubkey_hex": root_pk_hex,
+                        "attestation_cert_signature_hex": ed25519_mesh::hex_encode(&attest_sig),
+                        "key_provenance": "secure_enclave",
+                        "hardware_backed": true,
+                        "attestation_format": "p256_root_transcript_v1"
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let enrolled = take_c_json(unsafe {
+                ffi::sw_mobile_confirm_biometric_intent_json(
+                    h,
+                    cmd_c.as_ptr(),
+                    ptr::null(),
+                    payload_c.as_ptr(),
+                )
+            });
+            assert_eq!(enrolled["ok"], true, "{enrolled}");
+        }
+        let authorize_gate = |h: *mut ffi::SwMobileHandle, intent_kind: &str, gate: &Value| {
+            assert_eq!(gate["ok"], false, "{gate}");
+            assert_eq!(gate["error_code"], "biometric_receipt_required", "{gate}");
+            let nonce = gate["challenge_nonce"].as_str().unwrap();
+            let sha = gate["payload_sha256"].as_str().unwrap();
+            let proof_now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64;
+            let proof = pq_identity::BiometricApprovalProof::sign_with_p256(
+                &bio_sk,
+                intent_kind,
+                nonce,
+                sha,
+                proof_now_ms,
+                "secure_enclave",
+            )
+            .expect("sign biometric proof");
+            let nonce_c = CString::new(nonce).unwrap();
+            let proof_c = CString::new(serde_json::to_string(&proof).unwrap()).unwrap();
+            let confirmed = take_c_json(unsafe {
+                ffi::sw_mobile_confirm_biometric_intent_json(
+                    h,
+                    nonce_c.as_ptr(),
+                    ptr::null(),
+                    proof_c.as_ptr(),
+                )
+            });
+            assert_eq!(confirmed["ok"], true, "{confirmed}");
+        };
 
         // 1. Provision persistent FIPS 203/204 identity on Device 1.
         let id1 = take_c_json(unsafe { ffi::sw_mobile_pq_identity_get_or_create_json(h1) });
@@ -5400,9 +5521,11 @@ mod tests {
         assert_eq!(id1["identity"]["kem_public_key_bytes"], ML_KEM_768_EK_BYTES);
         assert_eq!(id1["identity"]["dsa_public_key_bytes"], ML_DSA_65_VK_BYTES);
 
-        // 2. Export swpq1... recovery key and verify checksum.
+        // 2. Export swpq1... recovery key (biometric-receipt gated) and verify checksum.
+        let exp_gate = take_c_json(unsafe { ffi::sw_mobile_pq_export_recovery_key_json(h1) });
+        authorize_gate(h1, "pq_export_recovery_key", &exp_gate);
         let exp = take_c_json(unsafe { ffi::sw_mobile_pq_export_recovery_key_json(h1) });
-        assert_eq!(exp["ok"], true);
+        assert_eq!(exp["ok"], true, "{exp}");
         let swpq_str = exp["recovery_key_swpq1"].as_str().unwrap();
         assert!(swpq_str.starts_with("swpq1"));
         let swpq_c = CString::new(swpq_str).unwrap();
@@ -5441,9 +5564,12 @@ mod tests {
         assert_eq!(sealed["ok"], true);
         let env_c = CString::new(sealed["envelope"].to_string()).unwrap();
 
+        let rec_gate =
+            take_c_json(unsafe { ffi::sw_mobile_pq_recover_identity_json(h2, swpq_c.as_ptr()) });
+        authorize_gate(h2, "pq_recover_identity", &rec_gate);
         let rec =
             take_c_json(unsafe { ffi::sw_mobile_pq_recover_identity_json(h2, swpq_c.as_ptr()) });
-        assert_eq!(rec["ok"], true);
+        assert_eq!(rec["ok"], true, "{rec}");
         assert_eq!(rec["identity"], id1["identity"]);
 
         let opened = take_c_json(unsafe { ffi::sw_mobile_pq_open_backup_json(h2, env_c.as_ptr()) });
@@ -5467,9 +5593,11 @@ mod tests {
         });
         assert_eq!(health_res["ok"], true);
 
-        // 6. 1-tap Shred removes sealed root on Device 1.
+        // 6. 1-tap Shred removes sealed root on Device 1 (biometric-receipt gated).
+        let shred_gate = take_c_json(unsafe { ffi::sw_mobile_pq_shred_identity_json(h1) });
+        authorize_gate(h1, "pq_shred_identity", &shred_gate);
         let shred = take_c_json(unsafe { ffi::sw_mobile_pq_shred_identity_json(h1) });
-        assert_eq!(shred["ok"], true);
+        assert_eq!(shred["ok"], true, "{shred}");
         assert_eq!(shred["receipt"]["identity_files_shredded"], 1);
         assert_eq!(shred["receipt"]["ram_zeroized"], true);
 
@@ -6497,18 +6625,44 @@ mod tests {
             !dlp.allowed,
             "SocialAirlock MUST hard-block swpqs1 Shamir shares"
         );
-        let proof = BiometricApprovalProof {
+        let bogus_proof = BiometricApprovalProof {
             challenge_nonce: "nonce_0123456789abcdef".into(),
             intent_sha256: "a".repeat(64),
             hsm_posture: "secure_enclave".into(),
             attestation_payload: "se_sig_0123456789abcdef".into(),
             verified_at_unix: 1_750_000_000,
         };
-        assert!(proof
-            .validate_for_intent("nonce_0123456789abcdef", &"a".repeat(64), 1_750_000_020, 60)
+        assert!(
+            bogus_proof
+                .validate_for_intent("nonce_0123456789abcdef", &"a".repeat(64), 1_750_000_020, 60)
+                .is_err(),
+            "opaque placeholder attestation_payload must be rejected fail-closed"
+        );
+        let bio_sk = [0x55u8; 32];
+        let real_proof = BiometricApprovalProof::sign_with_p256(
+            &bio_sk,
+            "pq_split_shamir",
+            "nonce_0123456789abcdef0123456789ab",
+            &"a".repeat(64),
+            1_750_000_000_000,
+            "secure_enclave",
+        )
+        .expect("sign P-256 proof");
+        assert!(real_proof
+            .validate_for_intent(
+                "nonce_0123456789abcdef0123456789ab",
+                &"a".repeat(64),
+                1_750_000_020_000,
+                60_000,
+            )
             .is_ok());
-        assert!(proof
-            .validate_for_intent("wrong_nonce_12345678", &"a".repeat(64), 1_750_000_020, 60)
+        assert!(real_proof
+            .validate_for_intent(
+                "wrong_nonce_0123456789abcdef012345",
+                &"a".repeat(64),
+                1_750_000_020_000,
+                60_000,
+            )
             .is_err());
 
         // B3: Android P-core CPU ID mask excludes Cortex-A510/A520 Little cores & keeps Big/Prime IDs.
@@ -7433,10 +7587,37 @@ mod tests {
         assert_eq!(bg_resp["ok"], false);
         assert_eq!(bg_resp["app_in_foreground"], false);
 
-        // Return to Foreground(0) and verify consent succeeds.
+        // Return to Foreground(0): model-routed `user_confirmed` alone must propose consent
+        // without persisting (`host_user_confirmation_required`), and succeed once the host UI
+        // returns explicit confirmation + the core-issued one-time `host_consent_token`.
         assert_eq!(unsafe { ffi::sw_mobile_on_lifecycle_event(handle, 0) }, 0);
-        let fg_resp = take_c_json(unsafe {
+        let fg_propose = take_c_json(unsafe {
             ffi::sw_mobile_voice_command(handle, cmd_c.as_ptr(), ptr::null(), None, ptr::null_mut())
+        });
+        assert_eq!(fg_propose["ok"], false);
+        assert_eq!(fg_propose["error_code"], "host_user_confirmation_required");
+        assert_eq!(fg_propose["granted"], false);
+        let consent_tok = fg_propose["host_consent_token"].as_str().unwrap();
+        let host_ux_c = CString::new(
+            json!({
+                "host_user_confirmed": true,
+                "host_confirmed_interface": "camera_optical",
+                "host_consent_token": consent_tok,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let fg_resp = take_c_json(unsafe {
+            ffi::sw_mobile_voice_command_with_context_v2(
+                handle,
+                cmd_c.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                host_ux_c.as_ptr(),
+                ptr::null(),
+                None,
+                ptr::null_mut(),
+            )
         });
         assert_eq!(fg_resp["ok"], true);
         assert_eq!(fg_resp["granted"], true);
@@ -8812,6 +8993,19 @@ mod tests {
             .to_string(),
         )
         .unwrap();
+        let unpinned_pair_out = take_c_json(unsafe {
+            ffi::sw_mobile_pair_lan_node(lan_handle, attested_pair_cstr.as_ptr())
+        });
+        assert_eq!(
+            unpinned_pair_out["ok"], false,
+            "self-supplied unpinned attestation_root_pubkey_hex must fail closed: {unpinned_pair_out}"
+        );
+        {
+            let lan_vault = EncryptedVault::open_with_zeroizing_key(tmp.path(), key.into())
+                .expect("open lan vault");
+            ffi::seed_trusted_p256_attestation_root_for_vault(&lan_vault, &hw_root_pk_hex)
+                .expect("seed trusted attestation root");
+        }
         let attested_pair_out = take_c_json(unsafe {
             ffi::sw_mobile_pair_lan_node(lan_handle, attested_pair_cstr.as_ptr())
         });
@@ -8879,13 +9073,17 @@ mod tests {
         ));
 
         // Fresh NIST P-256 `ECDSA-SHA256` hardware biometric assertion over `biometric_challenge_nonce` succeeds!
+        let live_now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
         let expected_bio_tx = build_biometric_assertion_transcript(
             "seeker-01",
             "appr_0001",
             challenge_nonce,
             &payload_sha,
             "once",
-            1_234_567_890_000,
+            live_now_ms,
             "fingerprint_strongbox",
         );
         let p256_bio_sig_raw =
@@ -8893,6 +9091,100 @@ mod tests {
         let p256_bio_sig_der_hex =
             ed25519_mesh::hex_encode(&p256_encode_der_signature(&p256_bio_sig_raw));
 
+        // CM-1: Attempting `/decide` without a verified desktop-signed approval card MUST fail closed!
+        let unverified_once_cstr = CString::new(
+            json!({
+                "approval_id": "appr_0001",
+                "payload_sha256": payload_sha,
+                "decision": "once",
+                "biometric_modality": "fingerprint_strongbox",
+                "device_id": "seeker-01",
+                "timestamp_ms": live_now_ms,
+                "biometric_challenge_nonce": challenge_nonce,
+                "biometric_assertion_sig_hex": p256_bio_sig_der_hex,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let unverified_card_decide = take_c_json(unsafe {
+            ffi::sw_mobile_decide_remote_approval(lan_handle, unverified_once_cstr.as_ptr())
+        });
+        assert_eq!(
+            unverified_card_decide["ok"], false,
+            "{unverified_card_decide}"
+        );
+        assert_eq!(unverified_card_decide["error"], "approval_card_unverified");
+        assert_eq!(unverified_card_decide["signature_verified"], false);
+
+        // Tampered approval card (modified payload_sha256) MUST also fail closed!
+        let card_created_ms = live_now_ms.saturating_sub(1_000);
+        let card_expires_ms = live_now_ms + 300_000;
+        let card_hub_id = "hub-test-01";
+        let card_risk_label = "high";
+        let card_summary = "Execute shell command";
+        let card_preview = "echo sovereign-mesh-test";
+        let card_tx = ed25519_mesh::build_approval_card_transcript(
+            card_hub_id,
+            "appr_0001",
+            "shell_exec",
+            card_risk_label,
+            card_summary,
+            card_preview,
+            &payload_sha,
+            challenge_nonce,
+            MeshApprovalToctouMode::Closure,
+            card_created_ms,
+            card_expires_ms,
+        );
+        let card_sig_hex = ed25519_mesh::hex_encode(&ed25519_sign(&desktop_sk, card_tx.as_bytes()));
+        let tampered_card_poll = CString::new(
+            json!({
+                "purpose": "lan_pairing",
+                "url": "http://192.168.1.42:7777/api/mesh/approvals",
+                "resolved_ip": "192.168.1.42",
+                "status_code": 200,
+                "tx_bytes": 128,
+                "rx_bytes": 256,
+                "approval_card": {
+                    "hub_id": card_hub_id,
+                    "approval_id": "appr_0001",
+                    "tool_name": "shell_exec",
+                    "risk_label": card_risk_label,
+                    "summary": card_summary,
+                    "diff_or_preview": card_preview,
+                    "payload_sha256": "bb".repeat(32),
+                    "biometric_challenge_nonce": challenge_nonce,
+                    "toctou_mode": "closure",
+                    "created_at_ms": card_created_ms,
+                    "expires_at_ms": card_expires_ms,
+                    "desktop_signature_hex": card_sig_hex,
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let tampered_card_out = take_c_json(unsafe {
+            ffi::sw_mobile_record_network_outcome(lan_handle, tampered_card_poll.as_ptr())
+        });
+        assert_eq!(tampered_card_out["ok"], false, "{tampered_card_out}");
+        assert_eq!(tampered_card_out["error"], "approval_card_unverified");
+        assert_eq!(tampered_card_out["signature_verified"], false);
+
+        // Authentic desktop-signed approval card verifies and unlocks `/decide` signing!
+        let signed_card = json!({
+            "hub_id": card_hub_id,
+            "approval_id": "appr_0001",
+            "tool_name": "shell_exec",
+            "risk_label": card_risk_label,
+            "summary": card_summary,
+            "diff_or_preview": card_preview,
+            "payload_sha256": payload_sha,
+            "biometric_challenge_nonce": challenge_nonce,
+            "toctou_mode": "closure",
+            "created_at_ms": card_created_ms,
+            "expires_at_ms": card_expires_ms,
+            "desktop_signature_hex": card_sig_hex,
+        });
         let once_cstr = CString::new(
             json!({
                 "approval_id": "appr_0001",
@@ -8900,9 +9192,10 @@ mod tests {
                 "decision": "once",
                 "biometric_modality": "fingerprint_strongbox",
                 "device_id": "seeker-01",
-                "timestamp_ms": 1_234_567_890_000u64,
+                "timestamp_ms": live_now_ms,
                 "biometric_challenge_nonce": challenge_nonce,
                 "biometric_assertion_sig_hex": p256_bio_sig_der_hex,
+                "approval_card": signed_card,
             })
             .to_string(),
         )
@@ -8921,7 +9214,7 @@ mod tests {
             "appr_0001",
             &payload_sha,
             "once",
-            1_234_567_890_000,
+            live_now_ms,
             "fingerprint_strongbox",
         );
         assert!(ed25519_verify(
@@ -8977,14 +9270,43 @@ mod tests {
         assert!(parsed_closure.closure_toctou_verified);
         assert!(!parsed_closure.idempotent_replay);
 
-        // Idempotent network-retry replay via C-FFI `sw_mobile_record_network_outcome` succeeds!
+        // Idempotent network-retry replay via C-FFI `sw_mobile_record_network_outcome` succeeds with desktop signature!
+        let decide_ack_tx = ed25519_mesh::build_approval_decide_ack_transcript(
+            card_hub_id,
+            "appr_0001",
+            "seeker-01",
+            "once",
+            &payload_sha,
+            challenge_nonce,
+            1_234_567_890_555,
+        );
+        let decide_ack_sig_hex =
+            ed25519_mesh::hex_encode(&ed25519_sign(&desktop_sk, decide_ack_tx.as_bytes()));
+        let decide_toctou_tx = ed25519_mesh::build_approval_decide_ack_toctou_transcript(
+            card_hub_id,
+            "appr_0001",
+            "seeker-01",
+            "once",
+            &payload_sha,
+            challenge_nonce,
+            MeshApprovalToctouMode::Closure,
+            true,
+            false,
+            true,
+            true,
+            1_234_567_890_555,
+        );
+        let decide_toctou_sig_hex =
+            ed25519_mesh::hex_encode(&ed25519_sign(&desktop_sk, decide_toctou_tx.as_bytes()));
         let replay_closure_ack = json!({
+            "hub_id": card_hub_id,
             "status": "decided",
             "idempotent_replay": true,
             "approval_id": "appr_0001",
             "decision": "once",
             "permission_answer": "once",
             "payload_sha256": payload_sha,
+            "biometric_challenge_nonce": challenge_nonce,
             "toctou_mode": "closure",
             "toctou_verified": true,
             "workspace_toctou_verified": false,
@@ -8994,6 +9316,8 @@ mod tests {
             "biometric_verified": true,
             "decided_by_device_id": "seeker-01",
             "server_commit_timestamp_ms": 1_234_567_890_555u64,
+            "desktop_signature_hex": decide_ack_sig_hex,
+            "desktop_toctou_signature_hex": decide_toctou_sig_hex,
             "cloud_bytes_sent": 0,
         });
         let decide_outcome_cstr = CString::new(
@@ -9017,6 +9341,7 @@ mod tests {
         });
         assert_eq!(decide_outcome["ok"], true, "{decide_outcome}");
         assert_eq!(decide_outcome["decide_ack_verified"], true);
+        assert_eq!(decide_outcome["desktop_signature_verified"], true);
         assert_eq!(decide_outcome["idempotent_replay"], true);
         assert_eq!(decide_outcome["toctou_mode"], "closure");
         assert_eq!(decide_outcome["toctou_verified"], true);
@@ -9026,6 +9351,56 @@ mod tests {
             decide_outcome["server_commit_timestamp_ms"],
             1_234_567_890_555u64
         );
+
+        // CM-1 & Audit Part-A #2: Missing `expected_*` fields or forged desktop signature MUST fail closed!
+        let missing_expected_cstr = CString::new(
+            json!({
+                "purpose": "mesh_decide_ack",
+                "url": "http://192.168.1.42:7777/api/mesh/approvals/appr_0001/decide",
+                "resolved_ip": "192.168.1.42",
+                "status_code": 200,
+                "tx_bytes": 100,
+                "rx_bytes": 100,
+                "decide_response_json": replay_closure_ack,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let missing_expected_out = take_c_json(unsafe {
+            ffi::sw_mobile_record_network_outcome(lan_handle, missing_expected_cstr.as_ptr())
+        });
+        assert_eq!(missing_expected_out["ok"], false, "{missing_expected_out}");
+        assert_eq!(
+            missing_expected_out["error"],
+            "approval_decide_response_unverified"
+        );
+
+        let mut forged_sig_ack = replay_closure_ack.clone();
+        forged_sig_ack["desktop_signature_hex"] = json!(ed25519_mesh::hex_encode(&ed25519_sign(
+            &[0x99u8; 32],
+            decide_ack_tx.as_bytes()
+        )));
+        let forged_sig_cstr = CString::new(
+            json!({
+                "purpose": "mesh_decide_ack",
+                "url": "http://192.168.1.42:7777/api/mesh/approvals/appr_0001/decide",
+                "resolved_ip": "192.168.1.42",
+                "status_code": 200,
+                "tx_bytes": 100,
+                "rx_bytes": 100,
+                "expected_approval_id": "appr_0001",
+                "expected_decision": "once",
+                "expected_payload_sha256": payload_sha,
+                "decide_response_json": forged_sig_ack,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let forged_sig_out = take_c_json(unsafe {
+            ffi::sw_mobile_record_network_outcome(lan_handle, forged_sig_cstr.as_ptr())
+        });
+        assert_eq!(forged_sig_out["ok"], false, "{forged_sig_out}");
+        assert_eq!(forged_sig_out["desktop_signature_verified"], false);
 
         // `"toctou_mode": "none"` (even if forged `toctou_verified: true`) and dishonest
         // `"closure"` claiming `workspace_toctou_verified: true` MUST fail closed!
@@ -9073,6 +9448,85 @@ mod tests {
             "approval_decide_response_unverified"
         );
         assert_eq!(bad_decide_out["toctou_verified"], false);
+
+        // Track 4 P2-1: `sw_mobile_record_network_outcome` MUST reject non-200 HTTP status,
+        // mismatched caller `device_id`, and any handle lacking an active `desktop_ack_verified`
+        // `paired_mesh_session`!
+        let non_200_decide_cstr = CString::new(
+            json!({
+                "purpose": "mesh_decide_ack",
+                "url": "http://192.168.1.42:7777/api/mesh/approvals/appr_0001/decide",
+                "resolved_ip": "192.168.1.42",
+                "status_code": 500,
+                "tx_bytes": 100,
+                "rx_bytes": 100,
+                "decide_response_json": replay_closure_ack,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let non_200_out = take_c_json(unsafe {
+            ffi::sw_mobile_record_network_outcome(lan_handle, non_200_decide_cstr.as_ptr())
+        });
+        assert_eq!(non_200_out["ok"], false, "{non_200_out}");
+        assert_eq!(non_200_out["error"], "approval_decide_response_unverified");
+        assert!(non_200_out["detail"]
+            .as_str()
+            .unwrap_or("")
+            .contains("HTTP status 200"));
+
+        let wrong_dev_cstr = CString::new(
+            json!({
+                "purpose": "mesh_decide_ack",
+                "url": "http://192.168.1.42:7777/api/mesh/approvals/appr_0001/decide",
+                "resolved_ip": "192.168.1.42",
+                "status_code": 200,
+                "device_id": "forged-device-99",
+                "tx_bytes": 100,
+                "rx_bytes": 100,
+                "decide_response_json": replay_closure_ack,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let wrong_dev_out = take_c_json(unsafe {
+            ffi::sw_mobile_record_network_outcome(lan_handle, wrong_dev_cstr.as_ptr())
+        });
+        assert_eq!(wrong_dev_out["ok"], false, "{wrong_dev_out}");
+        assert_eq!(
+            wrong_dev_out["error"],
+            "approval_decide_response_unverified"
+        );
+        assert!(wrong_dev_out["detail"]
+            .as_str()
+            .unwrap_or("")
+            .contains("mismatches active paired_mesh_session"));
+
+        let unpaired_tmp = TestTempDir::new("ffi_unpaired_decide_reject");
+        let unpaired_vault_cstr = CString::new(unpaired_tmp.path().to_str().unwrap()).unwrap();
+        let unpaired_key = [0x77u8; 32];
+        let unpaired_handle = unsafe {
+            ffi::sw_mobile_init(
+                unpaired_vault_cstr.as_ptr(),
+                unpaired_key.as_ptr(),
+                unpaired_key.len(),
+                1,
+            )
+        };
+        assert!(!unpaired_handle.is_null());
+        let unpaired_decide_out = take_c_json(unsafe {
+            ffi::sw_mobile_record_network_outcome(unpaired_handle, decide_outcome_cstr.as_ptr())
+        });
+        assert_eq!(unpaired_decide_out["ok"], false, "{unpaired_decide_out}");
+        assert_eq!(
+            unpaired_decide_out["error"],
+            "approval_decide_response_unverified"
+        );
+        assert!(unpaired_decide_out["detail"]
+            .as_str()
+            .unwrap_or("")
+            .contains("desktop_ack_verified"));
+        unsafe { ffi::sw_mobile_destroy(unpaired_handle) };
 
         assert_eq!(
             parse_mesh_pending_approval_card_toctou_mode(r#"{"toctou_mode":"workspace_files"}"#)
@@ -9306,14 +9760,14 @@ mod tests {
             .unwrap()
             .to_string();
         assert_eq!(built_v1["bundle"]["version"], 1);
-        assert_eq!(built_v1["op_generation"], 1);
+        assert_eq!(built_v1["op_generation"], 2);
 
-        // 2. Build a canonical fenced widget action via `sw_mobile_build_widget_action_json` (`op_generation=1, expected_version=1`).
+        // 2. Build a canonical fenced widget action via `sw_mobile_build_widget_action_json` (`op_generation=2, expected_version=1`).
         let widget_req_cstr = CString::new(
             json!({
                 "app_id": app_id,
                 "expected_version": 1,
-                "op_generation": 1,
+                "op_generation": 2,
                 "action_id": action_id,
                 "inputs": { "note": "first glass", "ml": 250 }
             })
@@ -9333,7 +9787,7 @@ mod tests {
         });
         assert_eq!(disp_ok["ok"], true, "{disp_ok}");
 
-        // Upgrade app to v2 -> advances `bundle.version = 2` and `op_generation = 2`!
+        // Upgrade app to v2 -> advances `bundle.version = 2` and `op_generation = 4`!
         let edit_cstr = CString::new("Add a 10 minute hydration reminder timer").unwrap();
         let built_v2 = take_c_json(unsafe {
             ffi::sw_mobile_build_or_edit_micro_app_v2(
@@ -9347,18 +9801,19 @@ mod tests {
         });
         assert_eq!(built_v2["ok"], true, "{built_v2}");
         assert_eq!(built_v2["bundle"]["version"], 2);
-        assert_eq!(built_v2["op_generation"], 2);
+        assert_eq!(built_v2["op_generation"], 4);
 
         // Stale v1 action payload (`expected_version=1, op_generation=1`) MUST now be rejected by the completion fence!
         let stale_disp = take_c_json(unsafe {
             ffi::sw_mobile_dispatch_action(handle, app_id_cstr.as_ptr(), payload_cstr.as_ptr())
         });
         assert_eq!(stale_disp["ok"], false, "{stale_disp}");
+        assert_eq!(stale_disp["error_code"], "action_completion_mismatch");
         assert!(
             stale_disp["error"]
                 .as_str()
                 .unwrap_or("")
-                .contains("fence mismatch"),
+                .contains("completion fence rejected"),
             "expected stale fence rejection, got {stale_disp}"
         );
 

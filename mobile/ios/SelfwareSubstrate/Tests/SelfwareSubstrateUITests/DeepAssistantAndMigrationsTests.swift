@@ -1,4 +1,5 @@
 import CoreGraphics
+import CryptoKit
 import Foundation
 @testable import SelfwareCoreBridge
 @testable import SelfwareSubstrateUI
@@ -16,6 +17,8 @@ private final class StubBiometricGate: BiometricAuthenticating, @unchecked Senda
     let hardwarePostureIdentifier: String
     let shouldSucceed: Bool
 
+    private let signingKey = P256.Signing.PrivateKey()
+
     init(
         modality: BiometricModality = .faceID,
         posture: String = "ios_simulator_virtual_keychain",
@@ -32,17 +35,16 @@ private final class StubBiometricGate: BiometricAuthenticating, @unchecked Senda
         localizedReason: String,
         allowPasscodeFallback: Bool
     ) async throws -> BiometricApprovalProofModel {
-        _ = intentSummary
         _ = localizedReason
         _ = allowPasscodeFallback
         guard shouldSucceed else {
             throw BiometricGateError.userCancelled
         }
-        return BiometricApprovalProofModel(
+        return try BiometricApprovalProofModel.signWithP256(
+            privateKey: signingKey,
             challengeNonce: nonce,
-            intentSha256: String(repeating: "a", count: 64),
+            intentSummary: intentSummary,
             hsmPosture: hardwarePostureIdentifier,
-            attestationPayload: String(repeating: "b", count: 64),
             verifiedAtUnix: UInt64(Date().timeIntervalSince1970)
         )
     }
@@ -205,18 +207,20 @@ final class DeepAssistantAndMigrationsTests: XCTestCase {
             "Quarantined corrupt prefs must never be silently overwritten on startup"
         )
 
-        // Biometric-gated crash-recoverable Vault Key Rotation preflight & staging
+        // Biometric-gated crash-recoverable Vault Key Rotation preflight & staging (real P-256 ECDSA signature verified!)
         let nonce = "vaultrot-test-nonce-123456"
-        let validProof = BiometricApprovalProofModel(
+        let p256Key = P256.Signing.PrivateKey()
+        let validProof = try BiometricApprovalProofModel.signWithP256(
+            privateKey: p256Key,
             challengeNonce: nonce,
-            intentSha256: String(repeating: "c", count: 64),
+            intentSummary: "vault_key_rotation_v2",
             hsmPosture: "ios_simulator_virtual_keychain",
-            attestationPayload: String(repeating: "d", count: 64),
             verifiedAtUnix: 1_770_000_900
         )
         let rotReceipt = try client.prepareBiometricVaultKeyRotation(
             biometricProof: validProof,
             expectedChallengeNonce: nonce,
+            expectedIntentSummary: "vault_key_rotation_v2",
             nowUnix: 1_770_000_900
         )
         XCTAssertEqual(rotReceipt.status, .stagedWithBiometricProof)
@@ -229,6 +233,23 @@ final class DeepAssistantAndMigrationsTests: XCTestCase {
         XCTAssertFalse(rotReceipt.reencryptedOnDiskViaFfi, "Rule 3 honesty: must not falsely claim C-ABI re-encryption")
         XCTAssertEqual(rotReceipt.quarantinedPreservedCount, 1)
         XCTAssertEqual(rotReceipt.cloudEgressBytes, 0)
+
+        // Forged non-ECDSA attestationPayload ("dddd...") MUST fail closed
+        let forgedProof = BiometricApprovalProofModel(
+            challengeNonce: nonce,
+            intentSha256: validProof.intentSha256,
+            hsmPosture: "ios_simulator_virtual_keychain",
+            attestationPayload: String(repeating: "d", count: 64),
+            verifiedAtUnix: 1_770_000_900,
+            publicKeyHex: validProof.publicKeyHex
+        )
+        XCTAssertThrowsError(
+            try client.prepareBiometricVaultKeyRotation(
+                biometricProof: forgedProof,
+                expectedChallengeNonce: nonce,
+                nowUnix: 1_770_000_900
+            )
+        )
 
         // Fail-closed on mismatched challenge nonce
         XCTAssertThrowsError(

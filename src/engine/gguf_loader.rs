@@ -1605,10 +1605,11 @@ impl GgufTokenizer {
     }
 
     /// Return true when `id` is an end-of-generation token (`eos_id`, `eot_id`,
-    /// `<eos>`, `<end_of_turn>`, `<|im_end|>`, `<|endoftext|>`, etc.).
+    /// `<eos>`, `<end_of_turn>`, `<|im_end|>`, `<|endoftext|>`, etc.) or the
+    /// deterministic non-finite-logits halt sentinel (`NON_FINITE_LOGITS_HALT_ID`).
     #[inline]
     pub fn is_eog(&self, id: u32) -> bool {
-        self.all_eog_ids.contains(&id)
+        id == NON_FINITE_LOGITS_HALT_ID || self.all_eog_ids.contains(&id)
     }
 
     /// Return all recognized end-of-generation token IDs for this vocabulary.
@@ -2409,8 +2410,10 @@ impl SamplingScratch {
     }
 }
 
-/// Vectorized exact greedy `argmax` over `logits`, preserving strict first-max
-/// tie-breaking (`val > best_val`) across NaN/Inf/finite values.
+/// Vectorized exact greedy `argmax` over finite `logits`, preserving strict
+/// first-max tie-breaking (`val > best_val`), ignoring non-finite (`NaN` / `±inf`)
+/// entries, and returning [`NON_FINITE_LOGITS_HALT_ID`] when no finite logit
+/// exists (`ME-4` / `P2-3`).
 #[inline]
 pub(crate) fn greedy_argmax_f32(logits: &[f32]) -> u32 {
     #[cfg(target_arch = "aarch64")]
@@ -2418,28 +2421,28 @@ pub(crate) fn greedy_argmax_f32(logits: &[f32]) -> u32 {
         // SAFETY: NEON detected above; slice bounds checked inside helper.
         return unsafe { greedy_argmax_f32_neon(logits) };
     }
-    let mut best_id = 0usize;
+    let mut best_id: Option<usize> = None;
     let mut best_val = f32::NEG_INFINITY;
     for (idx, &val) in logits.iter().enumerate() {
-        if val > best_val {
+        if val.is_finite() && val > best_val {
             best_val = val;
-            best_id = idx;
+            best_id = Some(idx);
         }
     }
-    best_id as u32
+    best_id.map_or(NON_FINITE_LOGITS_HALT_ID, |id| id as u32)
 }
 
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
 unsafe fn greedy_argmax_f32_neon(logits: &[f32]) -> u32 {
     use std::arch::aarch64::*;
-    let mut best_id = 0usize;
+    let mut best_id: Option<usize> = None;
     let mut best_val = f32::NEG_INFINITY;
     let ptr = logits.as_ptr();
     let len = logits.len();
     let mut i = 0usize;
     // Scan 16 floats per step using `vmaxnmq_f32` (ignores NaNs); only descend
-    // into scalar first-max update on blocks that actually beat `best_val`.
+    // into scalar finite first-max update on blocks whose max exceeds `best_val`.
     while i + 16 <= len {
         let v0 = vld1q_f32(ptr.add(i));
         let v1 = vld1q_f32(ptr.add(i + 4));
@@ -2451,9 +2454,9 @@ unsafe fn greedy_argmax_f32_neon(logits: &[f32]) -> u32 {
         if chunk_max > best_val {
             for k in 0..16 {
                 let val = *ptr.add(i + k);
-                if val > best_val {
+                if val.is_finite() && val > best_val {
                     best_val = val;
-                    best_id = i + k;
+                    best_id = Some(i + k);
                 }
             }
         }
@@ -2461,28 +2464,47 @@ unsafe fn greedy_argmax_f32_neon(logits: &[f32]) -> u32 {
     }
     while i < len {
         let val = *ptr.add(i);
-        if val > best_val {
+        if val.is_finite() && val > best_val {
             best_val = val;
-            best_id = i;
+            best_id = Some(i);
         }
         i += 1;
     }
-    best_id as u32
+    best_id.map_or(NON_FINITE_LOGITS_HALT_ID, |id| id as u32)
 }
 
-/// Sample a token ID from `logits` using `scratch` without per-token heap allocations,
-/// preserving exact parity with `select_nth_unstable_by` + `sort_unstable_by` + softmax
-/// + nucleus `top_p` + [`SplitMix64::next_f32`].
-pub(crate) fn sample_logits_with_scratch(
+/// Deterministic out-of-vocabulary EOG halt sentinel returned by infallible
+/// stochastic sampling when every logit in `logits` is non-finite (`NaN` / `±inf`),
+/// ensuring generation halts safely via [`GgufTokenizer::is_eog`] instead of
+/// silently emitting token ID `0` (`ME-4`).
+pub(crate) const NON_FINITE_LOGITS_HALT_ID: u32 = u32::MAX;
+
+/// Typed error returned by [`try_sample_logits_with_scratch`] when every logit
+/// passed to the stochastic sampler is non-finite (`NaN` / `-inf` / `+inf`) or
+/// empty (`ME-4`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("all {vocab_size} logits passed to stochastic sampler are non-finite (NaN / ±inf)")]
+pub(crate) struct NonFiniteLogitsError {
+    pub vocab_size: usize,
+}
+
+/// Fallible stochastic sampler returning [`NonFiniteLogitsError`] instead of
+/// silently emitting token ID `0` when all logits are non-finite (`ME-4`).
+pub(crate) fn try_sample_logits_with_scratch(
     logits: &[f32],
     temperature: f32,
     top_k: usize,
     top_p: f32,
     rng: &mut SplitMix64,
     scratch: &mut SamplingScratch,
-) -> u32 {
+) -> std::result::Result<u32, NonFiniteLogitsError> {
+    if !logits.iter().any(|v| v.is_finite()) {
+        return Err(NonFiniteLogitsError {
+            vocab_size: logits.len(),
+        });
+    }
     if temperature <= 0.0 || !temperature.is_finite() {
-        return greedy_argmax_f32(logits);
+        return Ok(greedy_argmax_f32(logits));
     }
 
     debug_assert!(logits.len() <= u32::MAX as usize);
@@ -2498,7 +2520,9 @@ pub(crate) fn sample_logits_with_scratch(
         }
     }
     if candidates.is_empty() {
-        return 0;
+        return Err(NonFiniteLogitsError {
+            vocab_size: logits.len(),
+        });
     }
 
     let k = if top_k > 0 && top_k < candidates.len() {
@@ -2520,7 +2544,7 @@ pub(crate) fn sample_logits_with_scratch(
         prob_sum += p;
     }
     if prob_sum <= 0.0 || !prob_sum.is_finite() {
-        return candidates[0].0;
+        return Ok(candidates[0].0);
     }
 
     let inv_sum = 1.0 / prob_sum;
@@ -2554,10 +2578,50 @@ pub(crate) fn sample_logits_with_scratch(
     for &(id, p) in candidates.iter() {
         cdf += p;
         if u < cdf {
-            return id;
+            return Ok(id);
         }
     }
-    candidates.last().map_or(0, |&(id, _)| id)
+    Ok(candidates
+        .last()
+        .map_or(NON_FINITE_LOGITS_HALT_ID, |&(id, _)| id))
+}
+
+/// Sample a token ID from `logits` using `scratch` without per-token heap allocations,
+/// preserving exact parity with `select_nth_unstable_by` + `sort_unstable_by` + softmax
+/// + nucleus `top_p` + [`SplitMix64::next_f32`].
+///
+/// When every logit is non-finite (`NaN` / `-inf` / `+inf`), logs a warning and
+/// returns [`NON_FINITE_LOGITS_HALT_ID`] (recognized as EOG by
+/// [`GgufTokenizer::is_eog`]) rather than silently emitting token ID `0` (`ME-4`).
+pub(crate) fn sample_logits_with_scratch(
+    logits: &[f32],
+    temperature: f32,
+    top_k: usize,
+    top_p: f32,
+    rng: &mut SplitMix64,
+    scratch: &mut SamplingScratch,
+) -> u32 {
+    if !logits.iter().any(|v| v.is_finite()) {
+        tracing::warn!(
+            vocab_size = logits.len(),
+            temperature,
+            "sampler received all-non-finite logits; returning EOG halt sentinel instead of token 0"
+        );
+        return NON_FINITE_LOGITS_HALT_ID;
+    }
+    if temperature <= 0.0 || !temperature.is_finite() {
+        return greedy_argmax_f32(logits);
+    }
+    match try_sample_logits_with_scratch(logits, temperature, top_k, top_p, rng, scratch) {
+        Ok(tok) => tok,
+        Err(err) => {
+            tracing::warn!(
+                vocab_size = err.vocab_size,
+                "stochastic sampler received all-non-finite logits; returning EOG halt sentinel instead of token 0"
+            );
+            NON_FINITE_LOGITS_HALT_ID
+        }
+    }
 }
 
 /// Default maximum sequence position cached in [`RopeTableCache`] (~65K positions).
@@ -3024,16 +3088,19 @@ mod tests {
         top_p: f32,
         rng: &mut SplitMix64,
     ) -> u32 {
+        if !logits.iter().any(|v| v.is_finite()) {
+            return NON_FINITE_LOGITS_HALT_ID;
+        }
         if temperature <= 0.0 || !temperature.is_finite() {
-            let mut best_id = 0usize;
+            let mut best_id: Option<usize> = None;
             let mut best_val = f32::NEG_INFINITY;
             for (idx, &val) in logits.iter().enumerate() {
-                if val > best_val {
+                if val.is_finite() && val > best_val {
                     best_val = val;
-                    best_id = idx;
+                    best_id = Some(idx);
                 }
             }
-            return best_id as u32;
+            return best_id.map_or(NON_FINITE_LOGITS_HALT_ID, |id| id as u32);
         }
         let inv_temp = 1.0 / temperature;
         let mut candidates: Vec<(usize, f32)> = logits
@@ -3149,12 +3216,13 @@ mod tests {
             }
         }
 
-        // Greedy-only scratch stays at capacity 0 (index 70 holds +INFINITY > 3.25).
+        // Greedy-only scratch stays at capacity 0 (+INFINITY at 70 is ignored as non-finite,
+        // selecting highest finite logit 3.25 at index 100, matching stochastic filtering).
         let mut greedy_scratch = SamplingScratch::new();
         let mut g_rng = SplitMix64::new(42);
         let g_tok =
             sample_logits_with_scratch(&logits, 0.0, 40, 0.95, &mut g_rng, &mut greedy_scratch);
-        assert_eq!(g_tok, 70);
+        assert_eq!(g_tok, 100);
         assert_eq!(greedy_scratch.candidates.capacity(), 0);
 
         // Non-greedy scratch allocates once and retains exact pointer/capacity across 100 steps.
@@ -3358,5 +3426,80 @@ mod tests {
                 assert!(cache.get(pos).is_none());
             }
         }
+    }
+
+    #[test]
+    fn stochastic_sampler_rejects_all_non_finite_logits_instead_of_emitting_token_zero() {
+        let mut scratch = SamplingScratch::new();
+        let mut rng = SplitMix64::new(123);
+        let tok = build_synthetic_spm_tokenizer(false, false);
+
+        for bad_logits in [
+            vec![f32::NAN; 16],
+            vec![f32::NEG_INFINITY; 16],
+            vec![f32::INFINITY; 16],
+            vec![f32::NAN, f32::NEG_INFINITY, f32::INFINITY, f32::NAN],
+        ] {
+            let err =
+                try_sample_logits_with_scratch(&bad_logits, 0.8, 40, 0.95, &mut rng, &mut scratch)
+                    .expect_err("all-non-finite logits must return typed NonFiniteLogitsError");
+            assert_eq!(err.vocab_size, bad_logits.len());
+
+            let sentinel =
+                sample_logits_with_scratch(&bad_logits, 0.8, 40, 0.95, &mut rng, &mut scratch);
+            assert_ne!(
+                sentinel, 0,
+                "stochastic sampler must never silently emit token ID 0 on all-non-finite logits"
+            );
+            assert_eq!(sentinel, NON_FINITE_LOGITS_HALT_ID);
+            assert!(
+                tok.is_eog(sentinel),
+                "halt sentinel must trigger immediate EOG stop in decode loops"
+            );
+        }
+    }
+
+    #[test]
+    fn p2_3_greedy_sampler_halts_on_all_non_finite_logits_and_ignores_partial_nan() {
+        let mut scratch = SamplingScratch::new();
+        let mut rng = SplitMix64::new(77);
+        let tok = build_synthetic_spm_tokenizer(false, false);
+
+        for bad_logits in [
+            [f32::NAN; 16].to_vec(),
+            [f32::NEG_INFINITY; 16].to_vec(),
+            [f32::INFINITY; 16].to_vec(),
+            vec![f32::NAN, f32::NEG_INFINITY, f32::INFINITY],
+        ] {
+            assert_eq!(
+                greedy_argmax_f32(&bad_logits),
+                NON_FINITE_LOGITS_HALT_ID,
+                "greedy_argmax_f32 must return NON_FINITE_LOGITS_HALT_ID on all-non-finite slice"
+            );
+            let err =
+                try_sample_logits_with_scratch(&bad_logits, 0.0, 40, 0.95, &mut rng, &mut scratch)
+                    .expect_err(
+                        "temperature=0.0 must return NonFiniteLogitsError on all-non-finite logits",
+                    );
+            assert_eq!(err.vocab_size, bad_logits.len());
+
+            let halt =
+                sample_logits_with_scratch(&bad_logits, 0.0, 40, 0.95, &mut rng, &mut scratch);
+            assert_eq!(halt, NON_FINITE_LOGITS_HALT_ID);
+            assert_ne!(halt, 0);
+            assert!(tok.is_eog(halt));
+        }
+
+        // Partial NaN / ±inf entries are ignored in greedy selection (both <16 scalar and >=16 SIMD).
+        let mut partial = vec![f32::NAN; 32];
+        partial[0] = f32::INFINITY;
+        partial[5] = -2.0;
+        partial[19] = 1.25;
+        partial[27] = f32::NEG_INFINITY;
+        assert_eq!(greedy_argmax_f32(&partial), 19);
+        assert_eq!(
+            sample_logits_with_scratch(&partial, 0.0, 40, 0.95, &mut rng, &mut scratch),
+            19
+        );
     }
 }

@@ -24,8 +24,10 @@ use std::path::PathBuf;
 
 pub use crate::phi::arena::{
     achievement_badge_title, classify_debt_boss_archetype, collect_workspace_landmarks,
-    compute_debt_boss_state, generate_formal_drill, generate_formal_drill_json,
-    generate_graph_drill, generate_workspace_drill, load_arena_profile, save_arena_profile,
+    compute_debt_boss_state, generate_formal_drill, generate_formal_drill_in_workspace,
+    generate_formal_drill_json, generate_formal_drill_json_in_workspace, generate_graph_drill,
+    generate_graph_drill_in_workspace, generate_workspace_drill,
+    is_drill_citation_grounded_in_workspace, load_arena_profile, save_arena_profile,
     update_arena_profile_locked, verify_phi_formal_invariants, BossBattleDrill, DebtBossState,
     LandmarkCandidate, PhiArenaProfile,
 };
@@ -328,7 +330,8 @@ impl PhiArenaPane {
                 ))
             }
             KeyCode::Char('v') | KeyCode::Char('V') => {
-                let drill = generate_formal_drill(self.drill_seed);
+                let drill =
+                    generate_formal_drill_in_workspace(&self.workspace_root, self.drill_seed);
                 self.drill_seed = self.drill_seed.wrapping_add(1);
                 let msg = format!(
                     "{} Press [1], [2], or [3] to verify the Lean 4 invariant!",
@@ -372,9 +375,16 @@ impl PhiArenaPane {
                         }
                     }
                     self.refresh();
+                    let grounded =
+                        is_drill_citation_grounded_in_workspace(&self.workspace_root, &drill);
+                    let verdict_phrase = if grounded {
+                        format!("verified at `{}`", drill.citation)
+                    } else {
+                        format!("correct (reference `{}`)", drill.citation)
+                    };
                     let msg = format!(
-                        "CRITICAL HIT! `{}` verified at `{}` (+{xp_bonus} XP, -50 Boss HP, {:.2}x φ streak)!",
-                        drill.symbol_name, drill.citation, self.streak
+                        "CRITICAL HIT! `{}` {verdict_phrase} (+{xp_bonus} XP, -50 Boss HP, {:.2}x φ streak)!",
+                        drill.symbol_name, self.streak
                     );
                     self.speak(&msg, "analytical", Some(drill.citation));
                     Some(PhiArenaAction::Log(
@@ -621,14 +631,19 @@ pub fn render_fox_sprite_lines(
     ]
 }
 
-fn format_hp_bar_string(current_hp: u64, max_hp: u64, width: usize) -> (String, Color) {
+fn format_hp_bar_string_for_trust(
+    current_hp: u64,
+    max_hp: u64,
+    width: usize,
+    trust_state: &str,
+) -> (String, Color) {
     let safe_max = max_hp.max(1);
     let ratio = (current_hp as f64 / safe_max as f64).clamp(0.0, 1.0);
     let filled = ((ratio * width as f64).round() as usize).min(width);
     let empty = width.saturating_sub(filled);
     let color = if ratio > 0.6 {
         Color::Rgb(248, 113, 113)
-    } else if ratio > 0.2 {
+    } else if ratio > 0.2 || matches!(trust_state, "warning" | "degraded") {
         Color::Rgb(245, 158, 11)
     } else {
         Color::Rgb(74, 222, 128)
@@ -689,7 +704,17 @@ pub fn render_phi_arena(frame: &mut Frame, area: Rect, pane: &mut PhiArenaPane, 
     frame.render_widget(Paragraph::new(sprite_lines), chunks[0]);
 
     // 2. Debt Boss HP & Grounded XP / Achievements
-    let (hp_bar, hp_color) = format_hp_bar_string(pane.boss.current_hp, pane.boss.max_hp, 22);
+    let (hp_bar, hp_color) = format_hp_bar_string_for_trust(
+        pane.boss.current_hp,
+        pane.boss.max_hp,
+        22,
+        pane.boss.trust_state,
+    );
+    let xp_color = if matches!(pane.boss.trust_state, "warning" | "degraded") {
+        Color::Rgb(245, 158, 11)
+    } else {
+        Color::Rgb(74, 222, 128)
+    };
     let badges: String = if pane.profile.achievements.is_empty() {
         "None yet — press [h] or [b] to unlock".to_string()
     } else {
@@ -710,9 +735,7 @@ pub fn render_phi_arena(frame: &mut Frame, area: Rect, pane: &mut PhiArenaPane, 
                     "   Lv.{} · {} XP ({:.2}x φ)",
                     pane.profile.level, pane.profile.xp, pane.streak
                 ),
-                Style::default()
-                    .fg(Color::Rgb(74, 222, 128))
-                    .add_modifier(Modifier::BOLD),
+                Style::default().fg(xp_color).add_modifier(Modifier::BOLD),
             ),
         ]),
         Line::from(vec![

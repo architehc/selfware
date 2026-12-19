@@ -607,6 +607,7 @@ public enum SovereignHeartbeatEvaluator {
         biometric_l3_gate: \(ctx.liveHumanBiometricApproved ? "LIVE_HUMAN_APPROVED" : "LOCKED_NO_HEADLESS_L3")
         max_llm_tokens: \(boundedHeartbeatTokens(ctx.llmTokenCap)) / \(maxHeartbeatLlmTokens)
         ambient_cloud_egress: \(HeartbeatStudioTokens.zeroBytesNbsp)
+        os_scheduler_posture: \(SovereignBackgroundSchedulerTokens.manualForegroundOnlyLabel)
         last_verdict: \(result.outcome.rawValue)
         """
     }
@@ -2128,8 +2129,9 @@ public struct HeartbeatPipelineAndSynergyView: View {
             keyValueRow("Lean Outcome", value: result.outcome.rawValue)
             keyValueRow("Local LLM Tokens", value: "\(result.llmTokensUsed) / \(SovereignHeartbeatEvaluator.maxHeartbeatLlmTokens)")
             keyValueRow("Ambient Cloud Egress", value: HeartbeatStudioTokens.zeroBytesNbsp)
-            keyValueRow("Local State Mutated", value: result.mutatedLocalState ? "YES (Verified Local)" : "NO (0 Mutations)")
-            keyValueRow("Executed L3 Irreversible", value: result.executedL3 ? "YES (Live Biometric)" : "NO")
+            keyValueRow("OS Background Scheduler", value: SovereignBackgroundScheduler.probeLiveOsRegistrationReceipt().honestStatusLabel)
+            keyValueRow("Local State Mutated", value: result.mutatedLocalState ? "YES (Foreground Evaluation)" : "NO (0 Mutations)")
+            keyValueRow("Foreground L3 Biometric Eval", value: result.executedL3 ? "YES (Live Biometric)" : "NO")
         }
     }
 

@@ -33,8 +33,9 @@ use crate::ed25519_mesh::{
     build_poll_approvals_transcript, canonicalize_hardware_key_provenance, ct_eq,
     ed25519_fingerprint_hex, ed25519_public_key, ed25519_sign, ed25519_verify, hex_decode,
     hex_decode_exact, hex_encode, hmac_sha256, p256_normalize_uncompressed_pubkey,
-    p256_verify_sha256, parse_and_verify_mesh_decide_response, totp_6digit,
-    HardwareBiometricAttestationProof, MeshPairingUri, VerifiedMeshApprovalDecisionAck,
+    p256_spki_der_from_uncompressed, p256_verify_sha256, totp_6digit,
+    AttestationVerificationPolicy, HardwareBiometricAttestationProof, MeshApprovalToctouMode,
+    MeshPairingUri, VerifiedMeshApprovalDecisionAck, VerifiedMeshPendingApprovalCard,
     BIOMETRIC_ALG_P256_ECDSA_SHA256, DEFAULT_TOTP_STEP_SECS,
 };
 use crate::endpoint_local_stack_enablement::{
@@ -83,7 +84,7 @@ use crate::micro_app::{
     MicroAppBundle, SwlAction, WidgetActionBuildRequest,
 };
 use crate::migrations::{
-    MigrationEngine, MigrationOptions, VaultHealthStatus, VaultMigrationReport,
+    MigrationEngine, MigrationError, MigrationOptions, VaultHealthStatus, VaultMigrationReport,
 };
 use crate::model_compatibility::{
     evaluate_model_compatibility, parse_normalized_platform, CompatibilityProbeOverride,
@@ -107,8 +108,9 @@ use crate::persona::{
 };
 use crate::pq_identity::{
     open_portable_backup, seal_portable_backup, shred_pq_identity_in_vault, verify_pq_signature,
-    verify_swpq_recovery_key, Fips203Fips204PqRecoveryProvider, PqIdentityMaterial,
-    PqPortableBackupEnvelope,
+    verify_swpq_recovery_key, BiometricApprovalProof, BiometricIntentChallengeStore,
+    EnrolledBiometricVerifyingKey, Fips203Fips204PqRecoveryProvider, PqIdentityMaterial,
+    PqPortableBackupEnvelope, VerifiedBiometricReceipt,
 };
 use crate::privacy::{
     airlock_sanitize_outbound_share, check_ssrf_metadata_url, classify_endpoint_privacy_tier,
@@ -116,8 +118,9 @@ use crate::privacy::{
     find_pinned_model, is_desktop_only_model, permission_guide_plain_language_with_mode,
     plain_language_cards_for_device, sacred_space_disclaimer_payload,
     scan_json_value_for_ssrf_metadata, AirGapPolicyController, AirlockShareRequest, EgressPurpose,
-    EndpointPrivacyTier, NetworkSocketOutcome, PrivacyLedger, PrivacyMode, SafePolicyDecision,
-    StrictPrivacySnapshot, HAI_DEF_NON_DIAGNOSTIC_DISCLAIMER,
+    EndpointPrivacyTier, NetworkSocketOutcome, PrivacyError, PrivacyLedger, PrivacyMode,
+    SafePolicyDecision, StrictPrivacySnapshot, TxAccountingBasis, ALL_PERIPHERAL_INTERFACES,
+    FOREGROUND_ONLY_INTERFACES, HAI_DEF_NON_DIAGNOSTIC_DISCLAIMER,
 };
 use crate::runtime::{
     current_unix_ms, execute_action_with_peripherals, execute_fenced_action_with_peripherals,
@@ -128,7 +131,9 @@ use crate::social_airlock::{
     prepare_outbound_share, strip_image_metadata_bytes, OutboundShareRequest, SocialAirlockEngine,
     SocialChannel, SocialFetchRequest, SocialReadOnlyGrant, DEFAULT_MAX_ITEMS_PER_PULL,
 };
-use crate::vault::{EncryptedVault, EnrolledHardwareBiometricRecord, VaultPairedMeshSession};
+use crate::vault::{
+    EncryptedVault, EnrolledHardwareBiometricRecord, VaultError, VaultPairedMeshSession,
+};
 use crate::voice_router::{
     build_phone_tooling_prompt_with_policy_and_metadata_at, classify_device_group_id_with_hints,
     default_mapped_tools_for_interface, functiongemma_tool_request_payload,
@@ -196,13 +201,235 @@ pub struct LifecycleSnapshot {
 }
 
 #[derive(Debug, Clone)]
-struct PendingBiometricIntent {
-    nonce: String,
-    intent_sha256: String,
+struct PendingBiometricIntentMeta {
     tool: String,
     op: String,
     target: Option<String>,
-    created_at_unix: u64,
+}
+
+#[derive(Debug, Clone)]
+struct VerifiedBiometricGrant {
+    intent_kind: String,
+    payload_sha256: String,
+    receipt: VerifiedBiometricReceipt,
+    expires_at_ms: u64,
+}
+
+const BIOMETRIC_CHALLENGE_TTL_MS: u64 = 120_000;
+const BIOMETRIC_RECEIPT_MAX_AGE_MS: u64 = 120_000;
+const VERIFIED_BIOMETRIC_GRANT_TTL_MS: u64 = 60_000;
+const MAX_VERIFIED_BIOMETRIC_GRANTS: usize = 16;
+
+const TRUSTED_ATTESTATION_ROOTS_REL_PATH: &str = "trusted_attestation_roots.enc";
+const TRUSTED_ATTESTATION_ROOTS_AAD: &str = "selfware-mobile:v1:trusted-attestation-roots";
+const PRIVACY_TX_PROVENANCE_REL_PATH: &str = "privacy_tx_provenance.enc";
+const PRIVACY_TX_PROVENANCE_AAD: &str = "selfware-mobile:v1:privacy-tx-provenance";
+const CHAIN_JOURNALS_REL_PATH: &str = "chain_journals.enc";
+const CHAIN_JOURNALS_AAD: &str = "selfware-mobile:v1:chain-journals";
+const MAX_DURABLE_CHAIN_JOURNALS: usize = 32;
+
+const MAX_REMOTE_APPROVAL_CLOCK_SKEW_MS: u64 = 30_000;
+const MAX_REMOTE_APPROVAL_CARD_AGE_MS: u64 = 300_000;
+const MAX_CONSUMED_REMOTE_DECISIONS: usize = 512;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct VaultTrustedAttestationRoots {
+    #[serde(default)]
+    trusted_roots_p256_uncompressed_hex: Vec<String>,
+    #[serde(default)]
+    trusted_roots_spki_sha256_hex: Vec<String>,
+    #[serde(default)]
+    trusted_root_certs_der_hex: Vec<String>,
+    #[serde(default)]
+    revoked_serials: std::collections::BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expected_apple_rp_id_hash_hex: Option<String>,
+}
+
+fn load_trusted_attestation_roots(
+    vault: &EncryptedVault,
+) -> Result<VaultTrustedAttestationRoots, String> {
+    let Some(plain) = vault
+        .read_scoped_encrypted_bytes(
+            Path::new(TRUSTED_ATTESTATION_ROOTS_REL_PATH),
+            TRUSTED_ATTESTATION_ROOTS_AAD,
+        )
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok(VaultTrustedAttestationRoots::default());
+    };
+    serde_json::from_slice(&plain)
+        .map_err(|e| format!("corrupt {TRUSTED_ATTESTATION_ROOTS_REL_PATH}: {e}"))
+}
+
+fn save_trusted_attestation_roots(
+    vault: &EncryptedVault,
+    roots: &VaultTrustedAttestationRoots,
+) -> Result<(), String> {
+    let bytes = serde_json::to_vec(roots).map_err(|e| e.to_string())?;
+    vault
+        .write_scoped_encrypted_bytes(
+            Path::new(TRUSTED_ATTESTATION_ROOTS_REL_PATH),
+            TRUSTED_ATTESTATION_ROOTS_AAD,
+            &bytes,
+        )
+        .map_err(|e| e.to_string())
+}
+
+/// Enroll a pinned uncompressed NIST P-256 hardware attestation root public key (130-hex `04 || X || Y`)
+/// into the encrypted vault's trusted hardware attestation root store (`Mobile P1 #2`).
+pub fn seed_trusted_p256_attestation_root_for_vault(
+    vault: &EncryptedVault,
+    root_pubkey_uncompressed_hex: &str,
+) -> Result<(), String> {
+    let mut stored = load_trusted_attestation_roots(vault)?;
+    let normalized = root_pubkey_uncompressed_hex.trim().to_ascii_lowercase();
+    if !stored
+        .trusted_roots_p256_uncompressed_hex
+        .iter()
+        .any(|existing| existing.eq_ignore_ascii_case(&normalized))
+    {
+        stored.trusted_roots_p256_uncompressed_hex.push(normalized);
+    }
+    save_trusted_attestation_roots(vault, &stored)
+}
+
+fn verify_hardware_attestation_with_enrolled_roots(
+    vault: &EncryptedVault,
+    proof: &HardwareBiometricAttestationProof,
+    device_id: &str,
+    platform: &str,
+    now_unix_secs: i64,
+) -> Result<crate::ed25519_mesh::VerifiedPlatformAttestation, String> {
+    let stored = load_trusted_attestation_roots(vault)?;
+    let mut p256_roots: Vec<[u8; 65]> = Vec::new();
+    for raw_hex in &stored.trusted_roots_p256_uncompressed_hex {
+        let raw = hex_decode(raw_hex)
+            .map_err(|e| format!("corrupt enrolled trusted_roots_p256_uncompressed_hex: {e}"))?;
+        let norm = p256_normalize_uncompressed_pubkey(&raw).ok_or_else(|| {
+            "corrupt enrolled trusted P-256 attestation root point in vault".to_string()
+        })?;
+        p256_roots.push(norm);
+    }
+    let mut spki_pins: Vec<[u8; 32]> = Vec::new();
+    for pin_hex in &stored.trusted_roots_spki_sha256_hex {
+        let pin = hex_decode_exact::<32>(pin_hex)
+            .map_err(|e| format!("corrupt enrolled trusted_roots_spki_sha256_hex: {e}"))?;
+        spki_pins.push(pin);
+    }
+    let mut root_certs_der: Vec<Vec<u8>> = Vec::new();
+    for cert_hex in &stored.trusted_root_certs_der_hex {
+        let der = hex_decode(cert_hex)
+            .map_err(|e| format!("corrupt enrolled trusted_root_certs_der_hex: {e}"))?;
+        root_certs_der.push(der);
+    }
+    let expected_apple_rp_id_hash = match stored.expected_apple_rp_id_hash_hex.as_deref() {
+        Some(h) if !h.trim().is_empty() => Some(
+            hex_decode_exact::<32>(h)
+                .map_err(|e| format!("corrupt expected_apple_rp_id_hash_hex: {e}"))?,
+        ),
+        _ => None,
+    };
+    let policy = AttestationVerificationPolicy {
+        now_unix_secs,
+        trusted_roots_p256: &p256_roots,
+        trusted_roots_spki_sha256: &spki_pins,
+        trusted_root_certs_der: &root_certs_der,
+        require_enrolled_root: true,
+        revoked_serials: &stored.revoked_serials,
+        expected_apple_rp_id_hash,
+    };
+    proof.verify_for_device_with_policy(device_id, platform, &policy)
+}
+
+fn is_enrolled_biometric_root_trusted_in_vault(
+    vault: &EncryptedVault,
+    record: &EnrolledHardwareBiometricRecord,
+) -> Result<bool, String> {
+    let root_hex = record.attestation_root_pubkey_uncompressed_hex.trim();
+    if root_hex.is_empty() {
+        return Ok(false);
+    }
+    let stored = load_trusted_attestation_roots(vault)?;
+    if let Ok(root_raw) = hex_decode(root_hex) {
+        if let Some(root_norm) = p256_normalize_uncompressed_pubkey(&root_raw) {
+            let spki_der = p256_spki_der_from_uncompressed(&root_norm);
+            let spki_sha = {
+                use sha2::Digest as _;
+                let d = sha2::Sha256::digest(spki_der);
+                let mut arr = [0u8; 32];
+                arr.copy_from_slice(&d);
+                arr
+            };
+            for candidate_hex in &stored.trusted_roots_p256_uncompressed_hex {
+                if let Ok(c_raw) = hex_decode(candidate_hex) {
+                    if let Some(c_norm) = p256_normalize_uncompressed_pubkey(&c_raw) {
+                        if ct_eq(&c_norm, &root_norm) {
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
+            for pin_hex in &stored.trusted_roots_spki_sha256_hex {
+                if let Ok(pin) = hex_decode_exact::<32>(pin_hex) {
+                    if ct_eq(&pin, &spki_sha) {
+                        return Ok(true);
+                    }
+                }
+            }
+        } else if root_raw.len() == 32 {
+            for pin_hex in &stored.trusted_roots_spki_sha256_hex {
+                if let Ok(pin) = hex_decode_exact::<32>(pin_hex) {
+                    if ct_eq(&pin, &root_raw) {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct VaultTxAccountingProvenance {
+    #[serde(default)]
+    measured_tx_bytes: u64,
+    #[serde(default)]
+    estimated_tx_bytes: u64,
+    #[serde(default)]
+    measured_rx_bytes: u64,
+    #[serde(default)]
+    estimated_rx_bytes: u64,
+    #[serde(default)]
+    has_estimated_samples: bool,
+}
+
+fn load_tx_accounting_provenance(
+    vault: &EncryptedVault,
+) -> Result<VaultTxAccountingProvenance, VaultError> {
+    let Some(plain) = vault.read_scoped_encrypted_bytes(
+        Path::new(PRIVACY_TX_PROVENANCE_REL_PATH),
+        PRIVACY_TX_PROVENANCE_AAD,
+    )?
+    else {
+        return Ok(VaultTxAccountingProvenance::default());
+    };
+    serde_json::from_slice(&plain).map_err(|e| VaultError::TamperDetected {
+        artifact: PRIVACY_TX_PROVENANCE_REL_PATH.to_string(),
+        reason: format!("corrupt tx accounting provenance JSON: {e}"),
+    })
+}
+
+fn save_tx_accounting_provenance(
+    vault: &EncryptedVault,
+    prov: &VaultTxAccountingProvenance,
+) -> Result<(), VaultError> {
+    let bytes = serde_json::to_vec(prov)?;
+    vault.write_scoped_encrypted_bytes(
+        Path::new(PRIVACY_TX_PROVENANCE_REL_PATH),
+        PRIVACY_TX_PROVENANCE_AAD,
+        &bytes,
+    )
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -220,13 +447,486 @@ struct ChainRollbackTarget {
     created_in_chain: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "mutation_kind", rename_all = "snake_case")]
+enum ChainAppRollbackEntry {
+    CreatedNew {
+        app_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_post_version: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_post_revision: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_post_bundle_sha256: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_post_data_revision: Option<u64>,
+    },
+    UpgradedExisting {
+        app_id: String,
+        prior_envelope: Box<crate::vault::StoredBundleEnvelope>,
+        prior_data: Box<crate::vault::MicroAppDataStore>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_post_version: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_post_revision: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_post_bundle_sha256: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_post_data_revision: Option<u64>,
+    },
+}
+
+impl ChainAppRollbackEntry {
+    fn set_expected_post(
+        &mut self,
+        env: &crate::vault::StoredBundleEnvelope,
+        data: &crate::vault::MicroAppDataStore,
+    ) {
+        match self {
+            Self::CreatedNew {
+                expected_post_version,
+                expected_post_revision,
+                expected_post_bundle_sha256,
+                expected_post_data_revision,
+                ..
+            }
+            | Self::UpgradedExisting {
+                expected_post_version,
+                expected_post_revision,
+                expected_post_bundle_sha256,
+                expected_post_data_revision,
+                ..
+            } => {
+                *expected_post_version = Some(env.version);
+                *expected_post_revision = Some(env.effective_revision());
+                *expected_post_bundle_sha256 = Some(env.sha256_bundle.clone());
+                *expected_post_data_revision = Some(data.revision);
+            }
+        }
+    }
+
+    fn expected_post(&self) -> (Option<u64>, Option<u64>, Option<&str>, Option<u64>) {
+        match self {
+            Self::CreatedNew {
+                expected_post_version,
+                expected_post_revision,
+                expected_post_bundle_sha256,
+                expected_post_data_revision,
+                ..
+            }
+            | Self::UpgradedExisting {
+                expected_post_version,
+                expected_post_revision,
+                expected_post_bundle_sha256,
+                expected_post_data_revision,
+                ..
+            } => (
+                *expected_post_version,
+                *expected_post_revision,
+                expected_post_bundle_sha256.as_deref(),
+                *expected_post_data_revision,
+            ),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ChainWorkspaceRollbackEntry {
+    workspace_id: String,
+    pre_head_commit_id: Option<String>,
+    #[serde(default)]
+    existed_before_chain: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expected_post_head_commit_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct ChainRollbackSnapshot {
     snapshot_id: String,
-    created_app_ids: Vec<String>,
-    edited_app_prev_versions: std::collections::BTreeMap<String, u64>,
-    touched_workspace_pre_heads: std::collections::BTreeMap<String, Option<String>>,
+    created_at_ms: u64,
+    #[serde(default)]
+    partial_chain_failed: bool,
+    #[serde(default)]
+    app_entries: BTreeMap<String, ChainAppRollbackEntry>,
+    #[serde(default)]
+    workspace_entries: BTreeMap<String, ChainWorkspaceRollbackEntry>,
+    #[serde(default)]
     targets: Vec<ChainRollbackTarget>,
+}
+
+impl ChainRollbackSnapshot {
+    fn new(snapshot_id: String, created_at_ms: u64) -> Self {
+        Self {
+            snapshot_id,
+            created_at_ms,
+            partial_chain_failed: false,
+            app_entries: BTreeMap::new(),
+            workspace_entries: BTreeMap::new(),
+            targets: Vec::new(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.app_entries.is_empty() && self.workspace_entries.is_empty()
+    }
+
+    fn rebuild_targets(&mut self) {
+        let mut targets = Vec::new();
+        for (app_id, entry) in &self.app_entries {
+            match entry {
+                ChainAppRollbackEntry::CreatedNew {
+                    expected_post_version,
+                    ..
+                } => {
+                    targets.push(ChainRollbackTarget {
+                        kind: "micro_app_created_new".to_string(),
+                        workspace_id: None,
+                        target_ref: None,
+                        app_id: Some(app_id.clone()),
+                        target_version: *expected_post_version,
+                        created_in_chain: true,
+                    });
+                }
+                ChainAppRollbackEntry::UpgradedExisting { prior_envelope, .. } => {
+                    targets.push(ChainRollbackTarget {
+                        kind: "micro_app_upgraded_existing".to_string(),
+                        workspace_id: None,
+                        target_ref: None,
+                        app_id: Some(app_id.clone()),
+                        target_version: Some(prior_envelope.version),
+                        created_in_chain: false,
+                    });
+                }
+            }
+        }
+        for (ws_id, ws_entry) in &self.workspace_entries {
+            targets.push(ChainRollbackTarget {
+                kind: "workspace_head_minus_1".to_string(),
+                workspace_id: Some(ws_id.clone()),
+                target_ref: Some(
+                    ws_entry
+                        .pre_head_commit_id
+                        .clone()
+                        .unwrap_or_else(|| "NONE".to_string()),
+                ),
+                app_id: None,
+                target_version: None,
+                created_in_chain: !ws_entry.existed_before_chain,
+            });
+        }
+        self.targets = targets;
+    }
+}
+
+fn load_chain_journals(
+    vault: &EncryptedVault,
+) -> Result<BTreeMap<String, ChainRollbackSnapshot>, VaultError> {
+    let Some(plain) = vault
+        .read_scoped_encrypted_bytes(Path::new(CHAIN_JOURNALS_REL_PATH), CHAIN_JOURNALS_AAD)?
+    else {
+        return Ok(BTreeMap::new());
+    };
+    serde_json::from_slice(&plain).map_err(|e| VaultError::TamperDetected {
+        artifact: CHAIN_JOURNALS_REL_PATH.to_string(),
+        reason: format!("corrupt chain rollback journal JSON: {e}"),
+    })
+}
+
+fn save_chain_journals(
+    vault: &EncryptedVault,
+    journals: &BTreeMap<String, ChainRollbackSnapshot>,
+) -> Result<(), String> {
+    if journals.is_empty() {
+        let _ = vault
+            .delete_scoped_encrypted_file(Path::new(CHAIN_JOURNALS_REL_PATH))
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    let bytes = serde_json::to_vec(journals).map_err(|e| e.to_string())?;
+    vault
+        .write_scoped_encrypted_bytes(
+            Path::new(CHAIN_JOURNALS_REL_PATH),
+            CHAIN_JOURNALS_AAD,
+            &bytes,
+        )
+        .map_err(|e| e.to_string())
+}
+
+fn persist_chain_journal_entry(
+    state: &mut MobileRuntimeState,
+    snap: ChainRollbackSnapshot,
+) -> Result<(), String> {
+    let snap_id = snap.snapshot_id.clone();
+    while state.chain_snapshots.len() >= MAX_DURABLE_CHAIN_JOURNALS
+        && !state.chain_snapshots.contains_key(&snap_id)
+    {
+        let oldest = state
+            .chain_snapshots
+            .iter()
+            .min_by_key(|(_, s)| s.created_at_ms)
+            .map(|(k, _)| k.clone());
+        if let Some(k) = oldest {
+            state.chain_snapshots.remove(&k);
+        } else {
+            break;
+        }
+    }
+    state.chain_snapshots.insert(snap_id.clone(), snap);
+    state.last_chain_snapshot_id = Some(snap_id);
+    save_chain_journals(&state.vault, &state.chain_snapshots)
+}
+
+fn compute_ffi_biometric_payload_sha256(canonical_descriptor: &str) -> String {
+    use sha2::Digest as _;
+    hex::encode(sha2::Sha256::digest(canonical_descriptor.as_bytes()))
+}
+
+fn load_pinned_enrolled_biometric_key(
+    vault: &EncryptedVault,
+) -> Result<EnrolledBiometricVerifyingKey, (&'static str, String)> {
+    let rec = vault
+        .load_enrolled_hardware_biometric()
+        .map_err(|e| ("biometric_key_invalid", e.to_string()))?
+        .ok_or_else(|| {
+            (
+                "biometric_key_not_enrolled",
+                "no hardware-enrolled biometric key is pinned in the encrypted vault".to_string(),
+            )
+        })?;
+    EnrolledBiometricVerifyingKey::from_vault_record(&rec).map_err(|e| {
+        (
+            e.biometric_error_code().unwrap_or("biometric_key_invalid"),
+            e.to_string(),
+        )
+    })
+}
+
+fn authorize_or_issue_biometric_challenge(
+    state: &mut MobileRuntimeState,
+    intent_kind: &str,
+    payload_sha256: &str,
+    target_label: Option<&str>,
+    inline_proof: Option<&BiometricApprovalProof>,
+) -> Result<VerifiedBiometricReceipt, Value> {
+    let now_ms = current_unix_ms();
+    state
+        .verified_biometric_grants
+        .retain(|g| now_ms <= g.expires_at_ms);
+    state.biometric_challenges.prune_expired(now_ms);
+
+    if let Some(proof) = inline_proof {
+        let enrolled_key = match load_pinned_enrolled_biometric_key(&state.vault) {
+            Ok(k) => k,
+            Err((code, reason)) => {
+                return Err(json!({
+                    "ok": false,
+                    "error_code": code,
+                    "error": reason,
+                    "intent_kind": intent_kind,
+                    "payload_sha256": payload_sha256,
+                    "requires_biometric_hsm": true,
+                    "cloud_egress_bytes": 0,
+                    "egress_cloud_bytes": 0,
+                }));
+            }
+        };
+        let expected_nonce = proof.challenge_nonce.trim().to_string();
+        match proof.validate_for_enrolled_intent(
+            &enrolled_key,
+            intent_kind,
+            &mut state.biometric_challenges,
+            &expected_nonce,
+            payload_sha256,
+            now_ms,
+            BIOMETRIC_RECEIPT_MAX_AGE_MS,
+        ) {
+            Ok(receipt) => {
+                state.pending_biometric_meta.remove(&expected_nonce);
+                return Ok(receipt);
+            }
+            Err(err) => {
+                return Err(json!({
+                    "ok": false,
+                    "error_code": err
+                        .biometric_error_code()
+                        .unwrap_or("biometric_signature_invalid"),
+                    "error": err.to_string(),
+                    "intent_kind": intent_kind,
+                    "payload_sha256": payload_sha256,
+                    "requires_biometric_hsm": true,
+                    "cloud_egress_bytes": 0,
+                    "egress_cloud_bytes": 0,
+                }));
+            }
+        }
+    }
+
+    if let Some(grant_idx) = state.verified_biometric_grants.iter().position(|g| {
+        g.intent_kind == intent_kind
+            && now_ms <= g.expires_at_ms
+            && ct_eq(g.payload_sha256.as_bytes(), payload_sha256.as_bytes())
+    }) {
+        // Re-verify that the vault still has a valid pinned enrolled biometric key before honoring grant!
+        match load_pinned_enrolled_biometric_key(&state.vault) {
+            Ok(_) => {
+                let grant = state.verified_biometric_grants.remove(grant_idx);
+                return Ok(grant.receipt);
+            }
+            Err((code, reason)) => {
+                state.verified_biometric_grants.clear();
+                return Err(json!({
+                    "ok": false,
+                    "error_code": code,
+                    "error": reason,
+                    "intent_kind": intent_kind,
+                    "payload_sha256": payload_sha256,
+                    "requires_biometric_hsm": true,
+                    "cloud_egress_bytes": 0,
+                    "egress_cloud_bytes": 0,
+                }));
+            }
+        }
+    }
+
+    let biometric_key_enrolled = load_pinned_enrolled_biometric_key(&state.vault).is_ok();
+    let challenge = state.biometric_challenges.issue_challenge(
+        intent_kind,
+        payload_sha256,
+        target_label,
+        now_ms,
+        BIOMETRIC_CHALLENGE_TTL_MS,
+    );
+    state.pending_biometric_meta.insert(
+        challenge.challenge_nonce.clone(),
+        PendingBiometricIntentMeta {
+            tool: intent_kind.to_string(),
+            op: intent_kind.to_string(),
+            target: target_label.map(str::to_string),
+        },
+    );
+    Err(json!({
+        "ok": false,
+        "error_code": "biometric_receipt_required",
+        "error": format!(
+            "cryptographically signed hardware biometric receipt required for sensitive operation '{intent_kind}'"
+        ),
+        "intent_kind": challenge.intent_kind,
+        "challenge_nonce": challenge.challenge_nonce,
+        "confirmation_nonce": challenge.challenge_nonce,
+        "payload_sha256": challenge.payload_sha256,
+        "intent_sha256": challenge.payload_sha256,
+        "issued_at_ms": challenge.issued_at_ms,
+        "expires_at_ms": challenge.expires_at_ms,
+        "biometric_key_enrolled": biometric_key_enrolled,
+        "requires_biometric_hsm": true,
+        "cloud_egress_bytes": 0,
+        "egress_cloud_bytes": 0,
+    }))
+}
+
+#[cfg(test)]
+fn test_chain_fault_hook() -> &'static Mutex<Option<usize>> {
+    static HOOK: OnceLock<Mutex<Option<usize>>> = OnceLock::new();
+    HOOK.get_or_init(|| Mutex::new(None))
+}
+
+#[cfg(test)]
+fn test_rollback_fault_app_hook() -> &'static Mutex<Option<String>> {
+    static HOOK: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+    HOOK.get_or_init(|| Mutex::new(None))
+}
+
+#[derive(Debug, Clone)]
+struct PendingRemoteDecisionExpectation {
+    decision: String,
+    payload_sha256: String,
+    challenge_nonce: String,
+    card_toctou_mode: MeshApprovalToctouMode,
+    decided_at_ms: u64,
+}
+
+#[derive(Debug, Clone)]
+struct PendingHostConsentProposal {
+    interface_name: String,
+    reason: String,
+}
+
+const FFI_MUTEX_POISONED_PREFIX: &str = "mutex_poisoned: ";
+
+/// Typed initialization and runtime lock-poison error classification (`FFI-3` / `FFI-4`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SwMobileInitErrorCode {
+    /// Null, empty, or invalid initialization argument (`privacy_mode`, path, etc.).
+    InvalidArgument,
+    /// Invalid key length, weak/all-zero key, or wrong device key rejecting vault authentication.
+    BadKey,
+    /// Another live process currently holds the advisory `.migration.lock`.
+    MigrationLocked,
+    /// Vault was created by a newer forward-incompatible schema version.
+    SchemaDowngrade,
+    /// Persisted encrypted vault artifact, staging journal, or JSON structure is corrupted.
+    CorruptVault,
+    /// Handle state mutex or initialization boundary encountered a panic/poison fault.
+    MutexPoisoned,
+    /// Underlying filesystem or confinement I/O failure.
+    IoError,
+}
+
+impl SwMobileInitErrorCode {
+    /// Canonical snake_case error code string (`"bad_key"`, `"migration_locked"`, `"schema_downgrade"`, `"corrupt_vault"`, `"mutex_poisoned"`, ...).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InvalidArgument => "invalid_argument",
+            Self::BadKey => "bad_key",
+            Self::MigrationLocked => "migration_locked",
+            Self::SchemaDowngrade => "schema_downgrade",
+            Self::CorruptVault => "corrupt_vault",
+            Self::MutexPoisoned => "mutex_poisoned",
+            Self::IoError => "io_error",
+        }
+    }
+}
+
+/// Structured diagnostic recorded when [`sw_mobile_init`] fails (`FFI-4`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwMobileInitDiagnostic {
+    /// Typed error category.
+    pub code: SwMobileInitErrorCode,
+    /// Canonical snake_case error code string.
+    pub error_code: String,
+    /// Human-readable failure detail (never contains raw key material).
+    pub detail: String,
+}
+
+impl SwMobileInitDiagnostic {
+    fn new(code: SwMobileInitErrorCode, detail: impl Into<String>) -> Self {
+        Self {
+            code,
+            error_code: code.as_str().to_string(),
+            detail: detail.into(),
+        }
+    }
+}
+
+fn last_init_error_slot() -> &'static Mutex<Option<SwMobileInitDiagnostic>> {
+    static SLOT: OnceLock<Mutex<Option<SwMobileInitDiagnostic>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+fn record_init_diagnostic(diag: Option<SwMobileInitDiagnostic>) {
+    let mut slot = last_init_error_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *slot = diag;
+}
+
+/// Retrieve the typed [`SwMobileInitDiagnostic`] recorded by the most recent failed [`sw_mobile_init`] call (`FFI-4`).
+pub fn sw_mobile_last_init_error() -> Option<SwMobileInitDiagnostic> {
+    last_init_error_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
 struct MobileRuntimeState {
@@ -263,8 +963,12 @@ struct MobileRuntimeState {
     social_airlock: SocialAirlockEngine,
     user_prefs: crate::user_prefs::UserPreferencesStore,
     local_triggers: crate::local_triggers::LocalTriggerStore,
-    pending_biometric_intents: std::collections::BTreeMap<String, PendingBiometricIntent>,
-    last_chain_snapshot: Option<ChainRollbackSnapshot>,
+    tx_provenance: VaultTxAccountingProvenance,
+    biometric_challenges: BiometricIntentChallengeStore,
+    pending_biometric_meta: std::collections::BTreeMap<String, PendingBiometricIntentMeta>,
+    verified_biometric_grants: Vec<VerifiedBiometricGrant>,
+    chain_snapshots: std::collections::BTreeMap<String, ChainRollbackSnapshot>,
+    last_chain_snapshot_id: Option<String>,
     chain_snapshot_seq: u64,
     sculpt_styles: std::collections::BTreeMap<String, crate::app_archetype_catalog::StyleGenome>,
     sculpt_history: std::collections::BTreeMap<
@@ -279,6 +983,12 @@ struct MobileRuntimeState {
     vault_migration_report: VaultMigrationReport,
     assistant_threads: AssistantSessionManager,
     smart_coach: SmartCoachSession,
+    verified_approval_cards: std::collections::BTreeMap<String, VerifiedMeshPendingApprovalCard>,
+    unverified_approval_card_ids: std::collections::BTreeSet<String>,
+    pending_remote_decisions: std::collections::BTreeMap<String, PendingRemoteDecisionExpectation>,
+    consumed_remote_decisions: std::collections::BTreeSet<(String, String)>,
+    consumed_remote_decisions_order: std::collections::VecDeque<(String, String)>,
+    pending_host_consent_proposals: std::collections::BTreeMap<String, PendingHostConsentProposal>,
 }
 
 impl MobileRuntimeState {
@@ -324,8 +1034,17 @@ impl MobileRuntimeState {
 
 impl Drop for MobileRuntimeState {
     fn drop(&mut self) {
-        self.pending_biometric_intents.clear();
-        self.last_chain_snapshot = None;
+        self.biometric_challenges.clear();
+        self.pending_biometric_meta.clear();
+        self.verified_biometric_grants.clear();
+        self.verified_approval_cards.clear();
+        self.unverified_approval_card_ids.clear();
+        self.pending_remote_decisions.clear();
+        self.consumed_remote_decisions.clear();
+        self.consumed_remote_decisions_order.clear();
+        self.pending_host_consent_proposals.clear();
+        self.chain_snapshots.clear();
+        self.last_chain_snapshot_id = None;
         self.sculpt_styles.clear();
         self.sculpt_history.clear();
         self.sculpt_suggestions.clear();
@@ -566,10 +1285,9 @@ impl<'a> TrackedStateGuard<'a> {
                 .guard
                 .take()
                 .expect("TrackedStateGuard invariant: guard present");
-            let next_raw = inner
-                .neural_checkout_cv
-                .wait(raw)
-                .map_err(|_| "mobile runtime state lock poisoned".to_string())?;
+            let next_raw = inner.neural_checkout_cv.wait(raw).map_err(|_| {
+                format!("{FFI_MUTEX_POISONED_PREFIX}mobile runtime state lock poisoned")
+            })?;
             self.guard = Some(next_raw);
         }
         drain_deferred_lifecycle_events_into_state(inner, self.deref_mut());
@@ -645,11 +1363,9 @@ impl ScopedFfiOpGuard {
         if self.inner.destroying.load(Ordering::Acquire) {
             return Err("SwMobileHandle is destroying".to_string());
         }
-        let raw_guard = self
-            .inner
-            .state
-            .lock()
-            .map_err(|_| "mobile runtime state lock poisoned".to_string())?;
+        let raw_guard = self.inner.state.lock().map_err(|_| {
+            format!("{FFI_MUTEX_POISONED_PREFIX}mobile runtime state lock poisoned")
+        })?;
         let mut tracked = TrackedStateGuard::new(raw_guard);
         if tracked.neural_slot.is_some() {
             drain_deferred_lifecycle_events_into_state(&self.inner, &mut tracked);
@@ -702,10 +1418,9 @@ impl OwnedHandleStateGuard {
         // `Arc` pointer, never the heap `Mutex<MobileRuntimeState>`, and `Drop` for
         // `OwnedHandleStateGuard` explicitly drops `self.guard` strictly before `_op_guard`.
         let inner_static: &'static SwMobileHandleInner = unsafe { &*Arc::as_ptr(&op_guard.inner) };
-        let raw_guard = inner_static
-            .state
-            .lock()
-            .map_err(|_| "mobile runtime state lock poisoned".to_string())?;
+        let raw_guard = inner_static.state.lock().map_err(|_| {
+            format!("{FFI_MUTEX_POISONED_PREFIX}mobile runtime state lock poisoned")
+        })?;
         let mut tracked = TrackedStateGuard::new(raw_guard);
         if tracked.neural_slot.is_some() {
             drain_deferred_lifecycle_events_into_state(inner_static, &mut tracked);
@@ -1319,12 +2034,353 @@ pub struct SwMobileHandle {
     _opaque: [u8; 0],
 }
 
+fn classify_vault_init_error(err: &VaultError) -> SwMobileInitDiagnostic {
+    match err {
+        VaultError::WeakKey | VaultError::StaleKeyEpoch { .. } => {
+            SwMobileInitDiagnostic::new(SwMobileInitErrorCode::BadKey, err.to_string())
+        }
+        VaultError::MigrationLocked { .. } => {
+            SwMobileInitDiagnostic::new(SwMobileInitErrorCode::MigrationLocked, err.to_string())
+        }
+        VaultError::DowngradeUnsupported { .. } => {
+            SwMobileInitDiagnostic::new(SwMobileInitErrorCode::SchemaDowngrade, err.to_string())
+        }
+        VaultError::TamperDetected { .. } | VaultError::Json(_) => {
+            SwMobileInitDiagnostic::new(SwMobileInitErrorCode::CorruptVault, err.to_string())
+        }
+        VaultError::Io { .. } => {
+            SwMobileInitDiagnostic::new(SwMobileInitErrorCode::IoError, err.to_string())
+        }
+        other => {
+            SwMobileInitDiagnostic::new(SwMobileInitErrorCode::CorruptVault, other.to_string())
+        }
+    }
+}
+
+fn classify_migration_init_error(
+    vault: &EncryptedVault,
+    err: &MigrationError,
+) -> SwMobileInitDiagnostic {
+    match err {
+        MigrationError::LockContended { .. } => {
+            SwMobileInitDiagnostic::new(SwMobileInitErrorCode::MigrationLocked, err.to_string())
+        }
+        MigrationError::DowngradeUnsupported { .. } => {
+            SwMobileInitDiagnostic::new(SwMobileInitErrorCode::SchemaDowngrade, err.to_string())
+        }
+        MigrationError::Vault(v) => {
+            if matches!(v, VaultError::TamperDetected { reason, .. } if reason.contains("AES-256-GCM authentication tag"))
+                && probe_likely_wrong_key_on_legacy_vault(vault)
+            {
+                SwMobileInitDiagnostic::new(
+                    SwMobileInitErrorCode::BadKey,
+                    "device key failed AES-256-GCM authentication on existing vault",
+                )
+            } else {
+                classify_vault_init_error(v)
+            }
+        }
+        MigrationError::Io { .. } => {
+            SwMobileInitDiagnostic::new(SwMobileInitErrorCode::IoError, err.to_string())
+        }
+        other => {
+            SwMobileInitDiagnostic::new(SwMobileInitErrorCode::CorruptVault, other.to_string())
+        }
+    }
+}
+
+fn probe_likely_wrong_key_on_legacy_vault(vault: &EncryptedVault) -> bool {
+    if crate::vault::verify_vault_key_check_confined(vault.root_dir(), vault.vault_key_bytes())
+        == Some(false)
+    {
+        return true;
+    }
+    if crate::vault::verify_vault_key_check_confined(vault.root_dir(), vault.vault_key_bytes())
+        == Some(true)
+    {
+        return false;
+    }
+    // Legacy pre-SWKC fallback: if at least two distinct encrypted artifacts exist and NONE
+    // authenticate under `vault` (while framing is valid `SWMV\x01`), classify as `bad_key`;
+    // if any sibling decrypts cleanly, the key is valid and only the failing file is corrupt.
+    let root = vault.root_dir();
+    let probes: &[(&str, &str)] = &[
+        (
+            crate::migrations::VAULT_MANIFEST_FILENAME,
+            crate::migrations::VAULT_MANIFEST_AAD,
+        ),
+        (
+            "privacy_ledger.enc",
+            "selfware-mobile:v1:_privacy_ledger:ledger_v1",
+        ),
+        ("prefs/user_prefs_v1.enc", crate::user_prefs::USER_PREFS_AAD),
+        (
+            "triggers/rules_v1.enc",
+            crate::local_triggers::LOCAL_TRIGGERS_AAD,
+        ),
+    ];
+    let mut existing = 0usize;
+    for (rel, aad) in probes {
+        if root.join(rel).is_file() {
+            existing += 1;
+            if vault
+                .read_scoped_encrypted_bytes(Path::new(rel), aad)
+                .is_ok()
+            {
+                return false;
+            }
+        }
+    }
+    existing >= 2
+}
+
+/// Typed Rust initialization entrypoint backing [`sw_mobile_init`] (`FFI-4`).
+///
+/// # Safety
+/// Same pointer validity requirements as [`sw_mobile_init`].
+pub unsafe fn sw_mobile_try_init_typed(
+    vault_dir_utf8: *const c_char,
+    device_key_32: *const u8,
+    device_key_len: usize,
+    privacy_mode: u8,
+) -> Result<*mut SwMobileHandle, SwMobileInitDiagnostic> {
+    if vault_dir_utf8.is_null() {
+        return Err(SwMobileInitDiagnostic::new(
+            SwMobileInitErrorCode::InvalidArgument,
+            "vault_dir_utf8 pointer is null",
+        ));
+    }
+    if device_key_32.is_null() || device_key_len != 32 {
+        return Err(SwMobileInitDiagnostic::new(
+            SwMobileInitErrorCode::BadKey,
+            format!("device_key_32 must be non-null and 32 bytes (got len={device_key_len})"),
+        ));
+    }
+    let Some(mode) = PrivacyMode::from_ffi_code(privacy_mode) else {
+        return Err(SwMobileInitDiagnostic::new(
+            SwMobileInitErrorCode::InvalidArgument,
+            format!("invalid privacy_mode code {privacy_mode}"),
+        ));
+    };
+    let Ok(vault_dir) = read_c_str(vault_dir_utf8) else {
+        return Err(SwMobileInitDiagnostic::new(
+            SwMobileInitErrorCode::InvalidArgument,
+            "vault_dir_utf8 is not valid UTF-8",
+        ));
+    };
+    if vault_dir.trim().is_empty() {
+        return Err(SwMobileInitDiagnostic::new(
+            SwMobileInitErrorCode::InvalidArgument,
+            "vault_dir_utf8 must not be empty",
+        ));
+    }
+
+    // SAFETY: Checked non-null and `device_key_len == 32` above.
+    let key_slice = unsafe { std::slice::from_raw_parts(device_key_32, 32) };
+    let mut key_buf = Zeroizing::new([0u8; 32]);
+    key_buf.copy_from_slice(key_slice);
+
+    let mut vault = EncryptedVault::open_with_zeroizing_key(Path::new(vault_dir), key_buf)
+        .map_err(|e| classify_vault_init_error(&e))?;
+
+    // 0. Fast-fail wrong key against `.vault_key_check` BEFORE migration can quarantine stores!
+    if crate::vault::verify_vault_key_check_confined(vault.root_dir(), vault.vault_key_bytes())
+        == Some(false)
+    {
+        return Err(SwMobileInitDiagnostic::new(
+            SwMobileInitErrorCode::BadKey,
+            "device key rejected by persisted vault key verification tag",
+        ));
+    }
+
+    // 1. Recover any interrupted key rotation BEFORE health/migration.
+    if let Err(err) = vault.recover_vault_key_rotation(None) {
+        let diag = if matches!(err, VaultError::TamperDetected { ref reason, .. } if reason.contains("could not be authenticated with current key"))
+        {
+            SwMobileInitDiagnostic::new(SwMobileInitErrorCode::BadKey, err.to_string())
+        } else {
+            classify_vault_init_error(&err)
+        };
+        return Err(diag);
+    }
+
+    // 2. Pre-flight read-only health inspection: fail closed if a newer binary created this vault.
+    let pre_health = MigrationEngine::inspect_vault_health(&vault)
+        .map_err(|e| classify_migration_init_error(&vault, &e))?;
+    if pre_health.downgrade_blocked {
+        return Err(SwMobileInitDiagnostic::new(
+            SwMobileInitErrorCode::SchemaDowngrade,
+            pre_health
+                .downgrade_detail
+                .unwrap_or_else(|| "vault schema downgrade is unsupported".to_string()),
+        ));
+    }
+
+    // 3. Crash-atomic schema migration + corruption quarantine.
+    let vault_migration_report = MigrationEngine::migrate_vault(
+        &vault,
+        &MigrationOptions {
+            quarantine_unreadable_stores: true,
+        },
+    )
+    .map_err(|e| classify_migration_init_error(&vault, &e))?;
+
+    // 4. Capture post-migration VaultHealthStatus.
+    let vault_health = MigrationEngine::inspect_vault_health(&vault)
+        .map_err(|e| classify_migration_init_error(&vault, &e))?;
+    if vault_health.downgrade_blocked {
+        return Err(SwMobileInitDiagnostic::new(
+            SwMobileInitErrorCode::SchemaDowngrade,
+            vault_health
+                .downgrade_detail
+                .unwrap_or_else(|| "vault schema downgrade is unsupported".to_string()),
+        ));
+    }
+
+    let mut ledger = match vault.load_privacy_ledger::<PrivacyLedger>() {
+        Ok(Some(mut persisted)) => {
+            persisted.set_privacy_mode(mode);
+            persisted
+        }
+        Ok(None) => PrivacyLedger::new(mode),
+        Err(err) => return Err(classify_vault_init_error(&err)),
+    };
+    ledger.set_privacy_mode(mode);
+
+    let persisted_mesh_session = vault
+        .load_paired_mesh_session()
+        .map_err(|e| classify_vault_init_error(&e))?;
+    let (pending_pairing_session, paired_mesh_session) = match persisted_mesh_session {
+        Some(sess) if sess.desktop_ack_verified => (None, Some(sess)),
+        Some(sess) => (Some(sess), None),
+        None => (None, None),
+    };
+
+    let device_profile = probe_host_device_profile(mode);
+    let runtime_plan = plan_mobile_runtime(&device_profile);
+    let mut neural = MobileNeuralRuntime::new(mode);
+    neural.sync_default_builder_kv_precision(&device_profile);
+    let cached_neural_status = neural_runtime_status_json(&neural);
+    let cached_health_capability = build_capability_json(&device_profile, &neural);
+    let cached_builder_kv_precision = neural.active_builder_kv_precision();
+    let cached_kv_precision_override = neural.kv_precision_override();
+    let cached_router_device_group_id = neural.router_device_group_id().to_string();
+    let cached_gpu_backgrounded = neural.is_backgrounded();
+    let cached_router_model_id = neural.router_model_id().map(str::to_string);
+    let cached_builder_model_id = neural.builder_model_id().map(str::to_string);
+    let cached_builder_max_context = neural.builder_max_context();
+
+    // 5. Explicit load (corrupt files were quarantined in step 3).
+    let user_prefs =
+        crate::user_prefs::UserPreferencesStore::load_or_default(&vault).map_err(|e| match e {
+            crate::user_prefs::UserPrefsError::Vault(v) => classify_vault_init_error(&v),
+            other => {
+                SwMobileInitDiagnostic::new(SwMobileInitErrorCode::CorruptVault, other.to_string())
+            }
+        })?;
+    let local_triggers = crate::local_triggers::LocalTriggerStore::load_or_default(&vault)
+        .map_err(|e| match e {
+            crate::local_triggers::LocalTriggerError::Vault(v) => classify_vault_init_error(&v),
+            other => {
+                SwMobileInitDiagnostic::new(SwMobileInitErrorCode::CorruptVault, other.to_string())
+            }
+        })?;
+    let smart_coach =
+        SmartCoachSession::load_or_new(&vault, CoachPersistenceMode::StandardEncryptedVault)
+            .map_err(|e| {
+                SwMobileInitDiagnostic::new(SwMobileInitErrorCode::CorruptVault, e.to_string())
+            })?;
+    let tx_provenance =
+        load_tx_accounting_provenance(&vault).map_err(|e| classify_vault_init_error(&e))?;
+    if tx_provenance.has_estimated_samples
+        || tx_provenance.estimated_tx_bytes > 0
+        || tx_provenance.estimated_rx_bytes > 0
+    {
+        ledger.tx_accounting_basis = TxAccountingBasis::Estimated;
+    }
+    let chain_snapshots = load_chain_journals(&vault).map_err(|e| classify_vault_init_error(&e))?;
+    let last_chain_snapshot_id = chain_snapshots
+        .values()
+        .max_by_key(|s| s.created_at_ms)
+        .map(|s| s.snapshot_id.clone());
+
+    let Some(token) = allocate_next_handle_token() else {
+        return Err(SwMobileInitDiagnostic::new(
+            SwMobileInitErrorCode::IoError,
+            "exhausted SwMobileHandle token space",
+        ));
+    };
+    let inner = SwMobileHandleInner::new(MobileRuntimeState {
+        vault,
+        ledger,
+        device_profile,
+        runtime_plan,
+        neural_slot: Some(neural),
+        cached_neural_status,
+        cached_health_capability,
+        cached_builder_kv_precision,
+        cached_kv_precision_override,
+        cached_router_device_group_id,
+        cached_gpu_backgrounded,
+        cached_router_model_id,
+        cached_builder_model_id,
+        cached_builder_max_context,
+        pending_pairing_session,
+        paired_mesh_session,
+        peripherals: PeripheralPolicyEngine::new(),
+        peripheral_inventory: None,
+        cached_device_service_map: None,
+        cached_device_metadata: None,
+        active_persona: PersonaId::default(),
+        last_event: LifecycleEvent::Foreground,
+        app_in_foreground: true,
+        active_tier: ModelTier::Tier1RouterOnly,
+        kv_cache_warm: false,
+        active_model_loaded: true,
+        latest_energy_snapshot: None,
+        last_benchmark_records: Vec::new(),
+        ephemeral_health_session: EphemeralHealthSession::default(),
+        burnable_tracker: BurnableSessionTracker::default(),
+        social_airlock: SocialAirlockEngine::new(),
+        user_prefs,
+        local_triggers,
+        tx_provenance,
+        biometric_challenges: BiometricIntentChallengeStore::new(),
+        pending_biometric_meta: std::collections::BTreeMap::new(),
+        verified_biometric_grants: Vec::new(),
+        chain_snapshots,
+        last_chain_snapshot_id,
+        chain_snapshot_seq: 0,
+        sculpt_styles: std::collections::BTreeMap::new(),
+        sculpt_history: std::collections::BTreeMap::new(),
+        sculpt_suggestions: std::collections::BTreeMap::new(),
+        vault_health,
+        vault_migration_report,
+        assistant_threads: AssistantSessionManager::new(),
+        smart_coach,
+        verified_approval_cards: std::collections::BTreeMap::new(),
+        unverified_approval_card_ids: std::collections::BTreeSet::new(),
+        pending_remote_decisions: std::collections::BTreeMap::new(),
+        consumed_remote_decisions: std::collections::BTreeSet::new(),
+        consumed_remote_decisions_order: std::collections::VecDeque::new(),
+        pending_host_consent_proposals: std::collections::BTreeMap::new(),
+    });
+    {
+        let mut reg = live_handles_registry()
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        reg.insert(token, inner);
+    }
+    Ok(ptr::without_provenance_mut::<SwMobileHandle>(token))
+}
+
 /// Initialize the Selfware Mobile runtime, opening the AES-256-GCM encrypted vault and
 /// configuring the Sovereign Air-Gap Privacy Engine.
 ///
 /// Returns `NULL` if any pointer is null, `device_key_len != 32`, the key is all-zero,
 /// `privacy_mode` is invalid (`0 = SovereignDeviceOnly`, `1 = AllowPrivateLanPairing`),
-/// or vault initialization fails.
+/// or vault initialization fails (recording a typed [`SwMobileInitDiagnostic`] queryable
+/// via [`sw_mobile_last_init_error`] or `sw_mobile_vault_migration_status_json(NULL)`).
 ///
 /// # Safety
 /// - `vault_dir_utf8` must be a valid NUL-terminated UTF-8 C string.
@@ -1337,169 +2393,27 @@ pub unsafe extern "C" fn sw_mobile_init(
     device_key_len: usize,
     privacy_mode: u8,
 ) -> *mut SwMobileHandle {
-    let result = catch_unwind(AssertUnwindSafe(|| {
-        if vault_dir_utf8.is_null() || device_key_32.is_null() || device_key_len != 32 {
-            return ptr::null_mut();
-        }
-        let Some(mode) = PrivacyMode::from_ffi_code(privacy_mode) else {
-            return ptr::null_mut();
-        };
-        let Ok(vault_dir) = read_c_str(vault_dir_utf8) else {
-            return ptr::null_mut();
-        };
-        if vault_dir.trim().is_empty() {
-            return ptr::null_mut();
-        }
-
-        // SAFETY: Checked non-null and `device_key_len == 32` above.
-        let key_slice = unsafe { std::slice::from_raw_parts(device_key_32, 32) };
-        let mut key_buf = Zeroizing::new([0u8; 32]);
-        key_buf.copy_from_slice(key_slice);
-
-        let Ok(mut vault) = EncryptedVault::open_with_zeroizing_key(Path::new(vault_dir), key_buf)
-        else {
-            return ptr::null_mut();
-        };
-
-        // 1. Recover any interrupted key rotation BEFORE health/migration (migrations.rs fails
-        //    closed if rotation_journal*.enc exists).
-        if vault.recover_vault_key_rotation(None).is_err() {
-            return ptr::null_mut();
-        }
-
-        // 2. Pre-flight read-only health inspection: fail closed if a newer binary created this vault.
-        let Ok(pre_health) = MigrationEngine::inspect_vault_health(&vault) else {
-            return ptr::null_mut();
-        };
-        if pre_health.downgrade_blocked {
-            return ptr::null_mut();
-        }
-
-        // 3. Crash-atomic schema migration + corruption quarantine (never silently overwrite corrupt prefs/triggers).
-        let Ok(vault_migration_report) = MigrationEngine::migrate_vault(
-            &vault,
-            &MigrationOptions {
-                quarantine_unreadable_stores: true,
-            },
-        ) else {
-            return ptr::null_mut();
-        };
-
-        // 4. Capture post-migration VaultHealthStatus.
-        let Ok(vault_health) = MigrationEngine::inspect_vault_health(&vault) else {
-            return ptr::null_mut();
-        };
-        if vault_health.downgrade_blocked {
-            return ptr::null_mut();
-        }
-
-        let mut ledger = match vault.load_privacy_ledger::<PrivacyLedger>() {
-            Ok(Some(mut persisted)) => {
-                persisted.set_privacy_mode(mode);
-                persisted
-            }
-            Ok(None) => PrivacyLedger::new(mode),
-            Err(_) => return ptr::null_mut(),
-        };
-        ledger.set_privacy_mode(mode);
-
-        let persisted_mesh_session = match vault.load_paired_mesh_session() {
-            Ok(sess) => sess,
-            Err(_) => return ptr::null_mut(),
-        };
-        let (pending_pairing_session, paired_mesh_session) = match persisted_mesh_session {
-            Some(sess) if sess.desktop_ack_verified => (None, Some(sess)),
-            Some(sess) => (Some(sess), None),
-            None => (None, None),
-        };
-
-        let device_profile = probe_host_device_profile(mode);
-        let runtime_plan = plan_mobile_runtime(&device_profile);
-        let mut neural = MobileNeuralRuntime::new(mode);
-        neural.sync_default_builder_kv_precision(&device_profile);
-        let cached_neural_status = neural_runtime_status_json(&neural);
-        let cached_health_capability = build_capability_json(&device_profile, &neural);
-        let cached_builder_kv_precision = neural.active_builder_kv_precision();
-        let cached_kv_precision_override = neural.kv_precision_override();
-        let cached_router_device_group_id = neural.router_device_group_id().to_string();
-        let cached_gpu_backgrounded = neural.is_backgrounded();
-        let cached_router_model_id = neural.router_model_id().map(str::to_string);
-        let cached_builder_model_id = neural.builder_model_id().map(str::to_string);
-        let cached_builder_max_context = neural.builder_max_context();
-
-        // 5. Explicit load (no unwrap_or_else silent overwrite; corrupt files were quarantined in step 3).
-        let Ok(user_prefs) = crate::user_prefs::UserPreferencesStore::load_or_default(&vault)
-        else {
-            return ptr::null_mut();
-        };
-        let Ok(local_triggers) = crate::local_triggers::LocalTriggerStore::load_or_default(&vault)
-        else {
-            return ptr::null_mut();
-        };
-        let Ok(smart_coach) =
-            SmartCoachSession::load_or_new(&vault, CoachPersistenceMode::StandardEncryptedVault)
-        else {
-            return ptr::null_mut();
-        };
-
-        let Some(token) = allocate_next_handle_token() else {
-            return ptr::null_mut();
-        };
-        let inner = SwMobileHandleInner::new(MobileRuntimeState {
-            vault,
-            ledger,
-            device_profile,
-            runtime_plan,
-            neural_slot: Some(neural),
-            cached_neural_status,
-            cached_health_capability,
-            cached_builder_kv_precision,
-            cached_kv_precision_override,
-            cached_router_device_group_id,
-            cached_gpu_backgrounded,
-            cached_router_model_id,
-            cached_builder_model_id,
-            cached_builder_max_context,
-            pending_pairing_session,
-            paired_mesh_session,
-            peripherals: PeripheralPolicyEngine::new(),
-            peripheral_inventory: None,
-            cached_device_service_map: None,
-            cached_device_metadata: None,
-            active_persona: PersonaId::default(),
-            last_event: LifecycleEvent::Foreground,
-            app_in_foreground: true,
-            active_tier: ModelTier::Tier1RouterOnly,
-            kv_cache_warm: false,
-            active_model_loaded: true,
-            latest_energy_snapshot: None,
-            last_benchmark_records: Vec::new(),
-            ephemeral_health_session: EphemeralHealthSession::default(),
-            burnable_tracker: BurnableSessionTracker::default(),
-            social_airlock: SocialAirlockEngine::new(),
-            user_prefs,
-            local_triggers,
-            pending_biometric_intents: std::collections::BTreeMap::new(),
-            last_chain_snapshot: None,
-            chain_snapshot_seq: 0,
-            sculpt_styles: std::collections::BTreeMap::new(),
-            sculpt_history: std::collections::BTreeMap::new(),
-            sculpt_suggestions: std::collections::BTreeMap::new(),
-            vault_health,
-            vault_migration_report,
-            assistant_threads: AssistantSessionManager::new(),
-            smart_coach,
-        });
-        {
-            let mut reg = live_handles_registry()
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
-            reg.insert(token, inner);
-        }
-        ptr::without_provenance_mut::<SwMobileHandle>(token)
+    let result = catch_unwind(AssertUnwindSafe(|| unsafe {
+        sw_mobile_try_init_typed(vault_dir_utf8, device_key_32, device_key_len, privacy_mode)
     }));
 
-    result.unwrap_or(ptr::null_mut())
+    match result {
+        Ok(Ok(handle)) => {
+            record_init_diagnostic(None);
+            handle
+        }
+        Ok(Err(diag)) => {
+            record_init_diagnostic(Some(diag));
+            ptr::null_mut()
+        }
+        Err(_) => {
+            record_init_diagnostic(Some(SwMobileInitDiagnostic::new(
+                SwMobileInitErrorCode::MutexPoisoned,
+                "panic caught at sw_mobile_init FFI boundary",
+            )));
+            ptr::null_mut()
+        }
+    }
 }
 
 /// Probe host device capabilities, recommended mobile model tier, 4-bit `RotatedQ4_0` KV
@@ -2581,6 +3495,7 @@ fn execute_voice_command_ffi(
                         None,
                         PersistStrategy::PutOrUpgrade,
                         token_cb,
+                        None,
                     ) {
                         Ok(c) => c,
                         Err(err) => return err.into_result_json(Some(tool)),
@@ -2668,6 +3583,7 @@ fn execute_voice_command_ffi(
                         None,
                         PersistStrategy::PutOrUpgrade,
                         token_cb,
+                        None,
                     ) {
                         Ok(c) => c,
                         Err(err) => return err.into_result_json(Some(tool)),
@@ -2750,6 +3666,11 @@ fn execute_voice_command_ffi(
                         &patch,
                     )
                     .map_err(|e| e.to_string())?;
+                    let op_generation = op_guard
+                        .inner
+                        .op_generation
+                        .fetch_add(1, Ordering::SeqCst)
+                        .saturating_add(1);
                     let envelope = state
                         .vault
                         .load_bundle_envelope(&receipt.app_id)
@@ -2776,6 +3697,7 @@ fn execute_voice_command_ffi(
 
                     Ok(json!({
                         "ok": true,
+                        "op_generation": op_generation,
                         "fast_path": true,
                         "tool": tool,
                         "inference_mode": overall_mode,
@@ -2847,6 +3769,11 @@ fn execute_voice_command_ffi(
                     };
                     let is_foreground = state.last_event != LifecycleEvent::Background;
                     let privacy_mode = state.ledger.privacy_mode;
+                    let pre_data_rev = state
+                        .vault
+                        .load_data(&bundle.id)
+                        .map(|d| d.revision)
+                        .unwrap_or(0);
                     let action_outcome = {
                         let MobileRuntimeState {
                             ref vault,
@@ -2865,6 +3792,17 @@ fn execute_voice_command_ffi(
                     };
                     match action_outcome {
                         Ok(action_result) => {
+                            let op_generation = if action_result.data_revision != pre_data_rev
+                                || action_result.export_path.is_some()
+                            {
+                                op_guard
+                                    .inner
+                                    .op_generation
+                                    .fetch_add(1, Ordering::SeqCst)
+                                    .saturating_add(1)
+                            } else {
+                                op_guard.inner.op_generation.load(Ordering::Acquire)
+                            };
                             let persona_out = render_persona_copy(
                                 active_persona,
                                 &PersonaCopyRequest {
@@ -2881,6 +3819,7 @@ fn execute_voice_command_ffi(
 
                             Ok(json!({
                                 "ok": true,
+                                "op_generation": op_generation,
                                 "tool": tool,
                                 "inference_mode": route_outcome.telemetry.inference_mode,
                                 "command": route_outcome.command,
@@ -3116,6 +4055,9 @@ fn execute_voice_command_ffi(
                     if let Some(reason) = check_ssrf_metadata_url(endpoint) {
                         return Ok(json!({
                             "ok": false,
+                            "executed": false,
+                            "paired": false,
+                            "status": "rejected_ssrf_policy",
                             "tool": tool,
                             "inference_mode": route_outcome.telemetry.inference_mode,
                             "command": route_outcome.command,
@@ -3141,7 +4083,7 @@ fn execute_voice_command_ffi(
                                 &PersonaCopyRequest {
                                     persona_id: Some(active_persona),
                                     screen: MascotScreenContext::PrivacyLedger,
-                                    state: MascotExpressionState::Success,
+                                    state: MascotExpressionState::Thinking,
                                     active_app_title: None,
                                     active_peripheral: None,
                                     user_transcript: Some(transcript.to_string()),
@@ -3151,11 +4093,15 @@ fn execute_voice_command_ffi(
                             );
                             Ok(json!({
                                 "ok": true,
+                                "executed": false,
+                                "paired": false,
+                                "status": "prepared_requires_host_action",
+                                "next_host_action": "invoke_sw_mobile_pair_lan_node_with_qr_uri_and_record_verified_ack",
                                 "tool": tool,
                                 "inference_mode": route_outcome.telemetry.inference_mode,
                                 "command": route_outcome.command,
                                 "router_telemetry": route_outcome.telemetry,
-                                "paired_endpoint": endpoint,
+                                "authorized_lan_endpoint": endpoint,
                                 "ledger": state.ledger,
                                 "persona_id": persona_out.persona_id,
                                 "persona_caption": persona_out.caption,
@@ -3178,6 +4124,9 @@ fn execute_voice_command_ffi(
                             );
                             Ok(json!({
                                 "ok": false,
+                                "executed": false,
+                                "paired": false,
+                                "status": "rejected_privacy_policy",
                                 "tool": tool,
                                 "inference_mode": route_outcome.telemetry.inference_mode,
                                 "command": route_outcome.command,
@@ -3250,10 +4199,15 @@ fn execute_voice_command_ffi(
                         .and_then(Value::as_str)
                         .map(str::trim)
                         .unwrap_or("");
+                    let mut privacy_tier = Value::Null;
+                    let mut endpoint_policy_allowed = false;
                     if !endpoint.is_empty() {
                         if let Some(reason) = check_ssrf_metadata_url(endpoint) {
                             return Ok(json!({
                                 "ok": false,
+                                "executed": false,
+                                "probed": false,
+                                "status": "rejected_ssrf_policy",
                                 "tool": tool,
                                 "inference_mode": route_outcome.telemetry.inference_mode,
                                 "command": route_outcome.command,
@@ -3262,28 +4216,44 @@ fn execute_voice_command_ffi(
                                 "ledger": state.ledger,
                             }));
                         }
-                        if let Err(err) = state
-                            .ledger
+                        let tier = classify_endpoint_privacy_tier(endpoint);
+                        privacy_tier = json!(tier);
+                        // Read-only policy dry-run on a cloned ledger so diagnosis never mutates state!
+                        let mut dry_ledger = state.ledger.clone();
+                        match dry_ledger
                             .authorize_network_egress(endpoint, EgressPurpose::Inference)
                         {
-                            return Ok(json!({
-                                "ok": false,
-                                "tool": tool,
-                                "inference_mode": route_outcome.telemetry.inference_mode,
-                                "command": route_outcome.command,
-                                "router_telemetry": route_outcome.telemetry,
-                                "error": err.to_string(),
-                                "ledger": state.ledger,
-                            }));
+                            Ok(()) => endpoint_policy_allowed = true,
+                            Err(err) => {
+                                return Ok(json!({
+                                    "ok": false,
+                                    "executed": false,
+                                    "probed": false,
+                                    "status": "rejected_privacy_policy",
+                                    "tool": tool,
+                                    "inference_mode": route_outcome.telemetry.inference_mode,
+                                    "command": route_outcome.command,
+                                    "router_telemetry": route_outcome.telemetry,
+                                    "privacy_tier": privacy_tier,
+                                    "error": err.to_string(),
+                                    "ledger": state.ledger,
+                                }));
+                            }
                         }
                     }
                     Ok(json!({
                         "ok": true,
+                        "executed": false,
+                        "probed": false,
+                        "status": "prepared_requires_host_action",
+                        "next_host_action": "host_http_health_probe_and_sw_mobile_record_network_outcome",
                         "tool": tool,
                         "inference_mode": route_outcome.telemetry.inference_mode,
                         "command": route_outcome.command,
                         "router_telemetry": route_outcome.telemetry,
                         "endpoint_url": if endpoint.is_empty() { Value::Null } else { json!(endpoint) },
+                        "privacy_tier": privacy_tier,
+                        "endpoint_policy_allowed": endpoint_policy_allowed,
                         "error_hint": args.get("error_hint").cloned().unwrap_or(Value::Null),
                         "privacy_mode": state.ledger.privacy_mode,
                         "airgapped": state.ledger.is_airgapped(),
@@ -3294,6 +4264,8 @@ fn execute_voice_command_ffi(
                     let plan = build_recommend_model_plan(&state.device_profile, &refreshed, &args);
                     Ok(json!({
                         "ok": true,
+                        "executed": false,
+                        "status": "unexecuted_plan",
                         "tool": tool,
                         "inference_mode": route_outcome.telemetry.inference_mode,
                         "command": route_outcome.command,
@@ -3306,9 +4278,14 @@ fn execute_voice_command_ffi(
                         .get("kv_precision")
                         .and_then(Value::as_str)
                         .unwrap_or("rotated_q4_0");
+                    let parsed_kv = crate::neural::parse_mobile_kv_precision(kv)
+                        .ok_or_else(|| format!("unsupported kv_precision '{kv}'"))?;
                     let apply = args.get("apply").and_then(Value::as_bool).unwrap_or(false);
                     if apply {
                         state.ensure_neural_slot(&op_guard.inner)?;
+                        if let Some(ref mut neural) = state.neural_slot {
+                            neural.set_kv_precision_override(Some(parsed_kv));
+                        }
                         if let Some(ctx_override) = match state.device_profile.thermal_state {
                             ThermalState::Critical => Some(2_048usize),
                             ThermalState::Serious => {
@@ -3325,24 +4302,45 @@ fn execute_voice_command_ffi(
                             &mut state,
                             CentralPolicyScope::PostBuilderReload,
                         )?;
+                        state.refresh_neural_caches();
+                        let verified_kv = state.cached_builder_kv_precision;
+                        Ok(json!({
+                            "ok": true,
+                            "executed": true,
+                            "applied": true,
+                            "status": "applied_in_runtime",
+                            "tool": tool,
+                            "inference_mode": route_outcome.telemetry.inference_mode,
+                            "command": route_outcome.command,
+                            "router_telemetry": route_outcome.telemetry,
+                            "kv_precision": verified_kv,
+                            "router_kv_precision": "q8_0",
+                            "builder_max_context": state.cached_builder_max_context,
+                            "plan": state.runtime_plan,
+                        }))
+                    } else {
+                        Ok(json!({
+                            "ok": true,
+                            "executed": false,
+                            "applied": false,
+                            "status": "unexecuted_plan",
+                            "tool": tool,
+                            "inference_mode": route_outcome.telemetry.inference_mode,
+                            "command": route_outcome.command,
+                            "router_telemetry": route_outcome.telemetry,
+                            "recommended_kv_precision": parsed_kv,
+                            "router_kv_precision": "q8_0",
+                            "plan": state.runtime_plan,
+                        }))
                     }
-                    Ok(json!({
-                        "ok": true,
-                        "tool": tool,
-                        "inference_mode": route_outcome.telemetry.inference_mode,
-                        "command": route_outcome.command,
-                        "router_telemetry": route_outcome.telemetry,
-                        "applied": apply,
-                        "kv_precision": kv,
-                        "router_kv_precision": "q8_0",
-                        "plan": state.runtime_plan,
-                    }))
                 }
                 MobileToolName::RepairPlan => {
                     if let Some(url) = args.get("endpoint_url").and_then(Value::as_str) {
                         if let Some(reason) = check_ssrf_metadata_url(url) {
                             return Ok(json!({
                                 "ok": false,
+                                "executed": false,
+                                "status": "rejected_ssrf_policy",
                                 "tool": tool,
                                 "inference_mode": route_outcome.telemetry.inference_mode,
                                 "command": route_outcome.command,
@@ -3366,6 +4364,8 @@ fn execute_voice_command_ffi(
                     }
                     Ok(json!({
                         "ok": true,
+                        "executed": false,
+                        "status": "unexecuted_plan",
                         "tool": tool,
                         "inference_mode": route_outcome.telemetry.inference_mode,
                         "command": route_outcome.command,
@@ -3432,6 +4432,10 @@ fn execute_voice_command_ffi(
                             }
                             Ok(json!({
                                 "ok": true,
+                                "executed": false,
+                                "downloaded": false,
+                                "status": "prepared_requires_host_action",
+                                "next_host_action": "host_fetch_pinned_url_verify_sha256_and_sw_mobile_load_models",
                                 "tool": tool,
                                 "inference_mode": route_outcome.telemetry.inference_mode,
                                 "command": route_outcome.command,
@@ -3441,8 +4445,6 @@ fn execute_voice_command_ffi(
                                 "url": spec.url,
                                 "sha256": spec.sha256,
                                 "size_bytes": spec.size_bytes,
-                                "downloaded": false,
-                                "status": "pinned_download_authorized_host_fetch_required",
                             }))
                         }
                         Err(err) => {
@@ -3565,6 +4567,10 @@ fn execute_voice_command_ffi(
                     if matches_active {
                         return Ok(json!({
                             "ok": false,
+                            "executed": false,
+                            "cleaned": false,
+                            "bytes_freed": 0,
+                            "status": "rejected_active_model",
                             "tool": tool,
                             "inference_mode": route_outcome.telemetry.inference_mode,
                             "command": route_outcome.command,
@@ -3575,6 +4581,11 @@ fn execute_voice_command_ffi(
                     }
                     Ok(json!({
                         "ok": true,
+                        "executed": false,
+                        "cleaned": false,
+                        "bytes_freed": 0,
+                        "status": "prepared_requires_host_action",
+                        "next_host_action": "host_unlink_non_protected_gguf_files_in_models_dir",
                         "tool": tool,
                         "inference_mode": route_outcome.telemetry.inference_mode,
                         "command": route_outcome.command,
@@ -3585,8 +4596,15 @@ fn execute_voice_command_ffi(
                 }
                 MobileToolName::SetupInference => {
                     state.ensure_neural_slot(&op_guard.inner)?;
-                    if let Some(ctx) = args.get("ctx_size").and_then(Value::as_u64) {
-                        if let Some(ref mut neural) = state.neural_slot {
+                    let requested_kv_raw = args
+                        .get("kv_precision")
+                        .and_then(Value::as_str)
+                        .unwrap_or("rotated_q4_0");
+                    let parsed_kv = crate::neural::parse_mobile_kv_precision(requested_kv_raw)
+                        .ok_or_else(|| format!("unsupported kv_precision '{requested_kv_raw}'"))?;
+                    if let Some(ref mut neural) = state.neural_slot {
+                        neural.set_kv_precision_override(Some(parsed_kv));
+                        if let Some(ctx) = args.get("ctx_size").and_then(Value::as_u64) {
                             neural.set_builder_max_context(ctx as usize);
                         }
                     }
@@ -3595,20 +4613,24 @@ fn execute_voice_command_ffi(
                         &mut state,
                         CentralPolicyScope::PostBuilderReload,
                     )?;
-                    let builder_max_context = state
-                        .neural_slot
-                        .as_ref()
-                        .map_or(state.cached_builder_max_context, |n| {
-                            n.builder_max_context()
-                        });
+                    state.refresh_neural_caches();
+                    let builder_max_context = state.cached_builder_max_context;
+                    let verified_kv = state.cached_builder_kv_precision;
+                    let requested_backend = args
+                        .get("backend")
+                        .and_then(Value::as_str)
+                        .unwrap_or("auto");
                     Ok(json!({
                         "ok": true,
+                        "executed": true,
+                        "status": "applied_in_runtime",
                         "tool": tool,
                         "inference_mode": route_outcome.telemetry.inference_mode,
                         "command": route_outcome.command,
                         "router_telemetry": route_outcome.telemetry,
-                        "backend": args.get("backend").cloned().unwrap_or(json!("auto")),
-                        "kv_precision": args.get("kv_precision").cloned().unwrap_or(json!("rotated_q4_0")),
+                        "requested_backend": requested_backend,
+                        "effective_backend": state.runtime_plan.backend,
+                        "kv_precision": verified_kv,
                         "router_kv_precision": "q8_0",
                         "builder_max_context": builder_max_context,
                         "neural": state.neural_status_json(),
@@ -3618,23 +4640,183 @@ fn execute_voice_command_ffi(
                     let interface_name = args
                         .get("interface_name")
                         .and_then(Value::as_str)
-                        .unwrap_or("");
-                    let reason = args.get("reason").and_then(Value::as_str).unwrap_or("");
-                    let user_confirmed = args.get("user_confirmed").and_then(Value::as_bool);
+                        .unwrap_or("")
+                        .trim();
+                    let reason = args
+                        .get("reason")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    let model_user_confirmed = args.get("user_confirmed").and_then(Value::as_bool);
                     let foreground = state.app_in_foreground;
+
+                    // Validate interface & foreground preconditions before issuing or verifying a host token.
+                    let Some(&canonical_iface) = ALL_PERIPHERAL_INTERFACES
+                        .iter()
+                        .find(|&&i| i == interface_name)
+                    else {
+                        state.ledger.consent_blocks = state.ledger.consent_blocks.saturating_add(1);
+                        let _ = state.vault.save_privacy_ledger(&state.ledger);
+                        let err = PrivacyError::UnknownPeripheralInterface {
+                            interface_name: interface_name.to_string(),
+                        };
+                        return Ok(json!({
+                            "ok": false,
+                            "tool": tool,
+                            "inference_mode": route_outcome.telemetry.inference_mode,
+                            "command": route_outcome.command,
+                            "router_telemetry": route_outcome.telemetry,
+                            "interface_name": interface_name,
+                            "granted": false,
+                            "app_in_foreground": foreground,
+                            "error": err.to_string(),
+                            "ledger": state.ledger,
+                        }));
+                    };
+                    if reason.is_empty() {
+                        state.ledger.consent_blocks = state.ledger.consent_blocks.saturating_add(1);
+                        let _ = state.vault.save_privacy_ledger(&state.ledger);
+                        return Ok(json!({
+                            "ok": false,
+                            "tool": tool,
+                            "inference_mode": route_outcome.telemetry.inference_mode,
+                            "command": route_outcome.command,
+                            "router_telemetry": route_outcome.telemetry,
+                            "interface_name": canonical_iface,
+                            "granted": false,
+                            "app_in_foreground": foreground,
+                            "error": PrivacyError::InvalidConsentReason.to_string(),
+                            "ledger": state.ledger,
+                        }));
+                    }
+                    if FOREGROUND_ONLY_INTERFACES.contains(&canonical_iface) && !foreground {
+                        state.ledger.consent_blocks = state.ledger.consent_blocks.saturating_add(1);
+                        let _ = state.vault.save_privacy_ledger(&state.ledger);
+                        let err = PrivacyError::ForegroundOnlyBlocked {
+                            interface_name: canonical_iface.to_string(),
+                        };
+                        return Ok(json!({
+                            "ok": false,
+                            "tool": tool,
+                            "inference_mode": route_outcome.telemetry.inference_mode,
+                            "command": route_outcome.command,
+                            "router_telemetry": route_outcome.telemetry,
+                            "interface_name": canonical_iface,
+                            "granted": false,
+                            "app_in_foreground": foreground,
+                            "error": err.to_string(),
+                            "ledger": state.ledger,
+                        }));
+                    }
+
+                    if model_user_confirmed == Some(false) {
+                        return Ok(json!({
+                            "ok": true,
+                            "tool": tool,
+                            "inference_mode": route_outcome.telemetry.inference_mode,
+                            "command": route_outcome.command,
+                            "router_telemetry": route_outcome.telemetry,
+                            "interface_name": canonical_iface,
+                            "granted": false,
+                            "persisted": false,
+                            "consent_state": "declined",
+                            "app_in_foreground": foreground,
+                            "ledger": state.ledger,
+                        }));
+                    }
+
+                    // Supplemental Lead FFI Hardening (`ffi.rs:3617`):
+                    // NEVER allow model-emitted / routed JSON `user_confirmed: true` to persist or
+                    // authorize consent on its own! Require an explicit host-originated confirmation
+                    // flag + core-issued one-time `host_consent_token` in host `ux_context_json_utf8`.
+                    let host_authorized = ux_val_opt.as_ref().is_some_and(|ux| {
+                        let host_flag = ux
+                            .get("host_user_confirmed")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let host_iface_ok = ux
+                            .get("host_confirmed_interface")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| s.trim() == canonical_iface);
+                        let token_opt = ux
+                            .get("host_consent_token")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        if !host_flag || !host_iface_ok {
+                            return false;
+                        }
+                        let Some(tok) = token_opt else {
+                            return false;
+                        };
+                        match state.pending_host_consent_proposals.get(tok) {
+                            Some(prop)
+                                if prop.interface_name == canonical_iface
+                                    && prop.reason == reason =>
+                            {
+                                state.pending_host_consent_proposals.remove(tok);
+                                true
+                            }
+                            _ => false,
+                        }
+                    });
+
+                    if !host_authorized {
+                        let mut tok_bytes = [0u8; 16];
+                        use rand::Rng;
+                        rand::rng().fill_bytes(&mut tok_bytes);
+                        let issued_token = format!("sw_hct_{}", hex_encode(&tok_bytes));
+                        while state.pending_host_consent_proposals.len() >= 32 {
+                            if let Some(first_key) =
+                                state.pending_host_consent_proposals.keys().next().cloned()
+                            {
+                                state.pending_host_consent_proposals.remove(&first_key);
+                            } else {
+                                break;
+                            }
+                        }
+                        state.pending_host_consent_proposals.insert(
+                            issued_token.clone(),
+                            PendingHostConsentProposal {
+                                interface_name: canonical_iface.to_string(),
+                                reason: reason.to_string(),
+                            },
+                        );
+                        return Ok(json!({
+                            "ok": false,
+                            "error_code": "host_user_confirmation_required",
+                            "error": format!(
+                                "model output proposed foreground consent for '{canonical_iface}'; explicit host confirmation with host_consent_token is required before authorization"
+                            ),
+                            "tool": tool,
+                            "inference_mode": route_outcome.telemetry.inference_mode,
+                            "command": route_outcome.command,
+                            "router_telemetry": route_outcome.telemetry,
+                            "interface_name": canonical_iface,
+                            "reason": reason,
+                            "granted": false,
+                            "persisted": false,
+                            "host_confirmation_required": true,
+                            "host_consent_token": issued_token,
+                            "model_user_confirmed_ignored": model_user_confirmed == Some(true),
+                            "app_in_foreground": foreground,
+                            "ledger": state.ledger,
+                        }));
+                    }
+
                     let prev_ledger = state.ledger.clone();
                     match state.ledger.request_foreground_consent(
-                        interface_name,
+                        canonical_iface,
                         reason,
                         foreground,
-                        user_confirmed,
+                        Some(true),
                     ) {
                         Ok(granted) => {
                             if let Err(err) = state.vault.save_privacy_ledger(&state.ledger) {
                                 state.ledger = prev_ledger;
                                 return Err(format!(
-                                "failed to persist privacy ledger after foreground consent: {err}"
-                            ));
+                                    "failed to persist privacy ledger after foreground consent: {err}"
+                                ));
                             }
                             Ok(json!({
                                 "ok": true,
@@ -3642,8 +4824,10 @@ fn execute_voice_command_ffi(
                                 "inference_mode": route_outcome.telemetry.inference_mode,
                                 "command": route_outcome.command,
                                 "router_telemetry": route_outcome.telemetry,
-                                "interface_name": interface_name,
+                                "interface_name": canonical_iface,
                                 "granted": granted,
+                                "persisted": granted,
+                                "host_confirmed": true,
                                 "app_in_foreground": foreground,
                                 "ledger": state.ledger,
                             }))
@@ -3656,7 +4840,7 @@ fn execute_voice_command_ffi(
                                 "inference_mode": route_outcome.telemetry.inference_mode,
                                 "command": route_outcome.command,
                                 "router_telemetry": route_outcome.telemetry,
-                                "interface_name": interface_name,
+                                "interface_name": canonical_iface,
                                 "granted": false,
                                 "app_in_foreground": foreground,
                                 "error": err.to_string(),
@@ -3770,16 +4954,56 @@ pub unsafe extern "C" fn sw_mobile_dispatch_action(
         )?;
         let current_op_gen = state._op_guard.inner.op_generation.load(Ordering::Acquire);
         let bundle = state.vault.load_bundle(app_id).map_err(|e| e.to_string())?;
+        let pre_data_rev = state
+            .vault
+            .load_data(app_id)
+            .map(|d| d.revision)
+            .unwrap_or(0);
         let is_foreground = state.last_event != LifecycleEvent::Background;
         let privacy_mode = state.ledger.privacy_mode;
-        if fenced.app_id.is_some()
+
+        // Strict operation-generation & completion-target fencing (`§4.1`):
+        // - Never coerce explicit `null` or partial fence keys to live defaults (`app_id`, `bundle.version`, `current_op_gen`)!
+        // - Validate `ValidatedActionEnvelope` AND `validate_completion_target` on the live commit path.
+        let has_explicit_null_fence = [
+            "app_id",
+            "expected_app_id",
+            "expected_version",
+            "op_generation",
+        ]
+        .iter()
+        .any(|k| payload_val.get(*k).is_some_and(Value::is_null));
+        if has_explicit_null_fence {
+            return Ok(json!({
+                "ok": false,
+                "error": "action fence mismatch: explicit null fence field rejected",
+                "error_code": "action_completion_mismatch",
+                "op_generation": current_op_gen,
+                "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+            }));
+        }
+        let any_completion_fence_present = fenced.app_id.is_some()
             || fenced.expected_version.is_some()
             || fenced.op_generation.is_some()
-        {
-            let target_app = fenced.app_id.as_deref().unwrap_or(app_id);
-            let req_ver = fenced.expected_version.unwrap_or(bundle.version);
-            let req_gen = fenced.op_generation.unwrap_or(current_op_gen);
-            if let Err(err) = crate::micro_app::ValidatedActionEnvelope::new(
+            || payload_val.get("app_id").is_some()
+            || payload_val.get("expected_app_id").is_some()
+            || payload_val.get("expected_version").is_some()
+            || payload_val.get("op_generation").is_some();
+        if any_completion_fence_present {
+            let (Some(target_app), Some(req_ver), Some(req_gen)) = (
+                fenced.app_id.as_deref(),
+                fenced.expected_version,
+                fenced.op_generation,
+            ) else {
+                return Ok(json!({
+                    "ok": false,
+                    "error": "action fence mismatch: fenced action requires explicit app_id, expected_version, and op_generation (partial fences rejected)",
+                    "error_code": "action_completion_mismatch",
+                    "op_generation": current_op_gen,
+                    "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+                }));
+            };
+            let validated_env = match crate::micro_app::ValidatedActionEnvelope::new(
                 req_gen,
                 target_app,
                 req_ver,
@@ -3787,9 +5011,23 @@ pub unsafe extern "C" fn sw_mobile_dispatch_action(
                 req.inputs.clone(),
                 privacy_mode,
             ) {
+                Ok(env) => env,
+                Err(err) => {
+                    return Ok(json!({
+                        "ok": false,
+                        "error": format!("action fence mismatch: {err}"),
+                        "error_code": "action_completion_mismatch",
+                        "op_generation": current_op_gen,
+                        "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+                    }));
+                }
+            };
+            if let Err(err) =
+                validated_env.validate_completion_target(app_id, bundle.version, current_op_gen)
+            {
                 return Ok(json!({
                     "ok": false,
-                    "error": format!("action fence mismatch: {err}"),
+                    "error": format!("stale or mismatched action completion fence rejected: {err}"),
                     "error_code": "action_completion_mismatch",
                     "op_generation": current_op_gen,
                     "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
@@ -3814,15 +5052,28 @@ pub unsafe extern "C" fn sw_mobile_dispatch_action(
             )
         };
         match outcome {
-            Ok(result) => Ok(json!({
-                "ok": true,
-                "result": result,
-                "rendered_state": result.rendered_state,
-                "spoken_reply": result.spoken_reply,
-                "export_path": result.export_path,
-                "op_generation": current_op_gen,
-                "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
-            })),
+            Ok(result) => {
+                let committed_op_gen =
+                    if result.data_revision != pre_data_rev || result.export_path.is_some() {
+                        state
+                            ._op_guard
+                            .inner
+                            .op_generation
+                            .fetch_add(1, Ordering::SeqCst)
+                            .saturating_add(1)
+                    } else {
+                        current_op_gen
+                    };
+                Ok(json!({
+                    "ok": true,
+                    "result": result,
+                    "rendered_state": result.rendered_state,
+                    "spoken_reply": result.spoken_reply,
+                    "export_path": result.export_path,
+                    "op_generation": committed_op_gen,
+                    "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+                }))
+            }
             Err(RuntimeError::StaleActionFence { reason }) => Ok(json!({
                 "ok": false,
                 "error": format!("stale or mismatched action completion fence rejected: {reason}"),
@@ -4073,6 +5324,7 @@ fn execute_build_or_edit_micro_app_ffi(
                 neural_override,
                 PersistStrategy::SaveWithRollbackUnlessLiveLfm3,
                 token_cb,
+                None,
             ) {
                 Ok(c) => c,
                 Err(err) => return err.into_result_json(None),
@@ -4248,6 +5500,10 @@ pub unsafe extern "C" fn sw_mobile_privacy_ledger_json(handle: *mut SwMobileHand
             "active_transfers": state._op_guard.inner.air_gap_controller.active_transfers(),
             "whole_app_zero_egress_verified": state.ledger.whole_app_zero_egress_verified,
             "tx_accounting_basis": state.ledger.tx_accounting_basis,
+            "measured_tx_bytes": state.tx_provenance.measured_tx_bytes,
+            "estimated_tx_bytes": state.tx_provenance.estimated_tx_bytes,
+            "measured_rx_bytes": state.tx_provenance.measured_rx_bytes,
+            "estimated_rx_bytes": state.tx_provenance.estimated_rx_bytes,
             "strict_snapshot": strict_snapshot,
             "ledger": state.ledger
         }))
@@ -4276,6 +5532,7 @@ pub unsafe extern "C" fn sw_mobile_record_network_outcome(
 
         let mut state = op_guard.lock_state()?;
         let prev_ledger = state.ledger.clone();
+        let prev_tx_provenance = state.tx_provenance.clone();
         let prev_pending = state.pending_pairing_session.clone();
         let prev_paired = state.paired_mesh_session.clone();
         let prev_tier = state.active_tier;
@@ -4293,6 +5550,11 @@ pub unsafe extern "C" fn sw_mobile_record_network_outcome(
             }
             state.pending_pairing_session = None;
             state.paired_mesh_session = None;
+            state.verified_approval_cards.clear();
+            state.unverified_approval_card_ids.clear();
+            state.pending_remote_decisions.clear();
+            state.consumed_remote_decisions.clear();
+            state.consumed_remote_decisions_order.clear();
             if state.active_tier == ModelTier::PairedLanOffload {
                 state.active_tier = ModelTier::Tier1RouterOnly;
             }
@@ -4306,8 +5568,111 @@ pub unsafe extern "C" fn sw_mobile_record_network_outcome(
             .trim()
             .to_string();
         let purpose = classify_outcome_purpose(input.purpose.as_deref());
-        let tx_bytes = input.tx_bytes.or(input.lan_bytes_sent).unwrap_or(0);
-        let rx_bytes = input.rx_bytes.or(input.lan_bytes_received).unwrap_or(0);
+
+        // Honest TX/RX accounting provenance (`§4.1` & `AGENTS.md` Rules 3 & 4):
+        // Never coerce estimated bytes or `tx_accounting_basis == "estimated"` into `"measured"`!
+        let explicit_est_tx = input.estimated_tx_bytes.unwrap_or(0);
+        let explicit_est_rx = input.estimated_rx_bytes.unwrap_or(0);
+        if (input.tx_accounting_basis == Some(TxAccountingBasis::Measured)
+            || input.os_socket_measured == Some(true))
+            && (explicit_est_tx > 0 || explicit_est_rx > 0)
+        {
+            return Err(
+                "contradictory network outcome: tx_accounting_basis='measured' / os_socket_measured=true cannot carry non-zero estimated_tx_bytes or estimated_rx_bytes"
+                    .to_string(),
+            );
+        }
+
+        let has_split_tx = input.measured_tx_bytes.is_some() || input.estimated_tx_bytes.is_some();
+        let has_split_rx = input.measured_rx_bytes.is_some() || input.estimated_rx_bytes.is_some();
+        let sample_is_estimated = input.tx_accounting_basis == Some(TxAccountingBasis::Estimated)
+            || input.os_socket_measured == Some(false)
+            || explicit_est_tx > 0
+            || explicit_est_rx > 0;
+
+        let (sample_measured_tx, sample_estimated_tx) = if has_split_tx {
+            let m = input.measured_tx_bytes.unwrap_or(0);
+            let e = explicit_est_tx;
+            if let Some(total_legacy) = input.tx_bytes.or(input.lan_bytes_sent) {
+                let split_sum = m.saturating_add(e);
+                if total_legacy != split_sum {
+                    return Err(format!(
+                        "inconsistent tx_bytes ({total_legacy}) vs measured_tx_bytes + estimated_tx_bytes ({split_sum})"
+                    ));
+                }
+            }
+            (m, e)
+        } else {
+            let raw_tx = input.tx_bytes.or(input.lan_bytes_sent).unwrap_or(0);
+            if sample_is_estimated {
+                (0, raw_tx)
+            } else {
+                (raw_tx, 0)
+            }
+        };
+
+        let (sample_measured_rx, sample_estimated_rx) = if has_split_rx {
+            let m = input.measured_rx_bytes.unwrap_or(0);
+            let e = explicit_est_rx;
+            if let Some(total_legacy) = input.rx_bytes.or(input.lan_bytes_received) {
+                let split_sum = m.saturating_add(e);
+                if total_legacy != split_sum {
+                    return Err(format!(
+                        "inconsistent rx_bytes ({total_legacy}) vs measured_rx_bytes + estimated_rx_bytes ({split_sum})"
+                    ));
+                }
+            }
+            (m, e)
+        } else {
+            let raw_rx = input.rx_bytes.or(input.lan_bytes_received).unwrap_or(0);
+            if sample_is_estimated {
+                (0, raw_rx)
+            } else {
+                (raw_rx, 0)
+            }
+        };
+
+        let tx_bytes = sample_measured_tx.saturating_add(sample_estimated_tx);
+        let rx_bytes = sample_measured_rx.saturating_add(sample_estimated_rx);
+        let sample_basis =
+            if sample_is_estimated || sample_estimated_tx > 0 || sample_estimated_rx > 0 {
+                TxAccountingBasis::Estimated
+            } else {
+                input
+                    .tx_accounting_basis
+                    .unwrap_or(TxAccountingBasis::Measured)
+            };
+        let cumulative_basis = if sample_basis == TxAccountingBasis::Estimated
+            || state.tx_provenance.has_estimated_samples
+            || state.tx_provenance.estimated_tx_bytes > 0
+            || state.tx_provenance.estimated_rx_bytes > 0
+            || state.ledger.tx_accounting_basis == TxAccountingBasis::Estimated
+        {
+            TxAccountingBasis::Estimated
+        } else {
+            TxAccountingBasis::Measured
+        };
+
+        state.tx_provenance.measured_tx_bytes = state
+            .tx_provenance
+            .measured_tx_bytes
+            .saturating_add(sample_measured_tx);
+        state.tx_provenance.estimated_tx_bytes = state
+            .tx_provenance
+            .estimated_tx_bytes
+            .saturating_add(sample_estimated_tx);
+        state.tx_provenance.measured_rx_bytes = state
+            .tx_provenance
+            .measured_rx_bytes
+            .saturating_add(sample_measured_rx);
+        state.tx_provenance.estimated_rx_bytes = state
+            .tx_provenance
+            .estimated_rx_bytes
+            .saturating_add(sample_estimated_rx);
+        if cumulative_basis == TxAccountingBasis::Estimated {
+            state.tx_provenance.has_estimated_samples = true;
+        }
+
         let blocked = input.blocked || input.egress_blocked;
         let redirect_blocked = input.redirect_blocked
             || input
@@ -4323,17 +5688,21 @@ pub unsafe extern "C" fn sw_mobile_record_network_outcome(
             state.ledger.egress_blocks = state.ledger.egress_blocks.saturating_add(1);
         }
 
-        let measured_zero = input.os_socket_measured_zero.or_else(|| {
-            if input.os_socket_measured == Some(true)
-                && tx_bytes == 0
-                && rx_bytes == 0
-                && url.is_empty()
-            {
-                Some(true)
-            } else {
-                None
-            }
-        });
+        let measured_zero = if sample_basis == TxAccountingBasis::Estimated {
+            None
+        } else {
+            input.os_socket_measured_zero.or_else(|| {
+                if input.os_socket_measured == Some(true)
+                    && tx_bytes == 0
+                    && rx_bytes == 0
+                    && url.is_empty()
+                {
+                    Some(true)
+                } else {
+                    None
+                }
+            })
+        };
 
         let socket_outcome = NetworkSocketOutcome {
             endpoint_url: if url.is_empty() {
@@ -4352,9 +5721,12 @@ pub unsafe extern "C" fn sw_mobile_record_network_outcome(
             active_transfers: input.active_transfers,
             air_gap_hard_lock_transition: if input.hard_locked { Some(true) } else { None },
             unlock_verified_download_window: input.unlock_verified_download_window,
-            tx_accounting_basis: None,
+            tx_accounting_basis: Some(cumulative_basis),
         };
         let socket_res = state.ledger.record_socket_outcome(&socket_outcome);
+        if cumulative_basis == TxAccountingBasis::Estimated {
+            state.ledger.tx_accounting_basis = TxAccountingBasis::Estimated;
+        }
 
         // If `desktop_signature_hex` is supplied, require an authoritative QR-pinned pairing session
         // (`pending_pairing_session` established via `sw_mobile_pair_lan_node`) and cryptographically
@@ -4461,18 +5833,22 @@ pub unsafe extern "C" fn sw_mobile_record_network_outcome(
                 .map(|s| s.trim().to_ascii_lowercase())
                 .filter(|s| !s.is_empty())
             {
-                if !computed_fp.starts_with(&supplied_fp)
-                    && !supplied_fp.starts_with(&computed_fp[..16])
+                // Require full 64-hex SHA-256 length and constant-time equality (never prefix-match!).
+                if supplied_fp.len() != 64
+                    || !supplied_fp.bytes().all(|b| b.is_ascii_hexdigit())
+                    || !ct_eq(computed_fp.as_bytes(), supplied_fp.as_bytes())
                 {
                     state.ledger.egress_blocks = state.ledger.egress_blocks.saturating_add(1);
                     if let Err(err) = state.vault.save_privacy_ledger(&state.ledger) {
                         state.ledger = prev_ledger;
+                        state.tx_provenance = prev_tx_provenance;
                         return Err(format!("failed to persist privacy ledger: {err}"));
                     }
+                    let _ = save_tx_accounting_provenance(&state.vault, &state.tx_provenance);
                     return Ok(json!({
                         "ok": false,
                         "error": "desktop_paired_ack_unverified",
-                        "detail": "desktop_fingerprint_hex mismatches pinned desktop public key SHA-256 fingerprint",
+                        "detail": "desktop_fingerprint_hex must be a full 64-char SHA-256 hex digest matching pinned desktop public key",
                     }));
                 }
             }
@@ -4523,6 +5899,7 @@ pub unsafe extern "C" fn sw_mobile_record_network_outcome(
         if let Err(err) = socket_res {
             if let Err(persist_err) = state.vault.save_privacy_ledger(&state.ledger) {
                 state.ledger = prev_ledger;
+                state.tx_provenance = prev_tx_provenance;
                 state.pending_pairing_session = prev_pending;
                 state.paired_mesh_session = prev_paired;
                 state.active_tier = prev_tier;
@@ -4530,12 +5907,17 @@ pub unsafe extern "C" fn sw_mobile_record_network_outcome(
                     "socket policy violation ({err}) and failed to persist privacy ledger: {persist_err}"
                 ));
             }
+            let _ = save_tx_accounting_provenance(&state.vault, &state.tx_provenance);
             return Ok(json!({
                 "ok": false,
                 "error": err.to_string(),
                 "paired_ack_verified": false,
                 "airgapped": state.ledger.is_airgapped(),
                 "tx_accounting_basis": state.ledger.tx_accounting_basis,
+                "measured_tx_bytes": state.tx_provenance.measured_tx_bytes,
+                "estimated_tx_bytes": state.tx_provenance.estimated_tx_bytes,
+                "measured_rx_bytes": state.tx_provenance.measured_rx_bytes,
+                "estimated_rx_bytes": state.tx_provenance.estimated_rx_bytes,
                 "ledger": state.ledger,
             }));
         }
@@ -4543,6 +5925,7 @@ pub unsafe extern "C" fn sw_mobile_record_network_outcome(
         if let Some(updated_session) = updated_vault_session {
             if let Err(err) = state.vault.save_paired_mesh_session(&updated_session) {
                 state.ledger = prev_ledger;
+                state.tx_provenance = prev_tx_provenance;
                 state.pending_pairing_session = prev_pending;
                 state.paired_mesh_session = prev_paired;
                 state.active_tier = prev_tier;
@@ -4555,57 +5938,502 @@ pub unsafe extern "C" fn sw_mobile_record_network_outcome(
             paired_ack_verified = true;
         }
 
+        let eval_now_ms = now_ffi_unix_ms();
+        state.verified_approval_cards.retain(|_, c| {
+            c.expires_at_ms.is_none_or(|exp| exp > eval_now_ms)
+                && eval_now_ms.saturating_sub(c.created_at_ms) <= MAX_REMOTE_APPROVAL_CARD_AGE_MS
+        });
+
+        let mut approval_cards_verified_opt: Option<bool> = None;
+        if input.approval_card_json.is_some() || input.approval_cards_json.is_some() {
+            let fail_card = |state: &mut MobileRuntimeState,
+                             prev_ledger: PrivacyLedger,
+                             prev_tx_prov: VaultTxAccountingProvenance,
+                             prev_pending: Option<VaultPairedMeshSession>,
+                             prev_paired: Option<VaultPairedMeshSession>,
+                             prev_tier: ModelTier,
+                             unverified_id: Option<String>,
+                             detail: String|
+             -> Result<Value, String> {
+                if let Some(id) = unverified_id.filter(|s| !s.is_empty()) {
+                    state.verified_approval_cards.remove(&id);
+                    state.unverified_approval_card_ids.insert(id);
+                }
+                if let Err(err) = state.vault.save_privacy_ledger(&state.ledger) {
+                    state.ledger = prev_ledger;
+                    state.tx_provenance = prev_tx_prov;
+                    state.pending_pairing_session = prev_pending;
+                    state.paired_mesh_session = prev_paired;
+                    state.active_tier = prev_tier;
+                    return Err(format!("failed to persist privacy ledger: {err}"));
+                }
+                let _ = save_tx_accounting_provenance(&state.vault, &state.tx_provenance);
+                Ok(json!({
+                    "ok": false,
+                    "error": "approval_card_unverified",
+                    "detail": detail,
+                    "approval_cards_verified": false,
+                    "signature_verified": false,
+                }))
+            };
+
+            let poll_http_status = input.status_code.unwrap_or(200);
+            if poll_http_status != 200 {
+                return fail_card(
+                    &mut state,
+                    prev_ledger,
+                    prev_tx_provenance,
+                    prev_pending,
+                    prev_paired,
+                    prev_tier,
+                    None,
+                    format!(
+                        "approval card verification requires HTTP status 200, got {poll_http_status}"
+                    ),
+                );
+            }
+            let active_card_sess = if input.hard_locked {
+                None
+            } else {
+                state
+                    .paired_mesh_session
+                    .as_ref()
+                    .filter(|s| {
+                        s.desktop_ack_verified && !s.desktop_public_key_hex.trim().is_empty()
+                    })
+                    .or_else(|| {
+                        prev_vault_sess.as_ref().filter(|s| {
+                            s.desktop_ack_verified && !s.desktop_public_key_hex.trim().is_empty()
+                        })
+                    })
+            };
+            let Some(card_sess) = active_card_sess else {
+                return fail_card(
+                    &mut state,
+                    prev_ledger,
+                    prev_tx_provenance,
+                    prev_pending,
+                    prev_paired,
+                    prev_tier,
+                    None,
+                    "enrolled desktop_ack_verified paired_mesh_session is required to verify approval cards"
+                        .to_string(),
+                );
+            };
+            let desktop_pk = hex_decode_exact::<32>(&card_sess.desktop_public_key_hex)
+                .map_err(|e| format!("corrupt paired desktop_public_key_hex: {e}"))?;
+
+            let mut raw_cards: Vec<Value> = Vec::new();
+            if let Some(ref single) = input.approval_card_json {
+                raw_cards.push(single.clone());
+            }
+            if let Some(ref many) = input.approval_cards_json {
+                match many {
+                    Value::Array(arr) => raw_cards.extend(arr.iter().cloned()),
+                    Value::String(s) => {
+                        let parsed_many: Value = serde_json::from_str(s)
+                            .map_err(|e| format!("invalid approval_cards_json: {e}"))?;
+                        if let Value::Array(arr) = parsed_many {
+                            raw_cards.extend(arr);
+                        } else {
+                            raw_cards.push(parsed_many);
+                        }
+                    }
+                    other => raw_cards.push(other.clone()),
+                }
+            }
+
+            for card_val in raw_cards {
+                let candidate_id = card_val
+                    .get("approval_id")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_string())
+                    .or_else(|| {
+                        card_val
+                            .as_str()
+                            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                            .and_then(|v| {
+                                v.get("approval_id")
+                                    .and_then(Value::as_str)
+                                    .map(|id| id.trim().to_string())
+                            })
+                    });
+                let card_str = match card_val {
+                    Value::String(s) => s,
+                    other => serde_json::to_string(&other)
+                        .map_err(|e| format!("failed serializing approval_card_json: {e}"))?,
+                };
+                match crate::ed25519_mesh::parse_and_verify_mesh_pending_approval_card_at(
+                    &card_str,
+                    Some(&desktop_pk),
+                    eval_now_ms,
+                ) {
+                    Ok(verified_card) => {
+                        if let Some(exp_ms) = verified_card.expires_at_ms {
+                            if exp_ms <= eval_now_ms {
+                                return fail_card(
+                                    &mut state,
+                                    prev_ledger,
+                                    prev_tx_provenance,
+                                    prev_pending,
+                                    prev_paired,
+                                    prev_tier,
+                                    Some(verified_card.approval_id),
+                                    format!(
+                                        "approval card expired (expires_at_ms={exp_ms} <= now_ms={eval_now_ms})"
+                                    ),
+                                );
+                            }
+                        } else if eval_now_ms.saturating_sub(verified_card.created_at_ms)
+                            > MAX_REMOTE_APPROVAL_CARD_AGE_MS
+                        {
+                            return fail_card(
+                                &mut state,
+                                prev_ledger,
+                                prev_tx_provenance,
+                                prev_pending,
+                                prev_paired,
+                                prev_tier,
+                                Some(verified_card.approval_id),
+                                "approval card exceeded maximum freshness window".to_string(),
+                            );
+                        }
+                        if verified_card.created_at_ms
+                            > eval_now_ms.saturating_add(MAX_REMOTE_APPROVAL_CLOCK_SKEW_MS)
+                        {
+                            return fail_card(
+                                &mut state,
+                                prev_ledger,
+                                prev_tx_provenance,
+                                prev_pending,
+                                prev_paired,
+                                prev_tier,
+                                Some(verified_card.approval_id),
+                                "approval card created_at_ms exceeds bounded future clock skew"
+                                    .to_string(),
+                            );
+                        }
+                        state
+                            .unverified_approval_card_ids
+                            .remove(&verified_card.approval_id);
+                        state
+                            .verified_approval_cards
+                            .insert(verified_card.approval_id.clone(), verified_card);
+                    }
+                    Err(detail) => {
+                        return fail_card(
+                            &mut state,
+                            prev_ledger,
+                            prev_tx_provenance,
+                            prev_pending,
+                            prev_paired,
+                            prev_tier,
+                            candidate_id,
+                            detail,
+                        );
+                    }
+                }
+            }
+            approval_cards_verified_opt = Some(true);
+        }
+
         let mut verified_decide_ack: Option<VerifiedMeshApprovalDecisionAck> = None;
+        let mut verified_decide_challenge_nonce: Option<String> = None;
         if let Some(ref raw_decide_resp) = input.decide_response_json {
+            let fail_decide_ack = |state: &mut MobileRuntimeState,
+                                   prev_ledger: PrivacyLedger,
+                                   prev_tx_prov: VaultTxAccountingProvenance,
+                                   prev_pending: Option<VaultPairedMeshSession>,
+                                   prev_paired: Option<VaultPairedMeshSession>,
+                                   prev_tier: ModelTier,
+                                   detail: String|
+             -> Result<Value, String> {
+                if let Err(err) = state.vault.save_privacy_ledger(&state.ledger) {
+                    state.ledger = prev_ledger;
+                    state.tx_provenance = prev_tx_prov;
+                    state.pending_pairing_session = prev_pending;
+                    state.paired_mesh_session = prev_paired;
+                    state.active_tier = prev_tier;
+                    return Err(format!("failed to persist privacy ledger: {err}"));
+                }
+                let _ = save_tx_accounting_provenance(&state.vault, &state.tx_provenance);
+                Ok(json!({
+                    "ok": false,
+                    "error": "approval_decide_response_unverified",
+                    "detail": detail,
+                    "decide_ack_verified": false,
+                    "desktop_signature_verified": false,
+                    "toctou_verified": false,
+                }))
+            };
+
+            let decide_http_status = input.status_code.unwrap_or(200);
+            if decide_http_status != 200 {
+                return fail_decide_ack(
+                    &mut state,
+                    prev_ledger,
+                    prev_tx_provenance,
+                    prev_pending,
+                    prev_paired,
+                    prev_tier,
+                    format!("/decide response requires HTTP status 200, got {decide_http_status}"),
+                );
+            }
+
+            let active_verified_sess = if input.hard_locked {
+                None
+            } else {
+                state
+                    .paired_mesh_session
+                    .as_ref()
+                    .filter(|s| s.desktop_ack_verified && !s.device_id.trim().is_empty())
+                    .or_else(|| {
+                        prev_vault_sess
+                            .as_ref()
+                            .filter(|s| s.desktop_ack_verified && !s.device_id.trim().is_empty())
+                    })
+            };
+            let Some(active_sess) = active_verified_sess else {
+                return fail_decide_ack(
+                    &mut state,
+                    prev_ledger,
+                    prev_tx_provenance,
+                    prev_pending,
+                    prev_paired,
+                    prev_tier,
+                    "active desktop_ack_verified paired_mesh_session is required to verify /decide response"
+                        .to_string(),
+                );
+            };
+            let pinned_session_dev_id = active_sess.device_id.trim().to_string();
+            let pinned_desktop_pk = hex_decode_exact::<32>(&active_sess.desktop_public_key_hex)
+                .map_err(|e| format!("corrupt paired desktop_public_key_hex: {e}"))?;
+            if let Some(caller_dev_id) = input
+                .device_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if caller_dev_id != pinned_session_dev_id {
+                    return fail_decide_ack(
+                        &mut state,
+                        prev_ledger,
+                        prev_tx_provenance,
+                        prev_pending,
+                        prev_paired,
+                        prev_tier,
+                        format!(
+                            "caller device_id '{caller_dev_id}' mismatches active paired_mesh_session device_id '{pinned_session_dev_id}'"
+                        ),
+                    );
+                }
+            }
+
+            let Some(exp_approval_id) = input
+                .expected_approval_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return fail_decide_ack(
+                    &mut state,
+                    prev_ledger,
+                    prev_tx_provenance,
+                    prev_pending,
+                    prev_paired,
+                    prev_tier,
+                    "missing required expected_approval_id for /decide verification".to_string(),
+                );
+            };
+            let Some(exp_decision) = input
+                .expected_decision
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return fail_decide_ack(
+                    &mut state,
+                    prev_ledger,
+                    prev_tx_provenance,
+                    prev_pending,
+                    prev_paired,
+                    prev_tier,
+                    "missing required expected_decision for /decide verification".to_string(),
+                );
+            };
+            let Some(exp_payload_sha) = input
+                .expected_payload_sha256
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return fail_decide_ack(
+                    &mut state,
+                    prev_ledger,
+                    prev_tx_provenance,
+                    prev_pending,
+                    prev_paired,
+                    prev_tier,
+                    "missing required expected_payload_sha256 for /decide verification".to_string(),
+                );
+            };
+
+            if state.unverified_approval_card_ids.contains(exp_approval_id) {
+                return fail_decide_ack(
+                    &mut state,
+                    prev_ledger,
+                    prev_tx_provenance,
+                    prev_pending,
+                    prev_paired,
+                    prev_tier,
+                    format!(
+                        "refusing /decide commit for approval_id '{exp_approval_id}' whose approval card failed signature verification"
+                    ),
+                );
+            }
+
+            // Require a locally verified pending remote decision (establishing authenticated
+            // `card_toctou_mode`) OR a v2 TOCTOU-signed desktop ack transcript, and never trust
+            // unauthenticated wire TOCTOU booleans (`Mobile P2 #5`, `:5358`)!
+            let pending_exp_opt = state.pending_remote_decisions.get(exp_approval_id).cloned();
+            if let Some(ref pending_exp) = pending_exp_opt {
+                if eval_now_ms.saturating_sub(pending_exp.decided_at_ms)
+                    > MAX_REMOTE_APPROVAL_CARD_AGE_MS
+                    || pending_exp.decided_at_ms
+                        > eval_now_ms.saturating_add(MAX_REMOTE_APPROVAL_CLOCK_SKEW_MS)
+                {
+                    state.pending_remote_decisions.remove(exp_approval_id);
+                    return fail_decide_ack(
+                        &mut state,
+                        prev_ledger,
+                        prev_tx_provenance,
+                        prev_pending,
+                        prev_paired,
+                        prev_tier,
+                        format!(
+                            "pending biometrically signed decision for '{exp_approval_id}' expired before /decide ack"
+                        ),
+                    );
+                }
+                let exp_dec_lower = exp_decision.to_ascii_lowercase();
+                let norm_exp_dec = match exp_dec_lower.as_str() {
+                    "once" | "approve_once" => "once",
+                    "deny" | "reject" => "deny",
+                    other => other,
+                };
+                if pending_exp.decision != norm_exp_dec
+                    || !ct_eq(
+                        pending_exp.payload_sha256.as_bytes(),
+                        exp_payload_sha.to_ascii_lowercase().as_bytes(),
+                    )
+                {
+                    return fail_decide_ack(
+                        &mut state,
+                        prev_ledger,
+                        prev_tx_provenance,
+                        prev_pending,
+                        prev_paired,
+                        prev_tier,
+                        format!(
+                            "caller expected_* mismatches biometrically signed pending decision for '{exp_approval_id}'"
+                        ),
+                    );
+                }
+            }
+
             let decide_str = match raw_decide_resp {
                 Value::String(s) => s.clone(),
                 other => serde_json::to_string(other)
                     .map_err(|e| format!("failed serializing decide_response_json: {e}"))?,
             };
-            let pinned_dev_id = input
-                .device_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .or_else(|| {
-                    state
-                        .paired_mesh_session
-                        .as_ref()
-                        .map(|s| s.device_id.as_str())
-                })
-                .or_else(|| prev_vault_sess.as_ref().map(|s| s.device_id.as_str()));
-            match parse_and_verify_mesh_decide_response(
+            match crate::ed25519_mesh::parse_and_verify_signed_mesh_decide_response_with_card_pin(
                 &decide_str,
-                input.expected_approval_id.as_deref(),
-                pinned_dev_id,
-                input.expected_decision.as_deref(),
-                input.expected_payload_sha256.as_deref(),
+                &pinned_desktop_pk,
+                Some(exp_approval_id),
+                Some(pinned_session_dev_id.as_str()),
+                Some(exp_decision),
+                Some(exp_payload_sha),
+                pending_exp_opt
+                    .as_ref()
+                    .map(|p| p.challenge_nonce.as_str())
+                    .filter(|s| !s.is_empty()),
+                pending_exp_opt.as_ref().map(|p| p.card_toctou_mode),
             ) {
-                Ok(ack) => verified_decide_ack = Some(ack),
-                Err(detail) => {
-                    if let Err(err) = state.vault.save_privacy_ledger(&state.ledger) {
-                        state.ledger = prev_ledger;
-                        state.pending_pairing_session = prev_pending;
-                        state.paired_mesh_session = prev_paired;
-                        state.active_tier = prev_tier;
-                        return Err(format!("failed to persist privacy ledger: {err}"));
+                Ok(mut ack) => {
+                    let raw_wire_val: Value =
+                        serde_json::from_str(&decide_str).unwrap_or(Value::Null);
+                    if let Some(ref pending_exp) = pending_exp_opt {
+                        if ack.toctou_mode != pending_exp.card_toctou_mode {
+                            return fail_decide_ack(
+                                &mut state,
+                                prev_ledger,
+                                prev_tx_provenance,
+                                prev_pending,
+                                prev_paired,
+                                prev_tier,
+                                format!(
+                                    "/decide response toctou_mode '{}' mismatches desktop-signed card toctou_mode '{}'",
+                                    ack.toctou_mode.as_str(),
+                                    pending_exp.card_toctou_mode.as_str()
+                                ),
+                            );
+                        }
                     }
-                    return Ok(json!({
-                        "ok": false,
-                        "error": "approval_decide_response_unverified",
-                        "detail": detail,
-                        "decide_ack_verified": false,
-                        "toctou_verified": false,
-                    }));
+
+                    // Reject wire boolean inflation and derive TOCTOU flags strictly from authenticated `ack.toctou_mode`!
+                    if ack.toctou_mode == MeshApprovalToctouMode::WorkspaceFiles
+                        && raw_wire_val.get("closure_toctou_verified") == Some(&Value::Bool(true))
+                    {
+                        return fail_decide_ack(
+                            &mut state,
+                            prev_ledger,
+                            prev_tx_provenance,
+                            prev_pending,
+                            prev_paired,
+                            prev_tier,
+                            "dishonest /decide response: unauthenticated closure_toctou_verified=true on workspace_files TOCTOU mode"
+                                .to_string(),
+                        );
+                    }
+                    ack.workspace_toctou_verified =
+                        ack.toctou_mode == MeshApprovalToctouMode::WorkspaceFiles;
+                    ack.closure_toctou_verified =
+                        ack.toctou_mode == MeshApprovalToctouMode::Closure;
+
+                    // Clean up consumed pending decision & cached approval card after verified ack (`:7139`)!
+                    verified_decide_challenge_nonce = pending_exp_opt
+                        .as_ref()
+                        .map(|p| p.challenge_nonce.clone())
+                        .filter(|s| !s.is_empty());
+                    state.pending_remote_decisions.remove(exp_approval_id);
+                    state.verified_approval_cards.remove(exp_approval_id);
+                    verified_decide_ack = Some(ack);
+                }
+                Err(detail) => {
+                    return fail_decide_ack(
+                        &mut state,
+                        prev_ledger,
+                        prev_tx_provenance,
+                        prev_pending,
+                        prev_paired,
+                        prev_tier,
+                        detail,
+                    );
                 }
             }
         }
 
-        if let Err(err) = state.vault.save_privacy_ledger(&state.ledger) {
+        if let Err(err) = state
+            .vault
+            .save_privacy_ledger(&state.ledger)
+            .and_then(|()| save_tx_accounting_provenance(&state.vault, &state.tx_provenance))
+        {
             state.ledger = prev_ledger;
+            state.tx_provenance = prev_tx_provenance;
             state.pending_pairing_session = prev_pending;
             state.paired_mesh_session = prev_paired;
             state.active_tier = prev_tier;
+            let _ = save_tx_accounting_provenance(&state.vault, &state.tx_provenance);
             if let Some(ref old_sess) = prev_vault_sess {
                 let _ = state.vault.save_paired_mesh_session(old_sess);
             } else {
@@ -4622,11 +6450,26 @@ pub unsafe extern "C" fn sw_mobile_record_network_outcome(
             "whole_app_zero_egress_verified": state.ledger.whole_app_zero_egress_verified,
             "os_socket_measurement_state": state.ledger.os_socket_measurement_state,
             "tx_accounting_basis": state.ledger.tx_accounting_basis,
+            "sample_tx_accounting_basis": sample_basis,
+            "measured_tx_bytes": state.tx_provenance.measured_tx_bytes,
+            "estimated_tx_bytes": state.tx_provenance.estimated_tx_bytes,
+            "measured_rx_bytes": state.tx_provenance.measured_rx_bytes,
+            "estimated_rx_bytes": state.tx_provenance.estimated_rx_bytes,
             "strict_snapshot": strict_snapshot,
             "ledger": state.ledger,
         });
+        if let (Some(verified_cards), Some(obj)) =
+            (approval_cards_verified_opt, resp.as_object_mut())
+        {
+            obj.insert("approval_cards_verified".to_string(), json!(verified_cards));
+            obj.insert("signature_verified".to_string(), json!(verified_cards));
+        }
         if let (Some(ack), Some(obj)) = (verified_decide_ack, resp.as_object_mut()) {
             obj.insert("decide_ack_verified".to_string(), json!(true));
+            obj.insert(
+                "desktop_signature_verified".to_string(),
+                json!(ack.desktop_signature_verified),
+            );
             obj.insert(
                 "idempotent_replay".to_string(),
                 json!(ack.idempotent_replay),
@@ -4647,6 +6490,9 @@ pub unsafe extern "C" fn sw_mobile_record_network_outcome(
                 "server_commit_timestamp_ms".to_string(),
                 json!(ack.server_commit_timestamp_ms),
             );
+            if let Some(nonce) = verified_decide_challenge_nonce {
+                obj.insert("biometric_challenge_nonce".to_string(), json!(nonce));
+            }
         }
         Ok(resp)
     })
@@ -5018,6 +6864,13 @@ struct FfiMeshApprovalDecisionInput {
     biometric_p256_sig_der_hex: Option<String>,
     #[serde(default)]
     biometric_p256_sig_raw_hex: Option<String>,
+    /// Optional polled `PendingApprovalCard` JSON object/string verified against the enrolled desktop root (`CM-1`).
+    #[serde(default, alias = "pending_approval_card", alias = "approval_card")]
+    approval_card_json: Option<Value>,
+    #[serde(default, alias = "card_signature_hex")]
+    approval_card_signature_hex: Option<String>,
+    #[serde(default)]
+    approval_card_signature_verified: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -5050,6 +6903,16 @@ struct FfiNetworkOutcomeInput {
     lan_bytes_sent: Option<u64>,
     #[serde(default)]
     lan_bytes_received: Option<u64>,
+    #[serde(default)]
+    tx_accounting_basis: Option<TxAccountingBasis>,
+    #[serde(default)]
+    measured_tx_bytes: Option<u64>,
+    #[serde(default)]
+    estimated_tx_bytes: Option<u64>,
+    #[serde(default)]
+    measured_rx_bytes: Option<u64>,
+    #[serde(default)]
+    estimated_rx_bytes: Option<u64>,
     #[serde(default)]
     blocked: bool,
     #[serde(default)]
@@ -5090,6 +6953,10 @@ struct FfiNetworkOutcomeInput {
     expected_decision: Option<String>,
     #[serde(default)]
     expected_payload_sha256: Option<String>,
+    #[serde(default, alias = "pending_approval_card", alias = "approval_card")]
+    approval_card_json: Option<Value>,
+    #[serde(default, alias = "pending_approval_cards", alias = "approval_cards")]
+    approval_cards_json: Option<Value>,
 }
 
 fn classify_outcome_purpose(raw: Option<&str>) -> EgressPurpose {
@@ -5630,19 +7497,26 @@ pub unsafe extern "C" fn sw_mobile_pair_lan_node(
                 }
             };
 
-            let (bio_uncompressed, root_uncompressed) =
-                match candidate_proof.verify_for_device(device_id, platform) {
-                    Ok(pair) => pair,
-                    Err(reason) => {
-                        state.ledger.consent_blocks = state.ledger.consent_blocks.saturating_add(1);
-                        let _ = state.vault.save_privacy_ledger(&state.ledger);
-                        return Ok(json!({
-                            "ok": false,
-                            "error": "biometric_hardware_attestation_required",
-                            "detail": reason,
-                        }));
-                    }
-                };
+            let now_unix_secs = (ts_ms / 1_000).min(i64::MAX as u64) as i64;
+            let verified_platform_att = match verify_hardware_attestation_with_enrolled_roots(
+                &state.vault,
+                &candidate_proof,
+                device_id,
+                platform,
+                now_unix_secs,
+            ) {
+                Ok(v) => v,
+                Err(reason) => {
+                    state.ledger.consent_blocks = state.ledger.consent_blocks.saturating_add(1);
+                    let _ = state.vault.save_privacy_ledger(&state.ledger);
+                    return Ok(json!({
+                        "ok": false,
+                        "error": "biometric_hardware_attestation_required",
+                        "detail": reason,
+                    }));
+                }
+            };
+            let bio_uncompressed = verified_platform_att.biometric_p256_uncompressed;
 
             // If caller also passed a separate top-level `biometric_pubkey_hex`, ensure it matches!
             if let Some(top_bpk) = input
@@ -5681,12 +7555,12 @@ pub unsafe extern "C" fn sw_mobile_pair_lan_node(
                 }
             }
 
-            let canonical_prov = candidate_proof
-                .canonical_provenance()
-                .unwrap_or("secure_enclave")
-                .to_string();
+            let canonical_prov = verified_platform_att.canonical_provenance.to_string();
             let canonical_bio_hex = hex_encode(&bio_uncompressed);
-            let canonical_root_hex = hex_encode(&root_uncompressed);
+            let canonical_root_hex = verified_platform_att
+                .root_p256_uncompressed
+                .map(|r| hex_encode(&r))
+                .unwrap_or_else(|| hex_encode(&verified_platform_att.root_spki_sha256));
             let canonical_proof = HardwareBiometricAttestationProof {
                 algorithm: BIOMETRIC_ALG_P256_ECDSA_SHA256.to_string(),
                 biometric_pubkey_hex: candidate_proof.biometric_pubkey_hex.clone(),
@@ -6008,6 +7882,15 @@ pub unsafe extern "C" fn sw_mobile_decide_remote_approval(
                 "detail": "vaulted biometric record lacks valid hardware key provenance",
             }));
         }
+        if !is_enrolled_biometric_root_trusted_in_vault(&state.vault, &enrolled_hw)? {
+            state.ledger.consent_blocks = state.ledger.consent_blocks.saturating_add(1);
+            let _ = state.vault.save_privacy_ledger(&state.ledger);
+            return Ok(json!({
+                "ok": false,
+                "error": "biometric_hardware_attestation_required",
+                "detail": "vaulted biometric key root is not enrolled in vault trusted attestation roots",
+            }));
+        }
 
         // P1 #5 Gate 3: Require an authoritative QR-pinned & desktop-ack-verified paired mesh session!
         let authoritative_sess = state
@@ -6114,10 +7997,229 @@ pub unsafe extern "C" fn sw_mobile_decide_remote_approval(
             }));
         };
 
-        let ts_ms = input
-            .timestamp_ms
-            .filter(|&v| v > 0)
-            .unwrap_or_else(now_ffi_unix_ms);
+        // CM-1 Gate 4: Verify that the approval card being decided is cryptographically
+        // signed by the enrolled desktop root (`paired_sess.desktop_public_key_hex`) and
+        // matches `(approval_id, payload_sha256, biometric_challenge_nonce)` — refusing
+        // `/decide` commit on unsigned, unauthenticated, or tampered approval cards!
+        let enrolled_desktop_pk = hex_decode_exact::<32>(&paired_sess.desktop_public_key_hex)
+            .map_err(|e| format!("corrupt paired desktop_public_key_hex: {e}"))?;
+        if input.approval_card_signature_verified == Some(false) {
+            state.ledger.consent_blocks = state.ledger.consent_blocks.saturating_add(1);
+            return Ok(json!({
+                "ok": false,
+                "error": "approval_card_unverified",
+                "signature_verified": false,
+                "detail": format!(
+                    "refusing /decide commit for unverified or rejected approval card '{approval_id}'"
+                ),
+            }));
+        }
+
+        let now_ms = now_ffi_unix_ms();
+        // Evict expired cached approval cards before checking cache or accepting new cards (`Mobile P2 #3`).
+        state.verified_approval_cards.retain(|_, c| {
+            c.expires_at_ms.is_none_or(|exp| exp > now_ms)
+                && now_ms.saturating_sub(c.created_at_ms) <= MAX_REMOTE_APPROVAL_CARD_AGE_MS
+        });
+
+        // Prevent decision replay on already-consumed `(approval_id, challenge_nonce)` pairs (`Mobile P2 #4`).
+        let replay_key = (approval_id.to_string(), challenge_nonce.clone());
+        if state.consumed_remote_decisions.contains(&replay_key) {
+            state.ledger.consent_blocks = state.ledger.consent_blocks.saturating_add(1);
+            let _ = state.vault.save_privacy_ledger(&state.ledger);
+            return Ok(json!({
+                "ok": false,
+                "error": "approval_decision_replayed",
+                "detail": format!(
+                    "remote approval decision for approval_id '{approval_id}' and challenge nonce '{challenge_nonce}' has already been consumed"
+                ),
+            }));
+        }
+
+        let verified_card_toctou_mode: MeshApprovalToctouMode;
+        if let Some(ref card_val) = input.approval_card_json {
+            let card_str = match card_val {
+                Value::String(s) => s.clone(),
+                other => serde_json::to_string(other)
+                    .map_err(|e| format!("failed serializing approval_card_json: {e}"))?,
+            };
+            match crate::ed25519_mesh::parse_and_verify_mesh_pending_approval_card_at(
+                &card_str,
+                Some(&enrolled_desktop_pk),
+                now_ms,
+            ) {
+                Ok(verified_card) => {
+                    if verified_card.approval_id != approval_id
+                        || !ct_eq(
+                            verified_card.payload_sha256.as_bytes(),
+                            payload_sha256.as_bytes(),
+                        )
+                        || verified_card.biometric_challenge_nonce != challenge_nonce
+                    {
+                        state.verified_approval_cards.remove(approval_id);
+                        state
+                            .unverified_approval_card_ids
+                            .insert(approval_id.to_string());
+                        state.ledger.consent_blocks = state.ledger.consent_blocks.saturating_add(1);
+                        return Ok(json!({
+                            "ok": false,
+                            "error": "approval_card_unverified",
+                            "signature_verified": false,
+                            "detail": "signed approval card fields do not match /decide request parameters",
+                        }));
+                    }
+                    if let Some(exp_ms) = verified_card.expires_at_ms {
+                        if exp_ms <= now_ms {
+                            state.verified_approval_cards.remove(approval_id);
+                            state.ledger.consent_blocks =
+                                state.ledger.consent_blocks.saturating_add(1);
+                            return Ok(json!({
+                                "ok": false,
+                                "error": "approval_card_expired",
+                                "signature_verified": false,
+                                "detail": format!(
+                                    "approval card '{approval_id}' expired (expires_at_ms={exp_ms} <= now_ms={now_ms})"
+                                ),
+                            }));
+                        }
+                    } else if now_ms.saturating_sub(verified_card.created_at_ms)
+                        > MAX_REMOTE_APPROVAL_CARD_AGE_MS
+                    {
+                        state.verified_approval_cards.remove(approval_id);
+                        state.ledger.consent_blocks = state.ledger.consent_blocks.saturating_add(1);
+                        return Ok(json!({
+                            "ok": false,
+                            "error": "approval_card_expired",
+                            "signature_verified": false,
+                            "detail": format!(
+                                "approval card '{approval_id}' exceeded maximum freshness window"
+                            ),
+                        }));
+                    }
+                    if verified_card.created_at_ms
+                        > now_ms.saturating_add(MAX_REMOTE_APPROVAL_CLOCK_SKEW_MS)
+                    {
+                        state.verified_approval_cards.remove(approval_id);
+                        state.ledger.consent_blocks = state.ledger.consent_blocks.saturating_add(1);
+                        return Ok(json!({
+                            "ok": false,
+                            "error": "approval_card_unverified",
+                            "signature_verified": false,
+                            "detail": "approval card created_at_ms exceeds bounded future clock skew",
+                        }));
+                    }
+                    verified_card_toctou_mode = verified_card.toctou_mode;
+                    state.unverified_approval_card_ids.remove(approval_id);
+                    state
+                        .verified_approval_cards
+                        .insert(approval_id.to_string(), verified_card);
+                }
+                Err(detail) => {
+                    let is_expired = detail.to_ascii_lowercase().contains("expired");
+                    state.verified_approval_cards.remove(approval_id);
+                    if !is_expired {
+                        state
+                            .unverified_approval_card_ids
+                            .insert(approval_id.to_string());
+                    }
+                    state.ledger.consent_blocks = state.ledger.consent_blocks.saturating_add(1);
+                    return Ok(json!({
+                        "ok": false,
+                        "error": if is_expired { "approval_card_expired" } else { "approval_card_unverified" },
+                        "signature_verified": false,
+                        "detail": detail,
+                    }));
+                }
+            }
+        } else if input
+            .approval_card_signature_hex
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            state.verified_approval_cards.remove(approval_id);
+            state
+                .unverified_approval_card_ids
+                .insert(approval_id.to_string());
+            state.ledger.consent_blocks = state.ledger.consent_blocks.saturating_add(1);
+            return Ok(json!({
+                "ok": false,
+                "error": "approval_card_unverified",
+                "signature_verified": false,
+                "detail": "truncated 6-field approval_card_signature_hex rejected: canonical 11-field signed approval_card_json is required",
+            }));
+        } else if state.unverified_approval_card_ids.contains(approval_id) {
+            state.ledger.consent_blocks = state.ledger.consent_blocks.saturating_add(1);
+            return Ok(json!({
+                "ok": false,
+                "error": "approval_card_unverified",
+                "signature_verified": false,
+                "detail": format!(
+                    "refusing /decide commit for unverified or rejected approval card '{approval_id}'"
+                ),
+            }));
+        } else if let Some(cached_card) = state.verified_approval_cards.get(approval_id).cloned() {
+            if let Some(exp_ms) = cached_card.expires_at_ms {
+                if exp_ms <= now_ms {
+                    state.verified_approval_cards.remove(approval_id);
+                    state.ledger.consent_blocks = state.ledger.consent_blocks.saturating_add(1);
+                    return Ok(json!({
+                        "ok": false,
+                        "error": "approval_card_expired",
+                        "signature_verified": false,
+                        "detail": format!("cached approval card '{approval_id}' expired"),
+                    }));
+                }
+            }
+            if !cached_card.signature_verified
+                || !ct_eq(
+                    cached_card.payload_sha256.as_bytes(),
+                    payload_sha256.as_bytes(),
+                )
+                || cached_card.biometric_challenge_nonce != challenge_nonce
+            {
+                state.ledger.consent_blocks = state.ledger.consent_blocks.saturating_add(1);
+                return Ok(json!({
+                    "ok": false,
+                    "error": "approval_card_unverified",
+                    "signature_verified": false,
+                    "detail": "cached verified approval card does not match /decide payload digest or challenge nonce",
+                }));
+            }
+            verified_card_toctou_mode = cached_card.toctou_mode;
+        } else {
+            state.ledger.consent_blocks = state.ledger.consent_blocks.saturating_add(1);
+            return Ok(json!({
+                "ok": false,
+                "error": "approval_card_unverified",
+                "signature_verified": false,
+                "detail": "refusing /decide commit on unverified approval card; verify desktop-signed approval card first",
+            }));
+        }
+
+        let ts_ms = match input.timestamp_ms {
+            Some(0) => {
+                state.ledger.consent_blocks = state.ledger.consent_blocks.saturating_add(1);
+                return Ok(json!({
+                    "ok": false,
+                    "error": "approval_timestamp_invalid",
+                    "detail": "remote approval timestamp_ms must be non-zero",
+                }));
+            }
+            Some(explicit_ts) => {
+                if explicit_ts.abs_diff(now_ms) > MAX_REMOTE_APPROVAL_CLOCK_SKEW_MS {
+                    state.ledger.consent_blocks = state.ledger.consent_blocks.saturating_add(1);
+                    return Ok(json!({
+                        "ok": false,
+                        "error": "approval_timestamp_invalid",
+                        "detail": format!(
+                            "remote approval timestamp_ms ({explicit_ts}) exceeds bounded clock skew (±{MAX_REMOTE_APPROVAL_CLOCK_SKEW_MS} ms around {now_ms})"
+                        ),
+                    }));
+                }
+                explicit_ts
+            }
+            None => now_ms,
+        };
 
         let bio_transcript = build_biometric_assertion_transcript(
             device_id,
@@ -6207,11 +8309,30 @@ pub unsafe extern "C" fn sw_mobile_decide_remote_approval(
             .vault
             .save_privacy_ledger(&state.ledger)
             .map_err(|e| format!("failed to persist privacy ledger: {e}"))?;
+        if state.consumed_remote_decisions.insert(replay_key.clone()) {
+            state.consumed_remote_decisions_order.push_back(replay_key);
+            while state.consumed_remote_decisions_order.len() > MAX_CONSUMED_REMOTE_DECISIONS {
+                if let Some(oldest) = state.consumed_remote_decisions_order.pop_front() {
+                    state.consumed_remote_decisions.remove(&oldest);
+                }
+            }
+        }
+        state.pending_remote_decisions.insert(
+            approval_id.to_string(),
+            PendingRemoteDecisionExpectation {
+                decision: canonical_decision.to_string(),
+                payload_sha256: payload_sha256.clone(),
+                challenge_nonce: challenge_nonce.clone(),
+                card_toctou_mode: verified_card_toctou_mode,
+                decided_at_ms: ts_ms,
+            },
+        );
 
         Ok(json!({
             "ok": true,
             "approval_id": approval_id,
             "decision": canonical_decision,
+            "approval_card_signature_verified": true,
             "biometric_modality": modality,
             "biometric_key_algorithm": BIOMETRIC_ALG_P256_ECDSA_SHA256,
             "key_provenance": enrolled_hw.key_provenance,
@@ -7509,10 +9630,13 @@ pub unsafe extern "C" fn sw_mobile_health_wipe_all_json(
         let _ = state.social_airlock.panic_revoke_and_wipe();
         state.user_prefs.clear_in_memory();
         state.local_triggers.clear_in_memory();
-        state.pending_biometric_intents.clear();
+        state.biometric_challenges.clear();
+        state.pending_biometric_meta.clear();
+        state.verified_biometric_grants.clear();
         state.pending_pairing_session = None;
         state.paired_mesh_session = None;
-        state.last_chain_snapshot = None;
+        state.chain_snapshots.clear();
+        state.last_chain_snapshot_id = None;
         state.kv_cache_warm = false;
         state.active_model_loaded = false;
         state.refresh_neural_caches();
@@ -8518,19 +10642,41 @@ pub unsafe extern "C" fn sw_mobile_apply_clarification_json(
             .ok_or_else(|| format!("unknown clarification domain '{domain_raw}'"))?;
         let choice_id = read_c_str(choice_id_utf8)?;
 
-        let mut bundle = state.vault.load_bundle(app_id).map_err(|e| e.to_string())?;
-        let receipt = apply_clarification_choice(&mut bundle, domain, choice_id)
-            .map_err(|e| e.to_string())?;
-        validate_micro_app_bundle(&bundle, state.ledger.privacy_mode).map_err(|e| e.to_string())?;
-        let saved = state
-            .vault
-            .put_or_upgrade_bundle(bundle, state.ledger.privacy_mode)
-            .map_err(|e| e.to_string())?;
+        let saved = {
+            let _vault_tx = state
+                .vault
+                .begin_whole_vault_transaction(true)
+                .map_err(|e| e.to_string())?;
+            let prev_env = state
+                .vault
+                .load_bundle_envelope(app_id)
+                .map_err(|e| e.to_string())?;
+            let prev_rev = prev_env.effective_revision();
+            let prev_ver = prev_env.version;
+            let mut bundle = prev_env.bundle;
+            let receipt = apply_clarification_choice(&mut bundle, domain, choice_id)
+                .map_err(|e| e.to_string())?;
+            bundle.version = prev_ver.saturating_add(1);
+            validate_micro_app_bundle(&bundle, state.ledger.privacy_mode)
+                .map_err(|e| e.to_string())?;
+            state
+                .vault
+                .save_bundle_cas_with_mode(&bundle, state.ledger.privacy_mode, Some(prev_rev))
+                .map_err(|e| e.to_string())?;
+            let new_gen = state
+                ._op_guard
+                .inner
+                .op_generation
+                .fetch_add(1, Ordering::SeqCst)
+                .saturating_add(1);
+            (receipt, bundle, new_gen)
+        };
 
         Ok(json!({
             "ok": true,
-            "receipt": receipt,
-            "bundle": saved,
+            "op_generation": saved.2,
+            "receipt": saved.0,
+            "bundle": saved.1,
             "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
             "egress_cloud_bytes": state.ledger.cloud_bytes_sent,
         }))
@@ -8843,9 +10989,34 @@ pub unsafe extern "C" fn sw_mobile_pq_export_recovery_key_json(
     handle: *mut SwMobileHandle,
 ) -> *mut c_char {
     json_ffi_boundary(|| {
-        let state = lock_handle(handle)?;
-        let (identity, _) =
-            PqIdentityMaterial::load_or_create_in_vault(&state.vault).map_err(|e| e.to_string())?;
+        let mut state = lock_handle(handle)?;
+        let existing_opt =
+            PqIdentityMaterial::load_existing_in_vault(&state.vault).map_err(|e| e.to_string())?;
+        let current_fp_tag = existing_opt
+            .as_ref()
+            .map(|id| id.public().recovery_fingerprint_hex.as_str())
+            .unwrap_or("unprovisioned");
+        let payload_sha256 = compute_ffi_biometric_payload_sha256(&format!(
+            "pq_export_recovery_key:{current_fp_tag}"
+        ));
+        let biometric_receipt = match authorize_or_issue_biometric_challenge(
+            &mut state,
+            "pq_export_recovery_key",
+            &payload_sha256,
+            Some(current_fp_tag),
+            None,
+        ) {
+            Ok(r) => r,
+            Err(denied_json) => return Ok(denied_json),
+        };
+        let identity = match existing_opt {
+            Some(id) => id,
+            None => {
+                let (id, _) = PqIdentityMaterial::load_or_create_in_vault(&state.vault)
+                    .map_err(|e| e.to_string())?;
+                id
+            }
+        };
         let swpq = identity.export_swpq_recovery_key();
         Ok(json!({
             "ok": true,
@@ -8853,6 +11024,7 @@ pub unsafe extern "C" fn sw_mobile_pq_export_recovery_key_json(
             "recovery_fingerprint_hex": identity.public().recovery_fingerprint_hex,
             "kem_public_key_sha256": identity.public().kem_public_key_sha256,
             "dsa_public_key_sha256": identity.public().dsa_public_key_sha256,
+            "biometric_receipt": biometric_receipt,
             "cloud_egress_bytes": 0,
             "egress_cloud_bytes": 0,
         }))
@@ -8893,14 +11065,75 @@ pub unsafe extern "C" fn sw_mobile_pq_recover_identity_json(
     swpq_key_utf8: *const c_char,
 ) -> *mut c_char {
     json_ffi_boundary(|| {
-        let state = lock_handle(handle)?;
-        let key_str = read_c_str(swpq_key_utf8)?;
-        let identity = PqIdentityMaterial::recover_into_vault(&state.vault, key_str)
-            .map_err(|e| e.to_string())?;
+        let mut state = lock_handle(handle)?;
+        let raw_arg = read_c_str(swpq_key_utf8)?.trim();
+        let (swpq_key, inline_proof_opt): (Zeroizing<String>, Option<BiometricApprovalProof>) =
+            if raw_arg.starts_with('{') {
+                let parsed: Value = serde_json::from_str(raw_arg)
+                    .map_err(|e| format!("invalid pq_recover_identity JSON envelope: {e}"))?;
+                let key_field = parsed
+                    .get("swpq_key")
+                    .or_else(|| parsed.get("recovery_key_swpq1"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        "pq_recover_identity JSON envelope missing 'swpq_key'".to_string()
+                    })?;
+                let proof_opt = match parsed
+                    .get("biometric_proof")
+                    .or_else(|| parsed.get("biometric_receipt"))
+                {
+                    Some(v) if !v.is_null() => Some(
+                        serde_json::from_value::<BiometricApprovalProof>(v.clone())
+                            .map_err(|e| format!("invalid BiometricApprovalProof JSON: {e}"))?,
+                    ),
+                    _ => None,
+                };
+                (Zeroizing::new(key_field.to_string()), proof_opt)
+            } else {
+                (Zeroizing::new(raw_arg.to_string()), None)
+            };
+
+        // Validate recovery key checksum and derive target public fingerprint in memory
+        // BEFORE issuing/verifying biometric receipt so invalid keys never touch vault state.
+        let candidate_identity =
+            PqIdentityMaterial::from_swpq_recovery_key(&swpq_key).map_err(|e| e.to_string())?;
+        let prev_fp = PqIdentityMaterial::load_existing_in_vault(&state.vault)
+            .map_err(|e| e.to_string())?
+            .map(|id| id.public().recovery_fingerprint_hex.clone());
+        let target_fp = candidate_identity.public().recovery_fingerprint_hex.clone();
+        let payload_sha256 = compute_ffi_biometric_payload_sha256(&format!(
+            "pq_recover_identity:{}:{target_fp}",
+            prev_fp.as_deref().unwrap_or("none")
+        ));
+
+        let biometric_receipt = match authorize_or_issue_biometric_challenge(
+            &mut state,
+            "pq_recover_identity",
+            &payload_sha256,
+            Some(&target_fp),
+            inline_proof_opt.as_ref(),
+        ) {
+            Ok(r) => r,
+            Err(denied_json) => return Ok(denied_json),
+        };
+
+        let identity =
+            PqIdentityMaterial::recover_into_vault_cas(&state.vault, &swpq_key, prev_fp.as_deref())
+                .map_err(|e| e.to_string())?;
+        let op_generation = state
+            ._op_guard
+            .inner
+            .op_generation
+            .fetch_add(1, Ordering::SeqCst)
+            .saturating_add(1);
         Ok(json!({
             "ok": true,
             "recovered": true,
+            "op_generation": op_generation,
             "identity": identity.public(),
+            "biometric_receipt": biometric_receipt,
             "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
             "egress_cloud_bytes": 0,
         }))
@@ -9018,8 +11251,11 @@ pub unsafe extern "C" fn sw_mobile_pq_open_backup_json(
         let raw_env = read_c_str(envelope_json_utf8)?;
         let envelope: PqPortableBackupEnvelope = serde_json::from_str(raw_env)
             .map_err(|e| format!("invalid SWMV v2 backup envelope JSON: {e}"))?;
-        let (identity, _) =
-            PqIdentityMaterial::load_or_create_in_vault(&state.vault).map_err(|e| e.to_string())?;
+        let identity = PqIdentityMaterial::load_existing_in_vault(&state.vault)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| {
+                "no post-quantum identity is provisioned in this vault; refusing to create a new identity during read-only SWMV v2 backup decryption".to_string()
+            })?;
         let plain_bytes = open_portable_backup(&identity, &envelope).map_err(|e| e.to_string())?;
         let plaintext = String::from_utf8(plain_bytes.to_vec())
             .map_err(|_| "decrypted SWMV v2 payload is not valid UTF-8".to_string())?;
@@ -9043,13 +11279,42 @@ pub unsafe extern "C" fn sw_mobile_pq_shred_identity_json(
 ) -> *mut c_char {
     json_ffi_boundary(|| {
         let mut state = lock_handle(handle)?;
+        let prev_fp = PqIdentityMaterial::load_existing_in_vault(&state.vault)
+            .map_err(|e| e.to_string())?
+            .map(|id| id.public().recovery_fingerprint_hex.clone());
+        let target_tag = prev_fp.as_deref().unwrap_or("none");
+        let payload_sha256 =
+            compute_ffi_biometric_payload_sha256(&format!("pq_shred_identity:{target_tag}"));
+        let biometric_receipt = match authorize_or_issue_biometric_challenge(
+            &mut state,
+            "pq_shred_identity",
+            &payload_sha256,
+            Some(target_tag),
+            None,
+        ) {
+            Ok(r) => r,
+            Err(denied_json) => return Ok(denied_json),
+        };
+
         let social_wipe = state.social_airlock.panic_revoke_and_wipe();
-        state.pending_biometric_intents.clear();
-        state.last_chain_snapshot = None;
+        state.biometric_challenges.clear();
+        state.pending_biometric_meta.clear();
+        state.verified_biometric_grants.clear();
+        state.chain_snapshots.clear();
+        state.last_chain_snapshot_id = None;
+        let _ = save_chain_journals(&state.vault, &state.chain_snapshots);
         let receipt = shred_pq_identity_in_vault(&state.vault).map_err(|e| e.to_string())?;
+        let op_generation = state
+            ._op_guard
+            .inner
+            .op_generation
+            .fetch_add(1, Ordering::SeqCst)
+            .saturating_add(1);
         Ok(json!({
             "ok": true,
+            "op_generation": op_generation,
             "receipt": receipt,
+            "biometric_receipt": biometric_receipt,
             "social_panic_wipe": social_wipe,
             "cloud_egress_bytes": 0,
             "egress_cloud_bytes": 0,
@@ -9334,6 +11599,7 @@ fn stream_chunks_unlocked(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn synthesize_and_persist_via_handle(
     op_guard: &ScopedFfiOpGuard,
     op_cancel: &RegisteredOpGuard<'_>,
@@ -9342,6 +11608,7 @@ fn synthesize_and_persist_via_handle(
     neural_override: Option<&str>,
     persist_strategy: PersistStrategy,
     token_cb: TokenCallback,
+    chain_journal_id: Option<&str>,
 ) -> Result<CommittedSynthesis, SynthesisError> {
     // Phase 1: Short snapshot lock + checkout of `MobileNeuralRuntime` so LFM3-1.7B synthesis
     // runs completely outside `state: Mutex` with direct per-op `cancel_flag` (`P0 #4` & `P1 #7`).
@@ -9349,6 +11616,7 @@ fn synthesize_and_persist_via_handle(
         privacy_mode,
         existing_bundle,
         existing_revision,
+        existing_bundle_sha256,
         pre_installed_versions,
         neural_checkout_opt,
     ) = {
@@ -9363,18 +11631,21 @@ fn synthesize_and_persist_via_handle(
         )
         .map_err(SynthesisError::Other)?;
         let privacy_mode = state.ledger.privacy_mode;
-        let mut pre_versions: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+        let mut pre_versions: BTreeMap<String, (u64, u64, String)> = BTreeMap::new();
         for id in state
             .vault
             .list_app_ids()
             .map_err(|e| SynthesisError::Other(e.to_string()))?
         {
             if let Ok(env) = state.vault.load_bundle_envelope(&id) {
-                pre_versions.insert(id, (env.version, env.effective_revision()));
+                pre_versions.insert(
+                    id,
+                    (env.version, env.effective_revision(), env.sha256_bundle),
+                );
             }
         }
 
-        let (existing_bundle, existing_revision) =
+        let (existing_bundle, existing_revision, existing_sha) =
             match target_app_id.map(str::trim).filter(|s| !s.is_empty()) {
                 Some(tid) => {
                     validate_app_id(tid).map_err(|e| SynthesisError::Other(e.to_string()))?;
@@ -9386,9 +11657,9 @@ fn synthesize_and_persist_via_handle(
                         return Err(SynthesisError::LayoutLocked(env.bundle.id));
                     }
                     let rev = env.effective_revision();
-                    (Some(env.bundle), Some(rev))
+                    (Some(env.bundle), Some(rev), Some(env.sha256_bundle))
                 }
-                None => (None, None),
+                None => (None, None, None),
             };
 
         let should_checkout_lfm3 = neural_override.is_none()
@@ -9409,6 +11680,7 @@ fn synthesize_and_persist_via_handle(
             privacy_mode,
             existing_bundle,
             existing_revision,
+            existing_sha,
             pre_versions,
             checkout,
         )
@@ -9543,8 +11815,9 @@ fn synthesize_and_persist_via_handle(
 
     stream_chunks_unlocked(&op_guard.inner, op_cancel, token_cb, &chunks)?;
 
-    // Phase 3: Re-acquire state mutex at commit time, verify `!destroying`, `!cancelled`,
-    // central execution policy, `layout_lock`, `op_generation`, and CAS `(expected_app_id, expected_version, expected_revision)`!
+    // Phase 3: Re-acquire state mutex AND exclusive `.vault.lock` transaction at commit time,
+    // verify `!destroying`, `!cancelled`, central execution policy, `layout_lock`, `op_generation`
+    // via atomic `compare_exchange`, and CAS `(expected_app_id, expected_version, expected_revision, expected_bundle_sha256)` (`§4.1` & `§2.4`)!
     let mut state = op_guard.lock_state().map_err(SynthesisError::Other)?;
     op_cancel.check_synthesis()?;
     enforce_central_execution_policy(
@@ -9555,70 +11828,168 @@ fn synthesize_and_persist_via_handle(
     .map_err(SynthesisError::Other)?;
 
     let expected_app_id = candidate_bundle.id.clone();
-    let (expected_version, expected_revision) = match (&existing_bundle, existing_revision) {
-        (Some(prev), rev) => (Some(prev.version), rev),
-        (None, _) => match pre_installed_versions.get(&expected_app_id).copied() {
-            Some((v, r)) => (Some(v), Some(r)),
-            None => (None, None),
-        },
-    };
-    let actual_env_pair = state
-        .vault
-        .load_bundle_envelope(&expected_app_id)
-        .ok()
-        .map(|env| (env.version, env.effective_revision()));
-    let actual_version = actual_env_pair.map(|(v, _)| v);
-    let actual_revision = actual_env_pair.map(|(_, r)| r);
+    let (expected_version, expected_revision, expected_sha256) =
+        match (&existing_bundle, existing_revision, &existing_bundle_sha256) {
+            (Some(prev), rev, sha) => (Some(prev.version), rev, sha.clone()),
+            (None, _, _) => match pre_installed_versions.get(&expected_app_id) {
+                Some((v, r, sha)) => (Some(*v), Some(*r), Some(sha.clone())),
+                None => (None, None, None),
+            },
+        };
 
-    if actual_version != expected_version
-        || actual_revision != expected_revision
-        || op_guard.inner.op_generation.load(Ordering::Acquire) != op_cancel.op_generation
-    {
-        return Err(SynthesisError::VersionConflict {
-            app_id: expected_app_id,
-            expected: expected_version,
-            actual: actual_version,
-        });
-    }
-
-    if is_layout_locked_app_id(&expected_app_id) && actual_version.is_some() {
-        return Err(SynthesisError::LayoutLocked(expected_app_id));
-    }
-
-    let persisted_id = if use_put_or_upgrade {
-        state
+    let (envelope, data, snapshot_versions, committed_op_generation) = {
+        let _vault_tx = state
             .vault
-            .put_or_upgrade_bundle(candidate_bundle, privacy_mode)
-            .map_err(|e| SynthesisError::Other(e.to_string()))?
-            .id
-    } else {
-        state
-            .vault
-            .save_bundle(&candidate_bundle, privacy_mode)
+            .begin_whole_vault_transaction(true)
             .map_err(|e| SynthesisError::Other(e.to_string()))?;
-        expected_app_id
+
+        let actual_env_opt = state.vault.load_bundle_envelope(&expected_app_id).ok();
+        let actual_version = actual_env_opt.as_ref().map(|env| env.version);
+        let actual_revision = actual_env_opt.as_ref().map(|env| env.effective_revision());
+        let sha_matches = match (&actual_env_opt, &expected_sha256) {
+            (Some(env), Some(exp_sha)) => ct_eq(env.sha256_bundle.as_bytes(), exp_sha.as_bytes()),
+            (None, None) => true,
+            _ => false,
+        };
+
+        if actual_version != expected_version
+            || actual_revision != expected_revision
+            || !sha_matches
+        {
+            return Err(SynthesisError::VersionConflict {
+                app_id: expected_app_id,
+                expected: expected_version,
+                actual: actual_version,
+            });
+        }
+
+        if is_layout_locked_app_id(&expected_app_id) && actual_version.is_some() {
+            return Err(SynthesisError::LayoutLocked(expected_app_id));
+        }
+
+        // Pre-journal `CreatedNew` vs `UpgradedExisting` BEFORE mutating `bundle.enc` when part of a chain (`§2.4`)!
+        if let Some(jid) = chain_journal_id {
+            if let Some(mut snap) = state.chain_snapshots.get(jid).cloned() {
+                if !snap.app_entries.contains_key(&expected_app_id) {
+                    let entry = if let Some(ref prior_env) = actual_env_opt {
+                        let prior_data = state
+                            .vault
+                            .load_data(&expected_app_id)
+                            .map_err(|e| SynthesisError::Other(e.to_string()))?;
+                        ChainAppRollbackEntry::UpgradedExisting {
+                            app_id: expected_app_id.clone(),
+                            prior_envelope: Box::new(prior_env.clone()),
+                            prior_data: Box::new(prior_data),
+                            expected_post_version: None,
+                            expected_post_revision: None,
+                            expected_post_bundle_sha256: None,
+                            expected_post_data_revision: None,
+                        }
+                    } else {
+                        ChainAppRollbackEntry::CreatedNew {
+                            app_id: expected_app_id.clone(),
+                            expected_post_version: None,
+                            expected_post_revision: None,
+                            expected_post_bundle_sha256: None,
+                            expected_post_data_revision: None,
+                        }
+                    };
+                    snap.app_entries.insert(expected_app_id.clone(), entry);
+                    snap.rebuild_targets();
+                    persist_chain_journal_entry(&mut state, snap).map_err(SynthesisError::Other)?;
+                }
+            }
+        }
+
+        // Atomically fence and advance `op_generation` right before CAS bundle persistence so
+        // concurrent lock-free cancellations or sibling commits cannot race past the check!
+        op_cancel.check_synthesis()?;
+        let next_op_gen = op_cancel.op_generation.saturating_add(1);
+        if op_guard
+            .inner
+            .op_generation
+            .compare_exchange(
+                op_cancel.op_generation,
+                next_op_gen,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_err()
+        {
+            return Err(SynthesisError::VersionConflict {
+                app_id: expected_app_id,
+                expected: expected_version,
+                actual: actual_version,
+            });
+        }
+
+        let persisted_id = if use_put_or_upgrade {
+            let mut upgraded_bundle = candidate_bundle;
+            if let Some(prev_ver) = expected_version {
+                upgraded_bundle.version = prev_ver.saturating_add(1);
+            } else if upgraded_bundle.version == 0 {
+                upgraded_bundle.version = 1;
+            }
+            validate_micro_app_bundle(&upgraded_bundle, privacy_mode)
+                .map_err(|e| SynthesisError::Other(e.to_string()))?;
+            state
+                .vault
+                .save_bundle_cas_with_mode(&upgraded_bundle, privacy_mode, expected_revision)
+                .map_err(|e| match e {
+                    VaultError::RevisionConflict { .. } | VaultError::VersionRegression { .. } => {
+                        SynthesisError::VersionConflict {
+                            app_id: expected_app_id.clone(),
+                            expected: expected_version,
+                            actual: actual_version,
+                        }
+                    }
+                    other => SynthesisError::Other(other.to_string()),
+                })?;
+            upgraded_bundle.id
+        } else {
+            state
+                .vault
+                .save_bundle_cas_with_mode(&candidate_bundle, privacy_mode, expected_revision)
+                .map_err(|e| match e {
+                    VaultError::RevisionConflict { .. } => SynthesisError::VersionConflict {
+                        app_id: expected_app_id.clone(),
+                        expected: expected_version,
+                        actual: actual_version,
+                    },
+                    other => SynthesisError::Other(other.to_string()),
+                })?;
+            expected_app_id
+        };
+
+        let envelope = state
+            .vault
+            .load_bundle_envelope(&persisted_id)
+            .map_err(|e| SynthesisError::Other(e.to_string()))?;
+        let data = state
+            .vault
+            .load_data(&persisted_id)
+            .map_err(|e| SynthesisError::Other(e.to_string()))?;
+        let snapshot_versions = state
+            .vault
+            .list_snapshot_versions(&persisted_id)
+            .map_err(|e| SynthesisError::Other(e.to_string()))?;
+
+        if let Some(jid) = chain_journal_id {
+            if let Some(mut snap) = state.chain_snapshots.get(jid).cloned() {
+                if let Some(entry) = snap.app_entries.get_mut(&persisted_id) {
+                    entry.set_expected_post(&envelope, &data);
+                }
+                snap.rebuild_targets();
+                persist_chain_journal_entry(&mut state, snap).map_err(SynthesisError::Other)?;
+            }
+        }
+
+        (envelope, data, snapshot_versions, next_op_gen)
     };
 
     state.kv_cache_warm = true;
-    let envelope = state
-        .vault
-        .load_bundle_envelope(&persisted_id)
-        .map_err(|e| SynthesisError::Other(e.to_string()))?;
-    let data = state
-        .vault
-        .load_data(&persisted_id)
-        .map_err(|e| SynthesisError::Other(e.to_string()))?;
-    let snapshot_versions = state
-        .vault
-        .list_snapshot_versions(&persisted_id)
-        .map_err(|e| SynthesisError::Other(e.to_string()))?;
     let active_persona = state.active_persona;
     let is_airgapped = state.ledger.is_airgapped();
-    let committed_op_generation = if envelope.bundle.version > 1 {
-        op_guard.inner.op_generation.fetch_add(1, Ordering::AcqRel) + 1
-    } else {
-        op_guard.inner.op_generation.load(Ordering::Acquire)
-    };
 
     Ok(CommittedSynthesis {
         envelope,
@@ -10382,9 +12753,14 @@ pub unsafe extern "C" fn sw_mobile_install_default_app_scaffold_json(
             hardware_adaptations =
                 crate::default_app_scaffolds::adapt_bundle_to_device_inventory(&mut bundle, inv);
             if !hardware_adaptations.is_empty() {
+                let prev_ver = bundle.version;
                 bundle = state
                     .vault
-                    .put_or_upgrade_bundle(bundle, PrivacyMode::SovereignDeviceOnly)
+                    .put_or_upgrade_bundle_cas(
+                        bundle,
+                        Some(prev_ver),
+                        PrivacyMode::SovereignDeviceOnly,
+                    )
                     .map_err(|e| e.to_string())?;
                 let store = state
                     .vault
@@ -10393,8 +12769,15 @@ pub unsafe extern "C" fn sw_mobile_install_default_app_scaffold_json(
                 rendered_state = render_app_state(&bundle, &store, None, None);
             }
         }
+        let op_generation = state
+            ._op_guard
+            .inner
+            .op_generation
+            .fetch_add(1, Ordering::SeqCst)
+            .saturating_add(1);
         Ok(json!({
             "ok": true,
+            "op_generation": op_generation,
             "scaffold_id": bundle.id,
             "active_pathways": crate::default_app_scaffolds::active_pathways_on_bundle(&bundle),
             "hardware_adaptations": hardware_adaptations,
@@ -10436,9 +12819,14 @@ pub unsafe extern "C" fn sw_mobile_evolve_default_app_pathway_json(
                 inv,
             );
             if !hardware_adaptations.is_empty() {
+                let prev_ver = receipt.bundle.version;
                 receipt.bundle = state
                     .vault
-                    .put_or_upgrade_bundle(receipt.bundle, PrivacyMode::SovereignDeviceOnly)
+                    .put_or_upgrade_bundle_cas(
+                        receipt.bundle,
+                        Some(prev_ver),
+                        PrivacyMode::SovereignDeviceOnly,
+                    )
                     .map_err(|e| e.to_string())?;
                 receipt.new_version = receipt.bundle.version;
                 let store = state
@@ -10448,8 +12836,15 @@ pub unsafe extern "C" fn sw_mobile_evolve_default_app_pathway_json(
                 receipt.rendered_state = render_app_state(&receipt.bundle, &store, None, None);
             }
         }
+        let op_generation = state
+            ._op_guard
+            .inner
+            .op_generation
+            .fetch_add(1, Ordering::SeqCst)
+            .saturating_add(1);
         Ok(json!({
             "ok": true,
+            "op_generation": op_generation,
             "scaffold_id": receipt.scaffold_id,
             "pathway_id": receipt.pathway_id,
             "pathway_title": receipt.pathway_title,
@@ -10521,8 +12916,15 @@ pub unsafe extern "C" fn sw_mobile_edit_micro_app_direct_json(
             &patch,
         )
         .map_err(|e| e.to_string())?;
+        let op_generation = state
+            ._op_guard
+            .inner
+            .op_generation
+            .fetch_add(1, Ordering::SeqCst)
+            .saturating_add(1);
         Ok(json!({
             "ok": true,
+            "op_generation": op_generation,
             "app_id": receipt.app_id,
             "previous_version": receipt.previous_version,
             "new_version": receipt.new_version,
@@ -10963,13 +13365,11 @@ pub unsafe extern "C" fn sw_mobile_confirm_export_encrypted_backup_json(
     biometric_proof_json_utf8: *const c_char,
 ) -> *mut c_char {
     json_ffi_boundary(|| {
-        let state = lock_handle(handle)?;
+        let mut state = lock_handle(handle)?;
         let req_raw = read_c_str(request_json_utf8)?;
-        let proof_raw = read_c_str(biometric_proof_json_utf8)?;
+        let proof_raw_opt = read_optional_c_str(biometric_proof_json_utf8)?;
         let req: Value = serde_json::from_str(req_raw)
             .map_err(|e| format!("invalid backup request JSON: {e}"))?;
-        let proof: crate::pq_identity::BiometricApprovalProof = serde_json::from_str(proof_raw)
-            .map_err(|e| format!("invalid BiometricApprovalProof JSON: {e}"))?;
 
         let scope = match req
             .get("scope")
@@ -11001,11 +13401,138 @@ pub unsafe extern "C" fn sw_mobile_confirm_export_encrypted_backup_json(
             .filter(|s| !s.trim().is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| format!("swbk_{}", current_unix_ms() / 1000));
-        let now_unix = current_unix_ms() / 1000;
-        let expected_nonce = req
+        let now_ms = current_unix_ms();
+        let now_unix = now_ms / 1000;
+
+        let trimmed_proof_raw = proof_raw_opt.map(str::trim).unwrap_or("");
+        if trimmed_proof_raw.is_empty()
+            || trimmed_proof_raw == "{}"
+            || trimmed_proof_raw.eq_ignore_ascii_case("null")
+        {
+            // Issue a core-tracked CSPRNG single-use preview challenge bound to this exact backup digest
+            // and fail closed with `"biometric_receipt_required"` (ZERO backup files written!).
+            let issued_nonce = BiometricIntentChallengeStore::generate_csprng_nonce();
+            let preview = crate::vault_backup::prepare_export_backup_preview_with_destination(
+                &state.vault,
+                scope,
+                app_id,
+                include_prefs,
+                destination,
+                now_unix,
+                &issued_nonce,
+            )
+            .map_err(|e| e.to_string())?;
+            let ch = state.biometric_challenges.insert_challenge_with_nonce(
+                issued_nonce.clone(),
+                "export_encrypted_backup",
+                &preview.intent_sha256,
+                app_id,
+                now_ms,
+                BIOMETRIC_CHALLENGE_TTL_MS,
+            );
+            state.pending_biometric_meta.insert(
+                issued_nonce,
+                PendingBiometricIntentMeta {
+                    tool: "export_encrypted_backup".to_string(),
+                    op: "export_backup".to_string(),
+                    target: app_id.map(str::to_string),
+                },
+            );
+            let biometric_key_enrolled = load_pinned_enrolled_biometric_key(&state.vault).is_ok();
+            return Ok(json!({
+                "ok": false,
+                "error_code": "biometric_receipt_required",
+                "error": "cryptographically signed enrolled-key biometric receipt required before sealing encrypted backup",
+                "intent_kind": "export_encrypted_backup",
+                "confirmation_nonce": ch.challenge_nonce,
+                "challenge_nonce": ch.challenge_nonce,
+                "payload_sha256": preview.intent_sha256,
+                "intent_sha256": preview.intent_sha256,
+                "issued_at_ms": ch.issued_at_ms,
+                "expires_at_ms": ch.expires_at_ms,
+                "biometric_key_enrolled": biometric_key_enrolled,
+                "requires_biometric_hsm": true,
+                "dry_run_manifest_preview": preview,
+                "cloud_egress_bytes": 0,
+            }));
+        }
+
+        let proof: BiometricApprovalProof = match serde_json::from_str(trimmed_proof_raw) {
+            Ok(p) => p,
+            Err(e) => {
+                return Ok(json!({
+                    "ok": false,
+                    "error_code": "biometric_signature_invalid",
+                    "error": format!("invalid BiometricApprovalProof JSON: {e}"),
+                    "cloud_egress_bytes": 0,
+                }));
+            }
+        };
+
+        // Mobile P2 #6 (`:11940`): Require core-issued preview `confirmation_nonce` in request;
+        // NEVER default `expected_nonce` to `proof.challenge_nonce`!
+        let Some(expected_nonce) = req
             .get("confirmation_nonce")
             .and_then(Value::as_str)
-            .unwrap_or(&proof.challenge_nonce);
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(json!({
+                "ok": false,
+                "error_code": "biometric_nonce_not_issued",
+                "error": "backup confirmation request missing required core-issued 'confirmation_nonce'",
+                "cloud_egress_bytes": 0,
+            }));
+        };
+
+        let expected_intent_sha256 = crate::vault_backup::compute_backup_intent_sha256(
+            scope,
+            if scope == crate::vault_backup::BackupScope::AppId {
+                app_id
+            } else {
+                None
+            },
+            include_prefs,
+            destination,
+            expected_nonce,
+        );
+
+        let enrolled_key = match load_pinned_enrolled_biometric_key(&state.vault) {
+            Ok(k) => k,
+            Err((code, reason)) => {
+                return Ok(json!({
+                    "ok": false,
+                    "error_code": code,
+                    "error": reason,
+                    "cloud_egress_bytes": 0,
+                }));
+            }
+        };
+
+        let verified_receipt = match proof.validate_for_enrolled_intent(
+            &enrolled_key,
+            "export_encrypted_backup",
+            &mut state.biometric_challenges,
+            expected_nonce,
+            &expected_intent_sha256,
+            now_ms,
+            BIOMETRIC_RECEIPT_MAX_AGE_MS,
+        ) {
+            Ok(r) => {
+                state.pending_biometric_meta.remove(expected_nonce);
+                r
+            }
+            Err(err) => {
+                return Ok(json!({
+                    "ok": false,
+                    "error_code": err
+                        .biometric_error_code()
+                        .unwrap_or("biometric_signature_invalid"),
+                    "error": err.to_string(),
+                    "cloud_egress_bytes": 0,
+                }));
+            }
+        };
 
         let (pq_identity, _) =
             crate::pq_identity::PqIdentityMaterial::load_or_create_in_vault(&state.vault)
@@ -11026,6 +13553,7 @@ pub unsafe extern "C" fn sw_mobile_confirm_export_encrypted_backup_json(
         Ok(json!({
             "ok": true,
             "receipt": receipt,
+            "biometric_receipt": verified_receipt,
             "cloud_egress_bytes": 0,
         }))
     })
@@ -11086,9 +13614,41 @@ pub unsafe extern "C" fn sw_mobile_pq_split_shamir_json(
     total_n: u8,
 ) -> *mut c_char {
     json_ffi_boundary(|| {
-        let state = lock_handle(handle)?;
-        let (id, _) = crate::pq_identity::PqIdentityMaterial::load_or_create_in_vault(&state.vault)
-            .map_err(|e| e.to_string())?;
+        if !(2..=7).contains(&total_n) || threshold_m < 2 || threshold_m > total_n {
+            return Err(format!(
+                "invalid Shamir M-of-N parameters: {threshold_m}-of-{total_n} (expected 2 <= M <= N <= 7)"
+            ));
+        }
+        let mut state = lock_handle(handle)?;
+        let existing_opt =
+            crate::pq_identity::PqIdentityMaterial::load_existing_in_vault(&state.vault)
+                .map_err(|e| e.to_string())?;
+        let fp_tag = existing_opt
+            .as_ref()
+            .map(|id| id.public().recovery_fingerprint_hex.as_str())
+            .unwrap_or("unprovisioned");
+        let payload_sha256 = compute_ffi_biometric_payload_sha256(&format!(
+            "pq_split_shamir:{fp_tag}:{threshold_m}:{total_n}"
+        ));
+        let biometric_receipt = match authorize_or_issue_biometric_challenge(
+            &mut state,
+            "pq_split_shamir",
+            &payload_sha256,
+            Some(fp_tag),
+            None,
+        ) {
+            Ok(r) => r,
+            Err(denied_json) => return Ok(denied_json),
+        };
+        let id = match existing_opt {
+            Some(existing) => existing,
+            None => {
+                let (created, _) =
+                    crate::pq_identity::PqIdentityMaterial::load_or_create_in_vault(&state.vault)
+                        .map_err(|e| e.to_string())?;
+                created
+            }
+        };
         let swpq = id.export_swpq_recovery_key();
         let root =
             crate::pq_identity::decode_swpq_recovery_key(&swpq).map_err(|e| e.to_string())?;
@@ -11097,6 +13657,7 @@ pub unsafe extern "C" fn sw_mobile_pq_split_shamir_json(
         Ok(json!({
             "ok": true,
             "kit": kit,
+            "biometric_receipt": biometric_receipt,
             "cloud_egress_bytes": 0,
         }))
     })
@@ -11140,24 +13701,73 @@ pub unsafe extern "C" fn sw_mobile_pq_reconstruct_shamir_json(
     persist_to_vault: bool,
 ) -> *mut c_char {
     json_ffi_boundary(|| {
-        let state = lock_handle(handle)?;
-        let raw = read_c_str(shares_json_array_utf8)?;
-        let shares: Vec<String> = serde_json::from_str(raw)
-            .map_err(|e| format!("invalid Shamir shares JSON array: {e}"))?;
+        let mut state = lock_handle(handle)?;
+        let raw = read_c_str(shares_json_array_utf8)?.trim();
+        let (shares, inline_proof_opt): (Vec<String>, Option<BiometricApprovalProof>) =
+            if raw.starts_with('{') {
+                let env: Value = serde_json::from_str(raw)
+                    .map_err(|e| format!("invalid Shamir reconstruct JSON object: {e}"))?;
+                let arr_val = env.get("shares").cloned().ok_or_else(|| {
+                    "Shamir reconstruct JSON object missing 'shares' array".to_string()
+                })?;
+                let shares: Vec<String> = serde_json::from_value(arr_val)
+                    .map_err(|e| format!("invalid Shamir shares JSON array: {e}"))?;
+                let proof_opt = match env
+                    .get("biometric_proof")
+                    .or_else(|| env.get("biometric_receipt"))
+                {
+                    Some(v) if !v.is_null() => Some(
+                        serde_json::from_value::<BiometricApprovalProof>(v.clone())
+                            .map_err(|e| format!("invalid BiometricApprovalProof JSON: {e}"))?,
+                    ),
+                    _ => None,
+                };
+                (shares, proof_opt)
+            } else {
+                let shares: Vec<String> = serde_json::from_str(raw)
+                    .map_err(|e| format!("invalid Shamir shares JSON array: {e}"))?;
+                (shares, None)
+            };
         let refs: Vec<&str> = shares.iter().map(String::as_str).collect();
         let root = crate::pq_identity::reconstruct_swpq_from_shamir_shares(&refs)
             .map_err(|e| e.to_string())?;
         let identity = crate::pq_identity::PqIdentityMaterial::from_root_bytes(root)
             .map_err(|e| e.to_string())?;
+        let mut biometric_receipt_opt = None;
         if persist_to_vault {
+            let prev_fp = PqIdentityMaterial::load_existing_in_vault(&state.vault)
+                .map_err(|e| e.to_string())?
+                .map(|id| id.public().recovery_fingerprint_hex.clone());
+            let target_fp = identity.public().recovery_fingerprint_hex.clone();
+            let payload_sha256 = compute_ffi_biometric_payload_sha256(&format!(
+                "pq_recover_identity:{}:{target_fp}",
+                prev_fp.as_deref().unwrap_or("none")
+            ));
+            let receipt = match authorize_or_issue_biometric_challenge(
+                &mut state,
+                "pq_recover_identity",
+                &payload_sha256,
+                Some(&target_fp),
+                inline_proof_opt.as_ref(),
+            ) {
+                Ok(r) => r,
+                Err(denied_json) => return Ok(denied_json),
+            };
             identity
-                .persist_to_vault(&state.vault)
+                .persist_to_vault_cas(&state.vault, prev_fp.as_deref())
                 .map_err(|e| e.to_string())?;
+            state
+                ._op_guard
+                .inner
+                .op_generation
+                .fetch_add(1, Ordering::SeqCst);
+            biometric_receipt_opt = Some(receipt);
         }
         Ok(json!({
             "ok": true,
             "persisted": persist_to_vault,
             "identity": identity.public(),
+            "biometric_receipt": biometric_receipt_opt,
             "cloud_egress_bytes": 0,
         }))
     })
@@ -11178,12 +13788,23 @@ pub unsafe extern "C" fn sw_mobile_workspace_verify_pq_chain_json(
         let ws_id = read_c_str(workspace_id)?;
         let scm = WorkspaceScm::new(&state.vault);
         match scm.verify_commit_chain(ws_id) {
-            Ok(verification) => Ok(json!({
-                "ok": true,
-                "valid": verification.valid,
-                "verification": verification,
-                "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
-            })),
+            Ok(mut verification) => {
+                // Mobile P3 (`:12117`): Return `valid: false` when there are zero signed commits
+                // or any unsigned commit in the chain!
+                let all_commits_pq_signed = verification.commits_checked > 0
+                    && verification.pq_signed_commits == verification.commits_checked;
+                verification.valid = verification.valid && all_commits_pq_signed;
+                let unsigned_commits = verification
+                    .commits_checked
+                    .saturating_sub(verification.pq_signed_commits);
+                Ok(json!({
+                    "ok": true,
+                    "valid": verification.valid,
+                    "unsigned_commits": unsigned_commits,
+                    "verification": verification,
+                    "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+                }))
+            }
             Err(err) => Ok(json!({
                 "ok": false,
                 "valid": false,
@@ -11212,68 +13833,224 @@ pub unsafe extern "C" fn sw_mobile_confirm_biometric_intent_json(
         let nonce = read_c_str(confirmation_nonce_utf8)?.trim().to_string();
         let selected_option = read_optional_c_str(selected_option_utf8)?.map(str::to_string);
         let proof_raw = read_c_str(biometric_proof_json_utf8)?;
-        let proof: crate::pq_identity::BiometricApprovalProof = serde_json::from_str(proof_raw)
-            .map_err(|e| format!("invalid BiometricApprovalProof JSON: {e}"))?;
-        let now_unix = current_unix_ms() / 1000;
+        let now_ms = current_unix_ms();
 
-        // Prune expired pending intents (> 60s TTL).
-        state
-            .pending_biometric_intents
-            .retain(|_, v| now_unix.saturating_sub(v.created_at_unix) <= 60);
+        // Air-gapped attested hardware biometric key enrollment ceremony (requires enrolled root!).
+        if nonce == "enroll_hardware_biometric" {
+            let enroll_val: Value = serde_json::from_str(proof_raw)
+                .map_err(|e| format!("invalid biometric enrollment JSON: {e}"))?;
+            let dev_id = enroll_val
+                .get("device_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("sovereign-local-device")
+                .to_string();
+            let platform = enroll_val
+                .get("platform")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("mobile")
+                .to_string();
+            let hw_val = enroll_val
+                .get("hardware_attestation")
+                .cloned()
+                .unwrap_or(enroll_val);
+            let hw_proof: HardwareBiometricAttestationProof = serde_json::from_value(hw_val)
+                .map_err(|e| format!("invalid HardwareBiometricAttestationProof JSON: {e}"))?;
+            let verified = match verify_hardware_attestation_with_enrolled_roots(
+                &state.vault,
+                &hw_proof,
+                &dev_id,
+                &platform,
+                (now_ms / 1_000).min(i64::MAX as u64) as i64,
+            ) {
+                Ok(v) => v,
+                Err(reason) => {
+                    return Ok(json!({
+                        "ok": false,
+                        "enrolled": false,
+                        "error_code": "biometric_hardware_attestation_required",
+                        "error": reason,
+                        "cloud_egress_bytes": 0,
+                    }));
+                }
+            };
+            let bio_hex = hex_encode(&verified.biometric_p256_uncompressed);
+            let root_hex = verified
+                .root_p256_uncompressed
+                .map(|r| hex_encode(&r))
+                .unwrap_or_else(|| hex_encode(&verified.root_spki_sha256));
+            let rec = EnrolledHardwareBiometricRecord {
+                device_id: dev_id.to_string(),
+                platform: platform.to_ascii_lowercase(),
+                algorithm: BIOMETRIC_ALG_P256_ECDSA_SHA256.to_string(),
+                key_provenance: verified.canonical_provenance.to_string(),
+                biometric_pubkey_uncompressed_hex: bio_hex.clone(),
+                attestation_root_pubkey_uncompressed_hex: root_hex.clone(),
+                enrolled_at_ms: now_ms,
+            };
+            state
+                .vault
+                .save_enrolled_hardware_biometric(&rec)
+                .map_err(|e| e.to_string())?;
+            return Ok(json!({
+                "ok": true,
+                "enrolled": true,
+                "biometric_pubkey_hex": bio_hex,
+                "attestation_root_pubkey_hex": root_hex,
+                "key_provenance": verified.canonical_provenance,
+                "cloud_egress_bytes": 0,
+            }));
+        }
 
-        let intent = state
-            .pending_biometric_intents
-            .remove(&nonce)
-            .ok_or_else(|| format!("unknown or expired biometric confirmation nonce '{nonce}'"))?;
+        let proof: BiometricApprovalProof = match serde_json::from_str(proof_raw) {
+            Ok(p) => p,
+            Err(e) => {
+                return Ok(json!({
+                    "ok": false,
+                    "approved": false,
+                    "error_code": "biometric_signature_invalid",
+                    "error": format!("invalid BiometricApprovalProof JSON: {e}"),
+                    "cloud_egress_bytes": 0,
+                }));
+            }
+        };
 
-        let mut expected_digests = vec![intent.intent_sha256.clone()];
+        // Mobile P2 #6 (`:12162`): Validate `BiometricApprovalProof` against the pinned enrolled
+        // biometric key BEFORE removing the pending intent from the map so forged attempts cannot
+        // burn a legitimate user's pending confirmation!
+        state.biometric_challenges.prune_expired(now_ms);
+        if state.biometric_challenges.is_consumed(&nonce) {
+            return Ok(json!({
+                "ok": false,
+                "approved": false,
+                "error_code": "biometric_receipt_replayed",
+                "error": format!("biometric confirmation nonce '{nonce}' has already been consumed"),
+                "cloud_egress_bytes": 0,
+            }));
+        }
+        let Some(pending) = state.biometric_challenges.peek_pending(&nonce).cloned() else {
+            return Ok(json!({
+                "ok": false,
+                "approved": false,
+                "error_code": "biometric_nonce_not_issued",
+                "error": format!("unknown or expired biometric confirmation nonce '{nonce}'"),
+                "cloud_egress_bytes": 0,
+            }));
+        };
+        let meta = state.pending_biometric_meta.get(&nonce).cloned().unwrap_or(
+            PendingBiometricIntentMeta {
+                tool: pending.intent_kind.clone(),
+                op: pending.intent_kind.clone(),
+                target: pending.target_label.clone(),
+            },
+        );
+
+        let enrolled_key = match load_pinned_enrolled_biometric_key(&state.vault) {
+            Ok(k) => k,
+            Err((code, reason)) => {
+                return Ok(json!({
+                    "ok": false,
+                    "approved": false,
+                    "error_code": code,
+                    "error": reason,
+                    "cloud_egress_bytes": 0,
+                }));
+            }
+        };
+
+        let mut candidate_sha = pending.payload_sha256.clone();
         if let Some(opt) = selected_option.as_deref().filter(|s| !s.trim().is_empty()) {
             use sha2::Digest as _;
             let mut h = sha2::Sha256::new();
             h.update(
                 format!(
                     "{}|{}|{}|{}|{}",
-                    intent.nonce,
-                    intent.op,
-                    intent.tool,
-                    intent.target.as_deref().unwrap_or("none"),
+                    nonce,
+                    meta.op,
+                    meta.tool,
+                    meta.target.as_deref().unwrap_or("none"),
                     opt.trim()
                 )
                 .as_bytes(),
             );
-            expected_digests.push(hex::encode(h.finalize()));
-        }
-        let mut last_err = None;
-        let mut validated = false;
-        for expected in &expected_digests {
-            match proof.validate_for_intent(&intent.nonce, expected, now_unix, 60) {
-                Ok(()) => {
-                    validated = true;
-                    break;
-                }
-                Err(e) => last_err = Some(e),
+            let opt_sha = hex::encode(h.finalize());
+            if ct_eq(
+                proof.intent_sha256.trim().to_ascii_lowercase().as_bytes(),
+                opt_sha.as_bytes(),
+            ) {
+                candidate_sha = opt_sha;
             }
         }
-        if !validated {
-            return Err(format!(
-                "biometric proof verification failed: {}",
-                last_err
-                    .map(|e| e.to_string())
-                    .unwrap_or_else(|| "intent digest mismatch".to_string())
-            ));
+
+        // Temporarily align pending digest only if `selected_option` refined it; restore on failure!
+        let original_sha = pending.payload_sha256.clone();
+        if candidate_sha != original_sha {
+            state
+                .biometric_challenges
+                .update_pending_payload_sha256(&nonce, &candidate_sha);
         }
+
+        let verified_receipt = match proof.validate_for_enrolled_intent(
+            &enrolled_key,
+            &pending.intent_kind,
+            &mut state.biometric_challenges,
+            &nonce,
+            &candidate_sha,
+            now_ms,
+            BIOMETRIC_RECEIPT_MAX_AGE_MS,
+        ) {
+            Ok(r) => r,
+            Err(err) => {
+                if candidate_sha != original_sha {
+                    state
+                        .biometric_challenges
+                        .update_pending_payload_sha256(&nonce, &original_sha);
+                }
+                return Ok(json!({
+                    "ok": false,
+                    "approved": false,
+                    "error_code": err
+                        .biometric_error_code()
+                        .unwrap_or("biometric_signature_invalid"),
+                    "error": err.to_string(),
+                    "cloud_egress_bytes": 0,
+                }));
+            }
+        };
+
+        state.pending_biometric_meta.remove(&nonce);
+        state
+            .verified_biometric_grants
+            .retain(|g| now_ms <= g.expires_at_ms);
+        while state.verified_biometric_grants.len() >= MAX_VERIFIED_BIOMETRIC_GRANTS {
+            state.verified_biometric_grants.remove(0);
+        }
+        state
+            .verified_biometric_grants
+            .push(VerifiedBiometricGrant {
+                intent_kind: verified_receipt.intent_kind.clone(),
+                payload_sha256: verified_receipt.payload_sha256.clone(),
+                receipt: verified_receipt.clone(),
+                expires_at_ms: now_ms.saturating_add(VERIFIED_BIOMETRIC_GRANT_TTL_MS),
+            });
 
         Ok(json!({
             "ok": true,
             "approved": true,
             "intent_receipt": {
-                "nonce": intent.nonce,
-                "intent_sha256": intent.intent_sha256,
-                "tool": intent.tool,
-                "op": intent.op,
-                "target": intent.target,
+                "nonce": verified_receipt.challenge_nonce,
+                "intent_kind": verified_receipt.intent_kind,
+                "intent_sha256": verified_receipt.payload_sha256,
+                "tool": meta.tool,
+                "op": meta.op,
+                "target": meta.target,
                 "selected_option": selected_option,
-                "hsm_posture": proof.hsm_posture,
+                "hsm_posture": verified_receipt.hsm_posture,
+                "key_algorithm": verified_receipt.key_algorithm,
+                "verified_at_ms": verified_receipt.verified_at_ms,
                 "verified_at_unix": proof.verified_at_unix,
             },
             "cloud_egress_bytes": 0,
@@ -11281,7 +14058,8 @@ pub unsafe extern "C" fn sw_mobile_confirm_biometric_intent_json(
     })
 }
 
-/// Atomically roll back the most recent bounded multi-step chain execution (`HEAD~1` / pre-chain app versions, `0 B` egress).
+/// Atomically roll back a bounded multi-step chain execution (`HEAD~1` / pre-chain app versions, `0 B` egress),
+/// enforcing CAS against post-chain user edits and retaining unrestored entries on any fault (`§2.4`).
 ///
 /// # Safety
 /// `handle` must be a valid handle from [`sw_mobile_init`]. `rollback_snapshot_id_utf8` must be a valid
@@ -11295,48 +14073,339 @@ pub unsafe extern "C" fn sw_mobile_rollback_chain_snapshot_json(
     json_ffi_boundary(|| {
         let mut state = lock_handle(handle)?;
         let req_id = read_c_str(rollback_snapshot_id_utf8)?.trim().to_string();
-        let snap = state
-            .last_chain_snapshot
-            .as_ref()
-            .filter(|s| s.snapshot_id == req_id)
-            .cloned()
-            .ok_or_else(|| format!("unknown or stale chain rollback snapshot '{req_id}'"))?;
-
-        let mut restored_workspaces = Vec::new();
-        let mut restored_apps = Vec::new();
-        {
-            let scm = WorkspaceScm::new(&state.vault);
-            for (ws_id, pre_head) in &snap.touched_workspace_pre_heads {
-                let target_ref = pre_head.as_deref().unwrap_or("HEAD~1");
-                if scm.rollback(ws_id, target_ref).is_ok() {
-                    restored_workspaces.push(json!({
-                        "workspace_id": ws_id,
-                        "restored_ref": target_ref,
-                    }));
+        if !state.chain_snapshots.contains_key(&req_id) {
+            if let Ok(loaded) = load_chain_journals(&state.vault) {
+                for (k, v) in loaded {
+                    state.chain_snapshots.entry(k).or_insert(v);
                 }
             }
         }
-        for (app_id, prev_ver) in &snap.edited_app_prev_versions {
-            if state.vault.rollback_to_version(app_id, *prev_ver).is_ok() {
-                restored_apps.push(json!({
-                    "app_id": app_id,
-                    "restored_version": prev_ver,
-                }));
+        let Some(mut snap) = state.chain_snapshots.get(&req_id).cloned() else {
+            return Ok(json!({
+                "ok": false,
+                "error_code": "rollback_snapshot_not_found",
+                "error": format!("unknown or already-completed chain rollback snapshot '{req_id}'"),
+                "rollback_snapshot_id": req_id,
+                "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+            }));
+        };
+
+        let _vault_tx = state
+            .vault
+            .begin_whole_vault_transaction(true)
+            .map_err(|e| e.to_string())?;
+
+        // Phase A: Pre-flight CAS verification against `expected_post_*` across every target (`§2.4`).
+        // If the user edited any target app or committed to any target workspace after the chain,
+        // refuse to clobber newer user work and retain the snapshot intact!
+        let mut conflicts = Vec::new();
+        for (app_id, entry) in &snap.app_entries {
+            let (exp_ver, exp_rev, exp_sha, exp_data_rev) = entry.expected_post();
+            if let Some(expected_v) = exp_ver {
+                match state.vault.load_bundle_envelope(app_id) {
+                    Ok(cur_env) => {
+                        let cur_data_rev = state.vault.load_data(app_id).ok().map(|d| d.revision);
+                        let ver_mismatch = cur_env.version != expected_v;
+                        let rev_mismatch =
+                            exp_rev.is_some_and(|r| cur_env.effective_revision() != r);
+                        let sha_mismatch = exp_sha.is_some_and(|s| {
+                            !ct_eq(cur_env.sha256_bundle.as_bytes(), s.as_bytes())
+                        });
+                        let data_rev_mismatch = match (exp_data_rev, cur_data_rev) {
+                            (Some(exp_dr), Some(cur_dr)) => cur_dr != exp_dr,
+                            (Some(_), None) => true,
+                            _ => false,
+                        };
+                        if ver_mismatch || rev_mismatch || sha_mismatch || data_rev_mismatch {
+                            conflicts.push(json!({
+                                "kind": "micro_app",
+                                "app_id": app_id,
+                                "expected_post_version": expected_v,
+                                "actual_version": cur_env.version,
+                                "expected_post_revision": exp_rev,
+                                "actual_revision": cur_env.effective_revision(),
+                                "expected_post_bundle_sha256": exp_sha,
+                                "actual_bundle_sha256": cur_env.sha256_bundle,
+                                "expected_post_data_revision": exp_data_rev,
+                                "actual_data_revision": cur_data_rev,
+                            }));
+                        }
+                    }
+                    Err(_) => {
+                        conflicts.push(json!({
+                            "kind": "micro_app",
+                            "app_id": app_id,
+                            "expected_post_version": expected_v,
+                            "actual_version": Value::Null,
+                            "reason": "target app was deleted or modified outside chain",
+                        }));
+                    }
+                }
             }
         }
-        for app_id in &snap.created_app_ids {
-            if state.vault.delete_app(app_id).is_ok() {
-                restored_apps.push(json!({
-                    "app_id": app_id,
-                    "removed_created_app": true,
-                }));
+        {
+            let scm = WorkspaceScm::new(&state.vault);
+            for (ws_id, ws_entry) in &snap.workspace_entries {
+                if let Some(ref exp_head) = ws_entry.expected_post_head_commit_id {
+                    let cur_head = scm
+                        .log(ws_id)
+                        .ok()
+                        .and_then(|entries| entries.first().map(|e| e.commit_id.clone()));
+                    if cur_head.as_deref() != Some(exp_head.as_str()) {
+                        conflicts.push(json!({
+                            "kind": "workspace",
+                            "workspace_id": ws_id,
+                            "expected_post_head": exp_head,
+                            "actual_head": cur_head,
+                        }));
+                    }
+                }
             }
         }
-        state.last_chain_snapshot = None;
+        if !conflicts.is_empty() {
+            return Ok(json!({
+                "ok": false,
+                "error_code": "rollback_conflict_newer_edits",
+                "error": "refused to roll back chain snapshot because one or more targets have newer post-chain user edits",
+                "rollback_snapshot_id": req_id,
+                "snapshot_retained": true,
+                "conflicts": conflicts,
+                "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+            }));
+        }
+
+        // Phase B: Execute rollback per target with mandatory post-restore disk read-back verification.
+        let mut restored_workspaces = Vec::new();
+        let mut restored_apps = Vec::new();
+        let mut failed_targets = Vec::new();
+        let mut completed_ws_ids = Vec::new();
+        let mut completed_app_ids = Vec::new();
+
+        {
+            let scm = WorkspaceScm::new(&state.vault);
+            for (ws_id, ws_entry) in &snap.workspace_entries {
+                if let Some(ref target_commit) = ws_entry.pre_head_commit_id {
+                    match scm.rollback(ws_id, target_commit) {
+                        Ok(_) => {
+                            let head_after = scm
+                                .log(ws_id)
+                                .ok()
+                                .and_then(|entries| entries.first().map(|e| e.commit_id.clone()));
+                            if head_after.as_deref() == Some(target_commit.as_str()) {
+                                completed_ws_ids.push(ws_id.clone());
+                                restored_workspaces.push(json!({
+                                    "workspace_id": ws_id,
+                                    "restored_ref": target_commit,
+                                }));
+                            } else {
+                                failed_targets.push(json!({
+                                    "kind": "workspace",
+                                    "workspace_id": ws_id,
+                                    "error": format!(
+                                        "post-rollback workspace head mismatch: expected '{target_commit}', found {head_after:?}"
+                                    ),
+                                }));
+                            }
+                        }
+                        Err(err) => {
+                            failed_targets.push(json!({
+                                "kind": "workspace",
+                                "workspace_id": ws_id,
+                                "error": err.to_string(),
+                            }));
+                        }
+                    }
+                } else if !ws_entry.existed_before_chain {
+                    let ws_dir = state.vault.root_dir().join("workspaces").join(ws_id);
+                    let wipe_res = if ws_dir.exists() {
+                        crate::vault::wipe_tree_recursive(&ws_dir).map(|_| ())
+                    } else {
+                        Ok(())
+                    };
+                    match wipe_res {
+                        Ok(()) if !ws_dir.exists() => {
+                            completed_ws_ids.push(ws_id.clone());
+                            restored_workspaces.push(json!({
+                                "workspace_id": ws_id,
+                                "removed_created_workspace": true,
+                            }));
+                        }
+                        Ok(()) => {
+                            failed_targets.push(json!({
+                                "kind": "workspace",
+                                "workspace_id": ws_id,
+                                "error": "workspace directory still present on disk after wipe",
+                            }));
+                        }
+                        Err(err) => {
+                            failed_targets.push(json!({
+                                "kind": "workspace",
+                                "workspace_id": ws_id,
+                                "error": err.to_string(),
+                            }));
+                        }
+                    }
+                } else {
+                    completed_ws_ids.push(ws_id.clone());
+                }
+            }
+        }
+
+        for (app_id, entry) in &snap.app_entries {
+            #[cfg(test)]
+            {
+                let injected = test_rollback_fault_app_hook()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_deref()
+                    .is_some_and(|target| target == app_id);
+                if injected {
+                    failed_targets.push(json!({
+                        "kind": "micro_app",
+                        "app_id": app_id,
+                        "error": format!("simulated restore fault injected for '{app_id}'"),
+                    }));
+                    continue;
+                }
+            }
+
+            match entry {
+                ChainAppRollbackEntry::UpgradedExisting {
+                    prior_envelope,
+                    prior_data,
+                    ..
+                } => match state
+                    .vault
+                    .restore_checkpoint_bundle_and_data(prior_envelope, prior_data)
+                {
+                    Ok(()) => {
+                        let verified_ok = match (
+                            state.vault.load_bundle_envelope(app_id),
+                            state.vault.load_data(app_id),
+                        ) {
+                            (Ok(rb_env), Ok(rb_data)) => {
+                                rb_env.version == prior_envelope.version
+                                    && ct_eq(
+                                        rb_env.sha256_bundle.as_bytes(),
+                                        prior_envelope.sha256_bundle.as_bytes(),
+                                    )
+                                    && rb_data.records == prior_data.records
+                                    && rb_data.kv == prior_data.kv
+                            }
+                            _ => false,
+                        };
+                        if verified_ok {
+                            completed_app_ids.push(app_id.clone());
+                            restored_apps.push(json!({
+                                "app_id": app_id,
+                                "restored_version": prior_envelope.version,
+                                "removed_created_app": false,
+                            }));
+                        } else {
+                            failed_targets.push(json!({
+                                "kind": "micro_app",
+                                "app_id": app_id,
+                                "error": "post-restore read-back verification failed on disk",
+                            }));
+                        }
+                    }
+                    Err(err) => {
+                        failed_targets.push(json!({
+                            "kind": "micro_app",
+                            "app_id": app_id,
+                            "error": err.to_string(),
+                        }));
+                    }
+                },
+                ChainAppRollbackEntry::CreatedNew {
+                    expected_post_version,
+                    ..
+                } => {
+                    let del_res = match state.vault.delete_app(app_id) {
+                        Ok(()) => Ok(()),
+                        Err(VaultError::AppNotFound { .. }) if expected_post_version.is_none() => {
+                            Ok(())
+                        }
+                        Err(err) => Err(err),
+                    };
+                    match del_res {
+                        Ok(()) => {
+                            let gone = matches!(
+                                state.vault.load_bundle_envelope(app_id),
+                                Err(VaultError::AppNotFound { .. })
+                            );
+                            if gone {
+                                completed_app_ids.push(app_id.clone());
+                                restored_apps.push(json!({
+                                    "app_id": app_id,
+                                    "removed_created_app": true,
+                                }));
+                            } else {
+                                failed_targets.push(json!({
+                                    "kind": "micro_app",
+                                    "app_id": app_id,
+                                    "error": "created app still present on disk after delete_app",
+                                }));
+                            }
+                        }
+                        Err(err) => {
+                            failed_targets.push(json!({
+                                "kind": "micro_app",
+                                "app_id": app_id,
+                                "error": err.to_string(),
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+
+        for ws_id in &completed_ws_ids {
+            snap.workspace_entries.remove(ws_id);
+        }
+        for app_id in &completed_app_ids {
+            snap.app_entries.remove(app_id);
+        }
+        snap.rebuild_targets();
+
+        if !failed_targets.is_empty() {
+            let persist_err = persist_chain_journal_entry(&mut state, snap.clone()).err();
+            return Ok(json!({
+                "ok": false,
+                "error_code": "rollback_restore_failed",
+                "error": "one or more chain rollback targets failed to restore or verify; remaining entries retained in snapshot",
+                "rollback_snapshot_id": req_id,
+                "snapshot_retained": true,
+                "journal_persist_error": persist_err,
+                "failed_targets": failed_targets,
+                "remaining_targets": snap.targets,
+                "restored_workspaces": restored_workspaces,
+                "restored_apps": restored_apps,
+                "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+            }));
+        }
+
+        state.chain_snapshots.remove(&req_id);
+        if state.last_chain_snapshot_id.as_deref() == Some(req_id.as_str()) {
+            state.last_chain_snapshot_id = state
+                .chain_snapshots
+                .values()
+                .max_by_key(|s| s.created_at_ms)
+                .map(|s| s.snapshot_id.clone());
+        }
+        save_chain_journals(&state.vault, &state.chain_snapshots)?;
+        let op_generation = state
+            ._op_guard
+            .inner
+            .op_generation
+            .fetch_add(1, Ordering::SeqCst)
+            .saturating_add(1);
 
         Ok(json!({
             "ok": true,
+            "op_generation": op_generation,
             "rollback_snapshot_id": req_id,
+            "snapshot_retained": false,
             "rollback_targets": snap.targets,
             "restored_workspaces": restored_workspaces,
             "restored_apps": restored_apps,
@@ -11502,35 +14571,27 @@ fn register_pending_biometric_intent(
     op: &str,
     target: Option<&str>,
 ) -> (String, String) {
-    let now_unix = current_unix_ms() / 1000;
-    state
-        .pending_biometric_intents
-        .retain(|_, v| now_unix.saturating_sub(v.created_at_unix) <= 60);
-    while state.pending_biometric_intents.len() >= 8 {
-        if let Some(first_k) = state.pending_biometric_intents.keys().next().cloned() {
-            state.pending_biometric_intents.remove(&first_k);
-        } else {
-            break;
-        }
-    }
-    let nonce = format!(
-        "swbio_{:016x}_{}",
-        current_unix_ms(),
-        state.pending_biometric_intents.len()
-    );
+    let now_ms = current_unix_ms();
+    // Mobile P2 #6 (`:12453`): Generate challenge nonces exclusively from OS CSPRNG (`>= 128` bits random hex)!
+    let nonce = BiometricIntentChallengeStore::generate_csprng_nonce();
     let mut hasher = sha2::Sha256::new();
     use sha2::Digest as _;
     hasher.update(format!("{nonce}|{tool}|{op}|{}", target.unwrap_or("")).as_bytes());
     let intent_sha256 = hex::encode(hasher.finalize());
-    state.pending_biometric_intents.insert(
+    state.biometric_challenges.insert_challenge_with_nonce(
         nonce.clone(),
-        PendingBiometricIntent {
-            nonce: nonce.clone(),
-            intent_sha256: intent_sha256.clone(),
+        tool,
+        &intent_sha256,
+        target,
+        now_ms,
+        BIOMETRIC_CHALLENGE_TTL_MS,
+    );
+    state.pending_biometric_meta.insert(
+        nonce.clone(),
+        PendingBiometricIntentMeta {
             tool: tool.to_string(),
             op: op.to_string(),
             target: target.map(str::to_string),
-            created_at_unix: now_unix,
         },
     );
     (nonce, intent_sha256)
@@ -11715,6 +14776,12 @@ fn execute_local_triggers_op(
                 &mut state.peripherals,
                 now_unix,
             );
+            if !fired.is_empty() {
+                state
+                    .local_triggers
+                    .persist(&state.vault)
+                    .map_err(|e| e.to_string())?;
+            }
             Ok(json!({ "op": "evaluate", "triggered": fired, "cloud_egress_bytes": 0 }))
         }
         other => Err(format!("unsupported schedule_local_trigger op '{other}'")),
@@ -11782,8 +14849,22 @@ where
     let outcome = catch_unwind(AssertUnwindSafe(f));
     let payload = match outcome {
         Ok(Ok(val)) => val,
-        Ok(Err(msg)) => json!({ "ok": false, "error": msg }),
-        Err(_) => json!({ "ok": false, "error": "internal panic caught at FFI boundary" }),
+        Ok(Err(msg)) => {
+            if msg.starts_with(FFI_MUTEX_POISONED_PREFIX) {
+                json!({
+                    "ok": false,
+                    "error_code": "mutex_poisoned",
+                    "error": msg,
+                })
+            } else {
+                json!({ "ok": false, "error": msg })
+            }
+        }
+        Err(_) => json!({
+            "ok": false,
+            "error_code": "mutex_poisoned",
+            "error": "internal panic caught at FFI boundary",
+        }),
     };
     into_c_json(payload)
 }
@@ -11800,13 +14881,25 @@ where
             }
             val
         }
-        Ok(Err(msg)) => json!({
-            "ok": false,
-            "error": msg,
-            "egress_cloud_bytes": 0
-        }),
+        Ok(Err(msg)) => {
+            if msg.starts_with(FFI_MUTEX_POISONED_PREFIX) {
+                json!({
+                    "ok": false,
+                    "error_code": "mutex_poisoned",
+                    "error": msg,
+                    "egress_cloud_bytes": 0
+                })
+            } else {
+                json!({
+                    "ok": false,
+                    "error": msg,
+                    "egress_cloud_bytes": 0
+                })
+            }
+        }
         Err(_) => json!({
             "ok": false,
+            "error_code": "mutex_poisoned",
             "error": "internal panic caught at FFI boundary",
             "egress_cloud_bytes": 0
         }),
@@ -12035,9 +15128,26 @@ fn dispatch_substrate_voice_command(
             } else {
                 None
             };
-            let airgap_blocked =
-                matches!(action, "download_pinned" | "repair_sha256") && is_airgapped;
+            let requires_host_fetch = matches!(action, "download_pinned" | "repair_sha256");
+            let airgap_blocked = requires_host_fetch && is_airgapped;
+            let (executed, status) = if action == "evict_weights" {
+                if lifecycle.is_some() {
+                    (true, "evicted_in_runtime")
+                } else {
+                    (false, "noop_no_loaded_weights")
+                }
+            } else if requires_host_fetch {
+                if airgap_blocked {
+                    (false, "blocked_by_airgap")
+                } else {
+                    (false, "prepared_requires_host_action")
+                }
+            } else {
+                (true, "verified_local_ledger")
+            };
             let detail = json!({
+                "executed": executed,
+                "status": status,
                 "action": action,
                 "model_id": model_id,
                 "quantization": quantization,
@@ -12047,10 +15157,12 @@ fn dispatch_substrate_voice_command(
                 "neural": state.neural_status_json(),
             });
             let reply = if airgap_blocked {
-                format!("Air-gap mode active: verified local model ledger for {model_id} without network egress (0 B sent).")
+                format!("Air-gap mode active: blocked network '{action}' for {model_id} and verified local model ledger only (0 B sent).")
+            } else if requires_host_fetch {
+                format!("Prepared model action '{action}' for {model_id} ({quantization}); host fetch + SHA-256 verification required.")
             } else {
                 format!(
-                    "Executed local model management '{action}' for {model_id} ({quantization})."
+                    "Completed local model action '{action}' ({status}) for {model_id} ({quantization})."
                 )
             };
             (MascotScreenContext::Models, detail, reply)
@@ -13068,10 +16180,13 @@ fn dispatch_substrate_voice_command(
                     )
                 }
                 "verify_backup" => {
-                    let (id, _) = crate::pq_identity::PqIdentityMaterial::load_or_create_in_vault(
+                    let id = crate::pq_identity::PqIdentityMaterial::load_existing_in_vault(
                         &state.vault,
                     )
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| {
+                        "no post-quantum identity is provisioned in this vault; refusing to mutate vault during read-only verify_backup".to_string()
+                    })?;
                     let rep =
                         crate::vault_backup::verify_swbk1_backup(&state.vault, &id, archive_id)
                             .map_err(|e| e.to_string())?;
@@ -13083,10 +16198,13 @@ fn dispatch_substrate_voice_command(
                     )
                 }
                 "restore_dry_run" => {
-                    let (id, _) = crate::pq_identity::PqIdentityMaterial::load_or_create_in_vault(
+                    let id = crate::pq_identity::PqIdentityMaterial::load_existing_in_vault(
                         &state.vault,
                     )
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| {
+                        "no post-quantum identity is provisioned in this vault; refusing to mutate vault during read-only restore_dry_run".to_string()
+                    })?;
                     let rep = crate::vault_backup::restore_dry_run_swbk1_backup(
                         &state.vault,
                         &id,
@@ -13117,10 +16235,10 @@ fn dispatch_substrate_voice_command(
                         &nonce,
                     ) {
                         Ok(preview) => {
-                            // Bind exact backup intent_sha256 into pending biometric slot.
-                            if let Some(slot) = state.pending_biometric_intents.get_mut(&nonce) {
-                                slot.intent_sha256 = preview.intent_sha256.clone();
-                            }
+                            // Bind exact backup intent_sha256 into core-issued biometric challenge slot.
+                            state
+                                .biometric_challenges
+                                .update_pending_payload_sha256(&nonce, &preview.intent_sha256);
                             let detail = json!({
                                 "op": "export_backup",
                                 "status": "requires_biometric_confirmation",
@@ -13285,7 +16403,7 @@ fn dispatch_substrate_voice_command(
         },
     );
 
-    Ok(json!({
+    let mut out = json!({
         "ok": true,
         "tool": sub_cmd.tool.as_str(),
         "substrate_tool": sub_cmd.tool,
@@ -13297,7 +16415,21 @@ fn dispatch_substrate_voice_command(
         "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
         "persona_id": persona_out.persona_id,
         "persona_caption": persona_out.caption,
-    }))
+    });
+    if let (Some(detail_obj), Some(out_obj)) = (
+        out.get("substrate_result")
+            .and_then(Value::as_object)
+            .cloned(),
+        out.as_object_mut(),
+    ) {
+        if let Some(exec_val) = detail_obj.get("executed") {
+            out_obj.insert("executed".to_string(), exec_val.clone());
+        }
+        if let Some(status_val) = detail_obj.get("status") {
+            out_obj.insert("status".to_string(), status_val.clone());
+        }
+    }
+    Ok(out)
 }
 
 fn substitute_chain_placeholders(
@@ -13365,6 +16497,144 @@ fn substitute_chain_placeholders(
     }
 }
 
+fn is_mutating_workspace_op(op: &str) -> bool {
+    matches!(
+        op.trim().to_ascii_lowercase().as_str(),
+        "init"
+            | "create"
+            | "write_file"
+            | "write"
+            | "apply_patch"
+            | "patch"
+            | "delete_file"
+            | "delete"
+            | "rm"
+            | "commit"
+            | "create_branch"
+            | "branch"
+            | "switch_branch"
+            | "checkout"
+            | "rollback"
+    )
+}
+
+fn journal_pre_app_mutation(
+    state: &mut MobileRuntimeState,
+    snap_id: &str,
+    app_id: &str,
+) -> Result<(), String> {
+    let mut snap = state
+        .chain_snapshots
+        .get(snap_id)
+        .cloned()
+        .unwrap_or_else(|| ChainRollbackSnapshot::new(snap_id.to_string(), current_unix_ms()));
+    if snap.app_entries.contains_key(app_id) {
+        return Ok(());
+    }
+    let entry = match state.vault.load_bundle_envelope(app_id) {
+        Ok(prior_env) => {
+            let prior_data = state.vault.load_data(app_id).map_err(|e| e.to_string())?;
+            ChainAppRollbackEntry::UpgradedExisting {
+                app_id: app_id.to_string(),
+                prior_envelope: Box::new(prior_env),
+                prior_data: Box::new(prior_data),
+                expected_post_version: None,
+                expected_post_revision: None,
+                expected_post_bundle_sha256: None,
+                expected_post_data_revision: None,
+            }
+        }
+        Err(VaultError::AppNotFound { .. }) => ChainAppRollbackEntry::CreatedNew {
+            app_id: app_id.to_string(),
+            expected_post_version: None,
+            expected_post_revision: None,
+            expected_post_bundle_sha256: None,
+            expected_post_data_revision: None,
+        },
+        Err(err) => return Err(err.to_string()),
+    };
+    snap.app_entries.insert(app_id.to_string(), entry);
+    snap.rebuild_targets();
+    persist_chain_journal_entry(state, snap)
+}
+
+fn journal_post_app_mutation(
+    state: &mut MobileRuntimeState,
+    snap_id: &str,
+    app_id: &str,
+) -> Result<(), String> {
+    let Some(mut snap) = state.chain_snapshots.get(snap_id).cloned() else {
+        return Ok(());
+    };
+    if let (Ok(env), Ok(data)) = (
+        state.vault.load_bundle_envelope(app_id),
+        state.vault.load_data(app_id),
+    ) {
+        if let Some(entry) = snap.app_entries.get_mut(app_id) {
+            entry.set_expected_post(&env, &data);
+        }
+    }
+    snap.rebuild_targets();
+    persist_chain_journal_entry(state, snap)
+}
+
+fn journal_pre_workspace_mutation(
+    state: &mut MobileRuntimeState,
+    snap_id: &str,
+    ws_id: &str,
+) -> Result<(), String> {
+    let mut snap = state
+        .chain_snapshots
+        .get(snap_id)
+        .cloned()
+        .unwrap_or_else(|| ChainRollbackSnapshot::new(snap_id.to_string(), current_unix_ms()));
+    if snap.workspace_entries.contains_key(ws_id) {
+        return Ok(());
+    }
+    let ws_dir_exists = state
+        .vault
+        .root_dir()
+        .join("workspaces")
+        .join(ws_id)
+        .exists();
+    let scm = WorkspaceScm::new(&state.vault);
+    let head = scm
+        .log(ws_id)
+        .ok()
+        .and_then(|entries| entries.first().map(|e| e.commit_id.clone()));
+    snap.workspace_entries.insert(
+        ws_id.to_string(),
+        ChainWorkspaceRollbackEntry {
+            workspace_id: ws_id.to_string(),
+            pre_head_commit_id: head,
+            existed_before_chain: ws_dir_exists,
+            expected_post_head_commit_id: None,
+        },
+    );
+    snap.rebuild_targets();
+    persist_chain_journal_entry(state, snap)
+}
+
+fn journal_post_workspace_mutation(
+    state: &mut MobileRuntimeState,
+    snap_id: &str,
+    ws_id: &str,
+) -> Result<(), String> {
+    let Some(mut snap) = state.chain_snapshots.get(snap_id).cloned() else {
+        return Ok(());
+    };
+    let scm = WorkspaceScm::new(&state.vault);
+    let head = scm
+        .log(ws_id)
+        .ok()
+        .and_then(|entries| entries.first().map(|e| e.commit_id.clone()));
+    if let Some(ws_entry) = snap.workspace_entries.get_mut(ws_id) {
+        ws_entry.expected_post_head_commit_id = head;
+    }
+    snap.rebuild_targets();
+    persist_chain_journal_entry(state, snap)
+}
+
 fn dispatch_chained_voice_calls(
     op_guard: &ScopedFfiOpGuard,
     op_cancel: &RegisteredOpGuard<'_>,
@@ -13385,41 +16655,45 @@ fn dispatch_chained_voice_calls(
     let mut last_rendered: Value = Value::Null;
     let mut paused_for_clarification = false;
     let mut paused_for_biometric_confirmation = false;
+    let mut partial_failure_detail: Option<(usize, String)> = None;
 
-    let mut created_app_ids: Vec<String> = Vec::new();
-    let mut edited_app_prev_versions: std::collections::BTreeMap<String, u64> =
-        std::collections::BTreeMap::new();
-    let mut touched_workspace_pre_heads: std::collections::BTreeMap<String, Option<String>> =
-        std::collections::BTreeMap::new();
-    let mut rollback_targets: Vec<ChainRollbackTarget> = Vec::new();
-
+    // Pre-register an empty chain snapshot header BEFORE step 1 (capturing ZERO untouched active
+    // apps/workspaces — only mutated targets are journaled immediately prior to their first write!).
     let snap_id = {
         let mut state = op_guard.lock_state().map_err(SynthesisError::Other)?;
         op_cancel.check_synthesis()?;
         state.chain_snapshot_seq = state.chain_snapshot_seq.saturating_add(1);
-        let snap_id = format!(
-            "chain_snap_{}_{}",
-            current_unix_ms(),
-            state.chain_snapshot_seq
+        let now_ms = current_unix_ms();
+        let snap_id = format!("chain_snap_{now_ms}_{}", state.chain_snapshot_seq);
+        state.chain_snapshots.insert(
+            snap_id.clone(),
+            ChainRollbackSnapshot::new(snap_id.clone(), now_ms),
         );
-        if let Some(aid) = active_app_id {
-            if let Ok(b) = state.vault.load_bundle(aid) {
-                edited_app_prev_versions.insert(aid.to_string(), b.version);
-            }
-        }
-        if let Some(ws) = active_ws_id {
-            let scm = WorkspaceScm::new(&state.vault);
-            let head = scm
-                .log(ws)
-                .ok()
-                .and_then(|entries| entries.first().map(|e| e.commit_id.clone()));
-            touched_workspace_pre_heads.insert(ws.to_string(), head);
-        }
         snap_id
     };
 
-    for call in route_outcome.chained_calls.iter().take(3) {
+    for (step_idx, call) in route_outcome.chained_calls.iter().take(3).enumerate() {
         op_cancel.check_synthesis()?;
+
+        #[cfg(test)]
+        {
+            let should_fault = test_chain_fault_hook()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some_and(|fault_step| fault_step == step_idx);
+            if should_fault {
+                let msg = format!("simulated chain step fault injected at step {step_idx}");
+                steps_out.push(json!({
+                    "ok": false,
+                    "step_index": step_idx,
+                    "error": msg,
+                    "error_code": "chain_step_failed",
+                }));
+                partial_failure_detail = Some((step_idx, msg));
+                break;
+            }
+        }
+
         match call {
             crate::voice_router::ParsedFunctionGemmaCall::Substrate(sub) => {
                 let mut state = op_guard
@@ -13434,36 +16708,100 @@ fn dispatch_chained_voice_calls(
                     last_vision_text.as_deref(),
                     last_archive_id.as_deref(),
                 );
-                if let Some(ws) = sub_resolved
-                    .arguments
-                    .get("workspace_id")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.trim().is_empty())
-                {
-                    if !touched_workspace_pre_heads.contains_key(ws) {
-                        let scm = WorkspaceScm::new(&state.vault);
-                        let head = scm
-                            .log(ws)
-                            .ok()
-                            .and_then(|entries| entries.first().map(|e| e.commit_id.clone()));
-                        touched_workspace_pre_heads.insert(ws.to_string(), head);
+
+                // Pre-journal ONLY mutating substrate operations BEFORE executing!
+                let mut touched_ws_this_step: Option<String> = None;
+                let mut pre_recall_candidate_app_id: Option<String> = None;
+                let mut touched_sculpt_app_id: Option<String> = None;
+                if matches!(
+                    sub_resolved.tool,
+                    SubstrateToolName::WorkspaceCodeFile | SubstrateToolName::WorkspaceScmControl
+                ) {
+                    let ws_op = sub_resolved
+                        .arguments
+                        .get("op")
+                        .or_else(|| sub_resolved.arguments.get("action"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("status");
+                    if let Some(ws) = sub_resolved
+                        .arguments
+                        .get("workspace_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        if is_mutating_workspace_op(ws_op) {
+                            journal_pre_workspace_mutation(&mut state, &snap_id, ws)
+                                .map_err(SynthesisError::Other)?;
+                            touched_ws_this_step = Some(ws.to_string());
+                        }
+                        last_ws_id = Some(ws.to_string());
                     }
-                    last_ws_id = Some(ws.to_string());
+                } else if sub_resolved.tool == SubstrateToolName::RecallAppArchetype {
+                    if let Ok(req) = serde_json::from_value::<
+                        crate::app_archetype_catalog::RecallArchetypeRequest,
+                    >(sub_resolved.arguments.clone())
+                    {
+                        if let Ok(preview_rec) =
+                            crate::app_archetype_catalog::recall_app_archetype_bundle(&req)
+                        {
+                            journal_pre_app_mutation(&mut state, &snap_id, &preview_rec.bundle.id)
+                                .map_err(SynthesisError::Other)?;
+                            pre_recall_candidate_app_id = Some(preview_rec.bundle.id);
+                        }
+                    }
+                } else if sub_resolved.tool == SubstrateToolName::SculptUiSurface {
+                    if let Some(aid) = sub_resolved
+                        .arguments
+                        .get("app_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .or_else(|| state.sculpt_styles.keys().next().cloned())
+                    {
+                        if state.vault.load_bundle_envelope(&aid).is_ok() {
+                            journal_pre_app_mutation(&mut state, &snap_id, &aid)
+                                .map_err(SynthesisError::Other)?;
+                            touched_sculpt_app_id = Some(aid);
+                        }
+                    }
                 }
-                enforce_central_execution_policy(
+
+                if let Err(policy_err) = enforce_central_execution_policy(
                     &op_guard.inner,
                     &mut state,
                     CentralPolicyScope::SubstrateTool(sub_resolved.tool),
-                )
-                .map_err(SynthesisError::Other)?;
-                let step_json = dispatch_substrate_voice_command(
+                ) {
+                    tool_names.push(sub_resolved.tool.as_str().to_string());
+                    steps_out.push(json!({
+                        "ok": false,
+                        "tool": sub_resolved.tool.as_str(),
+                        "error": policy_err,
+                    }));
+                    partial_failure_detail = Some((step_idx, policy_err));
+                    break;
+                }
+
+                let step_json = match dispatch_substrate_voice_command(
                     &op_guard.inner,
                     &mut state,
                     &sub_resolved,
                     route_outcome,
                     transcript,
-                )
-                .map_err(SynthesisError::Other)?;
+                ) {
+                    Ok(v) => v,
+                    Err(step_err) => {
+                        tool_names.push(sub_resolved.tool.as_str().to_string());
+                        steps_out.push(json!({
+                            "ok": false,
+                            "tool": sub_resolved.tool.as_str(),
+                            "error": step_err,
+                        }));
+                        partial_failure_detail = Some((step_idx, step_err));
+                        break;
+                    }
+                };
                 let step_ok = step_json
                     .get("ok")
                     .and_then(Value::as_bool)
@@ -13475,14 +16813,35 @@ fn dispatch_chained_voice_calls(
                 if let Some(r) = step_json.get("spoken_reply").and_then(Value::as_str) {
                     replies.push(r.to_string());
                 }
+                if let Some(ref ws) = touched_ws_this_step {
+                    if step_ok && !abstained {
+                        journal_post_workspace_mutation(&mut state, &snap_id, ws)
+                            .map_err(SynthesisError::Other)?;
+                    }
+                }
                 if sub_resolved.tool == SubstrateToolName::RecallAppArchetype {
                     if let Some(aid) = step_json
                         .get("substrate_result")
                         .and_then(|v| v.get("app_id"))
                         .and_then(Value::as_str)
                     {
-                        created_app_ids.push(aid.to_string());
+                        if step_ok && !abstained {
+                            if pre_recall_candidate_app_id.as_deref() != Some(aid) {
+                                journal_pre_app_mutation(&mut state, &snap_id, aid)
+                                    .map_err(SynthesisError::Other)?;
+                            }
+                            journal_post_app_mutation(&mut state, &snap_id, aid)
+                                .map_err(SynthesisError::Other)?;
+                            op_guard.inner.op_generation.fetch_add(1, Ordering::SeqCst);
+                        }
                         last_app_id = Some(aid.to_string());
+                    }
+                }
+                if let Some(ref aid) = touched_sculpt_app_id {
+                    if step_ok && !abstained {
+                        journal_post_app_mutation(&mut state, &snap_id, aid)
+                            .map_err(SynthesisError::Other)?;
+                        op_guard.inner.op_generation.fetch_add(1, Ordering::SeqCst);
                     }
                 }
                 if sub_resolved.tool == SubstrateToolName::InvokeLocalVisionSidecar {
@@ -13540,8 +16899,8 @@ fn dispatch_chained_voice_calls(
                             .and_then(Value::as_str)
                             .filter(|s| !s.trim().is_empty())
                             .unwrap_or(transcript);
-                        // Unlocked callback streaming + CAS commit!
-                        let committed = synthesize_and_persist_via_handle(
+                        // Unlocked callback streaming + pre-journaled CAS commit (`CreatedNew` vs `UpgradedExisting`!)
+                        let committed = match synthesize_and_persist_via_handle(
                             op_guard,
                             op_cancel,
                             prompt,
@@ -13549,22 +16908,32 @@ fn dispatch_chained_voice_calls(
                             None,
                             PersistStrategy::PutOrUpgrade,
                             token_cb,
-                        )?;
+                            Some(&snap_id),
+                        ) {
+                            Ok(c) => c,
+                            Err(
+                                err @ (SynthesisError::CancelledByCallback
+                                | SynthesisError::CancelledByFlag
+                                | SynthesisError::HandleDestroying),
+                            ) => return Err(err),
+                            Err(err) => {
+                                let err_json = err.into_json(Some(core.tool));
+                                let msg = err_json
+                                    .get("error")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("create_micro_app failed in chain")
+                                    .to_string();
+                                steps_out.push(err_json);
+                                partial_failure_detail = Some((step_idx, msg));
+                                break;
+                            }
+                        };
                         let bundle = committed.envelope.bundle;
                         let builder_telemetry = committed.builder_telemetry.unwrap_or_else(|| {
                             NeuralTelemetry::deterministic_fallback(
                                 "deterministic-local-builder",
                                 "LFM3-1.7B GGUF weights not loaded".to_string(),
                             )
-                        });
-                        created_app_ids.push(bundle.id.clone());
-                        rollback_targets.push(ChainRollbackTarget {
-                            kind: "micro_app_version".to_string(),
-                            workspace_id: None,
-                            target_ref: None,
-                            app_id: Some(bundle.id.clone()),
-                            target_version: Some(bundle.version),
-                            created_in_chain: true,
                         });
                         last_app_id = Some(bundle.id.clone());
                         let rendered = render_app_state(&bundle, &committed.data, None, None);
@@ -13575,28 +16944,37 @@ fn dispatch_chained_voice_calls(
                             "ok": true,
                             "tool": "create_micro_app",
                             "app_id": bundle.id,
+                            "new_version": bundle.version,
                             "builder_telemetry": builder_telemetry,
                         }));
                     }
                     MobileToolName::EditMicroApp => {
-                        let (target_id, prev_ver_opt) = {
+                        let target_id_res: Result<String, String> = {
                             let state = op_guard.lock_state().map_err(SynthesisError::Other)?;
                             let existing_ids = state
                                 .vault
                                 .list_app_ids()
                                 .map_err(|e| SynthesisError::Other(e.to_string()))?;
-                            let tid = resolve_existing_app_id(
+                            resolve_existing_app_id(
                                 resolved_args.get("app_id").and_then(Value::as_str),
                                 last_app_id.as_deref(),
                                 &existing_ids,
                             )
                             .ok_or_else(|| {
-                                SynthesisError::Other(
-                                    "no installed micro-app available to edit in chain".to_string(),
-                                )
-                            })?;
-                            let pv = state.vault.load_bundle(&tid).ok().map(|b| b.version);
-                            (tid, pv)
+                                "no installed micro-app available to edit in chain".to_string()
+                            })
+                        };
+                        let target_id = match target_id_res {
+                            Ok(tid) => tid,
+                            Err(msg) => {
+                                steps_out.push(json!({
+                                    "ok": false,
+                                    "tool": "edit_micro_app",
+                                    "error": msg,
+                                }));
+                                partial_failure_detail = Some((step_idx, msg));
+                                break;
+                            }
                         };
                         if is_layout_locked_app_id(&target_id) {
                             steps_out.push(json!({
@@ -13605,29 +16983,15 @@ fn dispatch_chained_voice_calls(
                                 "app_id": target_id,
                                 "error_code": "layout_locked",
                             }));
+                            partial_failure_detail = Some((step_idx, "layout_locked".to_string()));
                             break;
-                        }
-                        if !edited_app_prev_versions.contains_key(&target_id)
-                            && !created_app_ids.contains(&target_id)
-                        {
-                            if let Some(pv) = prev_ver_opt {
-                                edited_app_prev_versions.insert(target_id.clone(), pv);
-                                rollback_targets.push(ChainRollbackTarget {
-                                    kind: "micro_app_version".to_string(),
-                                    workspace_id: None,
-                                    target_ref: None,
-                                    app_id: Some(target_id.clone()),
-                                    target_version: Some(pv),
-                                    created_in_chain: false,
-                                });
-                            }
                         }
                         let instruction = resolved_args
                             .get("instruction")
                             .and_then(Value::as_str)
                             .filter(|s| !s.trim().is_empty())
                             .unwrap_or(transcript);
-                        let committed = synthesize_and_persist_via_handle(
+                        let committed = match synthesize_and_persist_via_handle(
                             op_guard,
                             op_cancel,
                             instruction,
@@ -13635,7 +16999,26 @@ fn dispatch_chained_voice_calls(
                             None,
                             PersistStrategy::PutOrUpgrade,
                             token_cb,
-                        )?;
+                            Some(&snap_id),
+                        ) {
+                            Ok(c) => c,
+                            Err(
+                                err @ (SynthesisError::CancelledByCallback
+                                | SynthesisError::CancelledByFlag
+                                | SynthesisError::HandleDestroying),
+                            ) => return Err(err),
+                            Err(err) => {
+                                let err_json = err.into_json(Some(core.tool));
+                                let msg = err_json
+                                    .get("error")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("edit_micro_app failed in chain")
+                                    .to_string();
+                                steps_out.push(err_json);
+                                partial_failure_detail = Some((step_idx, msg));
+                                break;
+                            }
+                        };
                         let bundle = committed.envelope.bundle;
                         let rendered = render_app_state(&bundle, &committed.data, None, None);
                         last_app_id = Some(bundle.id.clone());
@@ -13650,22 +17033,27 @@ fn dispatch_chained_voice_calls(
                         }));
                     }
                     MobileToolName::EditMicroAppDirect => {
-                        let state = op_guard.lock_state().map_err(SynthesisError::Other)?;
+                        let mut state = op_guard.lock_state().map_err(SynthesisError::Other)?;
                         op_cancel.check_synthesis()?;
                         let existing_ids = state
                             .vault
                             .list_app_ids()
                             .map_err(|e| SynthesisError::Other(e.to_string()))?;
-                        let target_id = resolve_existing_app_id(
+                        let Some(target_id) = resolve_existing_app_id(
                             resolved_args.get("app_id").and_then(Value::as_str),
                             last_app_id.as_deref(),
                             &existing_ids,
-                        )
-                        .ok_or_else(|| {
-                            SynthesisError::Other(
-                                "no installed micro-app available to edit in chain".to_string(),
-                            )
-                        })?;
+                        ) else {
+                            let msg =
+                                "no installed micro-app available to edit in chain".to_string();
+                            steps_out.push(json!({
+                                "ok": false,
+                                "tool": "edit_micro_app_direct",
+                                "error": msg,
+                            }));
+                            partial_failure_detail = Some((step_idx, msg));
+                            break;
+                        };
                         if is_layout_locked_app_id(&target_id) {
                             steps_out.push(json!({
                                 "ok": false,
@@ -13673,33 +17061,36 @@ fn dispatch_chained_voice_calls(
                                 "app_id": target_id,
                                 "error_code": "layout_locked",
                             }));
+                            partial_failure_detail = Some((step_idx, "layout_locked".to_string()));
                             break;
                         }
-                        if !edited_app_prev_versions.contains_key(&target_id)
-                            && !created_app_ids.contains(&target_id)
-                        {
-                            if let Ok(b) = state.vault.load_bundle(&target_id) {
-                                edited_app_prev_versions.insert(target_id.clone(), b.version);
-                                rollback_targets.push(ChainRollbackTarget {
-                                    kind: "micro_app_version".to_string(),
-                                    workspace_id: None,
-                                    target_ref: None,
-                                    app_id: Some(target_id.clone()),
-                                    target_version: Some(b.version),
-                                    created_in_chain: false,
-                                });
-                            }
-                        }
+                        journal_pre_app_mutation(&mut state, &snap_id, &target_id)
+                            .map_err(SynthesisError::Other)?;
                         let patch = crate::default_app_scaffolds::direct_edit_patch_from_tool_args(
                             &resolved_args,
                         );
                         let receipt =
-                            crate::default_app_scaffolds::apply_direct_user_edit_in_vault(
+                            match crate::default_app_scaffolds::apply_direct_user_edit_in_vault(
                                 &state.vault,
                                 &target_id,
                                 &patch,
-                            )
-                            .map_err(|e| SynthesisError::Other(e.to_string()))?;
+                            ) {
+                                Ok(r) => r,
+                                Err(err) => {
+                                    let msg = err.to_string();
+                                    steps_out.push(json!({
+                                        "ok": false,
+                                        "tool": "edit_micro_app_direct",
+                                        "app_id": target_id,
+                                        "error": msg,
+                                    }));
+                                    partial_failure_detail = Some((step_idx, msg));
+                                    break;
+                                }
+                            };
+                        op_guard.inner.op_generation.fetch_add(1, Ordering::SeqCst);
+                        journal_post_app_mutation(&mut state, &snap_id, &receipt.app_id)
+                            .map_err(SynthesisError::Other)?;
                         let envelope = state
                             .vault
                             .load_bundle_envelope(&receipt.app_id)
@@ -13720,30 +17111,59 @@ fn dispatch_chained_voice_calls(
                     MobileToolName::RunMicroAppAction => {
                         let mut state = op_guard.lock_state().map_err(SynthesisError::Other)?;
                         op_cancel.check_synthesis()?;
-                        enforce_central_execution_policy(
+                        if let Err(policy_err) = enforce_central_execution_policy(
                             &op_guard.inner,
                             &mut state,
                             CentralPolicyScope::ActionDispatch,
-                        )
-                        .map_err(SynthesisError::Other)?;
+                        ) {
+                            steps_out.push(json!({
+                                "ok": false,
+                                "tool": "run_micro_app_action",
+                                "error": policy_err,
+                            }));
+                            partial_failure_detail = Some((step_idx, policy_err));
+                            break;
+                        }
                         let existing_ids = state
                             .vault
                             .list_app_ids()
                             .map_err(|e| SynthesisError::Other(e.to_string()))?;
-                        let target_id = resolve_existing_app_id(
+                        let Some(target_id) = resolve_existing_app_id(
                             resolved_args.get("app_id").and_then(Value::as_str),
                             last_app_id.as_deref(),
                             &existing_ids,
-                        )
-                        .ok_or_else(|| {
-                            SynthesisError::Other(
-                                "no installed micro-app available for chained action".to_string(),
-                            )
-                        })?;
-                        let bundle = state
+                        ) else {
+                            let msg =
+                                "no installed micro-app available for chained action".to_string();
+                            steps_out.push(json!({
+                                "ok": false,
+                                "tool": "run_micro_app_action",
+                                "error": msg,
+                            }));
+                            partial_failure_detail = Some((step_idx, msg));
+                            break;
+                        };
+                        let bundle = match state.vault.load_bundle(&target_id) {
+                            Ok(b) => b,
+                            Err(err) => {
+                                let msg = err.to_string();
+                                steps_out.push(json!({
+                                    "ok": false,
+                                    "tool": "run_micro_app_action",
+                                    "app_id": target_id,
+                                    "error": msg,
+                                }));
+                                partial_failure_detail = Some((step_idx, msg));
+                                break;
+                            }
+                        };
+                        let pre_data_rev = state
                             .vault
-                            .load_bundle(&target_id)
-                            .map_err(|e| SynthesisError::Other(e.to_string()))?;
+                            .load_data(&target_id)
+                            .map(|d| d.revision)
+                            .unwrap_or(0);
+                        journal_pre_app_mutation(&mut state, &snap_id, &target_id)
+                            .map_err(SynthesisError::Other)?;
                         let req_action = resolved_args
                             .get("action_id")
                             .and_then(Value::as_str)
@@ -13772,21 +17192,43 @@ fn dispatch_chained_voice_calls(
                         };
                         let is_foreground = state.last_event != LifecycleEvent::Background;
                         let privacy_mode = state.ledger.privacy_mode;
-                        let MobileRuntimeState {
-                            ref vault,
-                            ref mut peripherals,
-                            ..
-                        } = *state;
-                        let action_res = execute_action_with_peripherals(
-                            vault,
-                            &bundle,
-                            &dispatch_req,
-                            Some(peripherals),
-                            current_unix_ms(),
-                            is_foreground,
-                            privacy_mode,
-                        )
-                        .map_err(|e| SynthesisError::Other(e.to_string()))?;
+                        let action_outcome = {
+                            let MobileRuntimeState {
+                                ref vault,
+                                ref mut peripherals,
+                                ..
+                            } = *state;
+                            execute_action_with_peripherals(
+                                vault,
+                                &bundle,
+                                &dispatch_req,
+                                Some(peripherals),
+                                current_unix_ms(),
+                                is_foreground,
+                                privacy_mode,
+                            )
+                        };
+                        let action_res = match action_outcome {
+                            Ok(r) => r,
+                            Err(err) => {
+                                let msg = err.to_string();
+                                steps_out.push(json!({
+                                    "ok": false,
+                                    "tool": "run_micro_app_action",
+                                    "app_id": target_id,
+                                    "error": msg,
+                                }));
+                                partial_failure_detail = Some((step_idx, msg));
+                                break;
+                            }
+                        };
+                        if action_res.data_revision != pre_data_rev
+                            || action_res.export_path.is_some()
+                        {
+                            op_guard.inner.op_generation.fetch_add(1, Ordering::SeqCst);
+                        }
+                        journal_post_app_mutation(&mut state, &snap_id, &target_id)
+                            .map_err(SynthesisError::Other)?;
                         last_rendered = json!(action_res.rendered_state);
                         if let Some(reply) = action_res.spoken_reply.clone() {
                             replies.push(reply);
@@ -13820,40 +17262,39 @@ fn dispatch_chained_voice_calls(
         }
     }
 
-    for (ws_id, pre_head) in &touched_workspace_pre_heads {
-        rollback_targets.push(ChainRollbackTarget {
-            kind: "workspace_head_minus_1".to_string(),
-            workspace_id: Some(ws_id.clone()),
-            target_ref: Some(pre_head.clone().unwrap_or_else(|| "HEAD~1".to_string())),
-            app_id: None,
-            target_version: None,
-            created_in_chain: false,
-        });
-    }
-    let can_rollback = !rollback_targets.is_empty();
-    let cloud_egress_bytes = {
+    let (can_rollback, rollback_targets, cloud_egress_bytes) = {
         let mut state = op_guard.lock_state().map_err(SynthesisError::Other)?;
         op_cancel.check_synthesis()?;
-        if can_rollback {
-            state.last_chain_snapshot = Some(ChainRollbackSnapshot {
-                snapshot_id: snap_id.clone(),
-                created_app_ids,
-                edited_app_prev_versions,
-                touched_workspace_pre_heads,
-                targets: rollback_targets.clone(),
-            });
+        let mut final_targets = Vec::new();
+        let mut non_empty = false;
+        if let Some(mut snap) = state.chain_snapshots.remove(&snap_id) {
+            if partial_failure_detail.is_some() {
+                snap.partial_chain_failed = true;
+            }
+            snap.rebuild_targets();
+            if !snap.is_empty() {
+                non_empty = true;
+                final_targets = snap.targets.clone();
+                persist_chain_journal_entry(&mut state, snap).map_err(SynthesisError::Other)?;
+            } else {
+                save_chain_journals(&state.vault, &state.chain_snapshots)
+                    .map_err(SynthesisError::Other)?;
+            }
         }
-        state.ledger.cloud_bytes_sent
+        (non_empty, final_targets, state.ledger.cloud_bytes_sent)
     };
 
-    let all_ok = steps_out
-        .iter()
-        .all(|s| s.get("ok").and_then(Value::as_bool).unwrap_or(false));
-    Ok(json!({
+    let all_ok = partial_failure_detail.is_none()
+        && !steps_out.is_empty()
+        && steps_out
+            .iter()
+            .all(|s| s.get("ok").and_then(Value::as_bool).unwrap_or(false));
+    let mut out = json!({
         "ok": all_ok,
         "tool": "chain",
         "tools": tool_names,
         "chain_executed": true,
+        "partial_failure": partial_failure_detail.is_some(),
         "paused_for_clarification": paused_for_clarification,
         "paused_for_biometric_confirmation": paused_for_biometric_confirmation,
         "rollback_snapshot_id": if can_rollback { Some(snap_id) } else { None },
@@ -13868,7 +17309,14 @@ fn dispatch_chained_voice_calls(
         "inference_mode": route_outcome.telemetry.inference_mode,
         "router_telemetry": route_outcome.telemetry,
         "cloud_egress_bytes": cloud_egress_bytes,
-    }))
+    });
+    if let (Some((failed_idx, err_msg)), Some(obj)) = (partial_failure_detail, out.as_object_mut())
+    {
+        obj.insert("failed_step_index".to_string(), json!(failed_idx));
+        obj.insert("error".to_string(), json!(err_msg));
+        obj.insert("error_code".to_string(), json!("chain_partial_failure"));
+    }
+    Ok(out)
 }
 
 /// Package a local `WorkspaceScm` workspace into a DLP-scrubbed, `DENIED_PATHS`-excluded,
@@ -14315,9 +17763,16 @@ pub unsafe extern "C" fn sw_mobile_recall_app_archetype_json(
             let mut receipt = crate::app_archetype_catalog::recall_app_archetype_bundle(&req)
                 .map_err(|e| e.to_string())?;
             if persist {
-                if is_layout_locked_app_id(&receipt.bundle.id)
-                    && state.vault.load_bundle(&receipt.bundle.id).is_ok()
-                {
+                let _vault_tx = state
+                    .vault
+                    .begin_whole_vault_transaction(true)
+                    .map_err(|e| e.to_string())?;
+                let existing_ver = state
+                    .vault
+                    .load_bundle_envelope(&receipt.bundle.id)
+                    .ok()
+                    .map(|e| e.version);
+                if is_layout_locked_app_id(&receipt.bundle.id) && existing_ver.is_some() {
                     return Ok(json!({
                         "ok": false,
                         "app_id": receipt.bundle.id,
@@ -14328,8 +17783,17 @@ pub unsafe extern "C" fn sw_mobile_recall_app_archetype_json(
                 }
                 receipt.bundle = state
                     .vault
-                    .put_or_upgrade_bundle(receipt.bundle, PrivacyMode::SovereignDeviceOnly)
+                    .put_or_upgrade_bundle_cas(
+                        receipt.bundle,
+                        Some(existing_ver.unwrap_or(0)),
+                        PrivacyMode::SovereignDeviceOnly,
+                    )
                     .map_err(|e| e.to_string())?;
+                state
+                    ._op_guard
+                    .inner
+                    .op_generation
+                    .fetch_add(1, Ordering::SeqCst);
                 state
                     .sculpt_styles
                     .insert(receipt.bundle.id.clone(), receipt.style_genome.clone());
@@ -14443,10 +17907,15 @@ pub unsafe extern "C" fn sw_mobile_sculpt_ui_surface_json(
                     "cloud_egress_bytes": 0,
                 }));
             }
-            let current_bundle = state
+            let _vault_tx = state
                 .vault
-                .load_bundle(&app_id)
+                .begin_whole_vault_transaction(true)
                 .map_err(|e| e.to_string())?;
+            let current_env = state
+                .vault
+                .load_bundle_envelope(&app_id)
+                .map_err(|e| e.to_string())?;
+            let current_bundle = current_env.bundle;
             let current_style = inline_style.or_else(|| state.sculpt_styles.get(&app_id).cloned());
             let default_dg =
                 crate::voice_router::classify_device_group_id(&state.device_profile).to_string();
@@ -14537,8 +18006,18 @@ pub unsafe extern "C" fn sw_mobile_sculpt_ui_surface_json(
             }
             receipt.bundle = state
                 .vault
-                .put_or_upgrade_bundle(receipt.bundle, PrivacyMode::SovereignDeviceOnly)
+                .put_or_upgrade_bundle_cas(
+                    receipt.bundle,
+                    Some(current_env.version),
+                    PrivacyMode::SovereignDeviceOnly,
+                )
                 .map_err(|e| e.to_string())?;
+            let op_generation = state
+                ._op_guard
+                .inner
+                .op_generation
+                .fetch_add(1, Ordering::SeqCst)
+                .saturating_add(1);
             state
                 .sculpt_styles
                 .insert(app_id.clone(), receipt.style_genome.clone());
@@ -14552,6 +18031,7 @@ pub unsafe extern "C" fn sw_mobile_sculpt_ui_surface_json(
             );
             return Ok(json!({
                 "ok": true,
+                "op_generation": op_generation,
                 "app_id": app_id,
                 "receipt": receipt,
                 "ui_oracle": oracle,
@@ -15011,6 +18491,18 @@ pub unsafe extern "C" fn sw_mobile_vault_migration_status_json(
     handle: *mut SwMobileHandle,
 ) -> *mut c_char {
     json_ffi_boundary(|| {
+        if handle.is_null() {
+            if let Some(diag) = sw_mobile_last_init_error() {
+                return Ok(json!({
+                    "ok": false,
+                    "error_code": diag.code.as_str(),
+                    "init_error_code": diag.code.as_str(),
+                    "error": format!("{}: {}", diag.code.as_str(), diag.detail),
+                    "detail": diag.detail,
+                    "cloud_egress_bytes": 0,
+                }));
+            }
+        }
         let mut state = lock_handle(handle)?;
         let health = MigrationEngine::inspect_vault_health(&state.vault)
             .map_err(|e| format!("failed to inspect vault health: {e}"))?;
@@ -18117,6 +21609,28 @@ mod tests {
         );
         assert_eq!(ledger_before_construct["ledger"]["lan_bytes_received"], 200);
 
+        // Mobile P1 #2: Unenrolled / self-supplied attestation root MUST fail closed before root enrollment!
+        let unpinned_root_out =
+            take_c_json(unsafe { sw_mobile_pair_lan_node(handle, pair_c.as_ptr()) });
+        assert_eq!(unpinned_root_out["ok"], false, "{unpinned_root_out}");
+        assert_eq!(
+            unpinned_root_out["error"],
+            "biometric_hardware_attestation_required"
+        );
+
+        // Enroll `hw_root_pk` in the vault's trusted hardware attestation roots, then pair cleanly.
+        {
+            let state = lock_handle(handle).expect("lock_handle");
+            save_trusted_attestation_roots(
+                &state.vault,
+                &VaultTrustedAttestationRoots {
+                    trusted_roots_p256_uncompressed_hex: vec![hex_encode(&hw_root_pk)],
+                    ..Default::default()
+                },
+            )
+            .expect("enroll trusted hardware root");
+        }
+
         let pair_out = take_c_json(unsafe { sw_mobile_pair_lan_node(handle, pair_c.as_ptr()) });
         assert_eq!(pair_out["ok"], true, "{pair_out}");
         assert_eq!(
@@ -18347,6 +21861,1750 @@ mod tests {
             assert!(
                 builder_ctx <= 1_024,
                 "central execution policy after reload must enforce Critical thermal context clamp (got {builder_ctx})"
+            );
+        }
+
+        unsafe { sw_mobile_destroy(handle) };
+    }
+
+    #[test]
+    fn supplemental_widget_op_generation_fence_rejects_stale_action_after_unchanged_version_cancel()
+    {
+        let sb = FfiSandbox::new("widget_op_gen_unchanged_ver_cancel");
+        let vault_c = CString::new(sb.dir.to_str().unwrap()).unwrap();
+        let key = [0x91u8; 32];
+        let handle = unsafe { sw_mobile_init(vault_c.as_ptr(), key.as_ptr(), key.len(), 0) };
+        assert!(!handle.is_null());
+
+        let build_c = CString::new("Build a hydration tracker").unwrap();
+        let built_v1 = take_c_json(unsafe {
+            sw_mobile_build_or_edit_micro_app_v2(
+                handle,
+                build_c.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                None,
+                ptr::null_mut(),
+            )
+        });
+        assert_eq!(built_v1["ok"], true, "{built_v1}");
+        let app_id = built_v1["bundle"]["id"].as_str().unwrap().to_string();
+        let action_id = built_v1["bundle"]["swl_workflow"]["actions"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let gen1 = built_v1["op_generation"].as_u64().unwrap();
+        assert_eq!(built_v1["bundle"]["version"], 1);
+        assert_eq!(gen1, 2);
+
+        // Stage widget action stamped with `(expected_version = 1, op_generation = gen1)`.
+        let widget_req = CString::new(
+            json!({
+                "app_id": app_id,
+                "expected_version": 1,
+                "op_generation": gen1,
+                "action_id": action_id,
+                "inputs": { "note": "before cancel" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let built_action =
+            take_c_json(unsafe { sw_mobile_build_widget_action_json(widget_req.as_ptr()) });
+        assert_eq!(built_action["ok"], true);
+        let payload_gen1 =
+            CString::new(built_action["action_payload_json"].as_str().unwrap()).unwrap();
+        let app_id_c = CString::new(app_id.clone()).unwrap();
+
+        // Trigger global cancellation WITHOUT changing `bundle.version` (`version` remains `1`, `op_generation` -> `gen1 + 1`).
+        assert!(unsafe { sw_mobile_cancel_active(handle) });
+        let probe = take_c_json(unsafe { sw_mobile_probe_device_json(handle) });
+        assert_eq!(probe["op_generation"], gen1 + 1);
+
+        // Stale widget action from `gen1` MUST be rejected even though `bundle.version` is still `1`!
+        let stale_out = take_c_json(unsafe {
+            sw_mobile_dispatch_action(handle, app_id_c.as_ptr(), payload_gen1.as_ptr())
+        });
+        assert_eq!(stale_out["ok"], false, "{stale_out}");
+        assert_eq!(stale_out["error_code"], "action_completion_mismatch");
+        assert!(stale_out["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("operation generation"));
+
+        // Re-stamping with current `op_generation = gen1 + 1` succeeds at `expected_version = 1`
+        // AND advances `op_generation` on mutating commit (`gen1 + 2`).
+        let widget_req_gen2 = CString::new(
+            json!({
+                "app_id": app_id,
+                "expected_version": 1,
+                "op_generation": gen1 + 1,
+                "action_id": action_id,
+                "inputs": { "note": "fresh generation after cancel" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let built_gen2 =
+            take_c_json(unsafe { sw_mobile_build_widget_action_json(widget_req_gen2.as_ptr()) });
+        let payload_gen2 =
+            CString::new(built_gen2["action_payload_json"].as_str().unwrap()).unwrap();
+        let ok_out = take_c_json(unsafe {
+            sw_mobile_dispatch_action(handle, app_id_c.as_ptr(), payload_gen2.as_ptr())
+        });
+        assert_eq!(ok_out["ok"], true, "{ok_out}");
+        assert_eq!(ok_out["op_generation"], gen1 + 2);
+
+        unsafe { sw_mobile_destroy(handle) };
+    }
+
+    #[test]
+    fn supplemental_routed_user_confirmed_requires_explicit_host_consent_token_before_persisting() {
+        let sb = FfiSandbox::new("host_only_user_consent");
+        let vault_c = CString::new(sb.dir.to_str().unwrap()).unwrap();
+        let key = [0x92u8; 32];
+        let handle = unsafe { sw_mobile_init(vault_c.as_ptr(), key.as_ptr(), key.len(), 0) };
+        assert!(!handle.is_null());
+
+        // 1. Model/router emits `user_confirmed: true` from prompt `"Request permission for camera_optical, allow"`.
+        //    Without host confirmation token, it MUST NOT authorize or persist `camera_optical`!
+        let prompt_c = CString::new("Request permission for camera_optical, allow").unwrap();
+        let proposed = take_c_json(unsafe {
+            sw_mobile_voice_command_v2(
+                handle,
+                prompt_c.as_ptr(),
+                ptr::null(),
+                None,
+                ptr::null_mut(),
+            )
+        });
+        assert_eq!(proposed["ok"], false, "{proposed}");
+        assert_eq!(proposed["error_code"], "host_user_confirmation_required");
+        assert_eq!(proposed["granted"], false);
+        assert_eq!(proposed["persisted"], false);
+        assert_eq!(proposed["model_user_confirmed_ignored"], true);
+        let issued_token = proposed["host_consent_token"]
+            .as_str()
+            .expect("host_consent_token issued")
+            .to_string();
+
+        let ledger_unpersisted = take_c_json(unsafe { sw_mobile_privacy_ledger_json(handle) });
+        assert!(
+            ledger_unpersisted["ledger"]["granted_interfaces"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "model-emitted user_confirmed=true must never persist granted_interfaces"
+        );
+
+        // 2. Forged host_consent_token inside ux_context_json MUST also fail closed!
+        let forged_ux = CString::new(
+            json!({
+                "host_user_confirmed": true,
+                "host_confirmed_interface": "camera_optical",
+                "host_consent_token": "sw_hct_forged_0000000000000000"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let forged_res = take_c_json(unsafe {
+            sw_mobile_voice_command_with_context_v2(
+                handle,
+                prompt_c.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                forged_ux.as_ptr(),
+                ptr::null(),
+                None,
+                ptr::null_mut(),
+            )
+        });
+        assert_eq!(forged_res["ok"], false);
+        assert_eq!(forged_res["granted"], false);
+
+        // 3. Explicit host confirmation using the core-issued one-time `host_consent_token` grants and persists!
+        let valid_ux = CString::new(
+            json!({
+                "host_user_confirmed": true,
+                "host_confirmed_interface": "camera_optical",
+                "host_consent_token": issued_token
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let confirmed_res = take_c_json(unsafe {
+            sw_mobile_voice_command_with_context_v2(
+                handle,
+                prompt_c.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                valid_ux.as_ptr(),
+                ptr::null(),
+                None,
+                ptr::null_mut(),
+            )
+        });
+        assert_eq!(confirmed_res["ok"], true, "{confirmed_res}");
+        assert_eq!(confirmed_res["granted"], true);
+        assert_eq!(confirmed_res["host_confirmed"], true);
+
+        // Replaying the consumed one-time token MUST NOT auto-grant a second time!
+        let replay_res = take_c_json(unsafe {
+            sw_mobile_voice_command_with_context_v2(
+                handle,
+                prompt_c.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                valid_ux.as_ptr(),
+                ptr::null(),
+                None,
+                ptr::null_mut(),
+            )
+        });
+        assert_eq!(replay_res["ok"], false);
+        assert_eq!(replay_res["error_code"], "host_user_confirmation_required");
+
+        unsafe { sw_mobile_destroy(handle) };
+    }
+
+    #[test]
+    fn ffi_3_and_ffi_4_typed_init_diagnostics_and_mutex_poison_recovery() {
+        let sb = FfiSandbox::new("ffi_3_4_typed_diagnostics");
+        let vault_c = CString::new(sb.dir.to_str().unwrap()).unwrap();
+        let good_key = [0xa4u8; 32];
+
+        // 1. Weak all-zero key -> `bad_key`.
+        let zero_key = [0u8; 32];
+        assert!(unsafe { sw_mobile_init(vault_c.as_ptr(), zero_key.as_ptr(), 32, 0) }.is_null());
+        assert_eq!(
+            sw_mobile_last_init_error().unwrap().code,
+            SwMobileInitErrorCode::BadKey
+        );
+        let status_bad_key =
+            take_c_json(unsafe { sw_mobile_vault_migration_status_json(ptr::null_mut()) });
+        assert_eq!(status_bad_key["error_code"], "bad_key");
+
+        // Initialize healthy vault, then close it.
+        let h1 = unsafe { sw_mobile_init(vault_c.as_ptr(), good_key.as_ptr(), 32, 0) };
+        assert!(!h1.is_null());
+        unsafe { sw_mobile_destroy(h1) };
+
+        // 2. Wrong 32-byte key on existing vault -> `bad_key` (without quarantining stores!).
+        let wrong_key = [0xb5u8; 32];
+        assert!(unsafe { sw_mobile_init(vault_c.as_ptr(), wrong_key.as_ptr(), 32, 0) }.is_null());
+        assert_eq!(
+            sw_mobile_last_init_error().unwrap().code,
+            SwMobileInitErrorCode::BadKey
+        );
+
+        // 3. Live `.migration.lock` advisory flock held -> `migration_locked`.
+        {
+            let _held = crate::migrations::MigrationLockGuard::acquire(&sb.dir).unwrap();
+            assert!(
+                unsafe { sw_mobile_init(vault_c.as_ptr(), good_key.as_ptr(), 32, 0) }.is_null()
+            );
+            assert_eq!(
+                sw_mobile_last_init_error().unwrap().code,
+                SwMobileInitErrorCode::MigrationLocked
+            );
+            let status_locked =
+                take_c_json(unsafe { sw_mobile_vault_migration_status_json(ptr::null_mut()) });
+            assert_eq!(status_locked["error_code"], "migration_locked");
+        }
+
+        // 4. Forward-incompatible future schema version -> `schema_downgrade`.
+        {
+            let sb_down = FfiSandbox::new("ffi_4_downgrade");
+            let down_c = CString::new(sb_down.dir.to_str().unwrap()).unwrap();
+            let v = EncryptedVault::open(&sb_down.dir, good_key).unwrap();
+            let mut future_manifest =
+                crate::migrations::VaultManifest::current_for_epoch(1, 1_700_000_000);
+            future_manifest.vault_schema_version = 99;
+            v.write_scoped_encrypted_bytes(
+                Path::new("vault_manifest.enc"),
+                crate::migrations::VAULT_MANIFEST_AAD,
+                &serde_json::to_vec(&future_manifest).unwrap(),
+            )
+            .unwrap();
+            assert!(unsafe { sw_mobile_init(down_c.as_ptr(), good_key.as_ptr(), 32, 0) }.is_null());
+            assert_eq!(
+                sw_mobile_last_init_error().unwrap().code,
+                SwMobileInitErrorCode::SchemaDowngrade
+            );
+        }
+
+        // 5. Corrupted `vault_manifest.enc` under valid key -> `corrupt_vault`.
+        {
+            let manifest_path = sb.dir.join("vault_manifest.enc");
+            let mut bytes = fs::read(&manifest_path).unwrap();
+            let last = bytes.len() - 1;
+            bytes[last] ^= 0xff;
+            fs::write(&manifest_path, &bytes).unwrap();
+            assert!(
+                unsafe { sw_mobile_init(vault_c.as_ptr(), good_key.as_ptr(), 32, 0) }.is_null()
+            );
+            assert_eq!(
+                sw_mobile_last_init_error().unwrap().code,
+                SwMobileInitErrorCode::CorruptVault
+            );
+            let status_corrupt =
+                take_c_json(unsafe { sw_mobile_vault_migration_status_json(ptr::null_mut()) });
+            assert_eq!(status_corrupt["error_code"], "corrupt_vault");
+        }
+
+        // 6. FFI-3: Poisoned `state` mutex returns typed `error_code == "mutex_poisoned"` without panic,
+        //    and `sw_mobile_cancel_active` + `sw_mobile_destroy` still clean up safely!
+        {
+            let sb_poison = FfiSandbox::new("ffi_3_poison");
+            let poison_c = CString::new(sb_poison.dir.to_str().unwrap()).unwrap();
+            let hp = unsafe { sw_mobile_init(poison_c.as_ptr(), good_key.as_ptr(), 32, 0) };
+            assert!(!hp.is_null());
+            let inner = {
+                let reg = live_handles_registry()
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner());
+                Arc::clone(reg.get(&(hp as usize)).unwrap())
+            };
+            let inner_for_thread = Arc::clone(&inner);
+            let _ = std::thread::spawn(move || {
+                let _g = inner_for_thread.state.lock().unwrap();
+                panic!("simulated worker panic poisoning state mutex");
+            })
+            .join();
+            assert!(inner.state.is_poisoned());
+
+            let poisoned_probe = take_c_json(unsafe { sw_mobile_probe_device_json(hp) });
+            assert_eq!(poisoned_probe["ok"], false, "{poisoned_probe}");
+            assert_eq!(poisoned_probe["error_code"], "mutex_poisoned");
+
+            assert!(unsafe { sw_mobile_cancel_active(hp) });
+            unsafe { sw_mobile_destroy(hp) };
+        }
+    }
+
+    #[test]
+    fn sec2_3_ffi_biometric_receipts_enforce_enrolled_key_timestamps_nonces_and_replay() {
+        use crate::ed25519_mesh::{
+            build_hardware_biometric_attestation_transcript, p256_encode_der_signature,
+            p256_public_key_uncompressed, p256_sign_sha256_rfc6979,
+        };
+
+        let sb = FfiSandbox::new("sec2_3_ffi_biometric_receipts");
+        let vault_c = CString::new(sb.dir.to_str().unwrap()).unwrap();
+        let key = [0xa8u8; 32];
+        let handle = unsafe { sw_mobile_init(vault_c.as_ptr(), key.as_ptr(), 32, 0) };
+        assert!(!handle.is_null());
+
+        // Provision initial PQ identity so we can verify zero unauthorized mutation or disclosure.
+        let init_id = take_c_json(unsafe { sw_mobile_pq_identity_get_or_create_json(handle) });
+        assert_eq!(init_id["ok"], true);
+        let initial_fp = init_id["identity"]["recovery_fingerprint_hex"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Enroll trusted hardware attestation root in vault, then enroll attested P-256 Secure Enclave biometric key.
+        let root_sk = [0x33u8; 32];
+        let root_pk = p256_public_key_uncompressed(&root_sk).unwrap();
+        let bio_sk = [0x44u8; 32];
+        let wrong_bio_sk = [0x55u8; 32];
+        let bio_pk = p256_public_key_uncompressed(&bio_sk).unwrap();
+        let bio_pk_hex = hex_encode(&bio_pk);
+
+        // Self-attested enrollment BEFORE root is trusted MUST fail closed!
+        let attest_tx = build_hardware_biometric_attestation_transcript(
+            "ios-se-local",
+            "ios",
+            &bio_pk_hex,
+            true,
+        );
+        let attest_sig = p256_encode_der_signature(
+            &p256_sign_sha256_rfc6979(&root_sk, attest_tx.as_bytes()).unwrap(),
+        );
+        let enroll_cmd_c = CString::new("enroll_hardware_biometric").unwrap();
+        let enroll_payload_c = CString::new(
+            json!({
+                "device_id": "ios-se-local",
+                "platform": "ios",
+                "hardware_attestation": {
+                    "algorithm": "p256_ecdsa_sha256",
+                    "biometric_pubkey_hex": bio_pk_hex,
+                    "attestation_root_pubkey_hex": hex_encode(&root_pk),
+                    "attestation_cert_signature_hex": hex_encode(&attest_sig),
+                    "key_provenance": "secure_enclave",
+                    "hardware_backed": true,
+                    "attestation_format": "p256_root_transcript_v1"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let unpinned_enroll = take_c_json(unsafe {
+            sw_mobile_confirm_biometric_intent_json(
+                handle,
+                enroll_cmd_c.as_ptr(),
+                ptr::null(),
+                enroll_payload_c.as_ptr(),
+            )
+        });
+        assert_eq!(unpinned_enroll["ok"], false, "{unpinned_enroll}");
+        assert_eq!(
+            unpinned_enroll["error_code"],
+            "biometric_hardware_attestation_required"
+        );
+
+        {
+            let state = lock_handle(handle).unwrap();
+            save_trusted_attestation_roots(
+                &state.vault,
+                &VaultTrustedAttestationRoots {
+                    trusted_roots_p256_uncompressed_hex: vec![hex_encode(&root_pk)],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        let enrolled_ok = take_c_json(unsafe {
+            sw_mobile_confirm_biometric_intent_json(
+                handle,
+                enroll_cmd_c.as_ptr(),
+                ptr::null(),
+                enroll_payload_c.as_ptr(),
+            )
+        });
+        assert_eq!(enrolled_ok["ok"], true, "{enrolled_ok}");
+        assert_eq!(enrolled_ok["enrolled"], true);
+
+        // --- 1. Recovery-root export (`sw_mobile_pq_export_recovery_key_json`) ---
+        // Missing receipt -> fails closed with `biometric_receipt_required`, ZERO secret disclosed!
+        let exp_req = take_c_json(unsafe { sw_mobile_pq_export_recovery_key_json(handle) });
+        assert_eq!(exp_req["ok"], false, "{exp_req}");
+        assert_eq!(exp_req["error_code"], "biometric_receipt_required");
+        assert!(exp_req.get("recovery_key_swpq1").is_none());
+        let exp_nonce = exp_req["challenge_nonce"].as_str().unwrap().to_string();
+        let exp_sha = exp_req["payload_sha256"].as_str().unwrap().to_string();
+        let exp_nonce_c = CString::new(exp_nonce.clone()).unwrap();
+
+        // Arbitrary structural payload with bogus signature -> `biometric_signature_invalid` (does NOT burn challenge!).
+        let bogus_proof_c = CString::new(
+            json!({
+                "challenge_nonce": exp_nonce,
+                "intent_sha256": exp_sha,
+                "hsm_posture": "secure_enclave",
+                "attestation_payload": "deadbeef".repeat(16),
+                "verified_at_unix": current_unix_ms(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let bogus_out = take_c_json(unsafe {
+            sw_mobile_confirm_biometric_intent_json(
+                handle,
+                exp_nonce_c.as_ptr(),
+                ptr::null(),
+                bogus_proof_c.as_ptr(),
+            )
+        });
+        assert_eq!(bogus_out["ok"], false, "{bogus_out}");
+        assert_eq!(bogus_out["error_code"], "biometric_signature_invalid");
+
+        // Wrong P-256 key -> `biometric_signature_invalid` (does NOT burn challenge!).
+        let wrong_key_proof = BiometricApprovalProof::sign_with_p256(
+            &wrong_bio_sk,
+            "pq_export_recovery_key",
+            &exp_nonce,
+            &exp_sha,
+            current_unix_ms(),
+            "secure_enclave",
+        )
+        .unwrap();
+        let wrong_key_c = CString::new(serde_json::to_string(&wrong_key_proof).unwrap()).unwrap();
+        let wrong_out = take_c_json(unsafe {
+            sw_mobile_confirm_biometric_intent_json(
+                handle,
+                exp_nonce_c.as_ptr(),
+                ptr::null(),
+                wrong_key_c.as_ptr(),
+            )
+        });
+        assert_eq!(wrong_out["ok"], false, "{wrong_out}");
+        assert_eq!(wrong_out["error_code"], "biometric_signature_invalid");
+
+        // Future timestamps (`now + 60_000` and `u64::MAX`) -> `biometric_timestamp_invalid` (does NOT burn challenge!).
+        for future_ts in [current_unix_ms() + 60_000, u64::MAX] {
+            let fut_proof = BiometricApprovalProof::sign_with_p256(
+                &bio_sk,
+                "pq_export_recovery_key",
+                &exp_nonce,
+                &exp_sha,
+                future_ts,
+                "secure_enclave",
+            )
+            .unwrap();
+            let fut_c = CString::new(serde_json::to_string(&fut_proof).unwrap()).unwrap();
+            let fut_out = take_c_json(unsafe {
+                sw_mobile_confirm_biometric_intent_json(
+                    handle,
+                    exp_nonce_c.as_ptr(),
+                    ptr::null(),
+                    fut_c.as_ptr(),
+                )
+            });
+            assert_eq!(fut_out["ok"], false, "{fut_out}");
+            assert_eq!(fut_out["error_code"], "biometric_timestamp_invalid");
+        }
+
+        // Caller-invented nonce -> `biometric_nonce_not_issued`.
+        let invented_nonce = "swbio_11223344556677889900aabbccddeeff";
+        let invented_nonce_c = CString::new(invented_nonce).unwrap();
+        let invented_proof = BiometricApprovalProof::sign_with_p256(
+            &bio_sk,
+            "pq_export_recovery_key",
+            invented_nonce,
+            &exp_sha,
+            current_unix_ms(),
+            "secure_enclave",
+        )
+        .unwrap();
+        let invented_c = CString::new(serde_json::to_string(&invented_proof).unwrap()).unwrap();
+        let invented_out = take_c_json(unsafe {
+            sw_mobile_confirm_biometric_intent_json(
+                handle,
+                invented_nonce_c.as_ptr(),
+                ptr::null(),
+                invented_c.as_ptr(),
+            )
+        });
+        assert_eq!(invented_out["ok"], false);
+        assert_eq!(invented_out["error_code"], "biometric_nonce_not_issued");
+
+        // Valid enrolled-key signed receipt succeeds (proving prior forged attempts did NOT burn `exp_nonce`!),
+        // unlocks single-use export, AND blocks replay!
+        let valid_exp_proof = BiometricApprovalProof::sign_with_p256(
+            &bio_sk,
+            "pq_export_recovery_key",
+            &exp_nonce,
+            &exp_sha,
+            current_unix_ms(),
+            "secure_enclave",
+        )
+        .unwrap();
+        let valid_exp_c = CString::new(serde_json::to_string(&valid_exp_proof).unwrap()).unwrap();
+        let confirm_ok = take_c_json(unsafe {
+            sw_mobile_confirm_biometric_intent_json(
+                handle,
+                exp_nonce_c.as_ptr(),
+                ptr::null(),
+                valid_exp_c.as_ptr(),
+            )
+        });
+        assert_eq!(confirm_ok["ok"], true, "{confirm_ok}");
+
+        // Replaying the consumed biometric proof MUST fail closed with `biometric_receipt_replayed`!
+        let replay_confirm = take_c_json(unsafe {
+            sw_mobile_confirm_biometric_intent_json(
+                handle,
+                exp_nonce_c.as_ptr(),
+                ptr::null(),
+                valid_exp_c.as_ptr(),
+            )
+        });
+        assert_eq!(replay_confirm["ok"], false, "{replay_confirm}");
+        assert_eq!(replay_confirm["error_code"], "biometric_receipt_replayed");
+
+        // Single-use grant allows ONE export, then requires a fresh receipt on the next call!
+        let exported = take_c_json(unsafe { sw_mobile_pq_export_recovery_key_json(handle) });
+        assert_eq!(exported["ok"], true, "{exported}");
+        let exported_swpq1 = exported["recovery_key_swpq1"].as_str().unwrap().to_string();
+        assert!(exported_swpq1.starts_with("swpq1"));
+        let export_again = take_c_json(unsafe { sw_mobile_pq_export_recovery_key_json(handle) });
+        assert_eq!(export_again["ok"], false);
+        assert_eq!(export_again["error_code"], "biometric_receipt_required");
+
+        // --- 2. Shamir secret splitting (`sw_mobile_pq_split_shamir_json`) ---
+        let shamir_gate = take_c_json(unsafe { sw_mobile_pq_split_shamir_json(handle, 2, 3) });
+        assert_eq!(shamir_gate["ok"], false);
+        assert_eq!(shamir_gate["error_code"], "biometric_receipt_required");
+        assert!(shamir_gate.get("kit").is_none());
+        let sh_nonce = shamir_gate["challenge_nonce"].as_str().unwrap();
+        let sh_sha = shamir_gate["payload_sha256"].as_str().unwrap();
+        let sh_proof = BiometricApprovalProof::sign_with_p256(
+            &bio_sk,
+            "pq_split_shamir",
+            sh_nonce,
+            sh_sha,
+            current_unix_ms(),
+            "secure_enclave",
+        )
+        .unwrap();
+        let sh_nonce_c = CString::new(sh_nonce).unwrap();
+        let sh_proof_c = CString::new(serde_json::to_string(&sh_proof).unwrap()).unwrap();
+        assert_eq!(
+            take_c_json(unsafe {
+                sw_mobile_confirm_biometric_intent_json(
+                    handle,
+                    sh_nonce_c.as_ptr(),
+                    ptr::null(),
+                    sh_proof_c.as_ptr(),
+                )
+            })["ok"],
+            true
+        );
+        let shamir_ok = take_c_json(unsafe { sw_mobile_pq_split_shamir_json(handle, 2, 3) });
+        assert_eq!(shamir_ok["ok"], true, "{shamir_ok}");
+        assert_eq!(
+            shamir_ok["kit"]["shares_bech32m"].as_array().unwrap().len(),
+            3
+        );
+
+        // --- 3. Direct backup confirmation / seal (`sw_mobile_confirm_export_encrypted_backup_json`) ---
+        let backup_req_base = json!({
+            "scope": "all",
+            "include_preferences": true,
+            "destination": "local_vault_exports",
+            "archive_id": "swbk_sec23_test"
+        });
+        let backup_req_base_c = CString::new(backup_req_base.to_string()).unwrap();
+        let empty_proof_c = CString::new("{}").unwrap();
+
+        // 3a. Empty receipt -> `biometric_receipt_required` + issues core preview challenge; 0 files written!
+        let bkp_challenge = take_c_json(unsafe {
+            sw_mobile_confirm_export_encrypted_backup_json(
+                handle,
+                backup_req_base_c.as_ptr(),
+                empty_proof_c.as_ptr(),
+            )
+        });
+        assert_eq!(bkp_challenge["ok"], false, "{bkp_challenge}");
+        assert_eq!(bkp_challenge["error_code"], "biometric_receipt_required");
+        assert!(!sb.dir.join("exports/swbk_sec23_test.swbk1.json").exists());
+        let bkp_nonce = bkp_challenge["confirmation_nonce"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let bkp_sha = bkp_challenge["intent_sha256"].as_str().unwrap().to_string();
+
+        // 3b. Omitting `confirmation_nonce` in request while passing `proof` MUST fail closed
+        //     (`:11940`: NEVER default `expected_nonce` to `proof.challenge_nonce`!).
+        let valid_bkp_proof = BiometricApprovalProof::sign_with_p256(
+            &bio_sk,
+            "export_encrypted_backup",
+            &bkp_nonce,
+            &bkp_sha,
+            current_unix_ms(),
+            "secure_enclave",
+        )
+        .unwrap();
+        let valid_bkp_proof_c =
+            CString::new(serde_json::to_string(&valid_bkp_proof).unwrap()).unwrap();
+        let missing_req_nonce = take_c_json(unsafe {
+            sw_mobile_confirm_export_encrypted_backup_json(
+                handle,
+                backup_req_base_c.as_ptr(),
+                valid_bkp_proof_c.as_ptr(),
+            )
+        });
+        assert_eq!(missing_req_nonce["ok"], false, "{missing_req_nonce}");
+        assert_eq!(
+            missing_req_nonce["error_code"],
+            "biometric_nonce_not_issued"
+        );
+        assert!(!sb.dir.join("exports/swbk_sec23_test.swbk1.json").exists());
+
+        // 3c. Caller-invented `confirmation_nonce` in request MUST fail closed!
+        let caller_nonce = "swbio_fedcba9876543210fedcba9876543210";
+        let caller_sha = crate::vault_backup::compute_backup_intent_sha256(
+            crate::vault_backup::BackupScope::All,
+            None,
+            true,
+            crate::vault_backup::BackupDestination::LocalVaultExports,
+            caller_nonce,
+        );
+        let caller_proof = BiometricApprovalProof::sign_with_p256(
+            &bio_sk,
+            "export_encrypted_backup",
+            caller_nonce,
+            &caller_sha,
+            current_unix_ms(),
+            "secure_enclave",
+        )
+        .unwrap();
+        let caller_req_c = CString::new(
+            json!({
+                "scope": "all",
+                "include_preferences": true,
+                "destination": "local_vault_exports",
+                "archive_id": "swbk_sec23_test",
+                "confirmation_nonce": caller_nonce,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let caller_proof_c = CString::new(serde_json::to_string(&caller_proof).unwrap()).unwrap();
+        let caller_nonce_out = take_c_json(unsafe {
+            sw_mobile_confirm_export_encrypted_backup_json(
+                handle,
+                caller_req_c.as_ptr(),
+                caller_proof_c.as_ptr(),
+            )
+        });
+        assert_eq!(caller_nonce_out["ok"], false, "{caller_nonce_out}");
+        assert_eq!(caller_nonce_out["error_code"], "biometric_nonce_not_issued");
+
+        // 3d. Core-issued `confirmation_nonce` + valid enrolled-key receipt seals backup, and replay is rejected!
+        let auth_bkp_req_c = CString::new(
+            json!({
+                "scope": "all",
+                "include_preferences": true,
+                "destination": "local_vault_exports",
+                "archive_id": "swbk_sec23_test",
+                "confirmation_nonce": bkp_nonce,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let sealed_ok = take_c_json(unsafe {
+            sw_mobile_confirm_export_encrypted_backup_json(
+                handle,
+                auth_bkp_req_c.as_ptr(),
+                valid_bkp_proof_c.as_ptr(),
+            )
+        });
+        assert_eq!(sealed_ok["ok"], true, "{sealed_ok}");
+        assert!(sb.dir.join("exports/swbk_sec23_test.swbk1.json").exists());
+
+        let replay_bkp = take_c_json(unsafe {
+            sw_mobile_confirm_export_encrypted_backup_json(
+                handle,
+                auth_bkp_req_c.as_ptr(),
+                valid_bkp_proof_c.as_ptr(),
+            )
+        });
+        assert_eq!(replay_bkp["ok"], false, "{replay_bkp}");
+        assert_eq!(replay_bkp["error_code"], "biometric_receipt_replayed");
+
+        // --- 4. Identity shred (`sw_mobile_pq_shred_identity_json`) & Identity recovery (`sw_mobile_pq_recover_identity_json`) ---
+        let shred_gate = take_c_json(unsafe { sw_mobile_pq_shred_identity_json(handle) });
+        assert_eq!(shred_gate["ok"], false);
+        assert_eq!(shred_gate["error_code"], "biometric_receipt_required");
+        // Verify vault identity was NOT shredded before biometric approval!
+        assert!(sb.dir.join("identity/pq_root_v2.enc").exists());
+
+        let shred_nonce = shred_gate["challenge_nonce"].as_str().unwrap();
+        let shred_sha = shred_gate["payload_sha256"].as_str().unwrap();
+        let shred_proof = BiometricApprovalProof::sign_with_p256(
+            &bio_sk,
+            "pq_shred_identity",
+            shred_nonce,
+            shred_sha,
+            current_unix_ms(),
+            "secure_enclave",
+        )
+        .unwrap();
+        let shred_nonce_c = CString::new(shred_nonce).unwrap();
+        let shred_proof_c = CString::new(serde_json::to_string(&shred_proof).unwrap()).unwrap();
+        assert_eq!(
+            take_c_json(unsafe {
+                sw_mobile_confirm_biometric_intent_json(
+                    handle,
+                    shred_nonce_c.as_ptr(),
+                    ptr::null(),
+                    shred_proof_c.as_ptr(),
+                )
+            })["ok"],
+            true
+        );
+        let shredded = take_c_json(unsafe { sw_mobile_pq_shred_identity_json(handle) });
+        assert_eq!(shredded["ok"], true, "{shredded}");
+        assert!(!sb.dir.join("identity/pq_root_v2.enc").exists());
+
+        // Identity recovery without receipt fails closed with zero vault mutation (`pq_root_v2.enc` stays absent).
+        let swpq_c = CString::new(exported_swpq1.clone()).unwrap();
+        let rec_gate =
+            take_c_json(unsafe { sw_mobile_pq_recover_identity_json(handle, swpq_c.as_ptr()) });
+        assert_eq!(rec_gate["ok"], false, "{rec_gate}");
+        assert_eq!(rec_gate["error_code"], "biometric_receipt_required");
+        assert!(!sb.dir.join("identity/pq_root_v2.enc").exists());
+
+        // Inline JSON envelope carrying `swpq_key` + valid enrolled-key `biometric_proof` recovers identity cleanly!
+        let rec_nonce = rec_gate["challenge_nonce"].as_str().unwrap();
+        let rec_sha = rec_gate["payload_sha256"].as_str().unwrap();
+        let rec_proof = BiometricApprovalProof::sign_with_p256(
+            &bio_sk,
+            "pq_recover_identity",
+            rec_nonce,
+            rec_sha,
+            current_unix_ms(),
+            "secure_enclave",
+        )
+        .unwrap();
+        let inline_rec_c = CString::new(
+            json!({
+                "swpq_key": exported_swpq1,
+                "biometric_proof": rec_proof,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let recovered = take_c_json(unsafe {
+            sw_mobile_pq_recover_identity_json(handle, inline_rec_c.as_ptr())
+        });
+        assert_eq!(recovered["ok"], true, "{recovered}");
+        assert_eq!(
+            recovered["identity"]["recovery_fingerprint_hex"],
+            initial_fp
+        );
+
+        unsafe { sw_mobile_destroy(handle) };
+    }
+
+    #[test]
+    fn sec2_4_pre_journaled_chain_execution_create_vs_upgrade_cas_and_fault_honest_rollback() {
+        use crate::voice_router::{MobileToolName, ParsedFunctionGemmaCall, RoutedVoiceCommand};
+
+        // Ensure fault hooks start clean.
+        *test_chain_fault_hook().lock().unwrap() = None;
+        *test_rollback_fault_app_hook().lock().unwrap() = None;
+
+        let sb = FfiSandbox::new("sec2_4_chain_rollback");
+        let vault_c = CString::new(sb.dir.to_str().unwrap()).unwrap();
+        let key = [0xb9u8; 32];
+        let handle = unsafe { sw_mobile_init(vault_c.as_ptr(), key.as_ptr(), 32, 0) };
+        assert!(!handle.is_null());
+
+        let run_chain = |calls: Vec<ParsedFunctionGemmaCall>, active_app: Option<&str>| -> Value {
+            let op_guard = ScopedFfiOpGuard::from_mut_handle(handle).unwrap();
+            let op_cancel = RegisteredOpGuard::begin(&op_guard.inner, "test_chain").unwrap();
+            let route = NeuralRouteOutcome {
+                command: RoutedVoiceCommand {
+                    tool: MobileToolName::CheckPrivacyLedger,
+                    arguments: json!({}),
+                    routed_by: "test-router".to_string(),
+                    confidence: 1.0,
+                    transcript: "test chain".to_string(),
+                },
+                substrate_command: None,
+                chained_calls: calls,
+                abstained_reason: None,
+                raw_output: None,
+                telemetry: NeuralTelemetry::deterministic_fallback(
+                    "test-router",
+                    "unit test".to_string(),
+                ),
+            };
+            dispatch_chained_voice_calls(
+                &op_guard,
+                &op_cancel,
+                &route,
+                "test chain transcript",
+                active_app,
+                None,
+                TokenCallback::None,
+            )
+            .expect("dispatch_chained_voice_calls")
+        };
+
+        // Seed 2 pre-existing apps:
+        // - `untouched_app` (active app that the chain NEVER touches)
+        // - `target_existing` (pre-existing v1 app with user data that a chain `CreateMicroApp` will target!)
+        let untouched_prompt = CString::new("Create a book reading list").unwrap();
+        let untouched_built = take_c_json(unsafe {
+            sw_mobile_build_or_edit_micro_app_v2(
+                handle,
+                untouched_prompt.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                None,
+                ptr::null_mut(),
+            )
+        });
+        assert_eq!(untouched_built["ok"], true);
+        let untouched_id = untouched_built["bundle"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let existing_prompt_str = "Create a daily water intake tracker";
+        let existing_prompt_c = CString::new(existing_prompt_str).unwrap();
+        let existing_built = take_c_json(unsafe {
+            sw_mobile_build_or_edit_micro_app_v2(
+                handle,
+                existing_prompt_c.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                None,
+                ptr::null_mut(),
+            )
+        });
+        assert_eq!(existing_built["ok"], true);
+        let existing_id = existing_built["bundle"]["id"].as_str().unwrap().to_string();
+        assert_ne!(untouched_id, existing_id);
+        let existing_action_id = existing_built["bundle"]["swl_workflow"]["actions"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let existing_id_c = CString::new(existing_id.clone()).unwrap();
+        let seed_action_c = CString::new(
+            json!({
+                "action_id": existing_action_id,
+                "inputs": { "note": "pre-existing user record #1" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let seeded = take_c_json(unsafe {
+            sw_mobile_dispatch_action(handle, existing_id_c.as_ptr(), seed_action_c.as_ptr())
+        });
+        assert_eq!(seeded["ok"], true, "{seeded}");
+        let pre_chain_existing =
+            take_c_json(unsafe { sw_mobile_get_micro_app_json(handle, existing_id_c.as_ptr()) });
+        assert_eq!(pre_chain_existing["bundle"]["version"], 1);
+        let pre_chain_data = pre_chain_existing["data"].clone();
+
+        // --- 1 & 2 & 3. Fault mid-chain AFTER step 1 (`CreateMicroApp` targeting existing ID!)
+        //     with `active_app = Some(&untouched_id)` ---
+        *test_chain_fault_hook().lock().unwrap() = Some(1);
+        let mid_fault_out = run_chain(
+            vec![
+                ParsedFunctionGemmaCall::Core(RoutedVoiceCommand {
+                    tool: MobileToolName::CreateMicroApp,
+                    arguments: json!({ "prompt": existing_prompt_str }),
+                    routed_by: "test-router".to_string(),
+                    confidence: 1.0,
+                    transcript: existing_prompt_str.to_string(),
+                }),
+                ParsedFunctionGemmaCall::Core(RoutedVoiceCommand {
+                    tool: MobileToolName::CreateMicroApp,
+                    arguments: json!({ "prompt": "Create a workout timer" }),
+                    routed_by: "test-router".to_string(),
+                    confidence: 1.0,
+                    transcript: "Create a workout timer".to_string(),
+                }),
+            ],
+            Some(&untouched_id),
+        );
+        *test_chain_fault_hook().lock().unwrap() = None;
+
+        assert_eq!(mid_fault_out["ok"], false, "{mid_fault_out}");
+        assert_eq!(mid_fault_out["partial_failure"], true);
+        assert_eq!(mid_fault_out["failed_step_index"], 1);
+        assert_eq!(mid_fault_out["can_rollback"], true);
+        let snap1_id = mid_fault_out["rollback_snapshot_id"]
+            .as_str()
+            .expect("pre-journaled snapshot retained on mid-chain fault")
+            .to_string();
+
+        // Verify ONLY `existing_id` was captured (untouched active app was NOT captured!)
+        // AND `existing_id` was recorded as `micro_app_upgraded_existing` (`created_in_chain: false`), NOT newly created!
+        let targets1 = mid_fault_out["rollback_targets"].as_array().unwrap();
+        assert_eq!(targets1.len(), 1, "{targets1:?}");
+        assert_eq!(targets1[0]["app_id"], existing_id);
+        assert_eq!(targets1[0]["kind"], "micro_app_upgraded_existing");
+        assert_eq!(targets1[0]["created_in_chain"], false);
+        assert!(sb.dir.join(CHAIN_JOURNALS_REL_PATH).exists());
+
+        // Step 1 bumped `existing_id` to v2 before step 2 faulted:
+        let during_fault =
+            take_c_json(unsafe { sw_mobile_get_micro_app_json(handle, existing_id_c.as_ptr()) });
+        assert_eq!(during_fault["bundle"]["version"], 2);
+
+        // --- 5. Simulated restore error retains snapshot and returns `ok: false`! ---
+        *test_rollback_fault_app_hook().lock().unwrap() = Some(existing_id.clone());
+        let snap1_c = CString::new(snap1_id.clone()).unwrap();
+        let failed_rb = take_c_json(unsafe {
+            sw_mobile_rollback_chain_snapshot_json(handle, snap1_c.as_ptr())
+        });
+        *test_rollback_fault_app_hook().lock().unwrap() = None;
+
+        assert_eq!(failed_rb["ok"], false, "{failed_rb}");
+        assert_eq!(failed_rb["error_code"], "rollback_restore_failed");
+        assert_eq!(failed_rb["snapshot_retained"], true);
+        assert_eq!(failed_rb["failed_targets"].as_array().unwrap().len(), 1);
+
+        // Clear fault and retry rollback: restores `existing_id` back to v1 + preserves original user records
+        // instead of deleting the pre-existing app, AND leaves `untouched_id` completely intact!
+        let ok_rb = take_c_json(unsafe {
+            sw_mobile_rollback_chain_snapshot_json(handle, snap1_c.as_ptr())
+        });
+        assert_eq!(ok_rb["ok"], true, "{ok_rb}");
+        assert_eq!(ok_rb["snapshot_retained"], false);
+
+        let restored_existing =
+            take_c_json(unsafe { sw_mobile_get_micro_app_json(handle, existing_id_c.as_ptr()) });
+        assert_eq!(restored_existing["ok"], true, "{restored_existing}");
+        assert_eq!(restored_existing["bundle"]["version"], 1);
+        assert_eq!(
+            restored_existing["data"]["records"], pre_chain_data["records"],
+            "original pre-chain user records must be preserved on UpgradedExisting rollback"
+        );
+        let untouched_id_c = CString::new(untouched_id.clone()).unwrap();
+        let untouched_after =
+            take_c_json(unsafe { sw_mobile_get_micro_app_json(handle, untouched_id_c.as_ptr()) });
+        assert_eq!(untouched_after["ok"], true);
+        assert_eq!(untouched_after["bundle"]["version"], 1);
+
+        // --- 4. Later post-chain user edit before rollback MUST be refused via CAS (`rollback_conflict_newer_edits`)! ---
+        let chain2 = run_chain(
+            vec![ParsedFunctionGemmaCall::Core(RoutedVoiceCommand {
+                tool: MobileToolName::EditMicroAppDirect,
+                arguments: json!({
+                    "app_id": existing_id,
+                    "title": "Chain V2 Water Tracker"
+                }),
+                routed_by: "test-router".to_string(),
+                confidence: 1.0,
+                transcript: "edit water tracker".to_string(),
+            })],
+            None,
+        );
+        assert_eq!(chain2["ok"], true, "{chain2}");
+        let snap2_id = chain2["rollback_snapshot_id"].as_str().unwrap().to_string();
+
+        // User performs a newer manual edit (v2 -> v3) AFTER the chain completed!
+        let user_patch_c =
+            CString::new(json!({ "title": "User Newer V3 Title" }).to_string()).unwrap();
+        let user_edit = take_c_json(unsafe {
+            sw_mobile_edit_micro_app_direct_json(
+                handle,
+                existing_id_c.as_ptr(),
+                user_patch_c.as_ptr(),
+            )
+        });
+        assert_eq!(user_edit["ok"], true);
+        assert_eq!(user_edit["new_version"], 3);
+
+        // Attempting to roll back `snap2_id` now MUST refuse to clobber v3 and retain snapshot!
+        let snap2_c = CString::new(snap2_id).unwrap();
+        let cas_refused = take_c_json(unsafe {
+            sw_mobile_rollback_chain_snapshot_json(handle, snap2_c.as_ptr())
+        });
+        assert_eq!(cas_refused["ok"], false, "{cas_refused}");
+        assert_eq!(cas_refused["error_code"], "rollback_conflict_newer_edits");
+        assert_eq!(cas_refused["snapshot_retained"], true);
+
+        let after_refused =
+            take_c_json(unsafe { sw_mobile_get_micro_app_json(handle, existing_id_c.as_ptr()) });
+        assert_eq!(after_refused["bundle"]["version"], 3);
+        assert_eq!(after_refused["bundle"]["title"], "User Newer V3 Title");
+
+        unsafe { sw_mobile_destroy(handle) };
+    }
+
+    #[test]
+    fn sec4_1_op_generation_fencing_tx_provenance_and_truthful_setup_handlers() {
+        let sb = FfiSandbox::new("sec4_1_fencing_tx_setup");
+        let vault_c = CString::new(sb.dir.to_str().unwrap()).unwrap();
+        let key = [0xc7u8; 32];
+        let handle = unsafe { sw_mobile_init(vault_c.as_ptr(), key.as_ptr(), 32, 1) };
+        assert!(!handle.is_null());
+
+        // --- 1. Operation-generation fencing across ordinary mutating action dispatch ---
+        let build_c = CString::new("Create a habit checklist").unwrap();
+        let built = take_c_json(unsafe {
+            sw_mobile_build_or_edit_micro_app_v2(
+                handle,
+                build_c.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                None,
+                ptr::null_mut(),
+            )
+        });
+        assert_eq!(built["ok"], true);
+        let app_id = built["bundle"]["id"].as_str().unwrap().to_string();
+        let app_id_c = CString::new(app_id.clone()).unwrap();
+        let action_id = built["bundle"]["swl_workflow"]["actions"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let gen_after_build = built["op_generation"].as_u64().unwrap();
+
+        // 1a. Explicit `null` fence field MUST be rejected (never defaulted to `current_op_gen`!).
+        let null_fence_c = CString::new(
+            json!({
+                "app_id": app_id,
+                "expected_version": 1,
+                "op_generation": Value::Null,
+                "action_id": action_id,
+                "inputs": { "note": "null fence" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let null_fence_out = take_c_json(unsafe {
+            sw_mobile_dispatch_action(handle, app_id_c.as_ptr(), null_fence_c.as_ptr())
+        });
+        assert_eq!(null_fence_out["ok"], false, "{null_fence_out}");
+        assert_eq!(null_fence_out["error_code"], "action_completion_mismatch");
+
+        // 1b. Partial fence (omitting `op_generation` while passing `expected_version`) MUST be rejected!
+        let partial_fence_c = CString::new(
+            json!({
+                "app_id": app_id,
+                "expected_version": 1,
+                "action_id": action_id,
+                "inputs": { "note": "partial fence" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let partial_out = take_c_json(unsafe {
+            sw_mobile_dispatch_action(handle, app_id_c.as_ptr(), partial_fence_c.as_ptr())
+        });
+        assert_eq!(partial_out["ok"], false, "{partial_out}");
+        assert_eq!(partial_out["error_code"], "action_completion_mismatch");
+
+        // 1c. Valid fenced mutating action succeeds AND advances `op_generation` so replaying the
+        //     same fence immediately afterward is rejected as stale!
+        let valid_fence_c = CString::new(
+            json!({
+                "app_id": app_id,
+                "expected_version": 1,
+                "op_generation": gen_after_build,
+                "action_id": action_id,
+                "inputs": { "note": "first mutation" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let first_dispatch = take_c_json(unsafe {
+            sw_mobile_dispatch_action(handle, app_id_c.as_ptr(), valid_fence_c.as_ptr())
+        });
+        assert_eq!(first_dispatch["ok"], true, "{first_dispatch}");
+        let gen_after_action = first_dispatch["op_generation"].as_u64().unwrap();
+        assert_eq!(gen_after_action, gen_after_build + 1);
+
+        let stale_replay = take_c_json(unsafe {
+            sw_mobile_dispatch_action(handle, app_id_c.as_ptr(), valid_fence_c.as_ptr())
+        });
+        assert_eq!(stale_replay["ok"], false, "{stale_replay}");
+        assert_eq!(stale_replay["error_code"], "action_completion_mismatch");
+
+        // --- 2. TX accounting provenance (`measured_tx_bytes` vs `estimated_tx_bytes` + sticky `"estimated"`) ---
+        // Contradictory `tx_accounting_basis: "measured"` + `estimated_tx_bytes > 0` MUST fail closed!
+        let contradictory_c = CString::new(
+            json!({
+                "purpose": "lan_pairing",
+                "url": "http://192.168.1.50:7777/api/mesh/approvals",
+                "resolved_ip": "192.168.1.50",
+                "status_code": 200,
+                "tx_accounting_basis": "measured",
+                "measured_tx_bytes": 100,
+                "estimated_tx_bytes": 50
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let contradictory_out = take_c_json(unsafe {
+            sw_mobile_record_network_outcome(handle, contradictory_c.as_ptr())
+        });
+        assert_eq!(contradictory_out["ok"], false, "{contradictory_out}");
+
+        // Authorize LAN egress, record measured 300 TX, then estimated 125 TX, then measured 50 TX:
+        // `tx_accounting_basis` MUST stay `"estimated"` (sticky!) and split counters must stay exact!
+        let pair_voice_c = CString::new("Pair desktop http://192.168.1.50:7777").unwrap();
+        let pair_plan_out = take_c_json(unsafe {
+            sw_mobile_voice_command_v2(
+                handle,
+                pair_voice_c.as_ptr(),
+                ptr::null(),
+                None,
+                ptr::null_mut(),
+            )
+        });
+        // Verify truthful setup handler on `PairLanNode` (`executed: false, paired: false`)!
+        assert_eq!(pair_plan_out["ok"], true, "{pair_plan_out}");
+        assert_eq!(pair_plan_out["executed"], false, "{pair_plan_out}");
+        assert_eq!(pair_plan_out["paired"], false, "{pair_plan_out}");
+        assert_eq!(pair_plan_out["status"], "prepared_requires_host_action");
+        assert!(pair_plan_out.get("paired_endpoint").is_none());
+
+        let measured_1_c = CString::new(
+            json!({
+                "purpose": "lan_pairing",
+                "url": "http://192.168.1.50:7777/api/mesh/pair",
+                "resolved_ip": "192.168.1.50",
+                "status_code": 200,
+                "tx_accounting_basis": "measured",
+                "measured_tx_bytes": 300,
+                "measured_rx_bytes": 120
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let m1_out =
+            take_c_json(unsafe { sw_mobile_record_network_outcome(handle, measured_1_c.as_ptr()) });
+        assert_eq!(m1_out["ok"], true, "{m1_out}");
+        assert_eq!(m1_out["tx_accounting_basis"], "measured");
+        assert_eq!(m1_out["measured_tx_bytes"], 300);
+        assert_eq!(m1_out["estimated_tx_bytes"], 0);
+
+        let estimated_c = CString::new(
+            json!({
+                "purpose": "lan_pairing",
+                "url": "http://192.168.1.50:7777/api/mesh/pair",
+                "resolved_ip": "192.168.1.50",
+                "status_code": 200,
+                "tx_accounting_basis": "estimated",
+                "tx_bytes": 125,
+                "rx_bytes": 80
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let est_out =
+            take_c_json(unsafe { sw_mobile_record_network_outcome(handle, estimated_c.as_ptr()) });
+        assert_eq!(est_out["ok"], true, "{est_out}");
+        assert_eq!(est_out["tx_accounting_basis"], "estimated");
+        assert_eq!(est_out["measured_tx_bytes"], 300);
+        assert_eq!(est_out["estimated_tx_bytes"], 125);
+
+        let measured_2_c = CString::new(
+            json!({
+                "purpose": "lan_pairing",
+                "url": "http://192.168.1.50:7777/api/mesh/pair",
+                "resolved_ip": "192.168.1.50",
+                "status_code": 200,
+                "measured_tx_bytes": 50,
+                "measured_rx_bytes": 25
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let m2_out =
+            take_c_json(unsafe { sw_mobile_record_network_outcome(handle, measured_2_c.as_ptr()) });
+        assert_eq!(m2_out["ok"], true, "{m2_out}");
+        assert_eq!(
+            m2_out["tx_accounting_basis"], "estimated",
+            "estimated bytes must NEVER be laundered back into 'measured'"
+        );
+        assert_eq!(m2_out["measured_tx_bytes"], 350);
+        assert_eq!(m2_out["estimated_tx_bytes"], 125);
+
+        // --- 3. Truthful setup handlers (`DiagnoseEndpoint`, `CleanModelCache`, `RecommendModel`, `RepairPlan`, `ConfigureRecommended`, `SetupInference`) ---
+        for (utterance, expected_executed, expected_status) in [
+            (
+                "Diagnose endpoint http://127.0.0.1:8080",
+                false,
+                "prepared_requires_host_action",
+            ),
+            ("Clean model cache", false, "prepared_requires_host_action"),
+            ("Recommend model", false, "unexecuted_plan"),
+            ("Repair plan", false, "unexecuted_plan"),
+            ("Configure recommended", false, "unexecuted_plan"),
+            ("Apply recommended", true, "applied_in_runtime"),
+            ("Setup inference", true, "applied_in_runtime"),
+        ] {
+            let u_c = CString::new(utterance).unwrap();
+            let out = take_c_json(unsafe {
+                sw_mobile_voice_command_v2(handle, u_c.as_ptr(), ptr::null(), None, ptr::null_mut())
+            });
+            assert_eq!(out["ok"], true, "{utterance}: {out}");
+            assert_eq!(out["executed"], expected_executed, "{utterance}: {out}");
+            assert_eq!(out["status"], expected_status, "{utterance}: {out}");
+        }
+
+        // Persist across handle restart: `tx_accounting_basis` and split counters reload intact!
+        unsafe { sw_mobile_destroy(handle) };
+        let handle2 = unsafe { sw_mobile_init(vault_c.as_ptr(), key.as_ptr(), 32, 1) };
+        assert!(!handle2.is_null());
+        let reloaded_ledger = take_c_json(unsafe { sw_mobile_privacy_ledger_json(handle2) });
+        assert_eq!(reloaded_ledger["tx_accounting_basis"], "estimated");
+        assert_eq!(reloaded_ledger["measured_tx_bytes"], 350);
+        assert_eq!(reloaded_ledger["estimated_tx_bytes"], 125);
+        assert_eq!(reloaded_ledger["measured_rx_bytes"], 145);
+        assert_eq!(reloaded_ledger["estimated_rx_bytes"], 80);
+        unsafe { sw_mobile_destroy(handle2) };
+    }
+
+    #[test]
+    fn mobile_substrate_p1_p2_p3_remote_approval_expiry_replay_toctou_fingerprint_pq_chain_and_readonly_backup(
+    ) {
+        use crate::ed25519_mesh::{
+            build_approval_card_transcript, build_approval_decide_ack_toctou_transcript,
+            build_approval_decide_ack_transcript, build_hardware_biometric_attestation_transcript,
+            build_paired_ack_transcript, ed25519_fingerprint_hex, ed25519_public_key, ed25519_sign,
+            p256_encode_der_signature, p256_public_key_uncompressed, p256_sign_sha256_rfc6979,
+            MeshPairingUri,
+        };
+
+        // 1. Read-only `sw_mobile_pq_open_backup_json` & `verify_backup` / `restore_dry_run`
+        //    on an unprovisioned vault MUST NOT create `<vault>/identity/pq_root_v2.enc`!
+        {
+            let sb_ro = FfiSandbox::new("readonly_backup_no_identity_create");
+            let ro_c = CString::new(sb_ro.dir.to_str().unwrap()).unwrap();
+            let ro_key = [0xd8u8; 32];
+            let h_ro = unsafe { sw_mobile_init(ro_c.as_ptr(), ro_key.as_ptr(), 32, 0) };
+            assert!(!h_ro.is_null());
+            assert!(!sb_ro.dir.join("identity/pq_root_v2.enc").exists());
+
+            let other_id = PqIdentityMaterial::generate_random().unwrap();
+            let other_ek = hex::decode(&other_id.public().kem_public_key_hex).unwrap();
+            let env = seal_portable_backup(&other_ek, Some(&other_id), b"hello", "vault-snapshot")
+                .unwrap();
+            let env_c = CString::new(serde_json::to_string(&env).unwrap()).unwrap();
+            let open_res =
+                take_c_json(unsafe { sw_mobile_pq_open_backup_json(h_ro, env_c.as_ptr()) });
+            assert_eq!(open_res["ok"], false, "{open_res}");
+            assert!(
+                !sb_ro.dir.join("identity/pq_root_v2.enc").exists(),
+                "read-only backup open must never provision a new vault identity"
+            );
+
+            // Empty workspace (with or without PQ root) + unsigned commit MUST all fail closed
+            // (`valid: false`, `ok: false`) in `sw_mobile_workspace_verify_pq_chain_json` (`:12117` & `§4.1` signer pinning)!
+            {
+                let state = lock_handle(h_ro).unwrap();
+                let scm = WorkspaceScm::new(&state.vault);
+                scm.create_workspace("ws_check", Some("PQ Chain Test"))
+                    .unwrap();
+            }
+            let ws_c = CString::new("ws_check").unwrap();
+            let unpinned_empty_chain = take_c_json(unsafe {
+                sw_mobile_workspace_verify_pq_chain_json(h_ro, ws_c.as_ptr())
+            });
+            assert_eq!(unpinned_empty_chain["ok"], false, "{unpinned_empty_chain}");
+            assert_eq!(
+                unpinned_empty_chain["valid"], false,
+                "{unpinned_empty_chain}"
+            );
+
+            let provisioned =
+                take_c_json(unsafe { sw_mobile_pq_identity_get_or_create_json(h_ro) });
+            assert_eq!(provisioned["ok"], true, "{provisioned}");
+
+            let empty_chain = take_c_json(unsafe {
+                sw_mobile_workspace_verify_pq_chain_json(h_ro, ws_c.as_ptr())
+            });
+            assert_eq!(empty_chain["ok"], false, "{empty_chain}");
+            assert_eq!(
+                empty_chain["valid"], false,
+                "zero-commit workspace must report valid=false: {empty_chain}"
+            );
+
+            {
+                let state = lock_handle(h_ro).unwrap();
+                let scm = WorkspaceScm::new(&state.vault);
+                scm.write_file("ws_check", "src/lib.rs", b"pub fn x() {}\n")
+                    .unwrap();
+                scm.commit("ws_check", "unsigned commit").unwrap();
+            }
+            let unsigned_chain = take_c_json(unsafe {
+                sw_mobile_workspace_verify_pq_chain_json(h_ro, ws_c.as_ptr())
+            });
+            assert_eq!(unsigned_chain["ok"], false, "{unsigned_chain}");
+            assert_eq!(unsigned_chain["valid"], false, "{unsigned_chain}");
+
+            unsafe { sw_mobile_destroy(h_ro) };
+        }
+
+        // 2. Full 64-hex fingerprint check (`:4907`), card expiry (`:6899`), bounded skew (`:7046`),
+        //    consumed `(approval_id, challenge_nonce)` replay rejection, `pending_remote_decisions`
+        //    cleanup (`:7139`), and rejection of unauthenticated wire TOCTOU inflation (`:5358`)!
+        let sb = FfiSandbox::new("p1_p2_p3_mesh_approval_hardening");
+        let vault_c = CString::new(sb.dir.to_str().unwrap()).unwrap();
+        let key = [0xe6u8; 32];
+        let handle = unsafe { sw_mobile_init(vault_c.as_ptr(), key.as_ptr(), 32, 1) };
+        assert!(!handle.is_null());
+
+        let desktop_sk = [0x24u8; 32];
+        let desktop_pk = ed25519_public_key(&desktop_sk);
+        let full_desktop_fp = ed25519_fingerprint_hex(&desktop_pk);
+        let secret = *b"abcdef0123456789abcdef0123456789";
+        let uri = MeshPairingUri::new("http://192.168.1.77:7777", desktop_pk, secret).unwrap();
+
+        let hw_root_sk = [0x61u8; 32];
+        let hw_root_pk = p256_public_key_uncompressed(&hw_root_sk).unwrap();
+        let hw_bio_sk = [0x62u8; 32];
+        let hw_bio_pk = p256_public_key_uncompressed(&hw_bio_sk).unwrap();
+        let hw_bio_pk_hex = hex_encode(&hw_bio_pk);
+        {
+            let state = lock_handle(handle).unwrap();
+            save_trusted_attestation_roots(
+                &state.vault,
+                &VaultTrustedAttestationRoots {
+                    trusted_roots_p256_uncompressed_hex: vec![hex_encode(&hw_root_pk)],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        let now_ms = now_ffi_unix_ms();
+        let attest_tx = build_hardware_biometric_attestation_transcript(
+            "iphone-16-pro",
+            "ios",
+            &hw_bio_pk_hex,
+            true,
+        );
+        let attest_sig = p256_encode_der_signature(
+            &p256_sign_sha256_rfc6979(&hw_root_sk, attest_tx.as_bytes()).unwrap(),
+        );
+        let pair_c = CString::new(
+            json!({
+                "pairing_uri": uri.format_uri(),
+                "device_id": "iphone-16-pro",
+                "platform": "ios",
+                "timestamp_ms": now_ms,
+                "hardware_attestation": {
+                    "algorithm": "p256_ecdsa_sha256",
+                    "biometric_pubkey_hex": hw_bio_pk_hex,
+                    "attestation_root_pubkey_hex": hex_encode(&hw_root_pk),
+                    "attestation_cert_signature_hex": hex_encode(&attest_sig),
+                    "key_provenance": "secure_enclave",
+                    "hardware_backed": true,
+                    "attestation_format": "p256_root_transcript_v1"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let pair_out = take_c_json(unsafe { sw_mobile_pair_lan_node(handle, pair_c.as_ptr()) });
+        assert_eq!(pair_out["ok"], true, "{pair_out}");
+        let dev_pk_hex = pair_out["device_public_key_hex"].as_str().unwrap();
+
+        // 2a. Prefix-only 16-hex `desktop_fingerprint_hex` MUST be rejected (`:4907`)!
+        let ack_tx = build_paired_ack_transcript("iphone-16-pro", dev_pk_hex, now_ms);
+        let ack_sig = hex_encode(&ed25519_sign(&desktop_sk, ack_tx.as_bytes()));
+        let prefix_fp_c = CString::new(
+            json!({
+                "purpose": "mesh_pair_ack_verified",
+                "url": "http://192.168.1.77:7777/api/mesh/pair",
+                "resolved_ip": "192.168.1.77",
+                "status_code": 200,
+                "tx_bytes": 200,
+                "rx_bytes": 150,
+                "device_id": "iphone-16-pro",
+                "device_public_key_hex": dev_pk_hex,
+                "timestamp_ms": now_ms,
+                "desktop_public_key_hex": hex_encode(&desktop_pk),
+                "desktop_fingerprint_hex": &full_desktop_fp[..16],
+                "desktop_signature_hex": ack_sig,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let prefix_fp_out =
+            take_c_json(unsafe { sw_mobile_record_network_outcome(handle, prefix_fp_c.as_ptr()) });
+        assert_eq!(prefix_fp_out["ok"], false, "{prefix_fp_out}");
+        assert_eq!(prefix_fp_out["error"], "desktop_paired_ack_unverified");
+
+        // Full 64-hex `desktop_fingerprint_hex` succeeds!
+        let full_fp_c = CString::new(
+            json!({
+                "purpose": "mesh_pair_ack_verified",
+                "url": "http://192.168.1.77:7777/api/mesh/pair",
+                "resolved_ip": "192.168.1.77",
+                "status_code": 200,
+                "tx_bytes": 200,
+                "rx_bytes": 150,
+                "device_id": "iphone-16-pro",
+                "device_public_key_hex": dev_pk_hex,
+                "timestamp_ms": now_ms,
+                "desktop_public_key_hex": hex_encode(&desktop_pk),
+                "desktop_fingerprint_hex": full_desktop_fp,
+                "desktop_signature_hex": ack_sig,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            take_c_json(unsafe { sw_mobile_record_network_outcome(handle, full_fp_c.as_ptr()) })
+                ["paired_ack_verified"],
+            true
+        );
+
+        // 2b. Expired approval card (`expires_at_ms <= now_ms`) MUST be rejected!
+        let hub_id = "hub_desktop_1";
+        let risk_label = "high";
+        let summary = "Push local branch to origin";
+        let diff_or_preview = "git push origin feature/pq";
+        let payload_sha = "aa".repeat(32);
+        let nonce1 = "nonce_card_001";
+        let expired_created = now_ms - 20_000;
+        let expired_at = now_ms - 1_000;
+        let expired_card_tx = build_approval_card_transcript(
+            hub_id,
+            "appr_exp_1",
+            "git_push",
+            risk_label,
+            summary,
+            diff_or_preview,
+            &payload_sha,
+            nonce1,
+            MeshApprovalToctouMode::WorkspaceFiles,
+            expired_created,
+            expired_at,
+        );
+        let expired_card_sig = hex_encode(&ed25519_sign(&desktop_sk, expired_card_tx.as_bytes()));
+        let bio_tx_exp = build_biometric_assertion_transcript(
+            "iphone-16-pro",
+            "appr_exp_1",
+            nonce1,
+            &payload_sha,
+            "once",
+            now_ms,
+            "face_id",
+        );
+        let bio_sig_exp = hex_encode(&p256_encode_der_signature(
+            &p256_sign_sha256_rfc6979(&hw_bio_sk, bio_tx_exp.as_bytes()).unwrap(),
+        ));
+        let expired_decide_c = CString::new(
+            json!({
+                "approval_id": "appr_exp_1",
+                "payload_sha256": payload_sha,
+                "decision": "once",
+                "biometric_modality": "face_id",
+                "device_id": "iphone-16-pro",
+                "timestamp_ms": now_ms,
+                "biometric_challenge_nonce": nonce1,
+                "biometric_assertion_sig_hex": bio_sig_exp,
+                "approval_card_json": {
+                    "hub_id": hub_id,
+                    "approval_id": "appr_exp_1",
+                    "tool_name": "git_push",
+                    "risk_label": risk_label,
+                    "summary": summary,
+                    "diff_or_preview": diff_or_preview,
+                    "payload_sha256": payload_sha,
+                    "biometric_challenge_nonce": nonce1,
+                    "toctou_mode": "workspace_files",
+                    "created_at_ms": expired_created,
+                    "expires_at_ms": expired_at,
+                    "desktop_signature_hex": expired_card_sig,
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let expired_out = take_c_json(unsafe {
+            sw_mobile_decide_remote_approval(handle, expired_decide_c.as_ptr())
+        });
+        assert_eq!(expired_out["ok"], false, "{expired_out}");
+        assert_eq!(expired_out["error"], "approval_card_expired");
+
+        // 2c. Fresh card + out-of-skew `timestamp_ms` (`now_ms + 120_000`) MUST be rejected!
+        let nonce2 = "nonce_card_002";
+        let fresh_created = now_ms - 1_000;
+        let fresh_expires = now_ms + 60_000;
+        let fresh_card_tx = build_approval_card_transcript(
+            hub_id,
+            "appr_live_2",
+            "git_push",
+            risk_label,
+            summary,
+            diff_or_preview,
+            &payload_sha,
+            nonce2,
+            MeshApprovalToctouMode::WorkspaceFiles,
+            fresh_created,
+            fresh_expires,
+        );
+        let fresh_card_sig = hex_encode(&ed25519_sign(&desktop_sk, fresh_card_tx.as_bytes()));
+        let fresh_card_json = json!({
+            "hub_id": hub_id,
+            "approval_id": "appr_live_2",
+            "tool_name": "git_push",
+            "risk_label": risk_label,
+            "summary": summary,
+            "diff_or_preview": diff_or_preview,
+            "payload_sha256": payload_sha,
+            "biometric_challenge_nonce": nonce2,
+            "toctou_mode": "workspace_files",
+            "created_at_ms": fresh_created,
+            "expires_at_ms": fresh_expires,
+            "desktop_signature_hex": fresh_card_sig,
+        });
+        let skew_ts = now_ms + 120_000;
+        let bio_tx_skew = build_biometric_assertion_transcript(
+            "iphone-16-pro",
+            "appr_live_2",
+            nonce2,
+            &payload_sha,
+            "once",
+            skew_ts,
+            "face_id",
+        );
+        let bio_sig_skew = hex_encode(&p256_encode_der_signature(
+            &p256_sign_sha256_rfc6979(&hw_bio_sk, bio_tx_skew.as_bytes()).unwrap(),
+        ));
+        let skew_decide_c = CString::new(
+            json!({
+                "approval_id": "appr_live_2",
+                "payload_sha256": payload_sha,
+                "decision": "once",
+                "biometric_modality": "face_id",
+                "device_id": "iphone-16-pro",
+                "timestamp_ms": skew_ts,
+                "biometric_challenge_nonce": nonce2,
+                "biometric_assertion_sig_hex": bio_sig_skew,
+                "approval_card_json": fresh_card_json,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let skew_out = take_c_json(unsafe {
+            sw_mobile_decide_remote_approval(handle, skew_decide_c.as_ptr())
+        });
+        assert_eq!(skew_out["ok"], false, "{skew_out}");
+        assert_eq!(skew_out["error"], "approval_timestamp_invalid");
+
+        // 2d. Valid decision succeeds, AND immediate replay of `(approval_id, challenge_nonce)` is rejected!
+        let valid_ts = now_ffi_unix_ms();
+        let bio_tx_valid = build_biometric_assertion_transcript(
+            "iphone-16-pro",
+            "appr_live_2",
+            nonce2,
+            &payload_sha,
+            "once",
+            valid_ts,
+            "face_id",
+        );
+        let bio_sig_valid = hex_encode(&p256_encode_der_signature(
+            &p256_sign_sha256_rfc6979(&hw_bio_sk, bio_tx_valid.as_bytes()).unwrap(),
+        ));
+        let valid_decide_c = CString::new(
+            json!({
+                "approval_id": "appr_live_2",
+                "payload_sha256": payload_sha,
+                "decision": "once",
+                "biometric_modality": "face_id",
+                "device_id": "iphone-16-pro",
+                "timestamp_ms": valid_ts,
+                "biometric_challenge_nonce": nonce2,
+                "biometric_assertion_sig_hex": bio_sig_valid,
+                "approval_card_json": fresh_card_json,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let decided_ok = take_c_json(unsafe {
+            sw_mobile_decide_remote_approval(handle, valid_decide_c.as_ptr())
+        });
+        assert_eq!(decided_ok["ok"], true, "{decided_ok}");
+
+        let replay_decide = take_c_json(unsafe {
+            sw_mobile_decide_remote_approval(handle, valid_decide_c.as_ptr())
+        });
+        assert_eq!(replay_decide["ok"], false, "{replay_decide}");
+        assert_eq!(replay_decide["error"], "approval_decision_replayed");
+
+        // 2e. Wire `/decide` ack claiming `closure_toctou_verified: true` on `workspace_files` card MUST fail closed (`:5358`),
+        //     and valid `/decide` ack cleans up `pending_remote_decisions` (`:7139`)!
+        let server_ts = valid_ts + 50;
+        let v1_decide_ack_tx = build_approval_decide_ack_transcript(
+            hub_id,
+            "appr_live_2",
+            "iphone-16-pro",
+            "once",
+            &payload_sha,
+            nonce2,
+            server_ts,
+        );
+        let decide_ack_sig = hex_encode(&ed25519_sign(&desktop_sk, v1_decide_ack_tx.as_bytes()));
+        let decide_toctou_tx = build_approval_decide_ack_toctou_transcript(
+            hub_id,
+            "appr_live_2",
+            "iphone-16-pro",
+            "once",
+            &payload_sha,
+            nonce2,
+            MeshApprovalToctouMode::WorkspaceFiles,
+            true,
+            true,
+            false,
+            true,
+            server_ts,
+        );
+        let decide_toctou_sig = hex_encode(&ed25519_sign(&desktop_sk, decide_toctou_tx.as_bytes()));
+        let tampered_toctou_c = CString::new(
+            json!({
+                "purpose": "lan_pairing",
+                "url": "http://192.168.1.77:7777/api/mesh/approvals/appr_live_2/decide",
+                "resolved_ip": "192.168.1.77",
+                "status_code": 200,
+                "tx_bytes": 180,
+                "rx_bytes": 140,
+                "expected_approval_id": "appr_live_2",
+                "expected_decision": "once",
+                "expected_payload_sha256": payload_sha,
+                "decide_response_json": {
+                    "status": "decided",
+                    "hub_id": hub_id,
+                    "approval_id": "appr_live_2",
+                    "decided_by_device_id": "iphone-16-pro",
+                    "decision": "once",
+                    "payload_sha256": payload_sha,
+                    "biometric_challenge_nonce": nonce2,
+                    "toctou_mode": "workspace_files",
+                    "toctou_verified": true,
+                    "workspace_toctou_verified": true,
+                    "closure_toctou_verified": true,
+                    "biometric_verified": true,
+                    "hardware_attestation_verified": true,
+                    "server_commit_timestamp_ms": server_ts,
+                    "desktop_signature_hex": decide_ack_sig,
+                    "desktop_toctou_signature_hex": decide_toctou_sig,
+                    "cloud_bytes_sent": 0
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let tampered_toctou_out = take_c_json(unsafe {
+            sw_mobile_record_network_outcome(handle, tampered_toctou_c.as_ptr())
+        });
+        assert_eq!(tampered_toctou_out["ok"], false, "{tampered_toctou_out}");
+        assert_eq!(
+            tampered_toctou_out["error"],
+            "approval_decide_response_unverified"
+        );
+
+        let clean_decide_ack_c = CString::new(
+            json!({
+                "purpose": "lan_pairing",
+                "url": "http://192.168.1.77:7777/api/mesh/approvals/appr_live_2/decide",
+                "resolved_ip": "192.168.1.77",
+                "status_code": 200,
+                "tx_bytes": 180,
+                "rx_bytes": 140,
+                "expected_approval_id": "appr_live_2",
+                "expected_decision": "once",
+                "expected_payload_sha256": payload_sha,
+                "decide_response_json": {
+                    "status": "decided",
+                    "hub_id": hub_id,
+                    "approval_id": "appr_live_2",
+                    "decided_by_device_id": "iphone-16-pro",
+                    "decision": "once",
+                    "payload_sha256": payload_sha,
+                    "biometric_challenge_nonce": nonce2,
+                    "toctou_mode": "workspace_files",
+                    "toctou_verified": true,
+                    "workspace_toctou_verified": true,
+                    "closure_toctou_verified": false,
+                    "biometric_verified": true,
+                    "hardware_attestation_verified": true,
+                    "server_commit_timestamp_ms": server_ts,
+                    "desktop_signature_hex": decide_ack_sig,
+                    "desktop_toctou_signature_hex": decide_toctou_sig,
+                    "cloud_bytes_sent": 0
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let clean_ack_out = take_c_json(unsafe {
+            sw_mobile_record_network_outcome(handle, clean_decide_ack_c.as_ptr())
+        });
+        assert_eq!(clean_ack_out["ok"], true, "{clean_ack_out}");
+        assert_eq!(clean_ack_out["decide_ack_verified"], true);
+        assert_eq!(clean_ack_out["workspace_toctou_verified"], true);
+        assert_eq!(clean_ack_out["closure_toctou_verified"], false);
+        {
+            let state = lock_handle(handle).unwrap();
+            assert!(
+                !state.pending_remote_decisions.contains_key("appr_live_2"),
+                "pending_remote_decisions must be cleaned up after verified /decide ack"
             );
         }
 

@@ -876,23 +876,30 @@ async fn test_run_task_zero_budget_errors_before_any_call() {
     let server = MockLlmServer::builder().build().await;
     let mut config = mock_fanout_config(format!("{}/v1", server.url()));
     config.agent.max_budget_tokens = Some(0);
-    let chat = MultiAgentChat::new(&config, MultiAgentConfig::default()).unwrap();
-
-    let err = chat.run_task("hi").await.unwrap_err();
+    // CT-3: `ApiClient::new` inside `MultiAgentChat::new` now fails closed immediately
+    // on `Some(0)` before any agent or request can even be constructed.
+    let err = MultiAgentChat::new(&config, MultiAgentConfig::default())
+        .err()
+        .expect("zero token budget must fail closed at client construction");
+    let full = format!("{err:#}");
     assert!(
-        err.to_string().contains("--max-budget-tokens"),
-        "error must name the exhausted limit: {err}"
+        full.contains("max_budget_tokens"),
+        "error must name the invalid zero token budget: {full}"
     );
     assert!(server.captured_request_bodies().await.is_empty());
 
-    // Same for a non-positive cost cap.
+    // Same for a non-positive cost cap (`0.0`).
     let mut config = mock_fanout_config(format!("{}/v1", server.url()));
     config.agent.max_budget_tokens = None;
     config.agent.max_cost_usd = Some(0.0);
-    let chat = MultiAgentChat::new(&config, MultiAgentConfig::default()).unwrap();
-
-    let err = chat.run_task("hi").await.unwrap_err();
-    assert!(err.to_string().contains("--max-cost-usd"));
+    let err = MultiAgentChat::new(&config, MultiAgentConfig::default())
+        .err()
+        .expect("zero cost cap must fail closed at client construction");
+    let full = format!("{err:#}");
+    assert!(
+        full.contains("max_cost_usd"),
+        "error must name the invalid zero cost cap: {full}"
+    );
     assert!(server.captured_request_bodies().await.is_empty());
 
     server.stop().await;

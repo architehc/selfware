@@ -977,8 +977,22 @@ const FORBIDDEN_DELIMITER_MARKERS: &[&str] = &[
     "<end_of_turn>",
     "<start_function_call>",
     "<end_function_call>",
+    "<start_function_declaration>",
+    "<end_function_declaration>",
+    "<start_function_response>",
+    "<end_function_response>",
+    "<escape>",
+    "<bos>",
+    "<eos>",
     "<|im_start|>",
     "<|im_end|>",
+    "<|startoftext|>",
+    "<|endoftext|>",
+    "<|eot_id|>",
+    "<|start_header_id|>",
+    "<|end_header_id|>",
+    "<|turn>",
+    "<turn|>",
     "<|system|>",
     "<|user|>",
     "<|assistant|>",
@@ -1053,6 +1067,17 @@ pub fn quarantine_external_audio_transcript(
             if removed > 0 {
                 cleaned = next;
                 stripped_marker_count += removed;
+                changed = true;
+            }
+        }
+        if !changed {
+            if let Some(pos) = cleaned.find("<|") {
+                cleaned.replace_range(pos..pos + 2, " ");
+                stripped_marker_count += 1;
+                changed = true;
+            } else if let Some(pos) = cleaned.find("|>") {
+                cleaned.replace_range(pos..pos + 2, " ");
+                stripped_marker_count += 1;
                 changed = true;
             }
         }

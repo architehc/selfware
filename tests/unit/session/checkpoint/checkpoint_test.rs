@@ -3601,6 +3601,7 @@ fn verify_with_key_does_not_leak_expected_hmac_and_caps_key_read() {
 
     let tampered = CheckpointEnvelope {
         sha256: "0".repeat(64),
+        hmac_key_id: valid.hmac_key_id.clone(),
         payload,
     };
     let mismatch_err = tampered
@@ -3618,6 +3619,7 @@ fn verify_with_key_does_not_leak_expected_hmac_and_caps_key_read() {
 
     let malformed = CheckpointEnvelope {
         sha256: "not-valid-hex!".to_string(),
+        hmac_key_id: valid.hmac_key_id.clone(),
         payload: valid.payload,
     };
     assert!(malformed.verify_with_key_path(&key_path).is_err());
@@ -3714,4 +3716,301 @@ fn workspace_fingerprint_never_equates_unreadable_symlinks_gitlinks_or_read_erro
             "swapped symlink must produce fingerprint difference, got: {diffs:?}"
         );
     }
+}
+
+#[test]
+fn list_tasks_is_readonly_discovers_orphan_backups_and_ignores_misnamed_copies_without_touching_deltas(
+) {
+    let dir = tempdir().unwrap();
+    let manager = CheckpointManager::new(dir.path().to_path_buf()).unwrap();
+
+    // 1. Real task with active incremental delta log + obsolete `.delta.jsonl.bak`.
+    let mut real = TaskCheckpoint::new("real-task".to_string(), "active work".to_string());
+    real.set_messages(big_message_set(25));
+    manager.save(&real).unwrap(); // v1 base
+    let v1_base = real.clone();
+    real.set_step(3); // v2 delta
+    manager.save(&real).unwrap();
+
+    let real_delta = manager.checkpoint_delta_path("real-task").unwrap();
+    assert!(real_delta.exists(), "expected active delta log on disk");
+    let delta_bytes_before = std::fs::read(&real_delta).unwrap();
+
+    // Also place a misnamed higher-version copy `misnamed-copy.json` holding `task_id = "real-task"`
+    // at v10 so a buggy `list_tasks` that trusted `checkpoint.task_id` with `reconcile_disk = true`
+    // would think `real-task.delta.jsonl` (v2 <= v10) is obsolete and delete it!
+    let mut higher_copy = v1_base;
+    higher_copy.set_step(9);
+    higher_copy.version = 10;
+    let copy_val = serde_json::to_value(&higher_copy).unwrap();
+    let copy_env = CheckpointEnvelope::wrap(copy_val).unwrap();
+    std::fs::write(
+        dir.path().join("misnamed-copy.json"),
+        serde_json::to_string_pretty(&copy_env).unwrap(),
+    )
+    .unwrap();
+
+    // 2. Orphan `.json.bak` (primary `.json` missing).
+    let mut orphan = TaskCheckpoint::new("orphan-bak-task".to_string(), "from backup".to_string());
+    orphan.set_step(5);
+    let orphan_env = CheckpointEnvelope::wrap(serde_json::to_value(&orphan).unwrap()).unwrap();
+    std::fs::write(
+        dir.path().join("orphan-bak-task.json.bak"),
+        serde_json::to_string_pretty(&orphan_env).unwrap(),
+    )
+    .unwrap();
+
+    let summaries = manager.list_tasks().unwrap();
+    let ids: Vec<&str> = summaries.iter().map(|s| s.task_id.as_str()).collect();
+    assert!(
+        ids.contains(&"real-task"),
+        "real-task must be listed: {ids:?}"
+    );
+    assert!(
+        ids.contains(&"orphan-bak-task"),
+        "orphan .json.bak must be discovered by list_tasks: {ids:?}"
+    );
+    assert_eq!(
+        summaries
+            .iter()
+            .filter(|s| s.task_id == "real-task")
+            .count(),
+        1,
+        "misnamed copy must be skipped, never duplicated"
+    );
+    assert_eq!(
+        summaries
+            .iter()
+            .find(|s| s.task_id == "real-task")
+            .unwrap()
+            .current_step,
+        3
+    );
+    assert!(
+        real_delta.exists(),
+        "list_tasks must NEVER delete real-task.delta.jsonl"
+    );
+    assert_eq!(
+        std::fs::read(&real_delta).unwrap(),
+        delta_bytes_before,
+        "list_tasks must be strictly read-only on disk"
+    );
+    assert!(
+        !dir.path().join("orphan-bak-task.json").exists(),
+        "list_tasks must not synthesize primary files on disk"
+    );
+}
+
+#[test]
+fn latest_autoresumable_and_continuable_fail_closed_on_recovery_required() {
+    let dir = tempdir().unwrap();
+    let manager = CheckpointManager::new(dir.path().to_path_buf()).unwrap();
+
+    // Older healthy InProgress checkpoint in WORKSPACE_A.
+    let older = cp_in(
+        "older-healthy",
+        "older resumable task",
+        TaskStatus::InProgress,
+        WORKSPACE_A,
+        "2024-01-01T00:00:00Z",
+    );
+    manager.save_final(&older).unwrap();
+
+    // Newer checkpoint in WORKSPACE_A whose delta log becomes corrupt (`RecoveryRequired`).
+    let mut newer = cp_in(
+        "newer-broken",
+        "newer task with torn delta",
+        TaskStatus::InProgress,
+        WORKSPACE_A,
+        "2024-01-03T00:00:00Z",
+    );
+    newer.messages.extend(big_message_set(20));
+    manager.save(&newer).unwrap();
+    let newer_delta = manager.checkpoint_delta_path("newer-broken").unwrap();
+    std::fs::write(&newer_delta, b"{{{torn_delta_tail\n").unwrap();
+
+    // 1. `latest_autoresumable_task(WORKSPACE_A)` MUST fail closed naming `newer-broken`,
+    //    never silently falling back to `older-healthy`!
+    let auto_err = manager
+        .latest_autoresumable_task(WORKSPACE_A)
+        .expect_err("corrupt newer workspace checkpoint must fail closed");
+    let auto_msg = format!("{auto_err:#}");
+    assert!(
+        auto_msg.contains("newer-broken") && auto_msg.contains("requires recovery"),
+        "expected task_id and recovery diagnostic, got: {auto_msg}"
+    );
+
+    // 2. `WORKSPACE_B` is unaffected because `newer-broken`'s base checkpoint proves it belongs to `WORKSPACE_A`.
+    assert!(manager
+        .latest_autoresumable_task(WORKSPACE_B)
+        .unwrap()
+        .is_none());
+
+    // 3. `latest_continuable_task()` MUST also fail closed naming `newer-broken`!
+    let cont_err = manager
+        .latest_continuable_task()
+        .expect_err("corrupt newer checkpoint must fail closed on --continue");
+    let cont_msg = format!("{cont_err:#}");
+    assert!(
+        cont_msg.contains("newer-broken") && cont_msg.contains("requires recovery"),
+        "expected task_id and recovery diagnostic, got: {cont_msg}"
+    );
+
+    // 4. Single unrecoverable checkpoint (no older healthy task) must ALSO return `Err`, never `Ok(None)`.
+    manager.delete("older-healthy").unwrap();
+    assert!(manager.latest_autoresumable_task(WORKSPACE_A).is_err());
+    assert!(manager.latest_continuable_task().is_err());
+}
+
+#[test]
+fn save_preserves_forensic_deltas_and_enforces_version_and_taint_monotonicity() {
+    let dir = tempdir().unwrap();
+    let manager = CheckpointManager::new(dir.path().to_path_buf()).unwrap();
+
+    // 1. `save()` MUST return `Err` and preserve forensic `.delta.jsonl` untouched when `apply_deltas` fails.
+    let mut cp = TaskCheckpoint::new("forensic-save".to_string(), "preserve delta".to_string());
+    cp.set_messages(big_message_set(20));
+    cp.session_taint.mark(
+        crate::safety::taint_airlock::TaintKind::UntrustedExternalIngested,
+        "http_request(https://untrusted.example/feed)",
+    );
+    manager.save_final(&cp).unwrap(); // v1 tainted primary
+
+    let delta_path = manager.checkpoint_delta_path("forensic-save").unwrap();
+    let forensic_bytes = b"{{{corrupt_forensic_delta_do_not_rotate_or_delete\n";
+    std::fs::write(&delta_path, forensic_bytes).unwrap();
+
+    let mut next_cp = cp.clone();
+    next_cp.set_step(2);
+    let save_err = manager
+        .save(&next_cp)
+        .expect_err("save() must fail closed when delta replay fails");
+    assert!(
+        format!("{save_err:#}").contains("delta"),
+        "expected delta replay error, got: {save_err:#}"
+    );
+    assert_eq!(
+        std::fs::read(&delta_path).unwrap(),
+        forensic_bytes,
+        "forensic .delta.jsonl must remain untouched in place"
+    );
+    assert!(
+        !manager
+            .checkpoint_delta_backup_path("forensic-save")
+            .unwrap()
+            .exists(),
+        "save() must not rotate corrupt .delta.jsonl into .delta.jsonl.bak"
+    );
+    std::fs::remove_file(&delta_path).unwrap();
+
+    // 2. Version regression (`existing.version > checkpoint.version`) MUST fail closed.
+    cp.set_step(4); // bumps version to 2
+    manager.save_final(&cp).unwrap();
+    let mut regressed_ver = cp.clone();
+    regressed_ver.version = 1;
+    let ver_err = manager
+        .save_final(&regressed_ver)
+        .expect_err("regressed primary version must fail closed");
+    assert!(
+        format!("{ver_err:#}").contains("regressed version"),
+        "unexpected version regression error: {ver_err:#}"
+    );
+
+    // 3. Silent `session_taint` rollback at the same `declassification_generation` MUST fail closed,
+    //    whereas explicit interactive declassification (higher generation) succeeds.
+    let mut stripped_taint = cp.clone();
+    stripped_taint.set_step(5); // higher version, but taint cleared without bumping generation!
+    stripped_taint.session_taint = crate::safety::taint_airlock::SessionTaintState::default();
+    let taint_err = manager
+        .save_final(&stripped_taint)
+        .expect_err("silent session_taint rollback must fail closed");
+    assert!(
+        format!("{taint_err:#}").contains("session_taint"),
+        "unexpected taint rollback error: {taint_err:#}"
+    );
+
+    let mut declassified = cp.clone();
+    declassified.set_step(5);
+    declassified.declassify_session_taint_by_interactive_user();
+    manager
+        .save_final(&declassified)
+        .expect("interactive declassification with bumped generation must succeed");
+    let reloaded = manager.load("forensic-save").unwrap();
+    assert!(!reloaded.session_taint.is_tainted());
+    assert_eq!(reloaded.session_taint.declassification_generation(), 1);
+
+    // 4. `.delta.jsonl.bak` with a generation gap (`1 -> 2` and `3 -> 4`, missing `2 -> 3`)
+    //    is NOT proven superseded and must be preserved on disk by `save_final`.
+    let gap_id = "gapped-bak-preserve";
+    let mut g_v1 = TaskCheckpoint::new(gap_id.to_string(), "gap test".to_string());
+    g_v1.set_messages(big_message_set(10));
+    manager.save_final(&g_v1).unwrap();
+    let mut g_v2 = g_v1.clone();
+    g_v2.set_step(1);
+    let d_1_2 = g_v2.compute_delta(&g_v1).unwrap();
+    let mut g_v3 = g_v2.clone();
+    g_v3.set_step(2);
+    let mut g_v4 = g_v3.clone();
+    g_v4.set_step(3);
+    let d_3_4 = g_v4.compute_delta(&g_v3).unwrap();
+
+    let gap_delta = manager.checkpoint_delta_path(gap_id).unwrap();
+    let gap_delta_bak = manager.checkpoint_delta_backup_path(gap_id).unwrap();
+    manager.append_delta(gap_id, &d_1_2).unwrap();
+    manager.append_delta(gap_id, &d_3_4).unwrap();
+    std::fs::rename(&gap_delta, &gap_delta_bak).unwrap();
+
+    let mut g_v5 = g_v4.clone();
+    g_v5.set_step(4);
+    manager.save_final(&g_v5).unwrap();
+    assert!(
+        gap_delta_bak.exists(),
+        "gapped .delta.jsonl.bak must be preserved rather than unlinked"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn handle_relative_nofollow_parent_and_target_mutations_reject_symlinks() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempdir().unwrap();
+    let real_victim = dir.path().join("victim.txt");
+    std::fs::write(&real_victim, "do-not-touch").unwrap();
+
+    // 1. `unlink_regular_file_nofollow` refuses to unlink a symlink itself.
+    let link_target = dir.path().join("evil.delta.jsonl");
+    symlink(&real_victim, &link_target).unwrap();
+    assert!(
+        unlink_regular_file_nofollow(&link_target).is_err(),
+        "unlink_regular_file_nofollow must refuse symlink targets"
+    );
+    assert!(link_target.symlink_metadata().is_ok());
+    assert_eq!(
+        std::fs::read_to_string(&real_victim).unwrap(),
+        "do-not-touch"
+    );
+
+    // 2. Swapping a parent directory with a symlink must block `create_atomic_temp_file`,
+    //    `append_delta`, and `unlink_regular_file_nofollow`.
+    let outside_dir = dir.path().join("outside_dir");
+    std::fs::create_dir_all(&outside_dir).unwrap();
+    let cp_dir = dir.path().join("checkpoints");
+    let manager = CheckpointManager::new(cp_dir.clone()).unwrap();
+    std::fs::remove_dir_all(&cp_dir).unwrap();
+    symlink(&outside_dir, &cp_dir).unwrap();
+
+    assert!(
+        create_atomic_temp_file(&cp_dir.join("t1.json"), 0o600).is_err(),
+        "create_atomic_temp_file must reject symlinked parent directory"
+    );
+    let cp = TaskCheckpoint::new("t1".to_string(), "desc".to_string());
+    assert!(
+        manager.save_final(&cp).is_err(),
+        "save_final must reject symlinked checkpoints_dir"
+    );
+    assert!(
+        std::fs::read_dir(&outside_dir).unwrap().next().is_none(),
+        "outside directory must remain completely untouched"
+    );
 }

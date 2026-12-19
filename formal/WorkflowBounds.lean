@@ -192,6 +192,128 @@ theorem resume_invalidates_changed_input_or_upstream_and_preserves_cumulative_bu
   · simp [settleResumedSegmentBudget]
   · intro h; simp [settleResumedSegmentBudget, h]
 
+/-- Digest pair for a transitively referenced `Condition` (`then_steps`/`else_steps`),
+    `Loop` (`do_steps`), or `Until` (`do_steps`) child step folded into
+    `step_effective_resume_fingerprint` (`src/orchestration/workflows/checkpoint.rs`). -/
+structure ChildStepDigestPair where
+  savedFp : Nat
+  currentFp : Nat
+  savedInputHash : Nat
+  currentInputHash : Nat
+  deriving DecidableEq, Repr
+
+def childStepDigestMatches (c : ChildStepDigestPair) : Bool :=
+  (c.savedFp == c.currentFp) && (c.savedInputHash == c.currentInputHash)
+
+def compositeChildrenMatch (children : List ChildStepDigestPair) : Bool :=
+  children.all childStepDigestMatches
+
+/-- Effective per-step `--resume` skip predicate refining `stepValidOnResume` with
+    checkpoint presence, workflow-level input digest equality, composite child-step
+    digest equality, and transitive DAG upstream invalidation. -/
+def shouldResumeSkipStepEffective
+    (hasCheckpoint workflowInputsMatch selfDefMatches selfInputMatches : Bool)
+    (children : List ChildStepDigestPair)
+    (upstreamInvalidated savedCompleted : Bool) : Bool :=
+  hasCheckpoint &&
+    stepValidOnResume
+      savedCompleted
+      (selfDefMatches && compositeChildrenMatch children)
+      (workflowInputsMatch && selfInputMatches)
+      upstreamInvalidated
+
+theorem compositeChildrenMatch_false_of_mem
+    (children : List ChildStepDigestPair) (c : ChildStepDigestPair)
+    (hmem : c ∈ children) (hbad : childStepDigestMatches c = false) :
+    compositeChildrenMatch children = false := by
+  unfold compositeChildrenMatch
+  induction children with
+  | nil => cases hmem
+  | cons hd tl ih =>
+    simp only [List.mem_cons] at hmem
+    rcases hmem with rfl | htl
+    · simp [List.all, hbad]
+    · simp [List.all, ih htl]
+
+/-- Modifying the definition or effective resolved inputs of ANY transitively
+    referenced composite child step (`Condition`/`Loop`/`Until`) invalidates
+    the parent step on `--resume`. -/
+theorem composite_child_modification_invalidates_resume
+    (hasCp wfIn selfDef selfIn upInv savedComp : Bool)
+    (children : List ChildStepDigestPair) (c : ChildStepDigestPair)
+    (hmem : c ∈ children) (hbad : childStepDigestMatches c = false) :
+    shouldResumeSkipStepEffective hasCp wfIn selfDef selfIn children upInv savedComp = false := by
+  have hcm : compositeChildrenMatch children = false :=
+    compositeChildrenMatch_false_of_mem children c hmem hbad
+  unfold shouldResumeSkipStepEffective stepValidOnResume
+  simp [hcm]
+
+/-- Topological DAG node for transitive upstream invalidation in `try_skip_resumed_step`
+    (`src/orchestration/workflows.rs`). Note that any step absent from
+    `checkpoint.completed_steps` (`inCheckpointCompleted = false`) is inserted into
+    `progress.invalidated_steps` so downstream dependents re-run. -/
+structure DagResumeNode where
+  stepId : Nat
+  inCheckpointCompleted : Bool
+  localDigestMatches : Bool
+  dependsOn : List Nat
+  deriving DecidableEq, Repr
+
+def dagNodeUpstreamHit (inv : List Nat) (deps : List Nat) : Bool :=
+  deps.any (fun dep => inv.contains dep)
+
+def stepDagInvalidation (inv : List Nat) (node : DagResumeNode) : List Nat :=
+  let upstreamHit := dagNodeUpstreamHit inv node.dependsOn
+  if !node.inCheckpointCompleted || !node.localDigestMatches || upstreamHit then
+    if inv.contains node.stepId then inv else inv ++ [node.stepId]
+  else
+    inv
+
+def settleDagInvalidated (nodes : List DagResumeNode) : List Nat :=
+  nodes.foldl stepDagInvalidation []
+
+/-- An uncompleted or newly-inserted step (`inCheckpointCompleted = false`) is always
+    recorded in `invalidated_steps`, ensuring downstream DAG steps see `upstream_invalidated`. -/
+theorem uncompleted_step_enters_invalidated_set
+    (inv : List Nat) (node : DagResumeNode)
+    (huncomp : node.inCheckpointCompleted = false) :
+    (stepDagInvalidation inv node).contains node.stepId = true := by
+  unfold stepDagInvalidation
+  simp [huncomp]
+  split
+  · assumption
+  · simp
+
+theorem dagNodeUpstreamHit_true_of_mem
+    (inv : List Nat) (deps : List Nat) (dep : Nat)
+    (hdep : dep ∈ deps) (hinv : inv.contains dep = true) :
+    dagNodeUpstreamHit inv deps = true := by
+  unfold dagNodeUpstreamHit
+  exact List.any_eq_true.mpr ⟨dep, hdep, hinv⟩
+
+/-- Transitive DAG propagation: if any dependency `dep ∈ node.dependsOn` is in
+    `invalidated_steps`, `node.stepId` enters `invalidated_steps` and `node` cannot
+    be skipped on `--resume`. -/
+theorem dag_invalidated_step_propagates_to_dependent
+    (hasCp wfIn selfDef selfIn savedComp : Bool)
+    (children : List ChildStepDigestPair)
+    (inv : List Nat) (node : DagResumeNode) (dep : Nat)
+    (hdep : dep ∈ node.dependsOn) (hinv : inv.contains dep = true) :
+    (stepDagInvalidation inv node).contains node.stepId = true ∧
+    shouldResumeSkipStepEffective
+      hasCp wfIn selfDef selfIn children
+      (dagNodeUpstreamHit inv node.dependsOn) savedComp = false := by
+  have hhit : dagNodeUpstreamHit inv node.dependsOn = true :=
+    dagNodeUpstreamHit_true_of_mem inv node.dependsOn dep hdep hinv
+  constructor
+  · unfold stepDagInvalidation
+    simp [hhit]
+    split
+    · assumption
+    · simp
+  · unfold shouldResumeSkipStepEffective stepValidOnResume
+    simp [hhit]
+
 /-! ## W5 — Provider Token-Cap Completeness & Anti-0-Token-Stall Latch (`TokenBudgetLatch`) -/
 
 /-- Raw wire usage reported by an LLM provider for one call/round. -/
@@ -1028,6 +1150,77 @@ def exportTable : String :=
     let remaining := (toRun [1, 2, 3] compFn).map toString
     mkRow "w4_resume" lbl s!"run={"_".intercalate remaining}")
 
+  -- W4b: per-step resume validity (`stepValidOnResume`, 4 rows)
+  let w4ValidityCases : List (String × Bool × Bool × Bool × Bool) :=
+    [ ("comp=true,def=true,in=true,up_inv=false",  true, true,  true,  false)
+    , ("comp=true,def=false,in=true,up_inv=false", true, false, true,  false)
+    , ("comp=true,def=true,in=false,up_inv=false", true, true,  false, false)
+    , ("comp=true,def=true,in=true,up_inv=true",   true, true,  true,  true)
+    ]
+  let w4ValidityRows := w4ValidityCases.map (fun (lbl, comp, defM, inM, upInv) =>
+    let v := stepValidOnResume comp defM inM upInv
+    mkRow "w4_step_validity" lbl s!"valid={v}")
+
+  -- W4c: cumulative segment budget settlement (`settleResumedSegmentBudget`, 3 rows)
+  let w4BudgetCases : List (String × ResumeBudgetLedger × ResumeBudgetLedger) :=
+    [ ( "saved=60/50/1/400/false,seg=50/40/2/350/false"
+      , { tokens := 60, estimatedTokens := 50, toolCalls := 1, elapsedWallMs := 400, unmeteredLatched := false }
+      , { tokens := 50, estimatedTokens := 40, toolCalls := 2, elapsedWallMs := 350, unmeteredLatched := false } )
+    , ( "saved=40/40/1/200/true,seg=30/30/0/150/false"
+      , { tokens := 40, estimatedTokens := 40, toolCalls := 1, elapsedWallMs := 200, unmeteredLatched := true }
+      , { tokens := 30, estimatedTokens := 30, toolCalls := 0, elapsedWallMs := 150, unmeteredLatched := false } )
+    , ( "saved=30/30/0/100/false,seg=0/25/1/120/true"
+      , { tokens := 30, estimatedTokens := 30, toolCalls := 0, elapsedWallMs := 100, unmeteredLatched := false }
+      , { tokens := 0,  estimatedTokens := 25, toolCalls := 1, elapsedWallMs := 120, unmeteredLatched := true } )
+    ]
+  let w4BudgetRows := w4BudgetCases.map (fun (lbl, saved, seg) =>
+    let settled := settleResumedSegmentBudget saved seg
+    mkRow "w4_segment_budget" lbl
+      s!"tok={settled.tokens}:est={settled.estimatedTokens}:tools={settled.toolCalls}:wall={settled.elapsedWallMs}:unm={settled.unmeteredLatched}")
+
+  -- W4d: composite child-step & DAG transitive upstream resume (`shouldResumeSkipStepEffective`, 5 rows)
+  let w4EffectiveCases :
+      List (String × Bool × Bool × List ChildStepDigestPair × List DagResumeNode × Nat × List Nat) :=
+    [ ( "cp=true,wf_in=true,child=unchanged,dag=clean"
+      , true, true
+      , [{ savedFp := 10, currentFp := 10, savedInputHash := 20, currentInputHash := 20 }]
+      , [ { stepId := 1, inCheckpointCompleted := true, localDigestMatches := true, dependsOn := [] }
+        , { stepId := 2, inCheckpointCompleted := true, localDigestMatches := true, dependsOn := [1] } ]
+      , 2, [1] )
+    , ( "cp=true,wf_in=true,child=edited,dag=downstream"
+      , true, true
+      , [{ savedFp := 10, currentFp := 99, savedInputHash := 20, currentInputHash := 20 }]
+      , [ { stepId := 1, inCheckpointCompleted := true, localDigestMatches := false, dependsOn := [] }
+        , { stepId := 2, inCheckpointCompleted := true, localDigestMatches := true,  dependsOn := [1] } ]
+      , 2, [1] )
+    , ( "cp=true,wf_in=false,child=unchanged,dag=clean"
+      , true, false
+      , [{ savedFp := 10, currentFp := 10, savedInputHash := 20, currentInputHash := 20 }]
+      , [ { stepId := 1, inCheckpointCompleted := true, localDigestMatches := false, dependsOn := [] }
+        , { stepId := 2, inCheckpointCompleted := true, localDigestMatches := false, dependsOn := [1] } ]
+      , 2, [1] )
+    , ( "cp=true,wf_in=true,child=unchanged,dag=upstream_uncompleted"
+      , true, true
+      , [{ savedFp := 10, currentFp := 10, savedInputHash := 20, currentInputHash := 20 }]
+      , [ { stepId := 1, inCheckpointCompleted := false, localDigestMatches := true, dependsOn := [] }
+        , { stepId := 2, inCheckpointCompleted := true,  localDigestMatches := true, dependsOn := [1] } ]
+      , 2, [1] )
+    , ( "cp=true,wf_in=true,child=unchanged,dag=transitive_3hop"
+      , true, true
+      , [{ savedFp := 10, currentFp := 10, savedInputHash := 20, currentInputHash := 20 }]
+      , [ { stepId := 1, inCheckpointCompleted := true, localDigestMatches := false, dependsOn := [] }
+        , { stepId := 2, inCheckpointCompleted := true, localDigestMatches := true,  dependsOn := [1] }
+        , { stepId := 3, inCheckpointCompleted := true, localDigestMatches := true,  dependsOn := [2] } ]
+      , 3, [2] )
+    ]
+  let w4EffectiveRows := w4EffectiveCases.map (fun (lbl, hasCp, wfIn, children, dagNodes, targetId, targetDeps) =>
+    let inv := settleDagInvalidated dagNodes
+    let upHit := dagNodeUpstreamHit inv targetDeps
+    let targetComp := (dagNodes.find? (fun n => n.stepId == targetId)).map (·.inCheckpointCompleted) |>.getD false
+    let skip := shouldResumeSkipStepEffective hasCp wfIn true true children upHit targetComp
+    let invStr := "_".intercalate (inv.map toString)
+    mkRow "w4_effective_resume" lbl s!"skip={skip}:inv={invStr}")
+
   -- W5a: provider wire token-cap completeness (8 rows)
   let w5UsageCases : List (String × WireUsage) :=
     [ ("p=30,c=20,t=50,floor=ok", { prompt := some 30, completion := some 20, rawTotal := some 50, floorVerified := true })
@@ -1156,6 +1349,7 @@ def exportTable : String :=
 
   let allRows :=
     w1Rows ++ w2Rows ++ w3Rows ++ w4Rows ++
+    w4ValidityRows ++ w4BudgetRows ++ w4EffectiveRows ++
     w5UsageRows ++ w5StepRows ++
     w6OutcomeRows ++ w6GateRows ++ w6DagRows ++
     w7Rows ++

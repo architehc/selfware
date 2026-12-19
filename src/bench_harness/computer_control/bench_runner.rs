@@ -158,6 +158,26 @@ pub struct BrowserBenchRunner {
 
 impl BrowserBenchRunner {
     pub fn new(config: BrowserBenchConfig) -> Result<Self> {
+        Self::new_with_offline(config, false)
+    }
+
+    pub fn new_for_config(
+        config: BrowserBenchConfig,
+        app_config: &crate::config::Config,
+    ) -> Result<Self> {
+        Self::new_with_offline(
+            config,
+            crate::boot::offline_fallback::is_offline_forced(app_config),
+        )
+    }
+
+    pub fn new_with_offline(config: BrowserBenchConfig, config_offline: bool) -> Result<Self> {
+        if config.llm_analysis {
+            crate::boot::offline_fallback::ensure_endpoint_allowed_for_offline_state(
+                &config.harness.endpoint,
+                config_offline,
+            )?;
+        }
         let screenshots = config.output_dir.join("screenshots");
         let executor = BrowserTaskExecutor::new(screenshots)?;
         Ok(Self { config, executor })
@@ -171,6 +191,22 @@ impl BrowserBenchRunner {
 
     /// Run specific web tasks.
     pub async fn run_tasks(&self, tasks: &[WebTask]) -> Result<BrowserBenchReport> {
+        if crate::boot::offline_fallback::is_process_offline_mode() {
+            if self.config.llm_analysis {
+                crate::boot::offline_fallback::ensure_endpoint_allowed_in_offline_mode(
+                    &self.config.harness.endpoint,
+                )?;
+            }
+            for web_task in tasks {
+                for action in &web_task.actions {
+                    if let super::tasks::WebAction::Navigate { url } = action {
+                        crate::boot::offline_fallback::ensure_endpoint_allowed_in_offline_mode(
+                            url,
+                        )?;
+                    }
+                }
+            }
+        }
         let start = Instant::now();
 
         info!(
@@ -487,5 +523,37 @@ mod symlink_safety_tests {
         out_report.write_to_dir(&clean_dir).unwrap();
         assert!(clean_dir.join("browser_bench_report.json").is_file());
         assert!(clean_dir.join("traces").is_dir());
+    }
+
+    #[tokio::test]
+    async fn a_p2_21_browser_bench_refuses_remote_urls_and_endpoints_in_offline_mode() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _offline = crate::boot::offline_fallback::ScopedProcessOfflineMode::enter(true);
+
+        let remote_llm_cfg = BrowserBenchConfig {
+            harness: HarnessConfig::new("https://api.example.com/v1", "test-model"),
+            output_dir: tmp.path().join("remote_llm"),
+            llm_analysis: true,
+            store_traces: false,
+            ..Default::default()
+        };
+        let llm_err = match BrowserBenchRunner::new(remote_llm_cfg) {
+            Ok(_) => panic!("remote LLM endpoint must fail in offline mode"),
+            Err(e) => e,
+        };
+        assert!(llm_err.to_string().contains("offline_egress_blocked"));
+
+        let local_runner = BrowserBenchRunner::new(BrowserBenchConfig {
+            output_dir: tmp.path().join("local_llm"),
+            llm_analysis: false,
+            store_traces: false,
+            ..Default::default()
+        })
+        .expect("loopback browser runner ok");
+        let nav_err = local_runner
+            .run_all()
+            .await
+            .expect_err("predefined internet web scenarios must fail closed in offline mode");
+        assert!(nav_err.to_string().contains("offline_egress_blocked"));
     }
 }

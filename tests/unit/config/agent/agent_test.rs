@@ -282,15 +282,19 @@ fn test_agent_config_serde_empty_json_uses_defaults() {
 }
 
 #[test]
-fn test_agent_config_max_call_secs_parses_and_zero_means_unset() {
-    // Explicit value persists.
+fn test_agent_config_max_call_secs_parses_and_zero_is_rejected_by_validation() {
+    // Explicit positive value persists and validates.
     let back: AgentConfig = serde_json::from_str(r#"{"max_call_secs": 120}"#).unwrap();
     assert_eq!(back.max_call_secs, Some(120));
-    // 0 follows the zero-means-unset convention of the sibling budgets: the
-    // client filters it with `.filter(|s| *s > 0)`, so 0 must parse cleanly
-    // and behave as uncapped.
-    let back: AgentConfig = serde_json::from_str(r#"{"max_call_secs": 0}"#).unwrap();
-    assert_eq!(back.max_call_secs, Some(0));
+    assert_eq!(validate_call_cap_secs(back.max_call_secs), Ok(Some(120)));
+
+    // Explicit 0 parses as Some(0) in raw serde so `validate_call_cap_secs` /
+    // `Config::validate` can reject it with a clear "omit the field for uncapped" error (`CT-3`).
+    let mut zero: AgentConfig = serde_json::from_str(r#"{"max_call_secs": 0}"#).unwrap();
+    assert_eq!(zero.max_call_secs, Some(0));
+    let err = zero.validate_and_normalize_optional_caps().unwrap_err();
+    assert_eq!(err.field, "agent.max_call_secs");
+    assert!(err.to_string().contains("omit the field for uncapped"));
 }
 
 #[test]
@@ -417,4 +421,89 @@ fn test_agent_config_clone_independence() {
     // Clone should be independent
     assert_eq!(cloned.max_iterations, default_max_iterations());
     assert_eq!(cloned.compression_detail, default_compression_detail());
+}
+
+#[test]
+fn test_unified_optional_cap_validators_reject_zero_and_accept_none() {
+    assert_eq!(validate_token_budget_cap(None), Ok(None));
+    assert_eq!(validate_token_budget_cap(Some(50_000)), Ok(Some(50_000)));
+    assert_eq!(
+        validate_token_budget_cap(Some(0)).unwrap_err().field,
+        "agent.max_budget_tokens"
+    );
+
+    assert_eq!(validate_wall_cap_secs(None), Ok(None));
+    assert_eq!(
+        validate_wall_cap_secs(Some(0)).unwrap_err().field,
+        "agent.max_wall_secs"
+    );
+    assert_eq!(
+        validate_wall_cap_secs(Some(MAX_WALL_SECS_LIMIT)),
+        Ok(Some(MAX_WALL_SECS_LIMIT))
+    );
+    assert_eq!(
+        validate_wall_cap_secs(Some(MAX_WALL_SECS_LIMIT + 1))
+            .unwrap_err()
+            .field,
+        "agent.max_wall_secs"
+    );
+
+    assert_eq!(validate_call_cap_secs(None), Ok(None));
+    assert_eq!(
+        validate_call_cap_secs(Some(0)).unwrap_err().field,
+        "agent.max_call_secs"
+    );
+    assert_eq!(
+        validate_call_cap_secs(Some(MAX_WALL_SECS_LIMIT + 1))
+            .unwrap_err()
+            .field,
+        "agent.max_call_secs"
+    );
+
+    assert_eq!(validate_cost_cap_usd(None), Ok(None));
+    assert_eq!(validate_cost_cap_usd(Some(1.25)), Ok(Some(1.25)));
+    for invalid in [
+        0.0,
+        -0.0,
+        -0.01,
+        -5.0,
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    ] {
+        let err = validate_cost_cap_usd(Some(invalid)).unwrap_err();
+        assert_eq!(err.field, "agent.max_cost_usd");
+    }
+
+    let mut uncapped = AgentConfig::default();
+    uncapped.validate_and_normalize_optional_caps().unwrap();
+    assert_eq!(uncapped.max_budget_tokens, None);
+    assert_eq!(uncapped.max_wall_secs, None);
+    assert_eq!(uncapped.max_cost_usd, None);
+    assert_eq!(uncapped.max_call_secs, None);
+
+    for (expected_field, mutate) in [
+        (
+            "agent.max_budget_tokens",
+            (|c: &mut AgentConfig| c.max_budget_tokens = Some(0)) as fn(&mut AgentConfig),
+        ),
+        ("agent.max_wall_secs", |c: &mut AgentConfig| {
+            c.max_wall_secs = Some(0)
+        }),
+        ("agent.max_cost_usd", |c: &mut AgentConfig| {
+            c.max_cost_usd = Some(0.0)
+        }),
+        ("agent.max_call_secs", |c: &mut AgentConfig| {
+            c.max_call_secs = Some(0)
+        }),
+    ] {
+        let mut cfg = AgentConfig::default();
+        mutate(&mut cfg);
+        let err = cfg.validate_and_normalize_optional_caps().unwrap_err();
+        assert_eq!(err.field, expected_field);
+        assert!(
+            err.to_string().contains("omit the field for uncapped"),
+            "error should instruct omitting field for uncapped: {err}"
+        );
+    }
 }

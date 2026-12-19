@@ -302,8 +302,8 @@ public final class SocialAirlockKeychainTokenStore: Sendable {
         guard let data = token.data(using: .utf8), !data.isEmpty else {
             throw SelfwareCoreError.backendError("BYO Bearer token must not be empty")
         }
-        _ = deleteAllTokens()
-        let query: [String: Any] = [
+        // IO-4 bug-class sweep: upsert via SecItemAdd / SecItemUpdate and verify read-back without pre-deleting.
+        let addQuery: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
@@ -311,9 +311,25 @@ public final class SocialAirlockKeychainTokenStore: Sendable {
             kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
             kSecAttrSynchronizable as String: kCFBooleanFalse as Any,
         ]
-        let status = SecItemAdd(query as CFDictionary, nil)
+        var status = SecItemAdd(addQuery as CFDictionary, nil)
+        if status == errSecDuplicateItem {
+            let matchQuery: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: service,
+                kSecAttrAccount as String: account,
+                kSecAttrSynchronizable as String: kCFBooleanFalse as Any,
+            ]
+            let updateAttrs: [String: Any] = [
+                kSecValueData as String: data,
+                kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+            ]
+            status = SecItemUpdate(matchQuery as CFDictionary, updateAttrs as CFDictionary)
+        }
         guard status == errSecSuccess else {
             throw SelfwareCoreError.keychainFailure(status)
+        }
+        guard loadBearerToken() == token else {
+            throw SelfwareCoreError.keychainFailure(errSecVerifyFailed)
         }
     }
 

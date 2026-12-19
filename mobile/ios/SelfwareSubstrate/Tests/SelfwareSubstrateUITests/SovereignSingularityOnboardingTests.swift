@@ -169,8 +169,25 @@ final class SovereignSingularityOnboardingTests: XCTestCase {
         XCTAssertFalse(state.canUndo)
         XCTAssertEqual(state.activeStep, .sealYourBubble)
 
-        // Step 1: Complete Seal Your Bubble
-        state = state.completingCurrentStep()
+        // Attempting Step 1 completion WITHOUT a verified non-error receipt MUST NOT advance to .completed
+        let unverifiedAttempt = state.completingCurrentStep()
+        XCTAssertTrue(unverifiedAttempt.canUndo)
+        XCTAssertEqual(unverifiedAttempt.outcome(for: .sealYourBubble), .pending)
+        XCTAssertEqual(unverifiedAttempt.activeStep, .sealYourBubble)
+        XCTAssertFalse(unverifiedAttempt.applying(to: base).zeroCloudBubbleSealed)
+        XCTAssertNotNil(unverifiedAttempt.lastEvidenceRejection)
+        state = unverifiedAttempt.undoingLastAction()
+        XCTAssertFalse(state.canUndo)
+        XCTAssertNil(state.lastEvidenceRejection)
+
+        // Step 1: Complete Seal Your Bubble with verified non-error health ledger receipt
+        let step1Receipt = FirstBreathStepEvidenceReceipt(
+            step: .sealYourBubble,
+            verified: true,
+            receiptId: "ffi_ledger:cloud=0B:lan=0B",
+            evidenceKind: "health_ledger_receipt"
+        )
+        state = state.completingCurrentStep(with: step1Receipt)
         XCTAssertTrue(state.canUndo)
         XCTAssertEqual(state.outcome(for: .sealYourBubble), .completed)
         XCTAssertEqual(state.activeStep, .speakYourFirstApp)
@@ -187,8 +204,33 @@ final class SovereignSingularityOnboardingTests: XCTestCase {
         XCTAssertEqual(state.activeStep, .speakYourFirstApp)
         XCTAssertEqual(state.outcome(for: .speakYourFirstApp), .pending)
 
-        // Complete Step 2 and Step 3 -> flow finished, Lv.3 Sovereign Keyholder earned
-        state = state.completingCurrentStep().completingCurrentStep()
+        // Error receipt MUST be rejected fail-closed
+        let errorStep2 = state.completingCurrentStep(
+            with: FirstBreathStepEvidenceReceipt(
+                step: .speakYourFirstApp,
+                verified: true,
+                receiptId: "micro_app_artifact:err",
+                evidenceKind: "artifact_persistence_receipt",
+                errorDetail: "Vault write failed"
+            )
+        )
+        XCTAssertEqual(errorStep2.outcome(for: .speakYourFirstApp), .pending)
+        XCTAssertFalse(errorStep2.applying(to: base).firstMicroAppSpoken)
+
+        // Complete Step 2 and Step 3 with real non-error receipts -> flow finished, Lv.3 Sovereign Keyholder earned
+        let step2Receipt = FirstBreathStepEvidenceReceipt(
+            step: .speakYourFirstApp,
+            verified: true,
+            receiptId: "micro_app_artifact:focus_timer",
+            evidenceKind: "artifact_persistence_receipt"
+        )
+        let step3Receipt = FirstBreathStepEvidenceReceipt(
+            step: .stampYourFoxWaxSeal,
+            verified: true,
+            receiptId: "swpoh1_pq_seal:0123456789abcdef",
+            evidenceKind: "pq_identity_persistence_receipt"
+        )
+        state = state.completingCurrentStep(with: step2Receipt).completingCurrentStep(with: step3Receipt)
         XCTAssertTrue(state.isFlowFinished)
         XCTAssertEqual(state.completedCount, 3)
         let projected = state.applying(to: base)

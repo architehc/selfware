@@ -4,10 +4,22 @@
 //! Supports multiple built-in themes and custom theme loading.
 
 use colored::CustomColor;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 /// Global theme selection (0 = Amber, 1 = Ocean, 2 = Minimal, 3 = HighContrast)
 static CURRENT_THEME: AtomicU8 = AtomicU8::new(0);
+
+/// Global `--no-color` accessibility latch.
+static NO_COLOR_ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Global `--ascii` accessibility latch.
+static ASCII_ONLY_ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Global reduced-motion accessibility latch (`!config.ui.animations`).
+static REDUCED_MOTION_ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Global keyboard-only TUI mouse-capture bypass latch.
+static KEYBOARD_ONLY_MOUSE_DISABLED: AtomicBool = AtomicBool::new(false);
 
 /// Theme identifier
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -577,6 +589,768 @@ pub fn available_themes() -> Vec<&'static str> {
     ]
 }
 
+// ============================================================================
+// Unified Terminal Accessibility Profile (P1.4)
+// ============================================================================
+
+/// Enable or disable global `--no-color` accessibility mode.
+pub fn set_no_color_enabled(enabled: bool) {
+    NO_COLOR_ENABLED.store(enabled, Ordering::SeqCst);
+    if enabled {
+        colored::control::set_override(false);
+    }
+}
+
+/// Check whether global `--no-color` accessibility mode was latched.
+pub fn is_no_color_enabled() -> bool {
+    NO_COLOR_ENABLED.load(Ordering::Relaxed)
+}
+
+/// Enable or disable global ASCII-only accessibility mode.
+/// Synchronizes [`crate::ui::style::set_ascii_mode`] so all UI glyph tables agree.
+pub fn set_ascii_only_enabled(enabled: bool) {
+    ASCII_ONLY_ENABLED.store(enabled, Ordering::SeqCst);
+    crate::ui::style::set_ascii_mode(enabled);
+}
+
+/// Check whether global ASCII-only accessibility mode is active.
+pub fn is_ascii_only_enabled() -> bool {
+    ASCII_ONLY_ENABLED.load(Ordering::Relaxed) || crate::ui::style::is_ascii_mode()
+}
+
+/// Enable or disable global reduced-motion accessibility mode (`!config.ui.animations`).
+pub fn set_reduced_motion_enabled(enabled: bool) {
+    REDUCED_MOTION_ENABLED.store(enabled, Ordering::SeqCst);
+}
+
+/// Check whether global reduced-motion accessibility mode is active.
+pub fn is_reduced_motion_enabled() -> bool {
+    REDUCED_MOTION_ENABLED.load(Ordering::Relaxed)
+}
+
+/// Enable or disable global keyboard-only TUI mouse-capture bypass.
+pub fn set_keyboard_only_enabled(enabled: bool) {
+    KEYBOARD_ONLY_MOUSE_DISABLED.store(enabled, Ordering::SeqCst);
+}
+
+/// True when TUI `EnableMouseCapture` / `DisableMouseCapture` must be skipped so
+/// terminal screen readers and native mouse drag-selection work unimpeded
+/// (`SELFWARE_KEYBOARD_ONLY=1`, `TERM=dumb`, or [`set_keyboard_only_enabled`]).
+pub fn is_keyboard_only_mouse_disabled() -> bool {
+    if KEYBOARD_ONLY_MOUSE_DISABLED.load(Ordering::Relaxed) {
+        return true;
+    }
+    is_keyboard_only_env_requested(|k| std::env::var(k).ok())
+}
+
+/// Pure predicate checking whether `env_lookup` requests TUI mouse-capture bypass
+/// via `SELFWARE_KEYBOARD_ONLY=1` (`true`/`yes`/`on`) or `TERM=dumb`.
+pub fn is_keyboard_only_env_requested<F>(env_lookup: F) -> bool
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if env_lookup("TERM").is_some_and(|t| t.trim().eq_ignore_ascii_case("dumb")) {
+        return true;
+    }
+    env_lookup("SELFWARE_KEYBOARD_ONLY").is_some_and(|v| parse_env_truthy(&v))
+}
+
+/// Apply [`crate::config::UiConfig`] accessibility settings (`!ui.animations` ->
+/// reduced motion; `"no-color"` / `"none"` / `"mono"` theme -> `no_color`).
+pub fn apply_ui_accessibility_config(ui: &crate::config::UiConfig) {
+    set_reduced_motion_enabled(!ui.animations);
+    if is_no_color_theme_name(&ui.theme) {
+        set_no_color_enabled(true);
+    } else if let Some(id) = theme_from_name(&ui.theme) {
+        set_theme(id);
+    }
+}
+
+fn is_no_color_theme_name(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "no-color" | "no_color" | "nocolor" | "none" | "mono" | "monochrome"
+    )
+}
+
+fn parse_env_truthy(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+fn parse_env_falsy(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "0" | "false" | "no" | "off"
+    )
+}
+
+/// Unified terminal accessibility profile governing `NO_COLOR`, pure 7-bit ASCII UI chrome,
+/// reduced-motion, narrow-terminal column wrapping, and keyboard-only navigation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TerminalAccessibilityProfile {
+    /// Suppress all ANSI color sequences and convey status via text contrast tags.
+    pub no_color: bool,
+    /// Emit strictly 7-bit ASCII (`byte < 0x80`) across UI chrome (borders, icons,
+    /// dividers, status badges, spinners) while preserving UTF-8 model/user/file content.
+    pub ascii_only: bool,
+    /// Suppress rapid spinner/shimmer/pulse redraw loops in favor of static status.
+    pub reduced_motion: bool,
+    /// Effective terminal column width (clamped sensibly; `< 80` is narrow).
+    pub columns: usize,
+    /// Accessible keyboard-only navigation enabled (`true` by default).
+    pub keyboard_only: bool,
+}
+
+impl Default for TerminalAccessibilityProfile {
+    fn default() -> Self {
+        Self::detect()
+    }
+}
+
+impl TerminalAccessibilityProfile {
+    /// Minimum clamped column budget for narrow-terminal layout and wrapping.
+    pub const MIN_COLUMNS: usize = 20;
+    /// Maximum clamped column budget.
+    pub const MAX_COLUMNS: usize = 512;
+    /// Default fallback column width when terminal size cannot be queried.
+    pub const DEFAULT_COLUMNS: usize = 80;
+
+    /// Pure deterministic constructor for unit tests (`keyboard_only = true`).
+    pub const fn for_test(
+        no_color: bool,
+        ascii_only: bool,
+        reduced_motion: bool,
+        columns: usize,
+    ) -> Self {
+        let clamped_cols = if columns == 0 {
+            Self::DEFAULT_COLUMNS
+        } else if columns < Self::MIN_COLUMNS {
+            Self::MIN_COLUMNS
+        } else if columns > Self::MAX_COLUMNS {
+            Self::MAX_COLUMNS
+        } else {
+            columns
+        };
+        Self {
+            no_color,
+            ascii_only,
+            reduced_motion,
+            columns: clamped_cols,
+            keyboard_only: true,
+        }
+    }
+
+    /// Override `keyboard_only` on a profile value.
+    pub const fn with_keyboard_only(mut self, keyboard_only: bool) -> Self {
+        self.keyboard_only = keyboard_only;
+        self
+    }
+
+    /// Layer [`crate::config::UiConfig`] overrides onto this profile.
+    /// When `ui.animations == false`, enables `reduced_motion` (and `no_color`
+    /// when `color_override_on_disabled_animations` or a monochrome theme is set).
+    pub fn with_ui_config(mut self, ui: &crate::config::UiConfig) -> Self {
+        if !ui.animations {
+            self.reduced_motion = true;
+        }
+        if is_no_color_theme_name(&ui.theme) {
+            self.no_color = true;
+        }
+        self
+    }
+
+    /// Layer `UiConfig.animations == false` as both reduced-motion and color override.
+    pub fn with_ui_animations_color_override(mut self, animations_enabled: bool) -> Self {
+        if !animations_enabled {
+            self.reduced_motion = true;
+            self.no_color = true;
+        }
+        self
+    }
+
+    /// True when the terminal width is narrow (`columns < 80`).
+    pub const fn is_narrow(&self) -> bool {
+        self.columns < 80
+    }
+
+    /// Detect the active terminal accessibility profile from environment variables,
+    /// global CLI latches, `colored::control::SHOULD_COLORIZE`, and terminal dimensions.
+    pub fn detect() -> Self {
+        let term_cols = crossterm::terminal::size()
+            .ok()
+            .and_then(|(w, _)| (w > 0).then_some(w as usize));
+        let colorize_allowed = colored::control::SHOULD_COLORIZE.should_colorize();
+        Self::detect_with_latches(
+            |key| std::env::var(key).ok(),
+            std::env::var_os("NO_COLOR").is_some(),
+            term_cols,
+            colorize_allowed,
+            is_no_color_enabled(),
+            is_ascii_only_enabled(),
+            is_reduced_motion_enabled(),
+        )
+    }
+
+    /// Pure deterministic profile resolution from an environment lookup closure
+    /// (without reading global process latches), ideal for hermetic unit tests.
+    pub fn detect_from_lookup<F>(
+        env_lookup: F,
+        detected_cols: Option<usize>,
+        colorize_allowed: bool,
+    ) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let no_color_present = env_lookup("NO_COLOR").is_some();
+        Self::detect_with_latches(
+            env_lookup,
+            no_color_present,
+            detected_cols,
+            colorize_allowed,
+            false,
+            false,
+            false,
+        )
+    }
+
+    fn detect_with_latches<F>(
+        env_lookup: F,
+        no_color_env_present: bool,
+        detected_cols: Option<usize>,
+        colorize_allowed: bool,
+        no_color_latch: bool,
+        ascii_latch: bool,
+        reduced_motion_latch: bool,
+    ) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let term_is_dumb =
+            env_lookup("TERM").is_some_and(|t| t.trim().eq_ignore_ascii_case("dumb"));
+
+        let no_color = no_color_env_present || term_is_dumb || no_color_latch || !colorize_allowed;
+
+        let ascii_env = env_lookup("SELFWARE_ASCII").is_some_and(|v| parse_env_truthy(&v));
+        // Only enable UI-chrome ASCII mode when explicitly requested via `--ascii`,
+        // truthy `SELFWARE_ASCII` (`1`, `true`, `yes`, `on`), or `TERM=dumb` — never
+        // from `LANG=C` / `LC_ALL=C` / `LC_CTYPE=POSIX` (cron and container environments
+        // routinely run under `LANG=C` while handling UTF-8 source code and completions).
+        let ascii_only = ascii_env || term_is_dumb || ascii_latch;
+
+        let reduced_motion = term_is_dumb
+            || reduced_motion_latch
+            || env_lookup("SELFWARE_REDUCED_MOTION").is_some_and(|v| parse_env_truthy(&v))
+            || env_lookup("REDUCE_MOTION").is_some_and(|v| parse_env_truthy(&v))
+            || env_lookup("CI").is_some_and(|v| parse_env_truthy(&v));
+
+        // Prioritize explicit `SELFWARE_COLUMNS` first, then live terminal width
+        // (`crossterm::terminal::size()`), falling back to `COLUMNS` only when live
+        // terminal width detection is unavailable.
+        let raw_cols = env_lookup("SELFWARE_COLUMNS")
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&c| c > 0)
+            .or_else(|| detected_cols.filter(|&c| c > 0))
+            .or_else(|| {
+                env_lookup("COLUMNS")
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .filter(|&c| c > 0)
+            })
+            .unwrap_or(Self::DEFAULT_COLUMNS);
+        let columns = raw_cols.clamp(Self::MIN_COLUMNS, Self::MAX_COLUMNS);
+
+        // `true` by default for accessible navigation; only `false` if explicitly opted out.
+        let keyboard_only =
+            !env_lookup("SELFWARE_KEYBOARD_ONLY").is_some_and(|v| parse_env_falsy(&v));
+
+        Self {
+            no_color,
+            ascii_only,
+            reduced_motion,
+            columns,
+            keyboard_only,
+        }
+    }
+}
+
+/// Strip ANSI escape sequences (CSI `\x1b[...`, OSC `\x1b]...`, DCS/APC/PM/SOS,
+/// charset designators, and bare `\x1b`) when `no_color` is `true`.
+pub fn strip_ansi_if_no_color(text: &str, no_color: bool) -> String {
+    if !no_color || !text.contains('\x1b') {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    while let Some(p) = chars.peek().copied() {
+                        if (' '..='?').contains(&p) {
+                            chars.next();
+                        } else {
+                            if ('@'..='~').contains(&p) {
+                                chars.next();
+                            }
+                            break;
+                        }
+                    }
+                }
+                Some(']' | 'P' | 'X' | '^' | '_') => {
+                    chars.next();
+                    while let Some(f) = chars.next() {
+                        if f == '\x07' {
+                            break;
+                        }
+                        if f == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some('(' | ')' | '*' | '+') => {
+                    chars.next();
+                    chars.next();
+                }
+                Some(next) if (' '..='~').contains(&next) => {
+                    chars.next();
+                }
+                _ => {}
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Transliterate and sanitize arbitrary UTF-8 text into strictly 7-bit ASCII
+/// (`output.is_ascii() == true`), preserving readable semantic tags for box
+/// drawing, bullets, arrows, dashes, status markers, and Selfware icons.
+pub fn sanitize_for_ascii(text: &str) -> String {
+    if text.is_ascii() {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len() + 16);
+    for ch in text.chars() {
+        if ch.is_ascii() {
+            out.push(ch);
+            continue;
+        }
+        match ch {
+            // Zero-width / variation selectors / emoji modifiers / BOM
+            '\u{FE00}'..='\u{FE0F}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2060}'
+            | '\u{FEFF}'
+            | '\u{1F3FB}'..='\u{1F3FF}'
+            | '\u{E0100}'..='\u{E01EF}'
+            | '\u{0300}'..='\u{036F}' => {}
+
+            // Non-breaking / Unicode spaces
+            '\u{00A0}' | '\u{2000}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}' => {
+                out.push(' ');
+            }
+
+            // Box drawing: horizontal
+            '─' | '━' | '╌' | '╍' | '┄' | '┅' | '┈' | '┉' => out.push('-'),
+            '═' => out.push('='),
+            // Box drawing: vertical
+            '│' | '┃' | '╎' | '╏' | '┆' | '┇' | '┊' | '┋' => out.push('|'),
+            // Box drawing: corners & intersections
+            '┌' | '┐' | '└' | '┘' | '├' | '┤' | '┬' | '┴' | '┼' | '╭' | '╮' | '╰' | '╯' | '┏'
+            | '┓' | '┗' | '┛' | '┣' | '┫' | '┳' | '┻' | '╋' | '╞' | '╡' | '╟' | '╢' | '╠' | '╣'
+            | '╤' | '╥' | '╦' | '╧' | '╨' | '╩' | '╪' | '╫' | '╬' => {
+                out.push('+');
+            }
+
+            // Bullets & pointers
+            '·' | '•' | '▪' | '▫' | '◦' | '∙' | '⋅' | '✦' | '✧' | '⋆' | '∗' | '✨' =>
+            {
+                out.push('*');
+            }
+            '▸' | '▶' | '►' | '▹' | '▷' | '❯' | '»' | '›' => out.push('>'),
+            '◂' | '◀' | '◄' | '❮' | '«' | '‹' => out.push('<'),
+
+            // Arrows
+            '→' | '⟶' | '⇒' | '➔' | '➜' | '➞' | '↪' | '⟹' => out.push_str("->"),
+            '←' | '⟵' | '⇐' | '⏪' | '⟸' => out.push_str("<-"),
+            '↔' | '⇔' => out.push_str("<->"),
+            '↑' | '⇡' => out.push('^'),
+            '↓' | '⇣' => out.push('v'),
+
+            // Punctuation, dashes, quotes, math
+            '…' => out.push_str("..."),
+            '—' => out.push_str("--"),
+            '–' | '−' | '‒' | '‑' => out.push('-'),
+            '‘' | '’' | '‚' | '‛' => out.push('\''),
+            '“' | '”' | '„' | '‟' => out.push('"'),
+            '≤' => out.push_str("<="),
+            '≥' => out.push_str(">="),
+            '≠' => out.push_str("!="),
+            '≈' | '≋' => out.push_str("~="),
+            '×' => out.push('x'),
+            '÷' => out.push('/'),
+            '±' => out.push_str("+/-"),
+            '°' => out.push_str("deg"),
+
+            // Status glyphs
+            '✅' | '✓' | '✔' | '🟢' => out.push_str("[OK]"),
+            '⚠' | '🟡' => out.push_str("[WARN]"),
+            '❌' | '✗' | '✘' | '✕' | '🚫' | '🔴' => out.push_str("[ERR]"),
+            'ℹ' | '💡' => out.push_str("[INFO]"),
+
+            // Selfware & TUI semantic icons
+            '🦊' => out.push_str("[selfware]"),
+            '💾' => out.push_str("[disk]"),
+            '⚡' => out.push_str("[!]"),
+            '📊' => out.push_str("[stats]"),
+            '💭' => out.push_str("[think]"),
+            '🔄' | '🔁' => out.push_str("[sync]"),
+            '📚' => out.push_str("[docs]"),
+            '📝' => out.push_str("[step]"),
+            '📋' => out.push_str("[clip]"),
+            '🔧' | '🛠' | '🔨' => out.push_str("[tool]"),
+            '🌱' | '🌿' | '🍃' | '🌳' | '🌾' | '🍂' | '🌸' | '✿' | '❀' => {
+                out.push_str("[garden]")
+            }
+            '🔍' => out.push_str("[search]"),
+            '📦' => out.push_str("[box]"),
+            '🛡' | '🔒' => out.push_str("[shield]"),
+            '🖱' => out.push_str("[mouse]"),
+            '🖼' => out.push_str("[img]"),
+            '📥' => out.push_str("[in]"),
+            '📨' => out.push_str("[queue]"),
+            '⏳' => out.push_str("[wait]"),
+            '⏹' => out.push_str("[stop]"),
+            '❓' => out.push_str("[?]"),
+            '🎛' => out.push_str("[orch]"),
+            '🔌' => out.push_str("[net]"),
+            '👑' => out.push_str("[coord]"),
+            '🧹' | '🗑' => out.push_str("[clean]"),
+            '📁' => out.push_str("[dir]"),
+            '📄' => out.push_str("[file]"),
+            '🔗' => out.push_str("[link]"),
+            '💬' => out.push_str("[chat]"),
+            '🖥' => out.push_str("[term]"),
+            '📜' => out.push_str("[log]"),
+            '⚙' => out.push_str("[cfg]"),
+            '🚀' => out.push_str("[go]"),
+            '❄' => out.push_str("[frost]"),
+
+            // Progress, block, spinner, and circle glyphs
+            '█' | '▓' | '▉' | '▊' | '▋' => out.push('#'),
+            '▌' => out.push('|'),
+            '▒' => out.push('='),
+            '░' | '▍' | '▎' | '▏' => out.push('.'),
+            '▁' | '▂' | '▃' | '▄' | '▅' | '▆' | '▇' => out.push('#'),
+            '●' => out.push('*'),
+            '○' | '◌' | '◯' | '◐' | '◑' | '◓' | '◔' | '◕' => out.push('o'),
+            '\u{2800}'..='\u{28FF}' => out.push('*'),
+
+            // Common precomposed Latin accented characters
+            'À' | 'Á' | 'Â' | 'Ã' | 'Ä' | 'Å' => out.push('A'),
+            'Æ' => out.push_str("AE"),
+            'Ç' => out.push('C'),
+            'È' | 'É' | 'Ê' | 'Ë' => out.push('E'),
+            'Ì' | 'Í' | 'Î' | 'Ï' => out.push('I'),
+            'Ñ' => out.push('N'),
+            'Ò' | 'Ó' | 'Ô' | 'Õ' | 'Ö' | 'Ø' => out.push('O'),
+            'Ù' | 'Ú' | 'Û' | 'Ü' => out.push('U'),
+            'Ý' => out.push('Y'),
+            'ß' => out.push_str("ss"),
+            'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' => out.push('a'),
+            'æ' => out.push_str("ae"),
+            'ç' => out.push('c'),
+            'è' | 'é' | 'ê' | 'ë' => out.push('e'),
+            'ì' | 'í' | 'î' | 'ï' => out.push('i'),
+            'ñ' => out.push('n'),
+            'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' => out.push('o'),
+            'ù' | 'ú' | 'û' | 'ü' => out.push('u'),
+            'ý' | 'ÿ' => out.push('y'),
+
+            // Fallback for any other non-ASCII codepoint (e.g. CJK or rare emoji):
+            // drop zero-width marks, map visible glyphs to '?' so `out.is_ascii()` holds.
+            other => {
+                if unicode_width::UnicodeWidthChar::width(other).unwrap_or(0) > 0 {
+                    out.push('?');
+                }
+            }
+        }
+    }
+    debug_assert!(out.is_ascii());
+    out
+}
+
+/// Word-preserving, UTF-8 and display-width safe line wrapper.
+///
+/// Guarantees:
+/// - Never panics on multi-byte UTF-8, emoji, CJK, or narrow widths (`max_cols = 1..40`).
+/// - Preserves paragraph breaks (`\n`) and reasonable leading indentation (`< max_cols / 3`).
+/// - Splits any single token wider than `max_cols` on display-width cluster boundaries so
+///   every returned line fits within `max_cols` display columns (for `max_cols >= 2`).
+pub fn wrap_preserving_words_for_width(text: &str, max_cols: usize) -> Vec<String> {
+    if max_cols == 0 {
+        return Vec::new();
+    }
+    if text.is_empty() {
+        return vec![String::new()];
+    }
+
+    let mut out = Vec::new();
+    for raw_line in text.split('\n') {
+        let logical = raw_line.trim_end_matches('\r');
+        if logical.trim().is_empty() {
+            out.push(String::new());
+            continue;
+        }
+
+        let leading_spaces = logical.chars().take_while(|&c| c == ' ').count();
+        let keep_indent = if leading_spaces < max_cols / 3 {
+            leading_spaces
+        } else {
+            0
+        };
+        let indent_str = " ".repeat(keep_indent);
+        let avail = max_cols.saturating_sub(keep_indent).max(1);
+
+        let mut current = String::new();
+        let mut current_w = 0usize;
+
+        for word in logical.split_whitespace() {
+            let word_w = crate::ui::components::visible_width(word);
+            if current_w == 0 && word_w <= avail {
+                current.push_str(word);
+                current_w = word_w;
+            } else if current_w > 0 && current_w + 1 + word_w <= avail {
+                current.push(' ');
+                current.push_str(word);
+                current_w += 1 + word_w;
+            } else if word_w <= avail {
+                out.push(format!("{indent_str}{current}"));
+                current.clear();
+                current.push_str(word);
+                current_w = word_w;
+            } else {
+                // Single token exceeds `avail`: flush current line first, then chunk safely.
+                if current_w > 0 {
+                    out.push(format!("{indent_str}{current}"));
+                    current.clear();
+                    current_w = 0;
+                }
+                let plain_word = strip_ansi_if_no_color(word, true);
+                let mut rem = plain_word.as_str();
+                while !rem.is_empty() {
+                    let chunk = crate::ui::components::truncate_to_display_width(rem, avail);
+                    if chunk.is_empty() {
+                        // Happens only when `avail == 1` and next glyph is 2 columns wide:
+                        // drop indent if present, else advance 1 char so forward progress is guaranteed.
+                        if keep_indent > 0 {
+                            let wider =
+                                crate::ui::components::truncate_to_display_width(rem, max_cols);
+                            if !wider.is_empty() {
+                                rem = &rem[wider.len()..];
+                                out.push(wider);
+                                continue;
+                            }
+                        }
+                        let step = rem.chars().next().map_or(rem.len(), char::len_utf8);
+                        out.push(rem[..step].to_string());
+                        rem = &rem[step..];
+                        continue;
+                    }
+                    let chunk_len = chunk.len();
+                    rem = &rem[chunk_len..];
+                    if !rem.is_empty() {
+                        out.push(format!("{indent_str}{chunk}"));
+                    } else {
+                        current_w = crate::ui::components::visible_width(&chunk);
+                        current = chunk;
+                    }
+                }
+            }
+        }
+
+        if !current.is_empty() {
+            out.push(format!("{indent_str}{current}"));
+        }
+    }
+
+    out
+}
+
 #[cfg(test)]
 #[path = "../../tests/unit/ui/theme/theme_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod p1_4_accessibility_profile_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn detect_from_lookup_honors_no_color_ascii_reduced_motion_columns_and_keyboard_only() {
+        // 1. Default clean UTF-8 terminal at 100 cols
+        let base_env: HashMap<&str, &str> =
+            HashMap::from([("TERM", "xterm-256color"), ("LANG", "en_US.UTF-8")]);
+        let p = TerminalAccessibilityProfile::detect_from_lookup(
+            |k| base_env.get(k).map(|v| (*v).to_string()),
+            Some(100),
+            true,
+        );
+        assert!(!p.no_color);
+        assert!(!p.ascii_only);
+        assert!(!p.reduced_motion);
+        assert_eq!(p.columns, 100);
+        assert!(!p.is_narrow());
+        assert!(p.keyboard_only);
+
+        // 2. Empty `NO_COLOR=""` still activates `no_color` per https://no-color.org/
+        let empty_nc: HashMap<&str, &str> =
+            HashMap::from([("TERM", "xterm-256color"), ("NO_COLOR", "")]);
+        let p_nc = TerminalAccessibilityProfile::detect_from_lookup(
+            |k| empty_nc.get(k).map(|v| (*v).to_string()),
+            Some(80),
+            true,
+        );
+        assert!(p_nc.no_color);
+
+        // 3. `TERM=dumb` activates no_color, ascii_only, reduced_motion, and mouse-capture bypass
+        let dumb_env: HashMap<&str, &str> = HashMap::from([("TERM", "dumb")]);
+        let p_dumb = TerminalAccessibilityProfile::detect_from_lookup(
+            |k| dumb_env.get(k).map(|v| (*v).to_string()),
+            Some(40),
+            true,
+        );
+        assert!(p_dumb.no_color);
+        assert!(p_dumb.ascii_only);
+        assert!(p_dumb.reduced_motion);
+        assert!(p_dumb.is_narrow());
+        assert!(is_keyboard_only_env_requested(|k| {
+            dumb_env.get(k).map(|v| (*v).to_string())
+        }));
+
+        // 4. `LANG=C`, `LC_ALL=C`, and `LC_CTYPE=POSIX` must NEVER auto-enable `ascii_only`,
+        //    and falsy `SELFWARE_ASCII` values (`0`, `false`, `no`, `off`, `""`) evaluate to `false`.
+        for (var, val) in [
+            ("LC_ALL", "C"),
+            ("LC_CTYPE", "POSIX"),
+            ("LANG", "C"),
+            ("LANG", "C.UTF-8"),
+            ("LANG", "en_GB.utf8"),
+            ("SELFWARE_ASCII", "0"),
+            ("SELFWARE_ASCII", "false"),
+            ("SELFWARE_ASCII", "no"),
+            ("SELFWARE_ASCII", "off"),
+            ("SELFWARE_ASCII", ""),
+        ] {
+            let env_map: HashMap<&str, &str> =
+                HashMap::from([("TERM", "xterm-256color"), (var, val)]);
+            let prof = TerminalAccessibilityProfile::detect_from_lookup(
+                |k| env_map.get(k).map(|v| (*v).to_string()),
+                Some(80),
+                true,
+            );
+            assert!(!prof.ascii_only, "{var}={val} must not enable ascii_only");
+        }
+
+        // 4b. Column width priority: `SELFWARE_COLUMNS` > live `detected_cols` > `COLUMNS` > 80.
+        let cols_env: HashMap<&str, &str> =
+            HashMap::from([("TERM", "xterm-256color"), ("COLUMNS", "132")]);
+        let p_live_wins = TerminalAccessibilityProfile::detect_from_lookup(
+            |k| cols_env.get(k).map(|v| (*v).to_string()),
+            Some(92),
+            true,
+        );
+        assert_eq!(
+            p_live_wins.columns, 92,
+            "live terminal size must outrank stale COLUMNS env var"
+        );
+        let p_cols_fallback = TerminalAccessibilityProfile::detect_from_lookup(
+            |k| cols_env.get(k).map(|v| (*v).to_string()),
+            None,
+            true,
+        );
+        assert_eq!(
+            p_cols_fallback.columns, 132,
+            "COLUMNS env var is used when live terminal size is unavailable"
+        );
+
+        // 5. `SELFWARE_ASCII=yes`, `REDUCE_MOTION=1`, `SELFWARE_COLUMNS=44`, `SELFWARE_KEYBOARD_ONLY=1`
+        let custom_env: HashMap<&str, &str> = HashMap::from([
+            ("TERM", "xterm-256color"),
+            ("SELFWARE_ASCII", "yes"),
+            ("REDUCE_MOTION", "1"),
+            ("SELFWARE_COLUMNS", "44"),
+            ("COLUMNS", "120"),
+            ("SELFWARE_KEYBOARD_ONLY", "1"),
+        ]);
+        let p_custom = TerminalAccessibilityProfile::detect_from_lookup(
+            |k| custom_env.get(k).map(|v| (*v).to_string()),
+            Some(90),
+            true,
+        );
+        assert!(p_custom.ascii_only);
+        assert!(p_custom.reduced_motion);
+        assert_eq!(p_custom.columns, 44);
+        assert!(p_custom.is_narrow());
+        assert!(p_custom.keyboard_only);
+        assert!(is_keyboard_only_env_requested(|k| {
+            custom_env.get(k).map(|v| (*v).to_string())
+        }));
+
+        // 6. `UiConfig.animations == false` activates reduced_motion (and color override helper)
+        let ui_cfg = crate::config::UiConfig {
+            animations: false,
+            ..Default::default()
+        };
+        let p_ui = p.with_ui_config(&ui_cfg);
+        assert!(p_ui.reduced_motion);
+        let p_ui_color = p.with_ui_animations_color_override(false);
+        assert!(p_ui_color.reduced_motion && p_ui_color.no_color);
+    }
+
+    #[test]
+    fn sanitize_for_ascii_maps_all_required_glyphs_to_strict_7bit_ascii() {
+        let sample =
+            "┌─┬─┐ │box│ ╰═╯ · • ▪ ▸ ▶ → ⟶ ⇒ ← … — – ✅ ✓ ✔ ⚠️ ⚠ ❌ ✗ ✘ 🦊 💾 ⚡ カタカナ café";
+        let ascii = sanitize_for_ascii(sample);
+        assert!(ascii.is_ascii(), "must be strictly 7-bit ASCII: {ascii:?}");
+        assert!(ascii.contains("+-+-+ |box| +=+"));
+        assert!(ascii.contains("* * * > > -> -> -> <- ... -- -"));
+        assert!(ascii.contains("[OK] [OK] [OK] [WARN] [WARN] [ERR] [ERR] [ERR]"));
+        assert!(ascii.contains("[selfware] [disk] [!]"));
+        assert!(ascii.contains("cafe"));
+    }
+
+    #[test]
+    fn strip_ansi_if_no_color_removes_all_csi_and_osc_sequences() {
+        let colored = "\x1b[32m✔\x1b[0m \x1b[1;38;2;212;163;115mSelfware\x1b[0m \x1b]8;;https://selfware.design\x07link\x1b]8;;\x07";
+        assert_eq!(strip_ansi_if_no_color(colored, false), colored);
+        let stripped = strip_ansi_if_no_color(colored, true);
+        assert!(
+            !stripped.contains('\x1b'),
+            "no ESC bytes allowed: {stripped:?}"
+        );
+        assert_eq!(stripped, "✔ Selfware link");
+    }
+
+    #[test]
+    fn wrap_preserving_words_for_width_is_utf8_safe_and_never_overflows_narrow_columns() {
+        let text = "  Selfware sizes local models using measured RAM/VRAM and exact byte math — http://127.0.0.1:7777/panel/very/long/endpoint/path 🦊 正在分析大型仓库结构并检查所有模块依赖关系";
+        for cols in [20usize, 28, 36, 40, 50] {
+            let lines = wrap_preserving_words_for_width(text, cols);
+            assert!(!lines.is_empty());
+            for line in &lines {
+                let w = crate::ui::components::visible_width(line);
+                assert!(
+                    w <= cols,
+                    "wrapped line width {w} exceeded max_cols={cols}: {line:?}"
+                );
+            }
+        }
+    }
+}

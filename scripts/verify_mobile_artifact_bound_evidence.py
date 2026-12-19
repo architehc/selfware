@@ -22,10 +22,10 @@ and executed simulator/emulator/device receipts (`formal/MobileSubstrateP0P1Safe
      - Inspects `mobile/ios/SelfwareSubstrate/Package.swift` (`.iOS(.vN)`), reporting the
        exact `Package.swift` major version honestly and enforcing `N >= 17` whenever
        `require_package_swift_ios17=True` (`--require-package-swift-ios17`).
-  3. Release Version Alignment (`0.9.22`):
-     - Verifies `version = "0.9.22"` in root `Cargo.toml`, `MARKETING_VERSION: "0.9.22"` in
-       `mobile/ios/SelfwareSubstrateApp/project.yml`, `versionName = "0.9.22"` in
-       `mobile/android/SelfwareSubstrate/app/build.gradle.kts`, and `v0.9.22` in `mobile/README.md`.
+  3. Release Version Alignment (`0.9.23`):
+     - Verifies `version = "0.9.23"` in root `Cargo.toml`, `MARKETING_VERSION: "0.9.23"` in
+       `mobile/ios/SelfwareSubstrateApp/project.yml`, `versionName = "0.9.23"` in
+       `mobile/android/SelfwareSubstrate/app/build.gradle.kts`, and `v0.9.23` in `mobile/README.md`.
   4. `MS8` Artifact-Bound Receipt Verification (`verify_receipt_bound_to_artifacts`):
      - Fails closed if any required `.apk`, `androidTest.apk`, `.ipa`, or `.xcframework`
        digest is missing, zero/placeholder, symlinked, empty on disk, or drifted from
@@ -43,14 +43,17 @@ import json
 import os
 import pathlib
 import re
+import struct
+import subprocess
 import sys
+import zipfile
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
-SCHEMA_VERSION = "selfware.mobile_artifact_bound_evidence.v1"
+SCHEMA_VERSION = "selfware.mobile_artifact_bound_evidence.v2"
 
 EXPECTED_C99_SYMBOL_COUNT = 146
 EXPECTED_JNI_SYMBOL_COUNT = 110
-EXPECTED_RELEASE_VERSION = "0.9.22"
+EXPECTED_RELEASE_VERSION = "0.9.23"
 MIN_IOS_MAJOR_VERSION = 17
 
 CANONICAL_FOUR_ARTIFACTS: Tuple[str, ...] = (
@@ -59,6 +62,62 @@ CANONICAL_FOUR_ARTIFACTS: Tuple[str, ...] = (
     "ipa",
     "xcframework",
 )
+
+CANONICAL_ANDROID_SUITES: Tuple[str, ...] = (
+    "android_unit_tests",
+    "android_instrumentation",
+)
+CANONICAL_IOS_XCFRAMEWORK_SUITES: Tuple[str, ...] = (
+    "ios_unit_tests",
+)
+CANONICAL_IOS_RELEASE_SUITES: Tuple[str, ...] = (
+    "ios_unit_tests",
+    "ios_ui_tests",
+)
+CANONICAL_RUST_RELEASE_SUITES: Tuple[str, ...] = (
+    "rust_mobile_core",
+)
+OPTIONAL_CANONICAL_SUITES: Tuple[str, ...] = (
+    "macos_preview",
+    "browserstack_device_matrix",
+)
+ALL_CANONICAL_SUITE_IDS: Tuple[str, ...] = (
+    "rust_mobile_core",
+    "macos_preview",
+    "android_unit_tests",
+    "android_instrumentation",
+    "ios_unit_tests",
+    "ios_ui_tests",
+    "browserstack_device_matrix",
+)
+
+ALLOWED_EXPLICIT_IGNORED_BENCHMARKS: Tuple[str, ...] = (
+    "bench_matvec_batch_q8_0_b8_vs_b1_speedup",
+    "bench_kv_compression_and_flash_attention_matrix",
+)
+_IGNORED_BENCHMARK_ALLOWED_SUITES: Tuple[str, ...] = (
+    "rust_mobile_core",
+)
+
+_GIT_SHA40_LOWER_RE = re.compile(r"^[0-9a-f]{40}$")
+_ZERO_GIT_SHA40 = "0" * 40
+_ZERO_TEST_LOG_PATTERNS: Tuple[re.Pattern[str], ...] = (
+    re.compile(r"\bOK\s*\(\s*0\s+tests?\s*\)", re.IGNORECASE),
+    re.compile(r"\bTests\s+run:\s*0\b", re.IGNORECASE),
+    re.compile(r"\btest\s+result:\s+\w+\.\s+0\s+passed;", re.IGNORECASE),
+    re.compile(r"\bExecuted\s+0\s+tests?\b", re.IGNORECASE),
+)
+_CARGO_IGNORED_LINE_RE = re.compile(
+    r"^\s*test\s+([A-Za-z0-9_:]+)\s+\.\.\.\s+ignored(?:\s*,.*)?$",
+    re.MULTILINE,
+)
+_CARGO_SUMMARY_LINE_RE = re.compile(
+    r"test\s+result:\s+\w+\.\s+(\d+)\s+passed;\s+(\d+)\s+failed;\s+(\d+)\s+ignored;\s+(\d+)\s+measured;\s+(\d+)\s+filtered\s+out"
+)
+_APK_SIG_BLOCK_MAGIC = b"APK Sig Block 42"
+_APK_SIG_SCHEME_V2_ID = 0x7109871A
+_APK_SIG_SCHEME_V3_ID = 0xF05368C0
+_APK_SIG_SCHEME_V31_ID = 0x1B93AD61
 
 DECISION_CERTIFIED_RELEASE = "certified_artifact_bound_release"
 DECISION_VERIFIED_CI_SUBSET = "verified_ci_artifact_bound_subset"
@@ -577,7 +636,7 @@ def verify_version_alignment(
     *,
     expected_version: str = EXPECTED_RELEASE_VERSION,
 ) -> Dict[str, Any]:
-    """Verify `0.9.22` release version alignment across `Cargo.toml`, `crates/selfware-mobile/Cargo.toml`, `project.yml`, `build.gradle.kts`, and `mobile/README.md`."""
+    """Verify `0.9.23` release version alignment across `Cargo.toml`, `crates/selfware-mobile/Cargo.toml`, `project.yml`, `build.gradle.kts`, and `mobile/README.md`."""
     cargo_path = repo_root / "Cargo.toml"
     mobile_cargo_path = repo_root / "crates" / "selfware-mobile" / "Cargo.toml"
     web_cargo_path = repo_root / "crates" / "selfware-web" / "Cargo.toml"
@@ -692,6 +751,176 @@ def is_valid_nonzero_sha256(value: Any) -> bool:
     if any(s.startswith(pref) for pref in _PLACEHOLDER_PREFIXES):
         return False
     return bool(_SHA256_HEX_RE.match(s))
+
+
+def is_valid_git_sha40(value: Any) -> bool:
+    """Return True iff `value` is an exact 40-lowercase-hex non-zero Git commit SHA (`MC-1`)."""
+    if not isinstance(value, str):
+        return False
+    if value != value.strip():
+        return False
+    if not value or value == _ZERO_GIT_SHA40:
+        return False
+    if "$" in value or "{" in value or "}" in value:
+        return False
+    return bool(_GIT_SHA40_LOWER_RE.match(value))
+
+
+def required_canonical_suites_for_artifacts(required_artifacts: Sequence[str]) -> Tuple[str, ...]:
+    """Determine the required canonical verification suite IDs for `required_artifacts` (`MC-1`)."""
+    req_norm = tuple(normalize_artifact_key(k) for k in required_artifacts)
+    is_full_four = set(req_norm) >= set(CANONICAL_FOUR_ARTIFACTS)
+    ordered: List[str] = []
+    if is_full_four:
+        ordered.extend(CANONICAL_RUST_RELEASE_SUITES)
+    if "apk" in req_norm or "android_test_apk" in req_norm:
+        ordered.extend(CANONICAL_ANDROID_SUITES)
+    if "ipa" in req_norm:
+        ordered.extend(CANONICAL_IOS_RELEASE_SUITES)
+    elif "xcframework" in req_norm:
+        ordered.extend(CANONICAL_IOS_XCFRAMEWORK_SUITES)
+    deduped: List[str] = []
+    for item in ordered:
+        if item not in deduped:
+            deduped.append(item)
+    return tuple(deduped)
+
+
+def _read_u32_len_prefixed(buf: bytes, offset: int) -> Tuple[bytes, int]:
+    if offset + 4 > len(buf):
+        raise ValueError("apk_sig_block_truncated_u32_prefix")
+    length = struct.unpack_from("<I", buf, offset)[0]
+    end = offset + 4 + length
+    if end > len(buf):
+        raise ValueError("apk_sig_block_truncated_payload")
+    return buf[offset + 4 : end], end
+
+
+def extract_apk_signing_cert_sha256(apk_path: Union[str, os.PathLike[str]]) -> Optional[str]:
+    """Extract Signer #1 X.509 DER certificate SHA-256 from APK Signature Scheme v2/v3 or META-INF (`MC-2`).
+
+    Returns `None` only when the archive carries no embedded signing block / META-INF certificate;
+    raises `ValueError` on symlinked, missing, or corrupt signing block structures.
+    """
+    p = pathlib.Path(apk_path)
+    if p.is_symlink():
+        raise ValueError(f"symlink_apk_rejected:{p}")
+    if not p.is_file():
+        raise ValueError(f"missing_apk_file:{p}")
+    data = p.read_bytes()
+    if len(data) < 22:
+        return None
+
+    # Locate ZIP End of Central Directory (EOCD) record (`PK\x05\x06`)
+    max_comment = min(len(data), 22 + 65535)
+    tail = data[len(data) - max_comment :]
+    eocd_rel = tail.rfind(b"PK\x05\x06")
+    if eocd_rel != -1:
+        eocd_pos = (len(data) - max_comment) + eocd_rel
+        if eocd_pos + 20 <= len(data):
+            cd_offset = struct.unpack_from("<I", data, eocd_pos + 16)[0]
+            if 32 <= cd_offset <= eocd_pos and data[cd_offset - 16 : cd_offset] == _APK_SIG_BLOCK_MAGIC:
+                footer_size = struct.unpack_from("<Q", data, cd_offset - 24)[0]
+                block_start = cd_offset - 8 - footer_size
+                if block_start < 0 or block_start + 8 > cd_offset - 24:
+                    raise ValueError("apk_sig_block_invalid_bounds")
+                header_size = struct.unpack_from("<Q", data, block_start)[0]
+                if header_size != footer_size:
+                    raise ValueError("apk_sig_block_size_mismatch")
+                pairs_buf = data[block_start + 8 : cd_offset - 24]
+                pos = 0
+                scheme_payloads: Dict[int, bytes] = {}
+                while pos < len(pairs_buf):
+                    if pos + 12 > len(pairs_buf):
+                        raise ValueError("apk_sig_block_pair_truncated")
+                    pair_len = struct.unpack_from("<Q", pairs_buf, pos)[0]
+                    pos += 8
+                    if pair_len < 4 or pos + pair_len > len(pairs_buf):
+                        raise ValueError("apk_sig_block_pair_length_invalid")
+                    pair_id = struct.unpack_from("<I", pairs_buf, pos)[0]
+                    scheme_payloads[pair_id] = pairs_buf[pos + 4 : pos + pair_len]
+                    pos += pair_len
+                for scheme_id in (_APK_SIG_SCHEME_V31_ID, _APK_SIG_SCHEME_V3_ID, _APK_SIG_SCHEME_V2_ID):
+                    if scheme_id in scheme_payloads:
+                        signers, _ = _read_u32_len_prefixed(scheme_payloads[scheme_id], 0)
+                        first_signer, _ = _read_u32_len_prefixed(signers, 0)
+                        signed_data, _ = _read_u32_len_prefixed(first_signer, 0)
+                        _, after_digests = _read_u32_len_prefixed(signed_data, 0)
+                        certs_buf, _ = _read_u32_len_prefixed(signed_data, after_digests)
+                        first_cert_der, _ = _read_u32_len_prefixed(certs_buf, 0)
+                        if not first_cert_der:
+                            raise ValueError("apk_sig_block_empty_certificate")
+                        return hashlib.sha256(first_cert_der).hexdigest()
+
+    # Fallback: check META-INF/*.RSA / *.EC / *.DSA / *.DER inside valid ZIP archives
+    if zipfile.is_zipfile(p):
+        with zipfile.ZipFile(p, "r") as zf:
+            cert_entries = sorted(
+                name
+                for name in zf.namelist()
+                if name.upper().startswith("META-INF/")
+                and name.upper().endswith((".RSA", ".EC", ".DSA", ".DER", ".CRT"))
+            )
+            if cert_entries:
+                cert_blob = zf.read(cert_entries[0])
+                if cert_blob:
+                    return hashlib.sha256(cert_blob).hexdigest()
+    return None
+
+
+def parse_cargo_test_log_accounting(log_text: str) -> Dict[str, Any]:
+    """Parse `cargo test` output for strict `MC-7` ignored-test & zero-filter accounting."""
+    clean_text = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", log_text)
+    suites = 0
+    passed = 0
+    failed = 0
+    ignored = 0
+    filtered_out = 0
+    for m in _CARGO_SUMMARY_LINE_RE.finditer(clean_text):
+        suites += 1
+        passed += int(m.group(1))
+        failed += int(m.group(2))
+        ignored += int(m.group(3))
+        filtered_out += int(m.group(5))
+
+    observed_ignored_names = [m.group(1) for m in _CARGO_IGNORED_LINE_RE.finditer(clean_text)]
+    explicit_benchmarks: List[str] = []
+    unexpected_ignored: List[str] = []
+    seen_leaves: Set[str] = set()
+    for full_name in observed_ignored_names:
+        leaf = full_name.rsplit("::", 1)[-1]
+        if leaf in ALLOWED_EXPLICIT_IGNORED_BENCHMARKS and leaf not in seen_leaves:
+            seen_leaves.add(leaf)
+            explicit_benchmarks.append(full_name)
+        else:
+            unexpected_ignored.append(full_name)
+
+    errors: List[str] = []
+    if suites <= 0 or passed <= 0:
+        errors.append(f"no_passing_cargo_tests:suites={suites},passed={passed}")
+    if failed > 0:
+        errors.append(f"cargo_test_failures:{failed}")
+    if filtered_out > 0:
+        errors.append(f"cargo_test_filtered_out_forbidden:{filtered_out}")
+    if unexpected_ignored:
+        joined_unexp = ",".join(unexpected_ignored)
+        errors.append(f"unexpected_ignored_tests:{joined_unexp}")
+    if ignored != len(explicit_benchmarks):
+        errors.append(
+            f"ignored_count_mismatch:summary_ignored={ignored},explicit_benchmarks={len(explicit_benchmarks)}"
+        )
+
+    return {
+        "ok": len(errors) == 0,
+        "suites": suites,
+        "executed_tests": passed,
+        "failed_tests": failed,
+        "ignored_tests": ignored,
+        "filtered_out_tests": filtered_out,
+        "explicit_ignored_benchmarks": explicit_benchmarks,
+        "unexpected_ignored_tests": unexpected_ignored,
+        "errors": errors,
+    }
 
 
 def _sha256_regular_file(path: pathlib.Path) -> Tuple[str, int]:
@@ -997,13 +1226,136 @@ def _check_execution_mapping_honesty(
                     failures.append(f"{prefix}{reason}")
 
 
-def _evaluate_receipt_outcomes(receipt_dict: Mapping[str, Any]) -> Tuple[bool, List[str], Dict[str, Any]]:
-    """Evaluate all BrowserStack / simulator / emulator / CI outcomes in `receipt_dict` fail-closed."""
+def _log_contains_zero_executed_tests(text: str) -> bool:
+    return any(pat.search(text) is not None for pat in _ZERO_TEST_LOG_PATTERNS)
+
+
+def _validate_suite_ignored_accounting(
+    suite_id: str,
+    entry: Mapping[str, Any],
+    prefix: str,
+    checked: Dict[str, Any],
+    failures: List[str],
+) -> None:
+    """Enforce explicit `ignored_tests` & `explicit_ignored_benchmarks` accounting (`MC-7`)."""
+    if "filtered_out_tests" in entry:
+        fo_val = entry["filtered_out_tests"]
+        checked[f"{prefix}filtered_out_tests"] = fo_val
+        fo_int = _as_strict_int(fo_val)
+        if fo_int is None or fo_int != 0:
+            failures.append(f"{prefix}filtered_out_tests_forbidden={fo_val!r}")
+
+    if "unexpected_ignored_tests" in entry:
+        unexp = entry["unexpected_ignored_tests"]
+        checked[f"{prefix}unexpected_ignored_tests"] = unexp
+        if not isinstance(unexp, Sequence) or isinstance(unexp, (str, bytes)) or len(unexp) > 0:
+            failures.append(f"{prefix}unexpected_ignored_tests={unexp!r}")
+
+    if "ignored_tests" not in entry:
+        failures.append(f"{prefix}missing_ignored_tests_accounting")
+        return
+
+    ign_raw = entry["ignored_tests"]
+    checked[f"{prefix}ignored_tests"] = ign_raw
+    ign_int = _as_strict_int(ign_raw)
+    if ign_int is None or ign_int < 0:
+        failures.append(f"{prefix}invalid_ignored_tests={ign_raw!r}")
+        return
+
+    raw_benches = entry.get("explicit_ignored_benchmarks", [])
+    if not isinstance(raw_benches, Sequence) or isinstance(raw_benches, (str, bytes)):
+        failures.append(f"{prefix}invalid_explicit_ignored_benchmarks_container")
+        return
+
+    bench_list: List[str] = []
+    seen_leaves: Set[str] = set()
+    for item in raw_benches:
+        if not isinstance(item, str) or not item.strip():
+            failures.append(f"{prefix}invalid_explicit_ignored_benchmark_entry={item!r}")
+            continue
+        clean_name = item.strip()
+        leaf = clean_name.rsplit("::", 1)[-1]
+        if suite_id not in _IGNORED_BENCHMARK_ALLOWED_SUITES:
+            failures.append(f"{prefix}ignored_benchmark_not_permitted_for_suite:{clean_name}")
+            continue
+        if leaf not in ALLOWED_EXPLICIT_IGNORED_BENCHMARKS:
+            failures.append(f"{prefix}unexpected_ignored_test:{clean_name}")
+            continue
+        if leaf in seen_leaves:
+            failures.append(f"{prefix}duplicate_explicit_ignored_benchmark:{clean_name}")
+            continue
+        seen_leaves.add(leaf)
+        bench_list.append(clean_name)
+
+    checked[f"{prefix}explicit_ignored_benchmarks"] = bench_list
+    if ign_int != len(bench_list):
+        failures.append(
+            f"{prefix}unaccounted_ignored_tests:ignored_tests={ign_int},explicit_ignored_benchmarks={len(bench_list)}"
+        )
+
+
+def _expected_artifact_keys_for_suite(
+    suite_id: str,
+    available_digests: Mapping[str, str],
+) -> Tuple[str, ...]:
+    if suite_id in ("android_unit_tests", "android_instrumentation"):
+        if "apk" in available_digests:
+            return ("apk",)
+        if "android_test_apk" in available_digests:
+            return ("android_test_apk",)
+    elif suite_id == "ios_unit_tests":
+        if "xcframework" in available_digests:
+            return ("xcframework",)
+        if "ipa" in available_digests:
+            return ("ipa",)
+    elif suite_id == "ios_ui_tests":
+        if "ipa" in available_digests:
+            return ("ipa",)
+        if "xcframework" in available_digests:
+            return ("xcframework",)
+    elif suite_id in ("rust_mobile_core", "macos_preview"):
+        if "xcframework" in available_digests:
+            return ("xcframework", "apk") if "apk" in available_digests else ("xcframework",)
+        if "apk" in available_digests:
+            return ("apk",)
+    return tuple(available_digests.keys())
+
+
+def _evaluate_receipt_provenance_and_suites(
+    receipt_dict: Mapping[str, Any],
+    *,
+    required_artifacts: Sequence[str],
+    disk_digests: Mapping[str, str],
+    disk_apk_cert_sha256: Optional[str],
+    expected_git_sha: Optional[str] = None,
+    suite_log_paths: Optional[Mapping[str, Union[str, os.PathLike[str]]]] = None,
+    required_suites_override: Optional[Sequence[str]] = None,
+) -> Tuple[bool, str, List[str], Dict[str, Any]]:
+    """Enforce `MC-1`, `MC-2`, and `MC-7` provenance, canonical suites, log digests, and ignored-test gates."""
     checked: Dict[str, Any] = {}
-    failures: List[str] = []
+    missing_digest_errors: List[str] = []
+    hash_mismatch_errors: List[str] = []
+    suite_failures: List[str] = []
 
-    _check_execution_mapping_honesty(receipt_dict, "", checked, failures)
+    _check_execution_mapping_honesty(receipt_dict, "", checked, suite_failures)
 
+    # 1. Exact 40-lowercase-hex git_sha check (MC-1)
+    raw_git_sha = receipt_dict.get("git_sha")
+    raw_git_commit = receipt_dict.get("git_commit")
+    if raw_git_sha is None and raw_git_commit is not None:
+        raw_git_sha = raw_git_commit
+    if raw_git_sha is not None and raw_git_commit is not None and raw_git_sha != raw_git_commit:
+        suite_failures.append(f"conflicting_git_sha_fields:git_sha={raw_git_sha!r},git_commit={raw_git_commit!r}")
+    checked["git_sha"] = raw_git_sha
+    if not is_valid_git_sha40(raw_git_sha):
+        suite_failures.append(f"invalid_or_placeholder_git_sha:{raw_git_sha!r}")
+    elif expected_git_sha is not None:
+        if not is_valid_git_sha40(expected_git_sha):
+            suite_failures.append(f"invalid_expected_git_sha:{expected_git_sha!r}")
+        elif raw_git_sha != expected_git_sha:
+            suite_failures.append(f"git_sha_mismatch:receipt={raw_git_sha},expected={expected_git_sha}")
+
+    # Top-level boolean / string summary fields, if present, must also be honest
     bool_keys = (
         "android_tests_passed",
         "ios_tests_passed",
@@ -1018,13 +1370,13 @@ def _evaluate_receipt_outcomes(receipt_dict: Mapping[str, Any]) -> Tuple[bool, L
             val = receipt_dict[bk]
             checked[bk] = val
             if not (isinstance(val, bool) and val is True):
-                failures.append(f"{bk}={val!r}")
+                suite_failures.append(f"{bk}={val!r}")
 
     if "passed" in receipt_dict and isinstance(receipt_dict["passed"], bool):
         val = receipt_dict["passed"]
         checked["passed"] = val
         if val is not True:
-            failures.append(f"passed={val!r}")
+            suite_failures.append(f"passed={val!r}")
 
     str_keys = (
         "outcome",
@@ -1041,47 +1393,215 @@ def _evaluate_receipt_outcomes(receipt_dict: Mapping[str, Any]) -> Tuple[bool, L
             val = receipt_dict[sk]
             checked[sk] = val
             if not _is_passed_value(val):
-                failures.append(f"{sk}={val!r}")
+                suite_failures.append(f"{sk}={val!r}")
 
-    for map_key in ("outcomes", "suites"):
-        sub = receipt_dict.get(map_key)
-        if isinstance(sub, Mapping):
-            if len(sub) == 0:
-                failures.append(f"empty_{map_key}_mapping")
-            for name, val in sub.items():
-                label = f"{map_key}.{name}"
-                if isinstance(val, Mapping):
-                    raw_v = val.get("outcome", val.get("status", val.get("passed")))
-                    _check_execution_mapping_honesty(val, f"{label}.", checked, failures)
+    # Reject any non-canonical suite names in `outcomes` if present
+    outcomes_map = receipt_dict.get("outcomes")
+    if outcomes_map is not None:
+        if not isinstance(outcomes_map, Mapping) or len(outcomes_map) == 0:
+            suite_failures.append("empty_or_invalid_outcomes_mapping")
+        else:
+            for name, val in outcomes_map.items():
+                s_name = str(name).strip()
+                checked[f"outcomes.{s_name}"] = val
+                if s_name not in ALL_CANONICAL_SUITE_IDS:
+                    suite_failures.append(f"non_canonical_suite_id_in_outcomes:{s_name}")
+                if not _is_passed_value(val):
+                    suite_failures.append(f"outcomes.{s_name}={val!r}")
+
+    # 2. Canonical `suites` mapping required (MC-1)
+    suites_obj = receipt_dict.get("suites")
+    if not isinstance(suites_obj, Mapping) or len(suites_obj) == 0:
+        suite_failures.append("missing_or_empty_canonical_suites_mapping")
+        return False, DECISION_BLOCKED_FAILED_SUITE, suite_failures, checked
+
+    default_required_suites = required_canonical_suites_for_artifacts(required_artifacts)
+    req_norm_set = {normalize_artifact_key(k) for k in required_artifacts}
+    is_full_four = req_norm_set >= set(CANONICAL_FOUR_ARTIFACTS)
+    if required_suites_override is not None:
+        cleaned_req_suites = tuple(str(s).strip() for s in required_suites_override if str(s).strip())
+        if not cleaned_req_suites:
+            suite_failures.append("empty_required_suites_forbidden")
+        for s_req in cleaned_req_suites:
+            if s_req not in ALL_CANONICAL_SUITE_IDS:
+                suite_failures.append(f"non_canonical_required_suite_id:{s_req}")
+        if is_full_four:
+            for canon_req in default_required_suites:
+                if canon_req not in cleaned_req_suites:
+                    suite_failures.append(f"full_release_cannot_omit_required_canonical_suite:{canon_req}")
+        required_suites = cleaned_req_suites
+    else:
+        required_suites = default_required_suites
+    checked["required_canonical_suites"] = list(required_suites)
+
+    for raw_suite_name in suites_obj.keys():
+        suite_name = str(raw_suite_name).strip()
+        if suite_name not in ALL_CANONICAL_SUITE_IDS:
+            suite_failures.append(f"non_canonical_suite_id:{suite_name}")
+
+    for req_suite in required_suites:
+        if req_suite not in suites_obj:
+            suite_failures.append(f"missing_required_canonical_suite:{req_suite}")
+
+    # Extract receipt APK signing certificate digest if APK is required (MC-2)
+    req_norm = tuple(normalize_artifact_key(k) for k in required_artifacts)
+    receipt_apk_cert_sha: Optional[str] = None
+    if "apk" in req_norm:
+        art_container = receipt_dict.get("artifacts")
+        if isinstance(art_container, Mapping):
+            for raw_k, raw_v in art_container.items():
+                if normalize_artifact_key(str(raw_k)) == "apk" and isinstance(raw_v, Mapping):
+                    cand = raw_v.get("signing_cert_sha256")
+                    if cand is not None:
+                        receipt_apk_cert_sha = str(cand).strip().lower() if isinstance(cand, str) else ""
+        if receipt_apk_cert_sha is None and "apk_signing_cert_sha256" in receipt_dict:
+            cand_top = receipt_dict.get("apk_signing_cert_sha256")
+            receipt_apk_cert_sha = str(cand_top).strip().lower() if isinstance(cand_top, str) else ""
+
+        if disk_apk_cert_sha256 is not None:
+            if not is_valid_nonzero_sha256(receipt_apk_cert_sha):
+                missing_digest_errors.append("missing_or_placeholder_apk_signing_cert_sha256")
+            elif receipt_apk_cert_sha != disk_apk_cert_sha256:
+                hash_mismatch_errors.append(
+                    f"apk_signing_cert_sha256_mismatch:staged={disk_apk_cert_sha256},receipt={receipt_apk_cert_sha}"
+                )
+        elif receipt_apk_cert_sha is not None and not is_valid_nonzero_sha256(receipt_apk_cert_sha):
+            missing_digest_errors.append("invalid_apk_signing_cert_sha256")
+
+    norm_log_paths: Dict[str, pathlib.Path] = {}
+    if suite_log_paths:
+        for sk_name, sp_val in suite_log_paths.items():
+            norm_log_paths[str(sk_name).strip()] = pathlib.Path(sp_val)
+
+    for raw_name, val in suites_obj.items():
+        suite_id = str(raw_name).strip()
+        label = f"suites.{suite_id}"
+        if not isinstance(val, Mapping):
+            checked[label] = val
+            suite_failures.append(f"{label}_must_be_structured_mapping")
+            continue
+
+        raw_v = val.get("outcome", val.get("status", val.get("passed")))
+        checked[label] = raw_v
+        if not _is_passed_value(raw_v):
+            suite_failures.append(f"{label}={raw_v!r}")
+
+        _check_execution_mapping_honesty(val, f"{label}.", checked, suite_failures)
+
+        # Require executed_tests > 0 explicitly (MC-1)
+        if "executed_tests" not in val:
+            suite_failures.append(f"{label}.missing_executed_tests")
+        else:
+            exec_int = _as_strict_int(val.get("executed_tests"))
+            if exec_int is None or exec_int <= 0:
+                suite_failures.append(f"{label}.executed_tests={val.get('executed_tests')!r}")
+
+        for text_field in ("session_log", "summary", "details"):
+            t_val = val.get(text_field)
+            if isinstance(t_val, str) and _log_contains_zero_executed_tests(t_val):
+                suite_failures.append(f"{label}.{text_field}_reports_zero_executed_tests")
+
+        # Require explicit ignored_tests & explicit_ignored_benchmarks accounting (MC-7)
+        _validate_suite_ignored_accounting(suite_id, val, f"{label}.", checked, suite_failures)
+
+        # Require non-empty 64-hex artifact_sha256 bound to the verified artifact digest (MC-1 & MC-2)
+        suite_art_raw = val.get("artifact_sha256")
+        if not is_valid_nonzero_sha256(suite_art_raw):
+            missing_digest_errors.append(f"{label}.missing_or_placeholder_artifact_sha256")
+        else:
+            suite_art_hex = str(suite_art_raw).strip().lower()
+            expected_art_keys = _expected_artifact_keys_for_suite(suite_id, disk_digests)
+            allowed_digests = {disk_digests[k] for k in expected_art_keys if k in disk_digests}
+            if allowed_digests and suite_art_hex not in allowed_digests:
+                hash_mismatch_errors.append(
+                    f"{label}.artifact_sha256_mismatch:got={suite_art_hex},expected_one_of={sorted(allowed_digests)}"
+                )
+
+        # Android instrumentation 1:1 tested-APK vs staged-APK & signing cert binding (MC-2)
+        if suite_id == "android_instrumentation" and "apk" in disk_digests:
+            tested_apk_raw = val.get("tested_apk_sha256", val.get("artifact_sha256"))
+            if not is_valid_nonzero_sha256(tested_apk_raw):
+                missing_digest_errors.append(f"{label}.missing_or_placeholder_tested_apk_sha256")
+            else:
+                tested_apk_hex = str(tested_apk_raw).strip().lower()
+                if tested_apk_hex != disk_digests["apk"]:
+                    hash_mismatch_errors.append(
+                        f"{label}.tested_apk_sha256_mismatch:staged={disk_digests['apk']},tested={tested_apk_hex}"
+                    )
+
+            tested_cert_raw = val.get("tested_signing_cert_sha256")
+            expected_cert = disk_apk_cert_sha256 or (
+                receipt_apk_cert_sha if is_valid_nonzero_sha256(receipt_apk_cert_sha) else None
+            )
+            if expected_cert is not None:
+                if tested_cert_raw is None:
+                    missing_digest_errors.append(f"{label}.missing_tested_signing_cert_sha256")
+                elif not is_valid_nonzero_sha256(tested_cert_raw):
+                    missing_digest_errors.append(f"{label}.invalid_tested_signing_cert_sha256")
+                elif str(tested_cert_raw).strip().lower() != expected_cert:
+                    hash_mismatch_errors.append(
+                        f"{label}.tested_signing_cert_sha256_mismatch:expected={expected_cert},tested={str(tested_cert_raw).strip().lower()}"
+                    )
+
+            if "android_test_apk" in disk_digests and "test_artifact_sha256" in val:
+                t_art_raw = val.get("test_artifact_sha256")
+                if not is_valid_nonzero_sha256(t_art_raw):
+                    missing_digest_errors.append(f"{label}.invalid_test_artifact_sha256")
+                elif str(t_art_raw).strip().lower() != disk_digests["android_test_apk"]:
+                    hash_mismatch_errors.append(
+                        f"{label}.test_artifact_sha256_mismatch:staged={disk_digests['android_test_apk']},receipt={str(t_art_raw).strip().lower()}"
+                    )
+
+        # Require non-empty 64-hex executed_log_sha256 & verify on-disk log when provided (MC-1)
+        log_sha_raw = val.get("executed_log_sha256")
+        if not is_valid_nonzero_sha256(log_sha_raw):
+            missing_digest_errors.append(f"{label}.missing_or_placeholder_executed_log_sha256")
+        else:
+            log_sha_hex = str(log_sha_raw).strip().lower()
+            checked[f"{label}.executed_log_sha256"] = log_sha_hex
+            if suite_id in norm_log_paths:
+                lp = norm_log_paths[suite_id]
+                try:
+                    disk_log_sha, _ = _sha256_regular_file(lp)
+                except ValueError as exc:
+                    missing_digest_errors.append(f"{label}.invalid_executed_log_file:{exc}")
                 else:
-                    raw_v = val
-                checked[label] = raw_v
-                if not _is_passed_value(raw_v):
-                    failures.append(f"{label}={raw_v!r}")
+                    if disk_log_sha != log_sha_hex:
+                        hash_mismatch_errors.append(
+                            f"{label}.executed_log_sha256_mismatch:disk={disk_log_sha},receipt={log_sha_hex}"
+                        )
+                    else:
+                        log_text = lp.read_text(encoding="utf-8", errors="replace")
+                        if _log_contains_zero_executed_tests(log_text):
+                            suite_failures.append(f"{label}.executed_log_contains_zero_tests")
+                        if suite_id == "rust_mobile_core" and "test result:" in log_text:
+                            cargo_acc = parse_cargo_test_log_accounting(log_text)
+                            if not cargo_acc["ok"]:
+                                for cerr in cargo_acc["errors"]:
+                                    suite_failures.append(f"{label}.cargo_log_{cerr}")
 
     sessions = receipt_dict.get("sessions")
     if isinstance(sessions, Sequence) and not isinstance(sessions, (str, bytes)):
         if len(sessions) == 0:
-            failures.append("empty_sessions_list")
+            suite_failures.append("empty_sessions_list")
         for idx, sess in enumerate(sessions):
             label = f"sessions[{idx}]"
             if isinstance(sess, Mapping):
                 raw_v = sess.get("outcome", sess.get("status", sess.get("passed")))
-                _check_execution_mapping_honesty(sess, f"{label}.", checked, failures)
+                _check_execution_mapping_honesty(sess, f"{label}.", checked, suite_failures)
             else:
                 raw_v = sess
             checked[label] = raw_v
             if not _is_passed_value(raw_v):
-                failures.append(f"{label}={raw_v!r}")
+                suite_failures.append(f"{label}={raw_v!r}")
 
-    has_positive_outcome_claim = any(
-        k in receipt_dict
-        for k in (*bool_keys, *str_keys, "outcomes", "suites", "sessions")
-    ) or ("passed" in receipt_dict)
-    if not checked or not has_positive_outcome_claim:
-        failures.append("no_verification_outcomes_present_in_receipt")
-
-    return (len(failures) == 0), failures, checked
+    if hash_mismatch_errors:
+        return False, DECISION_BLOCKED_HASH_MISMATCH, hash_mismatch_errors, checked
+    if missing_digest_errors:
+        return False, DECISION_BLOCKED_MISSING_DIGEST, missing_digest_errors, checked
+    if suite_failures:
+        return False, DECISION_BLOCKED_FAILED_SUITE, suite_failures, checked
+    return True, "", [], checked
 
 
 def verify_receipt_bound_to_artifacts(
@@ -1089,17 +1609,24 @@ def verify_receipt_bound_to_artifacts(
     artifact_paths: Mapping[str, Union[str, os.PathLike[str]]],
     *,
     required_artifacts: Sequence[str] = CANONICAL_FOUR_ARTIFACTS,
+    expected_git_sha: Optional[str] = None,
+    suite_log_paths: Optional[Mapping[str, Union[str, os.PathLike[str]]]] = None,
+    required_suites: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
-    """Fail-closed Lean `MS8` validator binding executed test receipts to on-disk artifact SHA-256 digests.
+    """Fail-closed Lean `MS8` + `MC-1`/`MC-2`/`MC-7` validator binding executed test receipts to on-disk artifact SHA-256 digests.
 
     Precedence matches `evaluateReleaseSignOff` in `formal/MobileSubstrateP0P1SafetyInvariants.lean`:
       1. Any missing, unreadable, empty, symlinked, zero, or placeholder SHA-256 digest
-         across `required_artifacts` -> `blocked_missing_or_empty_digest`.
-      2. Any SHA-256 mismatch between `receipt_dict` and live on-disk `artifact_paths`
+         across `required_artifacts`, `artifact_sha256`, or `executed_log_sha256`
+         -> `blocked_missing_or_empty_digest`.
+      2. Any SHA-256 mismatch between `receipt_dict` and live on-disk `artifact_paths`,
+         `tested_apk_sha256`, `signing_cert_sha256`, or `executed_log_sha256`
          -> `blocked_artifact_hash_mismatch`.
-      3. Missing or non-`passed` BrowserStack / simulator / emulator / CI verification outcome
+      3. Invalid/placeholder `git_sha`, non-canonical/bogus suite names, missing required
+         canonical suites for the target platform, `executed_tests <= 0` / `"OK (0 tests)"`,
+         unaccounted or unexpected `ignored_tests`, or non-`passed` outcome
          -> `blocked_failed_verification_suite`.
-      4. All 4 canonical mobile artifacts matched & all suites passed
+      4. All 4 canonical mobile artifacts matched & all canonical suites passed
          -> `certified_artifact_bound_release` (or `verified_ci_artifact_bound_subset` if
          an explicit proper subset `required_artifacts` was requested for an unsigned CI job).
     """
@@ -1137,6 +1664,7 @@ def verify_receipt_bound_to_artifacts(
     missing_or_invalid_errors: List[str] = []
     disk_digests: Dict[str, str] = {}
     normalized_receipt_digests: Dict[str, str] = {}
+    disk_apk_cert_sha256: Optional[str] = None
 
     for key in all_keys_to_check:
         if key not in norm_paths:
@@ -1145,6 +1673,8 @@ def verify_receipt_bound_to_artifacts(
         try:
             disk_sha = compute_artifact_sha256(norm_paths[key])
             disk_digests[key] = disk_sha
+            if key == "apk":
+                disk_apk_cert_sha256 = extract_apk_signing_cert_sha256(norm_paths[key])
         except ValueError as exc:
             missing_or_invalid_errors.append(f"invalid_staged_artifact_{key}:{exc}")
             continue
@@ -1182,11 +1712,19 @@ def verify_receipt_bound_to_artifacts(
             "errors": mismatches,
         }
 
-    suites_ok, suite_failures, checked_outcomes = _evaluate_receipt_outcomes(receipt_dict)
+    suites_ok, fail_decision, suite_failures, checked_outcomes = _evaluate_receipt_provenance_and_suites(
+        receipt_dict,
+        required_artifacts=req_norm,
+        disk_digests=disk_digests,
+        disk_apk_cert_sha256=disk_apk_cert_sha256,
+        expected_git_sha=expected_git_sha,
+        suite_log_paths=suite_log_paths,
+        required_suites_override=required_suites,
+    )
     if not suites_ok:
         return {
             "ok": False,
-            "decision": DECISION_BLOCKED_FAILED_SUITE,
+            "decision": fail_decision,
             "required_artifacts": list(req_norm),
             "staged_sha256": disk_digests,
             "receipt_sha256": normalized_receipt_digests,
@@ -1200,6 +1738,7 @@ def verify_receipt_bound_to_artifacts(
         "ok": True,
         "decision": decision,
         "full_four_artifact_release_certified": is_full_four,
+        "git_sha": receipt_dict.get("git_sha", receipt_dict.get("git_commit")),
         "required_artifacts": list(req_norm),
         "staged_sha256": disk_digests,
         "receipt_sha256": normalized_receipt_digests,
@@ -1273,40 +1812,172 @@ def _derive_overall_status_from_outcomes(outcomes: Mapping[str, str]) -> str:
     return "passed"
 
 
+def _resolve_repo_git_sha40(repo_root: pathlib.Path) -> str:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_root), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+        )
+    except OSError as exc:
+        raise ValueError(f"failed_to_resolve_git_sha:{exc}") from exc
+    candidate = proc.stdout.strip()
+    if proc.returncode != 0 or not is_valid_git_sha40(candidate):
+        raise ValueError(f"invalid_resolved_git_sha:{candidate!r}")
+    return candidate
+
+
+def _parse_kv_multi_pairs(pairs: Sequence[str], flag_name: str) -> Dict[str, List[str]]:
+    parsed: Dict[str, List[str]] = {}
+    for item in pairs:
+        if "=" not in item:
+            raise ValueError(f"{flag_name} expects KEY=VALUE, got {item!r}")
+        k, v = item.split("=", 1)
+        k_clean = k.strip()
+        v_clean = v.strip()
+        if not k_clean or not v_clean:
+            raise ValueError(f"{flag_name} contains empty key or value in {item!r}")
+        parsed.setdefault(k_clean, []).append(v_clean)
+    return parsed
+
+
 def emit_artifact_bound_receipt(
     out_path: pathlib.Path,
     artifact_paths: Mapping[str, Union[str, os.PathLike[str]]],
     outcomes: Mapping[str, str],
+    *,
+    git_sha: Optional[str] = None,
+    repo_root: pathlib.Path = DEFAULT_REPO_ROOT,
+    suite_executed_tests: Optional[Mapping[str, int]] = None,
+    suite_ignored_tests: Optional[Mapping[str, int]] = None,
+    suite_explicit_ignored_benchmarks: Optional[Mapping[str, Sequence[str]]] = None,
+    suite_log_paths: Optional[Mapping[str, Union[str, os.PathLike[str]]]] = None,
+    apk_signing_cert_sha256: Optional[str] = None,
+    tested_apk_sha256: Optional[str] = None,
+    tested_apk_signing_cert_sha256: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Compute live on-disk SHA-256 digests and emit an honest artifact-bound receipt JSON."""
+    """Compute live on-disk SHA-256 digests and emit an honest provenance-bound receipt JSON (`MC-1`, `MC-2`, `MC-7`)."""
     if not artifact_paths:
         raise ValueError("cannot_emit_receipt_without_artifacts")
     if not outcomes:
         raise ValueError("cannot_emit_receipt_without_outcomes")
 
+    resolved_sha = git_sha if git_sha is not None else _resolve_repo_git_sha40(repo_root)
+    if not is_valid_git_sha40(resolved_sha):
+        raise ValueError(f"invalid_or_placeholder_git_sha:{resolved_sha!r}")
+
     derived_status = _derive_overall_status_from_outcomes(outcomes)
     normalized_outcomes: Dict[str, str] = {}
     for k, v in outcomes.items():
+        s_key = str(k).strip()
+        if s_key not in ALL_CANONICAL_SUITE_IDS:
+            raise ValueError(f"non_canonical_suite_id:{s_key}")
         clean_v = str(v).strip().lower()
-        normalized_outcomes[str(k)] = "dry_run" if clean_v == "dry-run" else clean_v
+        normalized_outcomes[s_key] = "dry_run" if clean_v == "dry-run" else clean_v
 
     artifacts_payload: Dict[str, Dict[str, str]] = {}
+    disk_digests: Dict[str, str] = {}
+    detected_apk_cert: Optional[str] = None
     for raw_k, raw_p in artifact_paths.items():
         norm_k = normalize_artifact_key(raw_k)
         p = pathlib.Path(raw_p)
         sha = compute_artifact_sha256(p)
-        artifacts_payload[norm_k] = {
+        disk_digests[norm_k] = sha
+        entry_payload: Dict[str, str] = {
             "path": str(p),
             "sha256": sha,
         }
+        if norm_k == "apk":
+            detected_apk_cert = extract_apk_signing_cert_sha256(p)
+            cert_hex = (
+                apk_signing_cert_sha256.strip().lower()
+                if isinstance(apk_signing_cert_sha256, str) and apk_signing_cert_sha256.strip()
+                else detected_apk_cert
+            )
+            if cert_hex is not None:
+                if not is_valid_nonzero_sha256(cert_hex):
+                    raise ValueError(f"invalid_apk_signing_cert_sha256:{cert_hex!r}")
+                if detected_apk_cert is not None and cert_hex != detected_apk_cert:
+                    raise ValueError(
+                        f"apk_signing_cert_sha256_mismatch:disk={detected_apk_cert},arg={cert_hex}"
+                    )
+                entry_payload["signing_cert_sha256"] = cert_hex
+                detected_apk_cert = cert_hex
+        artifacts_payload[norm_k] = entry_payload
+
+    exec_counts = dict(suite_executed_tests or {})
+    ign_counts = dict(suite_ignored_tests or {})
+    ign_benches = {k: list(v) for k, v in (suite_explicit_ignored_benchmarks or {}).items()}
+    log_map = {str(k).strip(): pathlib.Path(v) for k, v in (suite_log_paths or {}).items()}
+
+    suites_payload: Dict[str, Dict[str, Any]] = {}
+    for suite_id, suite_status in normalized_outcomes.items():
+        if suite_id not in log_map:
+            raise ValueError(f"missing_suite_log_for:{suite_id}")
+        lp = log_map[suite_id]
+        log_sha, _ = _sha256_regular_file(lp)
+        log_text = lp.read_text(encoding="utf-8", errors="replace")
+        if _log_contains_zero_executed_tests(log_text):
+            raise ValueError(f"suite_log_reports_zero_executed_tests:{suite_id}")
+
+        if suite_id == "rust_mobile_core" and "test result:" in log_text and suite_id not in exec_counts:
+            cargo_acc = parse_cargo_test_log_accounting(log_text)
+            if not cargo_acc["ok"]:
+                joined_err = ";".join(cargo_acc["errors"])
+                raise ValueError(f"rust_mobile_core_log_failed_gate:{joined_err}")
+            exec_counts[suite_id] = int(cargo_acc["executed_tests"])
+            ign_counts[suite_id] = int(cargo_acc["ignored_tests"])
+            ign_benches[suite_id] = list(cargo_acc["explicit_ignored_benchmarks"])
+
+        if suite_id not in exec_counts or int(exec_counts[suite_id]) <= 0:
+            raise ValueError(f"missing_or_zero_executed_tests_for:{suite_id}")
+
+        expected_keys = _expected_artifact_keys_for_suite(suite_id, disk_digests)
+        if not expected_keys:
+            raise ValueError(f"no_bound_artifact_available_for_suite:{suite_id}")
+        primary_art_sha = disk_digests[expected_keys[0]]
+
+        s_benches = list(ign_benches.get(suite_id, []))
+        s_ign = int(ign_counts.get(suite_id, len(s_benches)))
+
+        suite_entry: Dict[str, Any] = {
+            "status": suite_status,
+            "executed_tests": int(exec_counts[suite_id]),
+            "failed_tests": 0 if suite_status == "passed" else 1,
+            "ignored_tests": s_ign,
+            "explicit_ignored_benchmarks": s_benches,
+            "artifact_sha256": primary_art_sha,
+            "executed_log_sha256": log_sha,
+        }
+        if suite_id == "android_instrumentation" and "apk" in disk_digests:
+            t_apk_sha = (
+                tested_apk_sha256.strip().lower()
+                if isinstance(tested_apk_sha256, str) and tested_apk_sha256.strip()
+                else disk_digests["apk"]
+            )
+            suite_entry["tested_apk_sha256"] = t_apk_sha
+            t_cert_sha = (
+                tested_apk_signing_cert_sha256.strip().lower()
+                if isinstance(tested_apk_signing_cert_sha256, str) and tested_apk_signing_cert_sha256.strip()
+                else detected_apk_cert
+            )
+            if t_cert_sha is not None:
+                suite_entry["tested_signing_cert_sha256"] = t_cert_sha
+            if "android_test_apk" in disk_digests:
+                suite_entry["test_artifact_sha256"] = disk_digests["android_test_apk"]
+        suites_payload[suite_id] = suite_entry
 
     receipt = {
         "schema_version": SCHEMA_VERSION,
         "generated_utc": utc_now_iso(),
+        "git_sha": resolved_sha,
         "status": derived_status,
         "verified": derived_status == "passed",
         "artifacts": artifacts_payload,
         "outcomes": normalized_outcomes,
+        "suites": suites_payload,
     }
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -1325,7 +1996,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--check-repo-contracts",
         action="store_true",
-        help="Verify C99/Rust/JNI/README export parity, iOS 17.0+ targets, and v0.9.22 version alignment.",
+        help="Verify C99/Rust/JNI/README export parity, iOS 17.0+ targets, and v0.9.23 version alignment.",
     )
     ap.add_argument(
         "--require-package-swift-ios17",
@@ -1343,6 +2014,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Verify an existing JSON receipt fail-closed against live --artifact KEY=PATH inputs.",
     )
     ap.add_argument(
+        "--git-sha",
+        default="",
+        help="Exact 40-lowercase-hex Git commit SHA for --emit-receipt (defaults to `git rev-parse HEAD`).",
+    )
+    ap.add_argument(
+        "--expected-git-sha",
+        default="",
+        help="Exact 40-lowercase-hex Git commit SHA required during --verify-receipt.",
+    )
+    ap.add_argument(
         "--artifact",
         action="append",
         default=[],
@@ -1352,12 +2033,56 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--outcome",
         action="append",
         default=[],
-        help="Executed suite outcome SUITE=passed|failed (repeatable; used with --emit-receipt).",
+        help="Canonical suite outcome SUITE=passed|failed (repeatable; used with --emit-receipt).",
+    )
+    ap.add_argument(
+        "--suite-tests",
+        action="append",
+        default=[],
+        help="Executed passing test count SUITE=COUNT (repeatable; COUNT > 0 required for --emit-receipt).",
+    )
+    ap.add_argument(
+        "--suite-ignored",
+        action="append",
+        default=[],
+        help="Explicit ignored test count SUITE=COUNT (repeatable; default 0).",
+    )
+    ap.add_argument(
+        "--explicit-ignored-benchmark",
+        action="append",
+        default=[],
+        help="Named explicit ignored benchmark SUITE=BENCH_NAME (repeatable; MC-7 accounting).",
+    )
+    ap.add_argument(
+        "--suite-log",
+        action="append",
+        default=[],
+        help="Executed suite log file binding SUITE=LOG_PATH (repeatable; hashed & verified fail-closed).",
+    )
+    ap.add_argument(
+        "--apk-signing-cert-sha256",
+        default="",
+        help="64-hex SHA-256 of staged APK signing certificate (auto-extracted from APK when omitted).",
+    )
+    ap.add_argument(
+        "--tested-apk-sha256",
+        default="",
+        help="64-hex SHA-256 of the APK actually installed/tested during android_instrumentation.",
+    )
+    ap.add_argument(
+        "--tested-apk-signing-cert-sha256",
+        default="",
+        help="64-hex SHA-256 of the signing certificate on the device-installed tested APK.",
     )
     ap.add_argument(
         "--required-artifacts",
         default=",".join(CANONICAL_FOUR_ARTIFACTS),
         help="Comma-separated required artifact keys for --verify-receipt (default: apk,android_test_apk,ipa,xcframework).",
+    )
+    ap.add_argument(
+        "--required-suites",
+        default="",
+        help="Optional comma-separated canonical suite IDs for intermediate CI subset --verify-receipt (cannot reduce full 4-artifact release requirements).",
     )
     ap.add_argument(
         "--verify-nm-c99-exports",
@@ -1366,6 +2091,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Verify `nm -gU` / `nm -D --defined-only` dump file exports all 146 declared `sw_mobile_*` C99 symbols (PATH or LABEL=PATH, repeatable).",
     )
     return ap
+
+
+def _parse_int_kv_map(raw_map: Mapping[str, str], flag_name: str) -> Dict[str, int]:
+    out: Dict[str, int] = {}
+    for k, v in raw_map.items():
+        if not re.match(r"^-?\d+$", v):
+            raise ValueError(f"{flag_name} requires integer values, got {k}={v!r}")
+        out[k] = int(v)
+    return out
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -1422,6 +2156,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     try:
         artifact_map = _parse_kv_pairs(args.artifact, "--artifact") if args.artifact else {}
         outcome_map = _parse_kv_pairs(args.outcome, "--outcome") if args.outcome else {}
+        suite_tests_raw = _parse_kv_pairs(args.suite_tests, "--suite-tests") if args.suite_tests else {}
+        suite_ignored_raw = _parse_kv_pairs(args.suite_ignored, "--suite-ignored") if args.suite_ignored else {}
+        suite_tests_map = _parse_int_kv_map(suite_tests_raw, "--suite-tests")
+        suite_ignored_map = _parse_int_kv_map(suite_ignored_raw, "--suite-ignored")
+        suite_benches_map = (
+            _parse_kv_multi_pairs(args.explicit_ignored_benchmark, "--explicit-ignored-benchmark")
+            if args.explicit_ignored_benchmark
+            else {}
+        )
+        suite_logs_map = _parse_kv_pairs(args.suite_log, "--suite-log") if args.suite_log else {}
     except ValueError as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
         return 1
@@ -1432,6 +2176,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 pathlib.Path(args.emit_receipt),
                 artifact_map,
                 outcome_map,
+                git_sha=args.git_sha if args.git_sha else None,
+                repo_root=resolved_repo_root,
+                suite_executed_tests=suite_tests_map,
+                suite_ignored_tests=suite_ignored_map,
+                suite_explicit_ignored_benchmarks=suite_benches_map,
+                suite_log_paths=suite_logs_map,
+                apk_signing_cert_sha256=args.apk_signing_cert_sha256 or None,
+                tested_apk_sha256=args.tested_apk_sha256 or None,
+                tested_apk_signing_cert_sha256=args.tested_apk_signing_cert_sha256 or None,
             )
             output["emitted_receipt"] = emitted
         except ValueError as exc:
@@ -1450,10 +2203,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         else:
             rec_obj = json.loads(rec_path.read_text(encoding="utf-8"))
             req_list = [x.strip() for x in str(args.required_artifacts).split(",") if x.strip()]
+            req_suites_list: Optional[List[str]] = None
+            if str(args.required_suites).strip():
+                req_suites_list = [x.strip() for x in str(args.required_suites).split(",") if x.strip()]
             ver_res = verify_receipt_bound_to_artifacts(
                 rec_obj,
                 artifact_map,
                 required_artifacts=req_list,
+                expected_git_sha=args.expected_git_sha if args.expected_git_sha else None,
+                suite_log_paths=suite_logs_map if suite_logs_map else None,
+                required_suites=req_suites_list,
             )
             output["receipt_verification"] = ver_res
             if not ver_res["ok"]:

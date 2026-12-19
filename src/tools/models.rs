@@ -16,8 +16,9 @@ use crate::boot::hf_hub::{
 use crate::boot::model::{
     boot_dir, check_download_disk_reserve_with_provenance, detect_available_disk_measured,
     download_model_spec_with_options, download_verified_model_file, find_boot_model_spec,
-    sha256_file, validate_safe_host_target_path, verify_model_file_spec, VerifiedDownloadSpec,
-    GUIDE_MIN_FREE_DISK_RESERVE_MB,
+    resumable_partial_bytes_hint, sha256_file, validate_safe_host_target_path,
+    verify_model_file_spec, with_ambient_download_control, DownloadControl, DownloadPausedError,
+    VerifiedDownloadSpec, GUIDE_MIN_FREE_DISK_RESERVE_MB,
 };
 use crate::boot::model_behavior_tester::{
     run_all_cached_behavior_audit, run_local_gguf_behavior_audit, run_model_behavior_audit,
@@ -62,6 +63,15 @@ fn parse_tool_simulated_disk_arg(args: &Value, tool_name: &str) -> Result<Option
         None | Some(Value::Null) => Ok(None),
         Some(v) => v.as_u64().map(Some).ok_or_else(|| {
             anyhow::anyhow!("`{tool_name}.simulate_free_disk_mb` must be a non-negative integer.")
+        }),
+    }
+}
+
+fn parse_tool_pause_after_bytes_arg(args: &Value, tool_name: &str) -> Result<Option<u64>> {
+    match args.get("pause_after_bytes") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v.as_u64().map(Some).ok_or_else(|| {
+            anyhow::anyhow!("`{tool_name}.pause_after_bytes` must be a non-negative integer.")
         }),
     }
 }
@@ -235,7 +245,9 @@ impl Tool for ModelsDownloadTool {
                 "target_dir": { "type": "string", "description": "Destination cache directory" },
                 "dir": { "type": "string", "description": "Alias for `target_dir`" },
                 "dry_run": { "type": "boolean", "description": "Check download eligibility and disk reserve without mutating disk" },
+                "offline": { "type": "boolean", "description": "Stay offline using curated catalog metadata or locally cached GGUF weights" },
                 "simulate_free_disk_mb": { "type": "integer", "minimum": 0, "description": "Simulated free disk space in MiB (requires `dry_run: true`)" },
+                "pause_after_bytes": { "type": "integer", "minimum": 0, "description": "Optional cooperative byte budget after which to pause and persist verified `<dest>.part` + `<dest>.part.meta.json` for HTTP 206 resume" },
                 "verify_sha256": { "type": "boolean", "description": "Must remain true (disabling SHA-256 verification is refused)" }
             },
             "required": []
@@ -257,6 +269,7 @@ impl Tool for ModelsDownloadTool {
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let sim_disk = parse_tool_simulated_disk_arg(&args, "models_download")?;
+        let pause_after_bytes = parse_tool_pause_after_bytes_arg(&args, "models_download")?;
         if sim_disk.is_some() && !dry_run {
             bail!(
                 "simulated_inputs_require_dry_run: Refusing `models_download` with `simulate_free_disk_mb` without `dry_run: true`; omit `simulate_free_disk_mb` or pass `dry_run: true`."
@@ -280,10 +293,19 @@ impl Tool for ModelsDownloadTool {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| anyhow::anyhow!("Missing required `slug` or `slug_or_repo`"))?;
 
+        let effective_offline = args
+            .get("offline")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || crate::boot::offline_fallback::is_process_offline_mode()
+            || crate::boot::hf_hub::is_hf_offline_env();
+        let allow_local_gguf_dry_run_path =
+            dry_run && crate::boot::hf_hub::is_valid_local_gguf_dry_run_path(raw_slug);
+
         if raw_slug.contains("..")
-            || raw_slug.contains('\\')
+            || (raw_slug.contains('\\') && !allow_local_gguf_dry_run_path)
             || raw_slug.contains("://")
-            || raw_slug.starts_with('/')
+            || (raw_slug.starts_with('/') && !allow_local_gguf_dry_run_path)
             || raw_slug.chars().any(|c| c.is_control())
         {
             bail!("Refused unverified model source `{raw_slug}`");
@@ -314,15 +336,26 @@ impl Tool for ModelsDownloadTool {
         if let Some(spec) = cohort_spec {
             let dest = join_safe_model_dest(&target_dir, spec.file_name)?;
             if let Ok(meta) = std::fs::symlink_metadata(&dest) {
-                if meta.file_type().is_symlink() {
+                if crate::boot::model::metadata_is_symlink_or_reparse(&meta) {
                     bail!("Refusing symlinked destination at {}", dest.display());
                 }
             }
-            let cached_ok = std::fs::symlink_metadata(&dest).is_ok_and(|m| m.file_type().is_file())
-                && verify_model_file_spec(&dest, spec).unwrap_or(false);
+            let cached_ok = !disk_simulated
+                && std::fs::symlink_metadata(&dest).is_ok_and(|m| m.file_type().is_file())
+                && verify_model_file_spec(&dest, spec).unwrap_or(false)
+                && crate::engine::inspect_gguf_file(&dest).is_ok_and(|pf| pf.tensor_count > 0);
+            let preflight_size_bytes = if dry_run || disk_simulated {
+                spec.size_bytes
+            } else {
+                spec.size_bytes.saturating_sub(resumable_partial_bytes_hint(
+                    &dest,
+                    spec.sha256,
+                    Some(spec.size_bytes),
+                ))
+            };
             check_download_disk_reserve_with_provenance(
                 spec.id,
-                spec.size_bytes,
+                preflight_size_bytes,
                 cached_ok,
                 avail_disk_mb,
                 disk_measured,
@@ -333,6 +366,8 @@ impl Tool for ModelsDownloadTool {
                     "ok": true,
                     "action": "dry_run",
                     "dry_run": true,
+                    "metadata_fetched_online": false,
+                    "offline_plan": true,
                     "model_id": spec.id,
                     "file_name": spec.file_name,
                     "path": dest.display().to_string(),
@@ -345,10 +380,9 @@ impl Tool for ModelsDownloadTool {
                     "disk_reserve_mb": GUIDE_MIN_FREE_DISK_RESERVE_MB,
                 }));
             }
+            let mut resumed_from_bytes: u64 = 0;
             if !cached_ok {
-                if crate::boot::offline_fallback::is_process_offline_mode()
-                    || crate::boot::hf_hub::is_hf_offline_env()
-                {
+                if effective_offline {
                     return Err(crate::boot::offline_fallback::offline_egress_blocked_error(
                         "models_download",
                         spec.id,
@@ -363,7 +397,64 @@ impl Tool for ModelsDownloadTool {
                         "Refusing `models_download` with `simulate_free_disk_mb` for a live uncached download (simulated_inputs_require_dry_run); omit `simulate_free_disk_mb` or pass `dry_run: true`."
                     );
                 }
-                download_model_spec_with_options(&target_dir, &dest, spec, true, None).await?;
+                let ctrl = match pause_after_bytes {
+                    Some(budget) => DownloadControl::new().with_pause_after_bytes(budget),
+                    None => DownloadControl::new(),
+                };
+                if let Err(err) = with_ambient_download_control(
+                    ctrl.clone(),
+                    download_model_spec_with_options(&target_dir, &dest, spec, true, None),
+                )
+                .await
+                {
+                    if pause_after_bytes.is_some() {
+                        if let Some(paused) = err.downcast_ref::<DownloadPausedError>() {
+                            return Ok(json!({
+                                "ok": false,
+                                "paused": true,
+                                "model_id": spec.id,
+                                "file_name": spec.file_name,
+                                "path": dest.display().to_string(),
+                                "persisted_bytes": paused.persisted_bytes,
+                                "expected_bytes": paused.expected_bytes,
+                                "partial_path": paused.partial_path.display().to_string(),
+                                "meta_path": paused.meta_path.display().to_string(),
+                                "resumed_from_bytes": ctrl.resumed_from_bytes(),
+                                "resumed": ctrl.resumed_from_bytes() > 0,
+                                "resumable": true,
+                            }));
+                        }
+                    }
+                    return Err(err);
+                }
+                resumed_from_bytes = ctrl.resumed_from_bytes();
+                match crate::engine::inspect_gguf_file(&dest) {
+                    Ok(pf) if pf.tensor_count > 0 => {}
+                    Ok(_) => {
+                        if std::fs::symlink_metadata(&dest).is_ok_and(|m| {
+                            !crate::boot::model::metadata_is_symlink_or_reparse(&m)
+                                && m.file_type().is_file()
+                        }) {
+                            let _ = std::fs::remove_file(&dest);
+                        }
+                        bail!(
+                            "Downloaded GGUF at {} contains zero tensors (`tensor_count == 0`); unlinked invalid file.",
+                            dest.display()
+                        );
+                    }
+                    Err(err) => {
+                        if std::fs::symlink_metadata(&dest).is_ok_and(|m| {
+                            !crate::boot::model::metadata_is_symlink_or_reparse(&m)
+                                && m.file_type().is_file()
+                        }) {
+                            let _ = std::fs::remove_file(&dest);
+                        }
+                        bail!(
+                            "Downloaded file at {} failed GGUF header inspection ({err:#}); unlinked invalid file.",
+                            dest.display()
+                        );
+                    }
+                }
             }
             return Ok(json!({
                 "ok": true,
@@ -371,7 +462,10 @@ impl Tool for ModelsDownloadTool {
                 "file_name": spec.file_name,
                 "path": dest.display().to_string(),
                 "sha256": spec.sha256,
+                "bytes": spec.size_bytes,
                 "size_bytes": spec.size_bytes,
+                "resumed_from_bytes": resumed_from_bytes,
+                "resumed": resumed_from_bytes > 0,
                 "cached": cached_ok,
                 "disk_measured": disk_measured,
                 "disk_simulated": disk_simulated,
@@ -380,25 +474,86 @@ impl Tool for ModelsDownloadTool {
             }));
         }
 
-        if raw_slug.contains('/') {
-            let effective_offline = crate::boot::offline_fallback::is_process_offline_mode()
-                || crate::boot::hf_hub::is_hf_offline_env();
+        if dry_run
+            && (effective_offline
+                || crate::boot::hf_hub::should_use_online_local_gguf_dry_run_shortcut(raw_slug))
+        {
+            if let Some(local_art) =
+                crate::boot::hf_hub::resolve_offline_cached_gguf_plan(raw_slug, &target_dir)?
+            {
+                let dest = join_safe_model_dest(&target_dir, &local_art.file_name)?;
+                let planned_size = local_art.size_bytes.unwrap_or(0);
+                let cached_in_target = !disk_simulated
+                    && std::fs::symlink_metadata(&dest).is_ok_and(|m| {
+                        !crate::boot::model::metadata_is_symlink_or_reparse(&m)
+                            && m.file_type().is_file()
+                    });
+                check_download_disk_reserve_with_provenance(
+                    &local_art.repo_id,
+                    planned_size,
+                    cached_in_target,
+                    avail_disk_mb,
+                    disk_measured,
+                    disk_simulated,
+                )?;
+                return Ok(json!({
+                    "ok": true,
+                    "action": "dry_run",
+                    "dry_run": true,
+                    "metadata_fetched_online": false,
+                    "offline_plan": true,
+                    "model_id": local_art.repo_id,
+                    "file_name": local_art.file_name,
+                    "path": dest.display().to_string(),
+                    "sha256": local_art.sha256,
+                    "revision": local_art.revision,
+                    "size_bytes": planned_size,
+                    "cached": cached_in_target,
+                    "disk_measured": disk_measured,
+                    "disk_simulated": disk_simulated,
+                    "simulated": disk_simulated,
+                    "disk_reserve_mb": GUIDE_MIN_FREE_DISK_RESERVE_MB,
+                }));
+            }
+        }
+
+        if raw_slug.contains('/') && !crate::boot::hf_hub::is_windows_drive_local_path(raw_slug) {
+            if effective_offline && dry_run {
+                return Err(anyhow::Error::new(
+                    crate::boot::hf_hub::OfflineDryRunMetadataRequiredError {
+                        repo_spec: raw_slug.to_string(),
+                    },
+                ));
+            }
             let art = resolve_hf_repo_gguf(raw_slug, None, effective_offline).await?;
             let dest = join_safe_model_dest(&target_dir, &art.file_name)?;
             if let Ok(meta) = std::fs::symlink_metadata(&dest) {
-                if meta.file_type().is_symlink() {
+                if crate::boot::model::metadata_is_symlink_or_reparse(&meta) {
                     bail!("Refusing symlinked destination at {}", dest.display());
                 }
             }
             let normalized_art_size = art.size_bytes.filter(|&n| n > 0);
-            let cached_ok = std::fs::symlink_metadata(&dest)
-                .is_ok_and(|m| m.file_type().is_file() && m.len() > 0)
+            let cached_ok = !disk_simulated
+                && std::fs::symlink_metadata(&dest)
+                    .is_ok_and(|m| m.file_type().is_file() && m.len() > 0)
                 && sha256_file(&dest).is_ok_and(|h| h.eq_ignore_ascii_case(&art.sha256))
                 && normalized_art_size
-                    .is_none_or(|sz| std::fs::metadata(&dest).is_ok_and(|m| m.len() == sz));
+                    .is_none_or(|sz| std::fs::metadata(&dest).is_ok_and(|m| m.len() == sz))
+                && crate::engine::inspect_gguf_file(&dest).is_ok_and(|pf| pf.tensor_count > 0);
+            let preflight_size_bytes = if dry_run || disk_simulated {
+                normalized_art_size.unwrap_or(0)
+            } else {
+                normalized_art_size
+                    .unwrap_or(0)
+                    .saturating_sub(resumable_partial_bytes_hint(
+                        &dest,
+                        &art.sha256,
+                        normalized_art_size,
+                    ))
+            };
             check_download_disk_reserve_with_provenance(
                 &art.repo_id,
-                normalized_art_size.unwrap_or(0),
+                preflight_size_bytes,
                 cached_ok,
                 avail_disk_mb,
                 disk_measured,
@@ -409,6 +564,8 @@ impl Tool for ModelsDownloadTool {
                     "ok": true,
                     "action": "dry_run",
                     "dry_run": true,
+                    "metadata_fetched_online": art.metadata_fetched_online,
+                    "offline_plan": art.offline_plan,
                     "model_id": art.repo_id,
                     "file_name": art.file_name,
                     "path": dest.display().to_string(),
@@ -422,7 +579,18 @@ impl Tool for ModelsDownloadTool {
                     "disk_reserve_mb": GUIDE_MIN_FREE_DISK_RESERVE_MB,
                 }));
             }
+            let mut resumed_from_bytes: u64 = 0;
             if !cached_ok {
+                if effective_offline {
+                    return Err(crate::boot::offline_fallback::offline_egress_blocked_error(
+                        "models_download",
+                        &art.repo_id,
+                        format!(
+                            "Offline mode blocks downloading uncached `{}` ({})",
+                            art.repo_id, art.file_name
+                        ),
+                    ));
+                }
                 crate::boot::offline_fallback::ensure_endpoint_allowed_in_offline_mode(
                     &art.download_url,
                 )?;
@@ -440,7 +608,65 @@ impl Tool for ModelsDownloadTool {
                     enforce_disk_reserve: true,
                     simulated_free_disk_mb: None,
                 };
-                download_verified_model_file(&target_dir, &dest, &dl_spec).await?;
+                let ctrl = match pause_after_bytes {
+                    Some(budget) => DownloadControl::new().with_pause_after_bytes(budget),
+                    None => DownloadControl::new(),
+                };
+                if let Err(err) = with_ambient_download_control(
+                    ctrl.clone(),
+                    download_verified_model_file(&target_dir, &dest, &dl_spec),
+                )
+                .await
+                {
+                    if pause_after_bytes.is_some() {
+                        if let Some(paused) = err.downcast_ref::<DownloadPausedError>() {
+                            return Ok(json!({
+                                "ok": false,
+                                "paused": true,
+                                "model_id": art.repo_id,
+                                "file_name": art.file_name,
+                                "path": dest.display().to_string(),
+                                "revision": art.revision,
+                                "persisted_bytes": paused.persisted_bytes,
+                                "expected_bytes": paused.expected_bytes,
+                                "partial_path": paused.partial_path.display().to_string(),
+                                "meta_path": paused.meta_path.display().to_string(),
+                                "resumed_from_bytes": ctrl.resumed_from_bytes(),
+                                "resumed": ctrl.resumed_from_bytes() > 0,
+                                "resumable": true,
+                            }));
+                        }
+                    }
+                    return Err(err);
+                }
+                resumed_from_bytes = ctrl.resumed_from_bytes();
+                match crate::engine::inspect_gguf_file(&dest) {
+                    Ok(pf) if pf.tensor_count > 0 => {}
+                    Ok(_) => {
+                        if std::fs::symlink_metadata(&dest).is_ok_and(|m| {
+                            !crate::boot::model::metadata_is_symlink_or_reparse(&m)
+                                && m.file_type().is_file()
+                        }) {
+                            let _ = std::fs::remove_file(&dest);
+                        }
+                        bail!(
+                            "Downloaded GGUF at {} contains zero tensors (`tensor_count == 0`); unlinked invalid file.",
+                            dest.display()
+                        );
+                    }
+                    Err(err) => {
+                        if std::fs::symlink_metadata(&dest).is_ok_and(|m| {
+                            !crate::boot::model::metadata_is_symlink_or_reparse(&m)
+                                && m.file_type().is_file()
+                        }) {
+                            let _ = std::fs::remove_file(&dest);
+                        }
+                        bail!(
+                            "Downloaded file at {} failed GGUF header inspection ({err:#}); unlinked invalid file.",
+                            dest.display()
+                        );
+                    }
+                }
             }
             let size_bytes = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
             return Ok(json!({
@@ -450,7 +676,10 @@ impl Tool for ModelsDownloadTool {
                 "path": dest.display().to_string(),
                 "sha256": art.sha256,
                 "revision": art.revision,
+                "bytes": size_bytes,
                 "size_bytes": size_bytes,
+                "resumed_from_bytes": resumed_from_bytes,
+                "resumed": resumed_from_bytes > 0,
                 "cached": cached_ok,
                 "disk_measured": disk_measured,
                 "disk_simulated": disk_simulated,
@@ -747,22 +976,28 @@ mod tests {
     }
 
     fn minimal_gguf_blob() -> Vec<u8> {
-        let mut buf = Vec::new();
-        buf.extend_from_slice(b"GGUF");
-        buf.extend_from_slice(&3u32.to_le_bytes());
-        buf.extend_from_slice(&0u64.to_le_bytes());
-        buf.extend_from_slice(&2u64.to_le_bytes());
-        let write_str = |b: &mut Vec<u8>, s: &str| {
-            b.extend_from_slice(&(s.len() as u64).to_le_bytes());
-            b.extend_from_slice(s.as_bytes());
-        };
-        write_str(&mut buf, "general.architecture");
-        buf.extend_from_slice(&8u32.to_le_bytes());
-        write_str(&mut buf, "gemma3");
-        write_str(&mut buf, "gemma3.context_length");
-        buf.extend_from_slice(&4u32.to_le_bytes());
-        buf.extend_from_slice(&32768u32.to_le_bytes());
-        buf
+        crate::engine::encode_synthetic_gguf_v3(&crate::engine::SyntheticGgufSpec {
+            architecture: "gemma3".to_string(),
+            name: "synthetic-fg".to_string(),
+            u32_kvs: vec![
+                ("gemma3.context_length".to_string(), 32_768),
+                ("gemma3.block_count".to_string(), 2),
+                ("gemma3.embedding_length".to_string(), 64),
+                ("gemma3.feed_forward_length".to_string(), 128),
+                ("gemma3.attention.head_count".to_string(), 2),
+                ("gemma3.attention.head_count_kv".to_string(), 1),
+                ("gemma3.attention.key_length".to_string(), 32),
+                ("gemma3.attention.value_length".to_string(), 32),
+            ],
+            bool_kvs: Vec::new(),
+            u32_array_kvs: Vec::new(),
+            string_array_kvs: Vec::new(),
+            tensors: vec![(
+                "output_norm.weight".to_string(),
+                vec![64],
+                crate::engine::GgmlType::F32,
+            )],
+        })
     }
 
     #[test]
@@ -812,6 +1047,11 @@ mod tests {
 
     #[tokio::test]
     async fn registry_executes_models_search_and_select_and_blocks_at_path() {
+        let tmp_boot = tempfile::tempdir().unwrap();
+        let _boot_env = scoped_env(&[
+            ("SELFWARE_BOOT_DIR", Some(tmp_boot.path().to_str().unwrap())),
+            ("HF_HUB_OFFLINE", Some("1")),
+        ]);
         let reg = ToolRegistry::new();
 
         // 1. models_search catalog offline succeeds; invalid kv fails
@@ -1084,10 +1324,44 @@ mod tests {
             .unwrap();
         assert_eq!(cached_dry_sim["ok"], json!(true));
         assert_eq!(cached_dry_sim["dry_run"], json!(true));
-        assert_eq!(cached_dry_sim["cached"], json!(true));
+        assert_eq!(
+            cached_dry_sim["cached"],
+            json!(false),
+            "simulated disk dry_run must gate cached_ok on !disk_simulated so simulated reserve is enforced"
+        );
+        assert_eq!(cached_dry_sim["metadata_fetched_online"], json!(true));
+        assert_eq!(cached_dry_sim["offline_plan"], json!(false));
         assert_eq!(cached_dry_sim["disk_measured"], json!(false));
         assert_eq!(cached_dry_sim["disk_simulated"], json!(true));
         assert_eq!(cached_dry_sim["simulated"], json!(true));
+
+        // Low simulated disk (`100 MiB < 4096 MiB`) fails closed even when cached on host disk!
+        assert!(reg
+            .execute_any(
+                "models_download",
+                json!({
+                    "slug": "mock/fg",
+                    "dry_run": true,
+                    "dir": dl_dir.to_str().unwrap(),
+                    "simulate_free_disk_mb": 100
+                }),
+            )
+            .await
+            .is_err());
+
+        // Real measured dry_run without `simulate_free_disk_mb` reports `cached: true`!
+        let cached_dry_real = reg
+            .execute_any(
+                "models_download",
+                json!({
+                    "slug": "mock/fg",
+                    "dry_run": true,
+                    "dir": dl_dir.to_str().unwrap()
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cached_dry_real["cached"], json!(true));
 
         srv.abort();
 
@@ -1461,5 +1735,285 @@ mod tests {
             dry_err.to_string().contains("offline_egress_blocked"),
             "expected offline_egress_blocked on dry_run, got: {dry_err}"
         );
+        assert!(
+            dry_err
+                .downcast_ref::<crate::boot::hf_hub::OfflineDryRunMetadataRequiredError>()
+                .is_some(),
+            "offline dry_run on uncached HF repo must return typed OfflineDryRunMetadataRequiredError"
+        );
+
+        // Explicit `offline: true` on `models_download` with `dry_run: true` plans curated catalog
+        // and cached local `.gguf` zero-network (`offline_plan: true`, `metadata_fetched_online: false`)!
+        let cat_plan = dl_tool
+            .execute(json!({
+                "slug": "gemma",
+                "dry_run": true,
+                "offline": true,
+                "target_dir": tmp.path().to_str().unwrap(),
+                "simulate_free_disk_mb": 100_000
+            }))
+            .await
+            .expect("offline dry_run curated catalog plan");
+        assert_eq!(cat_plan["ok"], json!(true));
+        assert_eq!(cat_plan["offline_plan"], json!(true));
+        assert_eq!(cat_plan["metadata_fetched_online"], json!(false));
+
+        let local_gguf = tmp.path().join("cached_local.gguf");
+        std::fs::write(&local_gguf, minimal_gguf_blob()).unwrap();
+        let local_plan = dl_tool
+            .execute(json!({
+                "slug": local_gguf.display().to_string(),
+                "dry_run": true,
+                "offline": true,
+                "target_dir": tmp.path().to_str().unwrap(),
+                "simulate_free_disk_mb": 100_000
+            }))
+            .await
+            .expect("offline dry_run local cached .gguf plan");
+        assert_eq!(local_plan["ok"], json!(true));
+        assert_eq!(local_plan["offline_plan"], json!(true));
+        assert_eq!(local_plan["metadata_fetched_online"], json!(false));
+    }
+
+    #[tokio::test]
+    async fn registry_models_download_supports_chunked_pause_after_bytes_and_http_206_resume() {
+        let mut blob = crate::engine::encode_synthetic_gguf_v3(&crate::engine::SyntheticGgufSpec {
+            architecture: "gemma3".to_string(),
+            name: "synthetic-resumable-fg".to_string(),
+            u32_kvs: vec![
+                ("gemma3.context_length".to_string(), 32_768),
+                ("gemma3.block_count".to_string(), 2),
+                ("gemma3.embedding_length".to_string(), 64),
+                ("gemma3.feed_forward_length".to_string(), 128),
+                ("gemma3.attention.head_count".to_string(), 2),
+                ("gemma3.attention.head_count_kv".to_string(), 1),
+                ("gemma3.attention.key_length".to_string(), 32),
+                ("gemma3.attention.value_length".to_string(), 32),
+            ],
+            bool_kvs: Vec::new(),
+            u32_array_kvs: Vec::new(),
+            string_array_kvs: Vec::new(),
+            tensors: vec![(
+                "output_norm.weight".to_string(),
+                vec![16_384],
+                crate::engine::GgmlType::F32,
+            )],
+        });
+        let rem = blob.len() % 32;
+        if rem != 0 {
+            blob.resize(blob.len() + (32 - rem), 0);
+        }
+        blob.extend((0..(16_384 * 4)).map(|i| ((i * 17 + 3) & 0xFF) as u8));
+        assert!(blob.len() > 64 * 1024);
+        let sha = sha256_hex(&blob);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen_ranges = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Option<usize>>::new()));
+        let seen_ranges_srv = std::sync::Arc::clone(&seen_ranges);
+        let blob_c = blob.clone();
+        let sha_c = sha.clone();
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let b = blob_c.clone();
+                let s = sha_c.clone();
+                let ranges = std::sync::Arc::clone(&seen_ranges_srv);
+                tokio::spawn(async move {
+                    let mut buf = Vec::with_capacity(2048);
+                    let mut chunk = [0u8; 512];
+                    while buf.len() < 16 * 1024 {
+                        match stream.read(&mut chunk).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                buf.extend_from_slice(&chunk[..n]);
+                                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let raw = String::from_utf8_lossy(&buf);
+                    let path = raw
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("/")
+                        .split('?')
+                        .next()
+                        .unwrap_or("/");
+
+                    if path == "/api/models/mock/resumable" {
+                        let body = json!({
+                            "id": "mock/resumable",
+                            "sha": "rev_r1",
+                            "siblings": [{
+                                "rfilename": "resumable.gguf",
+                                "size": b.len(),
+                                "lfs": { "sha256": s, "size": b.len() }
+                            }]
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    } else if path == "/mock/resumable/resolve/rev_r1/resumable.gguf" {
+                        let range_start = raw.lines().find_map(|line| {
+                            let lower = line.to_ascii_lowercase();
+                            let rest = lower.strip_prefix("range:")?.trim();
+                            let after = rest.strip_prefix("bytes=")?;
+                            let (start_s, _) = after.split_once('-')?;
+                            start_s.trim().parse::<usize>().ok()
+                        });
+                        ranges.lock().unwrap().push(range_start);
+
+                        match range_start {
+                            None => {
+                                let hdr = format!(
+                                    "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nETag: \"resumable-gguf-v1\"\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    b.len()
+                                );
+                                let _ = stream.write_all(hdr.as_bytes()).await;
+                                for part in b.chunks(4096) {
+                                    if stream.write_all(part).await.is_err() {
+                                        break;
+                                    }
+                                    let _ = stream.flush().await;
+                                    tokio::time::sleep(Duration::from_millis(2)).await;
+                                }
+                            }
+                            Some(offset) => {
+                                let tail = &b[offset..];
+                                let hdr = format!(
+                                    "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nETag: \"resumable-gguf-v1\"\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    offset,
+                                    b.len() - 1,
+                                    b.len(),
+                                    tail.len()
+                                );
+                                let _ = stream.write_all(hdr.as_bytes()).await;
+                                let _ = stream.write_all(tail).await;
+                                let _ = stream.flush().await;
+                            }
+                        }
+                    } else {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let base_url = format!("http://{addr}");
+        let _env = scoped_env(&[
+            ("SELFWARE_HF_API_BASE", Some(&base_url)),
+            ("HF_HUB_OFFLINE", None),
+            ("TRANSFORMERS_OFFLINE", None),
+        ]);
+        let reg = ToolRegistry::new();
+        let tmp = tempfile::tempdir().unwrap();
+        let dl_dir = tmp.path().join("chunked_dl");
+        std::fs::create_dir_all(&dl_dir).unwrap();
+
+        // Reject malformed `pause_after_bytes`
+        assert!(reg
+            .execute_any(
+                "models_download",
+                json!({
+                    "slug": "mock/resumable",
+                    "yes": true,
+                    "dir": dl_dir.to_str().unwrap(),
+                    "pause_after_bytes": "bad"
+                }),
+            )
+            .await
+            .is_err());
+
+        // 1. First call with `pause_after_bytes: 16384` cooperatively pauses and persists `.part` + `.part.meta.json`.
+        let paused_val = reg
+            .execute_any(
+                "models_download",
+                json!({
+                    "slug": "mock/resumable",
+                    "yes": true,
+                    "dir": dl_dir.to_str().unwrap(),
+                    "pause_after_bytes": 16_384
+                }),
+            )
+            .await
+            .expect("chunked pause_after_bytes must return structured paused JSON");
+        assert_eq!(paused_val["ok"], json!(false));
+        assert_eq!(paused_val["paused"], json!(true));
+        assert_eq!(paused_val["resumable"], json!(true));
+        assert_eq!(paused_val["expected_bytes"], json!(blob.len() as u64));
+        let persisted = paused_val["persisted_bytes"]
+            .as_u64()
+            .expect("persisted_bytes u64");
+        assert!(
+            persisted >= 16_384 && persisted < blob.len() as u64,
+            "expected persisted_bytes in [16384, {}), got {persisted}",
+            blob.len()
+        );
+        let partial_p = PathBuf::from(paused_val["partial_path"].as_str().unwrap());
+        let meta_p = PathBuf::from(paused_val["meta_path"].as_str().unwrap());
+        assert!(partial_p.is_file());
+        assert!(meta_p.is_file());
+        assert!(!dl_dir.join("resumable.gguf").exists());
+
+        // 2. Second call without `pause_after_bytes` resumes via HTTP 206 Range and reports `resumed: true`.
+        let resumed_val = reg
+            .execute_any(
+                "models_download",
+                json!({
+                    "slug": "mock/resumable",
+                    "yes": true,
+                    "dir": dl_dir.to_str().unwrap()
+                }),
+            )
+            .await
+            .expect("second models_download call must resume via HTTP 206 and complete");
+        assert_eq!(resumed_val["ok"], json!(true));
+        assert_eq!(resumed_val["cached"], json!(false));
+        assert_eq!(resumed_val["resumed"], json!(true));
+        assert_eq!(resumed_val["resumed_from_bytes"], json!(persisted));
+        assert!(resumed_val["resumed_from_bytes"].as_u64().unwrap() > 0);
+        assert_eq!(resumed_val["bytes"], json!(blob.len() as u64));
+        assert_eq!(resumed_val["size_bytes"], json!(blob.len() as u64));
+        assert_eq!(resumed_val["sha256"], json!(sha));
+        assert_eq!(std::fs::read(dl_dir.join("resumable.gguf")).unwrap(), blob);
+        assert!(!partial_p.exists());
+        assert!(!meta_p.exists());
+        assert_eq!(
+            *seen_ranges.lock().unwrap(),
+            vec![None, Some(persisted as usize)]
+        );
+
+        // 3. Third call hits verified local cache (`cached: true`, `resumed: false`, `resumed_from_bytes: 0`).
+        let cached_val = reg
+            .execute_any(
+                "models_download",
+                json!({
+                    "slug": "mock/resumable",
+                    "yes": true,
+                    "dir": dl_dir.to_str().unwrap()
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cached_val["ok"], json!(true));
+        assert_eq!(cached_val["cached"], json!(true));
+        assert_eq!(cached_val["resumed"], json!(false));
+        assert_eq!(cached_val["resumed_from_bytes"], json!(0));
+        assert_eq!(cached_val["bytes"], json!(blob.len() as u64));
+
+        srv.abort();
     }
 }

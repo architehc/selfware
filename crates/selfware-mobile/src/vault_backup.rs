@@ -33,7 +33,8 @@ use crate::medical_templates::{is_ephemeral_only_app_id, is_vision_mutation_lock
 use crate::micro_app::{validate_app_id, MicroAppBundle};
 use crate::pq_identity::{
     open_portable_backup, seal_portable_backup, verify_pq_signature, BiometricApprovalProof,
-    PqIdentityError, PqIdentityMaterial, PqPortableBackupEnvelope, PqSignatureProof,
+    PqDeviceIdentityPublic, PqIdentityError, PqIdentityMaterial, PqPortableBackupEnvelope,
+    PqSignatureProof,
 };
 use crate::social_airlock::{
     prepare_outbound_share, OutboundShareFindingKind, OutboundShareRequest, SocialChannel,
@@ -592,7 +593,8 @@ pub fn prepare_export_backup_preview_with_destination(
     });
     let contains_clinical_phi = collected.includes_clinical_apps || airlock_detected_phi;
 
-    let recipient_kem_sha256 = read_existing_pq_kem_sha256_readonly(vault)
+    let recipient_kem_sha256 = read_existing_pq_public_identity_readonly(vault)
+        .map(|p| p.kem_public_key_sha256)
         .unwrap_or_else(|| "pending_pq_identity_provision".to_string());
     let preview_archive_id = format!("preview_{now_unix}");
     let dry_run_manifest_preview = Swbk1BackupManifest {
@@ -659,18 +661,33 @@ pub fn confirm_and_seal_swbk1_backup(
     now_unix: u64,
 ) -> Result<SealedBackupReceipt, BackupError> {
     validate_archive_id(archive_id)?;
+    let trimmed_nonce = expected_nonce.trim();
+    if trimmed_nonce.len() < 16 || trimmed_nonce.len() > 128 {
+        return Err(BackupError::InvalidRequest {
+            reason: "expected confirmation nonce must be 16..=128 non-empty characters".to_string(),
+        });
+    }
+    if !ct_bytes_eq(
+        proof.challenge_nonce.trim().as_bytes(),
+        trimmed_nonce.as_bytes(),
+    ) {
+        return Err(BackupError::BiometricApprovalFailed {
+            reason: "biometric proof challenge_nonce does not match expected confirmation nonce"
+                .to_string(),
+        });
+    }
     let collected = collect_backup_inventory(vault, scope, app_id, include_prefs, now_unix)?;
     let expected_intent_sha256 = compute_backup_intent_sha256(
         scope,
         collected.normalized_target_app.as_deref(),
         include_prefs,
         destination,
-        expected_nonce,
+        trimmed_nonce,
     );
 
     proof
         .validate_for_intent(
-            expected_nonce,
+            trimmed_nonce,
             &expected_intent_sha256,
             now_unix,
             DEFAULT_BIOMETRIC_MAX_AGE_SECS,
@@ -841,6 +858,7 @@ pub fn list_swbk1_backups(
     if !confined_path_exists(vault.root_dir(), &exports_dir)? {
         return Ok(Vec::new());
     }
+    let enrolled_public = read_existing_pq_public_identity_readonly(vault);
     let entries = read_dir_confined(vault.root_dir(), &exports_dir)?;
     let mut out = Vec::new();
     for entry in entries {
@@ -868,8 +886,19 @@ pub fn list_swbk1_backups(
         let Ok(archive) = serde_json::from_slice::<Swbk1BackupFile>(&raw) else {
             continue;
         };
-        let sig_ok =
-            verify_manifest_signature(&archive.manifest, &archive.manifest_signature).is_ok();
+        let sig_ok = enrolled_public.as_ref().is_some_and(|pub_id| {
+            verify_manifest_signature(
+                &archive.manifest,
+                &archive.manifest_signature,
+                &pub_id.dsa_public_key_hex,
+                Some(&pub_id.recovery_fingerprint_hex),
+            )
+            .is_ok()
+                && ct_hex_eq(
+                    &archive.manifest.recipient_kem_sha256,
+                    &pub_id.kem_public_key_sha256,
+                )
+        });
         out.push(BackupArchiveSummary {
             archive_id: stem.to_string(),
             file_name: fname_str.to_string(),
@@ -1070,18 +1099,55 @@ fn verify_and_decode_swbk1_internal(
         });
     }
 
-    // 1. Verify ML-DSA-65 signature over canonical manifest JSON.
-    verify_manifest_signature(&archive.manifest, &archive.manifest_signature)?;
+    let expected_pub = identity.public();
 
-    // 2. Require ML-DSA-65 signature metadata on the inner envelope & matching recipient KEM digest.
-    if archive.envelope.signer_verifying_key_hex.is_none()
-        || archive.envelope.signature_hex.is_none()
-    {
+    // 1. Verify ML-DSA-65 signature over canonical manifest JSON pinned strictly to `identity`.
+    verify_manifest_signature(
+        &archive.manifest,
+        &archive.manifest_signature,
+        &expected_pub.dsa_public_key_hex,
+        Some(&expected_pub.recovery_fingerprint_hex),
+    )?;
+
+    // 2. Require ML-DSA-65 signature metadata on the inner envelope & pin both signer key
+    //    and recipient KEM digest to `identity` before decapsulating or reporting valid.
+    let Some(envelope_signer_vk_hex) = archive.envelope.signer_verifying_key_hex.as_deref() else {
+        return Err(BackupError::VerificationFailed {
+            reason: "swbk1 archive envelope is missing required ML-DSA-65 signer key".to_string(),
+        });
+    };
+    if archive.envelope.signature_hex.is_none() {
         return Err(BackupError::VerificationFailed {
             reason: "swbk1 archive envelope is missing required ML-DSA-65 signature".to_string(),
         });
     }
-    if archive.envelope.recipient_kem_sha256 != archive.manifest.recipient_kem_sha256 {
+    if !ct_hex_eq(envelope_signer_vk_hex, &expected_pub.dsa_public_key_hex) {
+        return Err(BackupError::VerificationFailed {
+            reason: "swbk1 envelope signer_verifying_key_hex does not match pinned device identity"
+                .to_string(),
+        });
+    }
+    if archive.envelope.aad_label != SWBK1_ENVELOPE_AAD_LABEL {
+        return Err(BackupError::VerificationFailed {
+            reason: format!(
+                "unexpected swbk1 envelope aad_label '{}'",
+                archive.envelope.aad_label
+            ),
+        });
+    }
+    if !ct_hex_eq(
+        &archive.manifest.recipient_kem_sha256,
+        &expected_pub.kem_public_key_sha256,
+    ) {
+        return Err(BackupError::VerificationFailed {
+            reason: "manifest recipient_kem_sha256 does not match pinned device identity"
+                .to_string(),
+        });
+    }
+    if !ct_hex_eq(
+        &archive.envelope.recipient_kem_sha256,
+        &archive.manifest.recipient_kem_sha256,
+    ) {
         return Err(BackupError::VerificationFailed {
             reason: "manifest recipient_kem_sha256 does not match envelope recipient".to_string(),
         });
@@ -1124,9 +1190,32 @@ fn verify_and_decode_swbk1_internal(
     Ok((report, payload))
 }
 
+fn ct_bytes_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() || a.is_empty() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn ct_hex_eq(a_hex: &str, b_hex: &str) -> bool {
+    let Ok(a) = hex::decode(a_hex.trim()) else {
+        return false;
+    };
+    let Ok(b) = hex::decode(b_hex.trim()) else {
+        return false;
+    };
+    ct_bytes_eq(&a, &b)
+}
+
 fn verify_manifest_signature(
     manifest: &Swbk1BackupManifest,
     sig_proof: &PqSignatureProof,
+    expected_verifying_key_hex: &str,
+    expected_recovery_fingerprint_hex: Option<&str>,
 ) -> Result<(), BackupError> {
     if sig_proof.algorithm != "ML-DSA-65" {
         return Err(BackupError::VerificationFailed {
@@ -1144,23 +1233,44 @@ fn verify_manifest_signature(
             ),
         });
     }
+    let expected_vk_bytes = hex::decode(expected_verifying_key_hex.trim()).map_err(|_| {
+        BackupError::VerificationFailed {
+            reason: "invalid hex in expected pinned verifying_key_hex".to_string(),
+        }
+    })?;
+    let embedded_vk_bytes = hex::decode(sig_proof.verifying_key_hex.trim()).map_err(|_| {
+        BackupError::VerificationFailed {
+            reason: "invalid hex in manifest verifying_key_hex".to_string(),
+        }
+    })?;
+    if !ct_bytes_eq(&embedded_vk_bytes, &expected_vk_bytes) {
+        return Err(BackupError::VerificationFailed {
+            reason: "manifest signature verifying_key_hex does not match pinned device identity"
+                .to_string(),
+        });
+    }
+    if let Some(exp_fp) = expected_recovery_fingerprint_hex {
+        if !ct_hex_eq(&sig_proof.recovery_fingerprint_hex, exp_fp) {
+            return Err(BackupError::VerificationFailed {
+                reason: "manifest signature recovery_fingerprint_hex does not match pinned device identity"
+                    .to_string(),
+            });
+        }
+    }
     let manifest_bytes = serde_json::to_vec(manifest)?;
     let expected_sha = hex::encode(Sha256::digest(&manifest_bytes));
-    if sig_proof.message_sha256 != expected_sha {
+    if !ct_hex_eq(&sig_proof.message_sha256, &expected_sha) {
         return Err(BackupError::VerificationFailed {
             reason: "manifest SHA-256 does not match signature proof digest".to_string(),
         });
     }
-    let vk_bytes =
-        hex::decode(&sig_proof.verifying_key_hex).map_err(|_| BackupError::VerificationFailed {
-            reason: "invalid hex in manifest verifying_key_hex".to_string(),
-        })?;
-    let sig_bytes =
-        hex::decode(&sig_proof.signature_hex).map_err(|_| BackupError::VerificationFailed {
+    let sig_bytes = hex::decode(sig_proof.signature_hex.trim()).map_err(|_| {
+        BackupError::VerificationFailed {
             reason: "invalid hex in manifest signature_hex".to_string(),
-        })?;
+        }
+    })?;
     let ok = verify_pq_signature(
-        &vk_bytes,
+        &expected_vk_bytes,
         &manifest_bytes,
         SWBK1_MANIFEST_SIGNING_CONTEXT,
         &sig_bytes,
@@ -1207,15 +1317,17 @@ fn build_airlock_scan_sample(payload: &Swbk1BackupPayload) -> String {
     sample
 }
 
-/// Read existing PQ identity KEM public key SHA-256 strictly read-only without ever creating
+/// Read existing PQ device public identity strictly read-only without ever creating
 /// or modifying `<vault_root>/identity/pq_root_v2.enc`.
-fn read_existing_pq_kem_sha256_readonly(vault: &EncryptedVault) -> Option<String> {
+fn read_existing_pq_public_identity_readonly(
+    vault: &EncryptedVault,
+) -> Option<PqDeviceIdentityPublic> {
     let id_path = vault.root_dir().join("identity").join("pq_root_v2.enc");
     if !confined_path_exists(vault.root_dir(), &id_path).ok()? {
         return None;
     }
     let (identity, _) = PqIdentityMaterial::load_or_create_in_vault(vault).ok()?;
-    Some(identity.public().kem_public_key_sha256.clone())
+    Some(identity.public().clone())
 }
 
 fn read_regular_file_confined_capped(
@@ -1260,13 +1372,21 @@ mod tests {
     }
 
     fn make_proof(nonce: &str, intent_sha256: &str, now_unix: u64) -> BiometricApprovalProof {
-        BiometricApprovalProof {
+        BiometricApprovalProof::sign_with_p256(
+            &[0x42u8; 32],
+            "export_backup",
+            nonce,
+            intent_sha256,
+            now_unix,
+            "secure_enclave",
+        )
+        .unwrap_or_else(|_| BiometricApprovalProof {
             challenge_nonce: nonce.to_string(),
             intent_sha256: intent_sha256.to_string(),
             hsm_posture: "secure_enclave".to_string(),
             attestation_payload: "a1b2c3d4e5f60718293a4b5c6d7e8f90".to_string(),
             verified_at_unix: now_unix,
-        }
+        })
     }
 
     #[test]
@@ -1551,5 +1671,156 @@ mod tests {
         let verified =
             verify_swbk1_backup(&vault, &identity, "p1_6_backup_archive").expect("verify SWBK1");
         assert!(verified.valid);
+    }
+
+    #[test]
+    fn rejects_empty_confirmation_nonce_and_valid_signature_from_unpinned_keypair() {
+        let dir = BackupTempDir::new("pinned_identity_and_nonce");
+        let vault =
+            EncryptedVault::open_with_zeroizing_key(&dir.0, EncryptedVault::generate_device_key())
+                .expect("open vault");
+        let (enrolled_identity, _) =
+            PqIdentityMaterial::load_or_create_in_vault(&vault).expect("enrolled identity");
+        let attacker_identity =
+            PqIdentityMaterial::generate_random().expect("distinct unpinned attacker identity");
+        assert_ne!(
+            enrolled_identity.public().dsa_public_key_hex,
+            attacker_identity.public().dsa_public_key_hex
+        );
+
+        let mut app =
+            synthesize_micro_app("Create a private expense log", None, TIER2_BUILDER_MODEL_ID);
+        app.id = "pinned_vault_app".to_string();
+        vault
+            .save_bundle(&app, PrivacyMode::SovereignDeviceOnly)
+            .expect("save app");
+
+        let now_unix = 1_796_300_000u64;
+
+        // 1. Empty or short `expected_nonce` MUST be rejected fail-closed even if proof matches it.
+        for bad_nonce in ["", "   ", "short_nonce_15c"] {
+            let forged_intent = compute_backup_intent_sha256(
+                BackupScope::All,
+                None,
+                false,
+                BackupDestination::LocalVaultExports,
+                bad_nonce.trim(),
+            );
+            let forged_proof = make_proof(bad_nonce.trim(), &forged_intent, now_unix);
+            assert!(
+                matches!(
+                    confirm_and_seal_swbk1_backup(
+                        &vault,
+                        &enrolled_identity,
+                        BackupScope::All,
+                        None,
+                        false,
+                        BackupDestination::LocalVaultExports,
+                        "empty_nonce_attempt",
+                        bad_nonce,
+                        &forged_proof,
+                        now_unix,
+                    ),
+                    Err(BackupError::InvalidRequest { .. })
+                ),
+                "expected_nonce '{bad_nonce}' must be rejected fail-closed"
+            );
+        }
+
+        // 2. Seal a valid backup under `enrolled_identity`, then re-sign BOTH manifest AND
+        //    inner envelope (still encrypted to `enrolled_identity`'s public ML-KEM-768 key!)
+        //    with `attacker_identity`'s valid ML-DSA-65 keypair.
+        let valid_nonce = "nonce_pinned_check_0123456789abcdef";
+        let preview = prepare_export_backup_preview(
+            &vault,
+            BackupScope::All,
+            None,
+            false,
+            now_unix,
+            valid_nonce,
+        )
+        .expect("preview");
+        let valid_proof = make_proof(valid_nonce, &preview.intent_sha256, now_unix);
+        confirm_and_seal_swbk1_backup(
+            &vault,
+            &enrolled_identity,
+            BackupScope::All,
+            None,
+            false,
+            BackupDestination::LocalVaultExports,
+            "legit_archive",
+            valid_nonce,
+            &valid_proof,
+            now_unix,
+        )
+        .expect("seal legit archive");
+
+        let archive_path = vault
+            .root_dir()
+            .join("exports")
+            .join("legit_archive.swbk1.json");
+        let mut forged_archive: Swbk1BackupFile =
+            serde_json::from_slice(&fs::read(&archive_path).unwrap()).unwrap();
+        let victim_ek_bytes = hex::decode(&enrolled_identity.public().kem_public_key_hex).unwrap();
+        let forged_payload = Swbk1BackupPayload {
+            schema_version: 1,
+            scope: BackupScope::All,
+            created_at_unix: now_unix,
+            apps: Vec::new(),
+            preferences: None,
+            triggers: None,
+        };
+        let forged_plain = serde_json::to_vec(&forged_payload).unwrap();
+        forged_archive.manifest.included_app_ids.clear();
+        forged_archive.manifest.total_records = 0;
+        forged_archive.manifest.payload_sha256 = hex::encode(Sha256::digest(&forged_plain));
+        forged_archive.envelope = seal_portable_backup(
+            &victim_ek_bytes,
+            Some(&attacker_identity),
+            &forged_plain,
+            SWBK1_ENVELOPE_AAD_LABEL,
+        )
+        .expect("attacker seals to victim KEM public key with attacker ML-DSA-65 signature");
+        let forged_manifest_bytes = serde_json::to_vec(&forged_archive.manifest).unwrap();
+        forged_archive.manifest_signature = attacker_identity
+            .sign_challenge(&forged_manifest_bytes, SWBK1_MANIFEST_SIGNING_CONTEXT)
+            .expect("attacker signs manifest with valid unpinned ML-DSA-65 keypair");
+
+        let forged_path = vault
+            .root_dir()
+            .join("exports")
+            .join("attacker_signed.swbk1.json");
+        forged_archive.manifest.archive_id = "attacker_signed".to_string();
+        let forged_manifest_bytes = serde_json::to_vec(&forged_archive.manifest).unwrap();
+        forged_archive.manifest_signature = attacker_identity
+            .sign_challenge(&forged_manifest_bytes, SWBK1_MANIFEST_SIGNING_CONTEXT)
+            .unwrap();
+        fs::write(&forged_path, serde_json::to_vec(&forged_archive).unwrap()).unwrap();
+
+        // Both verify_swbk1_backup and restore_dry_run_swbk1_backup MUST reject the unpinned signer!
+        assert!(matches!(
+            verify_swbk1_backup(&vault, &enrolled_identity, "attacker_signed"),
+            Err(BackupError::VerificationFailed { .. })
+        ));
+        assert!(matches!(
+            restore_dry_run_swbk1_backup(&vault, &enrolled_identity, "attacker_signed"),
+            Err(BackupError::VerificationFailed { .. })
+        ));
+
+        // And list_swbk1_backups MUST report `manifest_signature_verified == false` for the unpinned archive!
+        let listed = list_swbk1_backups(&vault).expect("list backups");
+        let legit_entry = listed
+            .iter()
+            .find(|b| b.archive_id == "legit_archive")
+            .expect("legit entry");
+        let attacker_entry = listed
+            .iter()
+            .find(|b| b.archive_id == "attacker_signed")
+            .expect("attacker entry");
+        assert!(legit_entry.manifest_signature_verified);
+        assert!(
+            !attacker_entry.manifest_signature_verified,
+            "unpinned attacker ML-DSA-65 signature must never report manifest_signature_verified: true"
+        );
     }
 }

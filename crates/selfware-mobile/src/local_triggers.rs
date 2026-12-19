@@ -607,10 +607,112 @@ pub fn cron_matches_unix(cron_expr: &str, unix_secs: u64) -> bool {
         && cron_field_matches(parts[4], dow, 0, 7, true)
 }
 
+#[derive(Clone)]
+struct BoundTriggerVault {
+    root_dir: std::path::PathBuf,
+    key: Zeroizing<[u8; 32]>,
+}
+
+impl std::fmt::Debug for BoundTriggerVault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BoundTriggerVault")
+            .field("root_dir", &self.root_dir)
+            .field("key", &"<redacted-zeroizing-32B>")
+            .finish()
+    }
+}
+
 /// Encrypted local trigger automation store persisted at `<vault_root>/triggers/rules_v1.enc`.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default)]
 pub struct LocalTriggerStore {
     rules: Vec<LocalTriggerRule>,
+    bound_vault: Option<BoundTriggerVault>,
+}
+
+impl PartialEq for LocalTriggerStore {
+    fn eq(&self, other: &Self) -> bool {
+        self.rules == other.rules
+    }
+}
+
+fn validate_and_normalize_rule_fields(
+    rule: &mut LocalTriggerRule,
+) -> Result<(bool, bool), LocalTriggerError> {
+    validate_trigger_id(&rule.trigger_id)?;
+
+    // Ephemeral refusal & target_app_id validation.
+    if is_ephemeral_only_app_id(&rule.target_app_id) {
+        return Err(LocalTriggerError::RefusedEphemeralApp {
+            policy_code: "ephemeral_persistence_blocked",
+            app_id: rule.target_app_id.clone(),
+        });
+    }
+    validate_app_id(&rule.target_app_id).map_err(|e| LocalTriggerError::InvalidRule {
+        field: "target_app_id".to_string(),
+        reason: e.to_string(),
+    })?;
+
+    // Action ID & label safety checks (zero URLs / webhooks / APNs / FCM).
+    if rule.target_action_id.trim().is_empty() {
+        rule.target_action_id = default_target_action();
+    }
+    reject_cloud_push_or_url("target_action_id", &rule.target_action_id)?;
+    let action_id_valid = rule.target_action_id.len() <= 64
+        && rule
+            .target_action_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    if !action_id_valid {
+        return Err(LocalTriggerError::InvalidRule {
+            field: "target_action_id".to_string(),
+            reason: "target_action_id must match [a-zA-Z0-9_-]{1,64}".to_string(),
+        });
+    }
+
+    let label_trimmed = rule.label.trim().to_string();
+    if label_trimmed.is_empty() || label_trimmed.chars().count() > 160 {
+        return Err(LocalTriggerError::InvalidRule {
+            field: "label".to_string(),
+            reason: "label must be 1..=160 characters".to_string(),
+        });
+    }
+    // Elder EOB / Scam Shield HAL firewall sweep runs before generic URI screening so
+    // `tel:` / `sms:` / `open_webview` report `RefusedElderShield` explicitly.
+    if rule.target_app_id == "elder_eob_scam_shield" {
+        validate_elder_shield_action(Some(&rule.target_action_id), &label_trimmed).map_err(
+            |e| LocalTriggerError::RefusedElderShield {
+                reason: e.to_string(),
+            },
+        )?;
+        validate_elder_shield_condition(&rule.condition)?;
+    }
+    reject_cloud_push_or_url("label", &label_trimmed)?;
+    rule.label = label_trimmed;
+
+    // Validate condition specifics & canonicalize BLE UUID when applicable.
+    validate_and_normalize_condition(&mut rule.condition)?;
+
+    // Clinical `lock=1` preservation: never mutate `bundle.enc`; downgrade non-passive actions.
+    let is_clinical_locked = is_vision_mutation_locked_app_id(&rule.target_app_id);
+    let mut downgraded = false;
+    if is_clinical_locked
+        && rule.target_action_id != "open_app"
+        && rule.target_action_id != "notify_local"
+    {
+        rule.target_action_id = "open_app".to_string();
+        downgraded = true;
+    }
+    rule.clinical_lock_downgraded = rule.clinical_lock_downgraded || downgraded;
+
+    // Unconditionally recompute deterministic HAL mapping & hard bounds so legacy or migrated
+    // rules with `required_interface: None` can never bypass `peripherals.check_access`.
+    rule.required_interface = rule.condition.required_interface();
+    rule.cooldown_seconds = rule
+        .cooldown_seconds
+        .clamp(MIN_TRIGGER_COOLDOWN_SECS, MAX_TRIGGER_COOLDOWN_SECS);
+    rule.max_fires_per_day = rule.max_fires_per_day.clamp(1, MAX_TRIGGER_FIRES_PER_DAY);
+
+    Ok((is_clinical_locked, downgraded))
 }
 
 impl LocalTriggerStore {
@@ -619,12 +721,23 @@ impl LocalTriggerStore {
         Self::default()
     }
 
+    fn bind_vault(&mut self, vault: &EncryptedVault) {
+        if !vault.is_key_zeroized() {
+            self.bound_vault = Some(BoundTriggerVault {
+                root_dir: vault.root_dir().to_path_buf(),
+                key: Zeroizing::new(*vault.vault_key_bytes()),
+            });
+        }
+    }
+
     /// Load encrypted trigger rules from `<vault_root>/triggers/rules_v1.enc`, returning an
     /// empty store cleanly if absent (zero disk writes on absence).
     pub fn load_or_default(vault: &EncryptedVault) -> Result<Self, LocalTriggerError> {
+        let mut empty = Self::new();
+        empty.bind_vault(vault);
         let path = triggers_file_path(vault);
         if !confined_path_exists(vault.root_dir(), &path)? {
-            return Ok(Self::new());
+            return Ok(empty);
         }
         let raw = read_regular_file_confined(vault.root_dir(), &path)?;
         let plaintext = Zeroizing::new(vault.decrypt_scoped_bytes(
@@ -633,7 +746,7 @@ impl LocalTriggerStore {
             LOCAL_TRIGGERS_FILENAME,
         )?);
         let value: serde_json::Value = serde_json::from_slice(&plaintext)?;
-        let rules: Vec<LocalTriggerRule> = match value {
+        let mut rules: Vec<LocalTriggerRule> = match value {
             serde_json::Value::Array(_) => serde_json::from_value(value)?,
             serde_json::Value::Object(ref map) => {
                 if let Some(ver_val) = map.get("schema_version") {
@@ -671,16 +784,21 @@ impl LocalTriggerStore {
                 max: MAX_LOCAL_TRIGGER_RULES,
             });
         }
-        for rule in &rules {
-            validate_trigger_id(&rule.trigger_id)?;
-            if is_ephemeral_only_app_id(&rule.target_app_id) {
-                return Err(LocalTriggerError::RefusedEphemeralApp {
-                    policy_code: "ephemeral_persistence_blocked",
-                    app_id: rule.target_app_id.clone(),
+        let mut seen_ids = std::collections::HashSet::with_capacity(rules.len());
+        for rule in &mut rules {
+            let _ = validate_and_normalize_rule_fields(rule)?;
+            if !seen_ids.insert(rule.trigger_id.clone()) {
+                return Err(LocalTriggerError::DuplicateTriggerId {
+                    trigger_id: rule.trigger_id.clone(),
                 });
             }
         }
-        Ok(Self { rules })
+        let mut store = Self {
+            rules,
+            bound_vault: None,
+        };
+        store.bind_vault(vault);
+        Ok(store)
     }
 
     /// Inspect all currently registered local trigger rules (read-only).
@@ -716,76 +834,9 @@ impl LocalTriggerStore {
             });
         }
 
-        // Ephemeral refusal & target_app_id validation.
-        if is_ephemeral_only_app_id(&rule.target_app_id) {
-            return Err(LocalTriggerError::RefusedEphemeralApp {
-                policy_code: "ephemeral_persistence_blocked",
-                app_id: rule.target_app_id,
-            });
-        }
-        validate_app_id(&rule.target_app_id).map_err(|e| LocalTriggerError::InvalidRule {
-            field: "target_app_id".to_string(),
-            reason: e.to_string(),
-        })?;
-
-        // Action ID & label safety checks (zero URLs / webhooks / APNs / FCM).
-        if rule.target_action_id.trim().is_empty() {
-            rule.target_action_id = default_target_action();
-        }
-        reject_cloud_push_or_url("target_action_id", &rule.target_action_id)?;
-        let action_id_valid = rule.target_action_id.len() <= 64
-            && rule
-                .target_action_id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
-        if !action_id_valid {
-            return Err(LocalTriggerError::InvalidRule {
-                field: "target_action_id".to_string(),
-                reason: "target_action_id must match [a-zA-Z0-9_-]{1,64}".to_string(),
-            });
-        }
-
-        let label_trimmed = rule.label.trim().to_string();
-        if label_trimmed.is_empty() || label_trimmed.chars().count() > 160 {
-            return Err(LocalTriggerError::InvalidRule {
-                field: "label".to_string(),
-                reason: "label must be 1..=160 characters".to_string(),
-            });
-        }
-        // Elder EOB / Scam Shield HAL firewall sweep runs before generic URI screening so
-        // `tel:` / `sms:` / `open_webview` report `RefusedElderShield` explicitly.
-        if rule.target_app_id == "elder_eob_scam_shield" {
-            validate_elder_shield_action(Some(&rule.target_action_id), &label_trimmed).map_err(
-                |e| LocalTriggerError::RefusedElderShield {
-                    reason: e.to_string(),
-                },
-            )?;
-            validate_elder_shield_condition(&rule.condition)?;
-        }
-        reject_cloud_push_or_url("label", &label_trimmed)?;
-        rule.label = label_trimmed;
-
-        // Validate condition specifics & canonicalize BLE UUID when applicable.
-        validate_and_normalize_condition(&mut rule.condition)?;
-
-        // Clinical `lock=1` preservation: never mutate `bundle.enc`; downgrade non-passive actions.
-        let is_clinical_locked = is_vision_mutation_locked_app_id(&rule.target_app_id);
-        let mut downgraded = false;
-        if is_clinical_locked
-            && rule.target_action_id != "open_app"
-            && rule.target_action_id != "notify_local"
-        {
-            rule.target_action_id = "open_app".to_string();
-            downgraded = true;
-        }
+        rule.clinical_lock_downgraded = false;
+        let (is_clinical_locked, downgraded) = validate_and_normalize_rule_fields(&mut rule)?;
         rule.clinical_lock_downgraded = downgraded;
-
-        // Enforce deterministic HAL mapping & hard bounds.
-        rule.required_interface = rule.condition.required_interface();
-        rule.cooldown_seconds = rule
-            .cooldown_seconds
-            .clamp(MIN_TRIGGER_COOLDOWN_SECS, MAX_TRIGGER_COOLDOWN_SECS);
-        rule.max_fires_per_day = rule.max_fires_per_day.clamp(1, MAX_TRIGGER_FIRES_PER_DAY);
         rule.last_fired_unix = None;
         rule.fires_today = 0;
         rule.fires_day_index = now_unix / 86_400;
@@ -804,6 +855,7 @@ impl LocalTriggerStore {
         candidate.push(rule.clone());
         persist_rules(vault, &candidate)?;
         self.rules = candidate;
+        self.bind_vault(vault);
 
         let status = if peripheral_grant_present {
             "created"
@@ -840,6 +892,7 @@ impl LocalTriggerStore {
         let updated = rule.clone();
         persist_rules(vault, &candidate)?;
         self.rules = candidate;
+        self.bind_vault(vault);
         Ok(updated)
     }
 
@@ -861,6 +914,7 @@ impl LocalTriggerStore {
         let updated = rule.clone();
         persist_rules(vault, &candidate)?;
         self.rules = candidate;
+        self.bind_vault(vault);
         Ok(updated)
     }
 
@@ -880,18 +934,12 @@ impl LocalTriggerStore {
         let removed = candidate.remove(pos);
         persist_rules(vault, &candidate)?;
         self.rules = candidate;
+        self.bind_vault(vault);
         Ok(removed)
     }
 
-    /// Evaluate an incoming local sensor/clock event against all active rules, enforcing:
-    /// 1. `paused == false`
-    /// 2. Quiet-hours suppression via `prefs`
-    /// 3. Bounded cooldown (`cooldown_seconds`) and UTC daily fire cap (`max_fires_per_day`)
-    /// 4. Condition match
-    /// 5. Active [`PeripheralPolicyEngine`] grant (and foreground requirement for covert-risk HALs)
-    /// 6. Clinical `lock=1` read-only / user-tap preservation (`bundle_mutated: false`).
-    pub fn evaluate_sensor_event(
-        &mut self,
+    fn evaluate_rules_stage(
+        candidate_rules: &mut [LocalTriggerRule],
         event: &LocalTriggerSensorEvent,
         prefs: &UserPreferencesStore,
         peripherals: &mut PeripheralPolicyEngine,
@@ -903,7 +951,7 @@ impl LocalTriggerStore {
         let in_quiet_hours = prefs.is_in_quiet_hours_unix(now_unix);
         let is_foreground = event.is_foreground();
 
-        for rule in &mut self.rules {
+        for rule in candidate_rules {
             if rule.paused {
                 continue;
             }
@@ -928,8 +976,14 @@ impl LocalTriggerStore {
                 continue;
             }
 
-            // Verify active HAL policy grant & foreground enforcement.
-            if let Some(iface) = rule.required_interface {
+            // Always derive HAL policy requirement from condition (even if `rule.required_interface`
+            // was left `None` on an in-memory struct) before consulting `peripherals.check_access`.
+            let required_iface = rule
+                .condition
+                .required_interface()
+                .or(rule.required_interface);
+            rule.required_interface = required_iface;
+            if let Some(iface) = required_iface {
                 if iface.requires_foreground() && !is_foreground {
                     continue;
                 }
@@ -996,6 +1050,64 @@ impl LocalTriggerStore {
         intents
     }
 
+    /// Evaluate an incoming local sensor/clock event against all active rules, enforcing:
+    /// 1. `paused == false`
+    /// 2. Quiet-hours suppression via `prefs`
+    /// 3. Bounded cooldown (`cooldown_seconds`) and UTC daily fire cap (`max_fires_per_day`)
+    /// 4. Condition match
+    /// 5. Active [`PeripheralPolicyEngine`] grant (and foreground requirement for covert-risk HALs)
+    /// 6. Clinical `lock=1` read-only / user-tap preservation (`bundle_mutated: false`)
+    /// 7. Crash-atomic persistence of updated `last_fired_unix` / `fires_today` counters to the
+    ///    bound vault so process restarts or reloads cannot bypass cooldown or daily rate caps.
+    pub fn evaluate_sensor_event(
+        &mut self,
+        event: &LocalTriggerSensorEvent,
+        prefs: &UserPreferencesStore,
+        peripherals: &mut PeripheralPolicyEngine,
+        now_unix: u64,
+    ) -> Vec<TriggeredActionIntent> {
+        let mut candidate = self.rules.clone();
+        let intents =
+            Self::evaluate_rules_stage(&mut candidate, event, prefs, peripherals, now_unix);
+        if intents.is_empty() {
+            return intents;
+        }
+        if let Some(bound) = &self.bound_vault {
+            let Ok(vault) = EncryptedVault::open_with_zeroizing_key(
+                &bound.root_dir,
+                Zeroizing::new(*bound.key),
+            ) else {
+                return Vec::new();
+            };
+            if persist_rules(&vault, &candidate).is_err() {
+                return Vec::new();
+            }
+        }
+        self.rules = candidate;
+        intents
+    }
+
+    /// Evaluate an incoming local sensor/clock event and crash-atomically persist updated
+    /// cooldown and daily fire-counter state directly against `vault`.
+    pub fn evaluate_sensor_event_and_persist(
+        &mut self,
+        vault: &EncryptedVault,
+        event: &LocalTriggerSensorEvent,
+        prefs: &UserPreferencesStore,
+        peripherals: &mut PeripheralPolicyEngine,
+        now_unix: u64,
+    ) -> Result<Vec<TriggeredActionIntent>, LocalTriggerError> {
+        self.bind_vault(vault);
+        let mut candidate = self.rules.clone();
+        let intents =
+            Self::evaluate_rules_stage(&mut candidate, event, prefs, peripherals, now_unix);
+        if !intents.is_empty() {
+            persist_rules(vault, &candidate)?;
+            self.rules = candidate;
+        }
+        Ok(intents)
+    }
+
     /// Persist the current in-memory trigger rules (including updated fire counters) atomically.
     pub fn persist(&self, vault: &EncryptedVault) -> Result<(), LocalTriggerError> {
         persist_rules(vault, &self.rules)
@@ -1004,6 +1116,7 @@ impl LocalTriggerStore {
     /// Clear all in-memory rules without writing to disk (used after cryptographic vault wipe).
     pub fn clear_in_memory(&mut self) {
         self.rules.clear();
+        self.bound_vault = None;
     }
 }
 
@@ -1792,5 +1905,203 @@ mod tests {
                 ..
             }))
         ));
+    }
+
+    #[test]
+    fn load_or_default_recomputes_required_interface_and_rejects_unvalidated_rules() {
+        let dir = TriggersTempDir::new("load_hal_and_validation");
+        let vault =
+            EncryptedVault::open_with_zeroizing_key(&dir.0, EncryptedVault::generate_device_key())
+                .expect("open vault");
+        let triggers_rel = std::path::Path::new("triggers").join(LOCAL_TRIGGERS_FILENAME);
+
+        // 1. Legacy bare-array Geofence rule serialized with `"required_interface": null`.
+        let legacy_geo = LocalTriggerRule {
+            trigger_id: "legacy_geo_null_hal".to_string(),
+            target_app_id: "travel_kit".to_string(),
+            target_action_id: "open_app".to_string(),
+            condition: LocalTriggerCondition::Geofence {
+                transition: GeofenceTransition::Enter,
+                zone_label: "clinic".to_string(),
+                radius_meters: 250,
+            },
+            required_interface: None,
+            cooldown_seconds: 300,
+            max_fires_per_day: 2,
+            respect_quiet_hours: false,
+            paused: false,
+            last_fired_unix: None,
+            fires_today: 0,
+            fires_day_index: 0,
+            label: "Legacy clinic geofence".to_string(),
+            created_at_unix: 1_700_000_000,
+            clinical_lock_downgraded: false,
+        };
+        vault
+            .write_scoped_encrypted_bytes(
+                &triggers_rel,
+                LOCAL_TRIGGERS_AAD,
+                &serde_json::to_vec(&vec![legacy_geo]).unwrap(),
+            )
+            .unwrap();
+
+        let mut loaded = LocalTriggerStore::load_or_default(&vault).expect("load legacy geofence");
+        assert_eq!(
+            loaded.list()[0].required_interface,
+            Some(PeripheralInterface::LocalGnss),
+            "load_or_default must unconditionally recompute required_interface"
+        );
+
+        // Without an active LocalGnss peripheral grant, evaluate_sensor_event MUST deny firing!
+        let prefs = UserPreferencesStore::new();
+        let mut ungranted_peripherals = PeripheralPolicyEngine::new();
+        let fg_ev = LocalTriggerSensorEvent::Geofence {
+            transition: GeofenceTransition::Enter,
+            zone_label: "clinic".to_string(),
+            is_foreground: true,
+        };
+        assert!(
+            loaded
+                .evaluate_sensor_event(&fg_ev, &prefs, &mut ungranted_peripherals, 1_700_000_500)
+                .is_empty(),
+            "migrated Geofence rule with null required_interface must not bypass peripherals.check_access"
+        );
+
+        // 2. Malformed URL in label or invalid cron expression in persisted JSON must fail load_or_default.
+        let mut bad_url_rule = loaded.list()[0].clone();
+        bad_url_rule.label = "Webhook https://evil.invalid/hook".to_string();
+        vault
+            .write_scoped_encrypted_bytes(
+                &triggers_rel,
+                LOCAL_TRIGGERS_AAD,
+                &serde_json::to_vec(&vec![bad_url_rule]).unwrap(),
+            )
+            .unwrap();
+        assert!(LocalTriggerStore::load_or_default(&vault).is_err());
+
+        let bad_cron_rule = LocalTriggerRule {
+            trigger_id: "bad_cron".to_string(),
+            target_app_id: "symptom_tracker".to_string(),
+            target_action_id: "open_app".to_string(),
+            condition: LocalTriggerCondition::TimeCron {
+                cron_expr: "99 8 * * *".to_string(),
+            },
+            required_interface: None,
+            cooldown_seconds: 300,
+            max_fires_per_day: 2,
+            respect_quiet_hours: false,
+            paused: false,
+            last_fired_unix: None,
+            fires_today: 0,
+            fires_day_index: 0,
+            label: "Bad cron".to_string(),
+            created_at_unix: 1_700_000_000,
+            clinical_lock_downgraded: false,
+        };
+        vault
+            .write_scoped_encrypted_bytes(
+                &triggers_rel,
+                LOCAL_TRIGGERS_AAD,
+                &serde_json::to_vec(&vec![bad_cron_rule]).unwrap(),
+            )
+            .unwrap();
+        assert!(LocalTriggerStore::load_or_default(&vault).is_err());
+    }
+
+    #[test]
+    fn evaluate_sensor_event_persists_cooldown_and_daily_fire_counters_across_reloads() {
+        let dir = TriggersTempDir::new("persisted_fire_counters");
+        let vault =
+            EncryptedVault::open_with_zeroizing_key(&dir.0, EncryptedVault::generate_device_key())
+                .expect("open vault");
+        let prefs = UserPreferencesStore::new();
+
+        let mut peripherals = PeripheralPolicyEngine::new();
+        let t0 = 1_700_050_800u64;
+        let thu_0830 = 86_400 * 19_680 + 8 * 3_600 + 30 * 60;
+
+        let mut store = LocalTriggerStore::load_or_default(&vault).expect("initial store");
+        let cron_rule = LocalTriggerRule {
+            trigger_id: "durable_cap".to_string(),
+            target_app_id: "symptom_tracker".to_string(),
+            target_action_id: "open_app".to_string(),
+            condition: LocalTriggerCondition::TimeCron {
+                cron_expr: "* * * * *".to_string(),
+            },
+            required_interface: None,
+            cooldown_seconds: 300,
+            max_fires_per_day: 2,
+            respect_quiet_hours: false,
+            paused: false,
+            last_fired_unix: None,
+            fires_today: 0,
+            fires_day_index: 0,
+            label: "Durable counter rule".to_string(),
+            created_at_unix: t0,
+            clinical_lock_downgraded: false,
+        };
+        store
+            .create_rule(&vault, &peripherals, cron_rule, thu_0830)
+            .expect("create rule");
+
+        // Fire #1 at `thu_0830`.
+        let ev1 = LocalTriggerSensorEvent::TimeTick {
+            unix_secs: thu_0830,
+            is_foreground: true,
+        };
+        assert_eq!(
+            store
+                .evaluate_sensor_event(&ev1, &prefs, &mut peripherals, thu_0830)
+                .len(),
+            1
+        );
+
+        // Simulate process restart: reload fresh `LocalTriggerStore` from disk!
+        let mut reloaded_after_1 =
+            LocalTriggerStore::load_or_default(&vault).expect("reload after fire 1");
+        assert_eq!(
+            reloaded_after_1.get("durable_cap").unwrap().last_fired_unix,
+            Some(thu_0830)
+        );
+        assert_eq!(reloaded_after_1.get("durable_cap").unwrap().fires_today, 1);
+
+        // Within 300s cooldown (+120s), even after process restart, firing MUST be suppressed!
+        let ev_cooldown = LocalTriggerSensorEvent::TimeTick {
+            unix_secs: thu_0830 + 120,
+            is_foreground: true,
+        };
+        assert!(
+            reloaded_after_1
+                .evaluate_sensor_event(&ev_cooldown, &prefs, &mut peripherals, thu_0830 + 120)
+                .is_empty(),
+            "reloaded store must enforce persisted cooldown_seconds"
+        );
+
+        // After cooldown (+360s), Fire #2 succeeds and hits max_fires_per_day == 2.
+        let ev2 = LocalTriggerSensorEvent::TimeTick {
+            unix_secs: thu_0830 + 360,
+            is_foreground: true,
+        };
+        assert_eq!(
+            reloaded_after_1
+                .evaluate_sensor_event(&ev2, &prefs, &mut peripherals, thu_0830 + 360)
+                .len(),
+            1
+        );
+
+        // Simulate second process restart: reload again and verify 3rd fire same day is blocked!
+        let mut reloaded_after_2 =
+            LocalTriggerStore::load_or_default(&vault).expect("reload after fire 2");
+        assert_eq!(reloaded_after_2.get("durable_cap").unwrap().fires_today, 2);
+        let ev3 = LocalTriggerSensorEvent::TimeTick {
+            unix_secs: thu_0830 + 900,
+            is_foreground: true,
+        };
+        assert!(
+            reloaded_after_2
+                .evaluate_sensor_event(&ev3, &prefs, &mut peripherals, thu_0830 + 900)
+                .is_empty(),
+            "reloaded store must enforce persisted max_fires_per_day cap"
+        );
     }
 }

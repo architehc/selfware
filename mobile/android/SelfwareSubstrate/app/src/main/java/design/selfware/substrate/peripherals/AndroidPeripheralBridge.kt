@@ -302,15 +302,36 @@ object AndroidPeripheralBridge {
         val gpsPerm = runtimePermissionStatus(appContext, Manifest.permission.ACCESS_FINE_LOCATION)
         val blePerm = blePermissionStatus(appContext)
 
-        // Bluetooth LE adapter state.
+        // Bluetooth LE adapter state (explicitly distinguishing SecurityException from unsupported/off).
         val bluetoothManager = safeCall {
             appContext.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
         }
-        val bluetoothAdapter = safeCall { bluetoothManager?.adapter }
+        var bleSecurityBlocked = false
+        val bluetoothAdapter = try {
+            bluetoothManager?.adapter
+        } catch (_: SecurityException) {
+            bleSecurityBlocked = true
+            null
+        } catch (_: Throwable) {
+            null
+        }
+        val adapterEnabled = if (bluetoothAdapter != null && !bleSecurityBlocked) {
+            try {
+                bluetoothAdapter.isEnabled
+            } catch (_: SecurityException) {
+                bleSecurityBlocked = true
+                false
+            } catch (_: Throwable) {
+                false
+            }
+        } else {
+            false
+        }
         val bleState = when {
-            !hasBleFeature || bluetoothAdapter == null -> "unsupported"
-            blePerm == "denied" -> "unauthorized"
-            safeCall { bluetoothAdapter.isEnabled } == true -> "on"
+            !hasBleFeature -> "unsupported"
+            bleSecurityBlocked || blePerm != "granted" -> "unauthorized"
+            bluetoothAdapter == null -> "unsupported"
+            adapterEnabled -> "on"
             else -> "off"
         }
 
@@ -406,8 +427,9 @@ object AndroidPeripheralBridge {
             InterfaceProbeStatus(
                 interfaceName = "ble_gatt",
                 availability = when {
-                    !hasBleFeature || bluetoothAdapter == null -> "hardware_absent"
-                    blePerm != "granted" -> "permission_required"
+                    !hasBleFeature -> "hardware_absent"
+                    bleSecurityBlocked || blePerm != "granted" -> "permission_required"
+                    bluetoothAdapter == null -> "hardware_absent"
                     bleState == "off" -> "disabled_by_user"
                     bleState == "on" -> "available"
                     else -> "disabled_by_user"
@@ -441,7 +463,7 @@ object AndroidPeripheralBridge {
                 interfaceName = "local_gnss",
                 availability = resolveAvailability(hasGpsFeature, gpsPerm),
                 permission = gpsPerm,
-                detail = if (hasGpsFeature) "gps_receiver_present" else null
+                detail = if (hasGpsFeature) "disabled_by_zero_location_manifest_policy" else null
             ),
             InterfaceProbeStatus(
                 interfaceName = "system_telemetry",
@@ -827,6 +849,15 @@ object AndroidPeripheralBridge {
             )
         }
 
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+            return buildPeripheralResultJson(
+                ok = false,
+                iface = "ble_gatt",
+                latencyUs = elapsedUs(startNs),
+                error = "Unbonded BLE scan unavailable on API < 31 under zero-location privacy policy (BLUETOOTH_SCAN neverForLocation requires Android 12+ / API 31+)"
+            )
+        }
+
         if (blePermissionStatus(appContext) != "granted") {
             return buildPeripheralResultJson(
                 ok = false,
@@ -839,8 +870,29 @@ object AndroidPeripheralBridge {
         val bluetoothManager = safeCall {
             appContext.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
         }
-        val adapter: BluetoothAdapter? = safeCall { bluetoothManager?.adapter }
-        if (adapter == null || safeCall { adapter.isEnabled } != true) {
+        val adapter: BluetoothAdapter? = try {
+            bluetoothManager?.adapter
+        } catch (sec: SecurityException) {
+            return buildPeripheralResultJson(
+                ok = false,
+                iface = "ble_gatt",
+                latencyUs = elapsedUs(startNs),
+                error = "BLUETOOTH_SCAN / BLUETOOTH_CONNECT runtime permission required: ${sec.message}"
+            )
+        } catch (_: Throwable) {
+            null
+        }
+        val isEnabled = try {
+            adapter?.isEnabled == true
+        } catch (sec: SecurityException) {
+            return buildPeripheralResultJson(
+                ok = false,
+                iface = "ble_gatt",
+                latencyUs = elapsedUs(startNs),
+                error = "BLUETOOTH_CONNECT runtime permission required: ${sec.message}"
+            )
+        }
+        if (adapter == null || !isEnabled) {
             return buildPeripheralResultJson(
                 ok = false,
                 iface = "ble_gatt",
@@ -849,7 +901,16 @@ object AndroidPeripheralBridge {
             )
         }
 
-        val scanner = safeCall { adapter.bluetoothLeScanner }
+        val scanner = try {
+            adapter.bluetoothLeScanner
+        } catch (sec: SecurityException) {
+            return buildPeripheralResultJson(
+                ok = false,
+                iface = "ble_gatt",
+                latencyUs = elapsedUs(startNs),
+                error = "BLUETOOTH_SCAN runtime permission required: ${sec.message}"
+            )
+        }
             ?: return buildPeripheralResultJson(
                 ok = false,
                 iface = "ble_gatt",
@@ -2505,13 +2566,31 @@ object AndroidPeripheralBridge {
         return if (granted) "granted" else "denied"
     }
 
+    /**
+     * Required runtime BLE permissions for the current Android API level under Selfware's
+     * zero-location privacy contract (`ACCESS_FINE_LOCATION` and `ACCESS_COARSE_LOCATION`
+     * are strictly forbidden in `AndroidManifest.xml`).
+     */
+    fun requiredBleRuntimePermissions(sdkInt: Int = Build.VERSION.SDK_INT): List<String> {
+        return if (sdkInt >= Build.VERSION_CODES.S) {
+            listOf(
+                Manifest.permission.BLUETOOTH_SCAN,
+                Manifest.permission.BLUETOOTH_CONNECT
+            )
+        } else {
+            emptyList()
+        }
+    }
+
     private fun blePermissionStatus(context: Context): String {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             val scan = runtimePermissionStatus(context, Manifest.permission.BLUETOOTH_SCAN)
             val connect = runtimePermissionStatus(context, Manifest.permission.BLUETOOTH_CONNECT)
             if (scan == "granted" && connect == "granted") "granted" else "denied"
         } else {
-            runtimePermissionStatus(context, Manifest.permission.ACCESS_FINE_LOCATION)
+            // Android 10-11 (API 29-30) requires ACCESS_FINE_LOCATION for unbonded BLE scans;
+            // Selfware intentionally omits all location permissions from AndroidManifest.xml.
+            "denied"
         }
     }
 

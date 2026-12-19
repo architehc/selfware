@@ -382,7 +382,7 @@ data class HealthOverviewResult(
     val error: String? = null
 )
 
-/** Response from `sw_mobile_health_wipe_all_json`. */
+/** Response from `sw_mobile_health_wipe_all_json` reconciled fail-closed with Android Keystore & residual artifact checks. */
 data class HealthWipeResult(
     val ok: Boolean,
     val filesWiped: Int,
@@ -392,8 +392,35 @@ data class HealthWipeResult(
     val offlinePqKeyNotice: String,
     val egressCloudBytes: Long,
     val platformKeyDeleted: Boolean = false,
+    val keystoreVerifiedEmpty: Boolean = false,
+    val residualArtifacts: Int = -1,
+    val failedSubsystems: List<String> = emptyList(),
+    val biometricVerified: Boolean = false,
     val error: String? = null
-)
+) {
+    /**
+     * Strict fail-closed erasure gate (`AGENTS.md` Rule 3): green `"Cryptographic Wipe Complete"`
+     * may ONLY render when native zeroization, full hardware keystore alias deletion, and zero
+     * residual vault/key/cache artifacts are all confirmed.
+     */
+    val isCompleteVerifiedErasure: Boolean
+        get() = ok &&
+            keyZeroized &&
+            platformKeyDeleted &&
+            keystoreVerifiedEmpty &&
+            residualArtifacts == 0 &&
+            failedSubsystems.isEmpty()
+
+    val failureBannerTitle: String
+        get() = when {
+            isCompleteVerifiedErasure -> "Cryptographic Wipe Complete"
+            !error.isNullOrBlank() && error.startsWith("Wipe ", ignoreCase = true) -> error
+            failedSubsystems.isNotEmpty() -> "Wipe Incomplete: ${failedSubsystems.joinToString("; ")}"
+            !keystoreVerifiedEmpty || !platformKeyDeleted -> "Wipe Incomplete: Hardware Keystore Deletion Failed"
+            residualArtifacts != 0 -> "Wipe Incomplete: Residual Vault Artifacts Remain ($residualArtifacts)"
+            else -> error ?: "Wipe Incomplete: Cryptographic Erasure Verification Failed"
+        }
+}
 
 /** Response from `sw_mobile_health_export_snapshot_json`. */
 data class HealthSnapshotExportResult(

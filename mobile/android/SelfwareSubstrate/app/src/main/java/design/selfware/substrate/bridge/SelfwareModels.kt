@@ -695,7 +695,9 @@ data class DeviceProbeReport(
     val cpuIsa: String = "unknown",
     val gpuName: String? = null,
     val gpuUnifiedMemory: Boolean = false,
-    val ramMeasurementSource: String = "unknown"
+    val ramMeasurementSource: String = "unknown",
+    val ok: Boolean = true,
+    val error: String? = null
 )
 
 /** Response from `sw_mobile_build_capability_prompt_json` (1:1 with Rust `CapabilityPromptBudget` & iOS Swift). */
@@ -1089,6 +1091,28 @@ object MeshWireValidator {
         }
     }
 
+    fun constantTimeEquals(lhs: ByteArray, rhs: ByteArray): Boolean {
+        if (lhs.size != rhs.size) return false
+        var diff = 0
+        for (i in lhs.indices) {
+            diff = diff or (lhs[i].toInt() xor rhs[i].toInt())
+        }
+        return diff == 0
+    }
+
+    fun constantTimeHexEquals(lhsHex: String, rhsHex: String): Boolean {
+        val a = lhsHex.trim().lowercase(Locale.US).toByteArray(StandardCharsets.US_ASCII)
+        val b = rhsHex.trim().lowercase(Locale.US).toByteArray(StandardCharsets.US_ASCII)
+        return constantTimeEquals(a, b)
+    }
+
+    fun normalizeCanonicalApprovalDecision(raw: String): String =
+        when (raw.trim().lowercase(Locale.US)) {
+            "once", "approve_once" -> "once"
+            "deny", "reject" -> "deny"
+            else -> throw IllegalArgumentException("Unsupported remote approval decision '$raw'")
+        }
+
     fun buildPairedAckTranscript(
         deviceId: String,
         devicePublicKeyHex: String,
@@ -1101,6 +1125,76 @@ object MeshWireValidator {
         timestampMs: Long
     ): String =
         "selfware-mesh-poll-approvals:v1:${deviceId.trim()}:$timestampMs"
+
+    /**
+     * Canonical desktop v1 approval card transcript signed by the desktop hub's Ed25519 identity key
+     * (`src/evolve/server/device_mesh.rs:638-663`).
+     */
+    fun buildApprovalCardTranscriptV1(
+        hubId: String,
+        approvalId: String,
+        toolName: String,
+        riskLabel: String,
+        summary: String,
+        diffOrPreview: String,
+        payloadSha256: String,
+        biometricChallengeNonce: String,
+        toctouMode: String,
+        createdAtMs: Long,
+        expiresAtMs: Long
+    ): String {
+        val summarySha256Hex = sha256Hex(summary.toByteArray(StandardCharsets.UTF_8))
+        val previewSha256Hex = sha256Hex(diffOrPreview.toByteArray(StandardCharsets.UTF_8))
+        val payloadDigestLower = payloadSha256.trim().lowercase(Locale.US)
+        val nonceLower = biometricChallengeNonce.trim().lowercase(Locale.US)
+        return "selfware-mesh-approval-card:v1:${hubId.trim()}:${approvalId.trim()}:${toolName.trim()}:${riskLabel.trim()}:$summarySha256Hex:$previewSha256Hex:$payloadDigestLower:$nonceLower:${toctouMode.trim()}:$createdAtMs:$expiresAtMs"
+    }
+
+    /**
+     * Computes `cardsDigestLower` (`SHA-256` over `concat(cardTranscriptSha256Lower + "\n")`)
+     * matching `src/evolve/server/device_mesh.rs:18071-18103`.
+     */
+    fun computeApprovalCardsDigestSha256(cardTranscriptSha256List: List<String>): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        for (txSha in cardTranscriptSha256List) {
+            digest.update(txSha.trim().lowercase(Locale.US).toByteArray(StandardCharsets.UTF_8))
+            digest.update('\n'.code.toByte())
+        }
+        return encodeHex(digest.digest())
+    }
+
+    /**
+     * Canonical desktop v1 poll approvals envelope transcript signed by the desktop hub's Ed25519 key
+     * (`src/evolve/server/device_mesh.rs:667-679`).
+     */
+    fun buildPollApprovalsListTranscriptV1(
+        hubId: String,
+        deviceId: String,
+        requestTimestampMs: Long,
+        cardsDigestSha256: String
+    ): String {
+        val cardsDigestLower = cardsDigestSha256.trim().lowercase(Locale.US)
+        return "selfware-mesh-approvals-list:v1:${hubId.trim()}:${deviceId.trim()}:$requestTimestampMs:$cardsDigestLower"
+    }
+
+    /**
+     * Canonical desktop v1 `/decide` acknowledgement transcript signed by the desktop hub's Ed25519 key
+     * (`src/evolve/server/device_mesh.rs:683-701`).
+     */
+    fun buildApprovalDecideAckTranscriptV1(
+        hubId: String,
+        approvalId: String,
+        deviceId: String,
+        decision: String,
+        payloadSha256: String,
+        biometricChallengeNonce: String,
+        serverCommitTimestampMs: Long
+    ): String {
+        val canonicalDecisionLower = normalizeCanonicalApprovalDecision(decision)
+        val payloadDigestLower = payloadSha256.trim().lowercase(Locale.US)
+        val nonceLower = biometricChallengeNonce.trim().lowercase(Locale.US)
+        return "selfware-mesh-approval-decide-ack:v1:${hubId.trim()}:${approvalId.trim()}:${deviceId.trim()}:$canonicalDecisionLower:$payloadDigestLower:$nonceLower:$serverCommitTimestampMs"
+    }
 
     fun buildBiometricAssertionTranscript(
         deviceId: String,
@@ -1144,16 +1238,21 @@ object MeshWireValidator {
     )
 
     /**
-     * Verifies a 64-byte RFC 8032 Ed25519 signature over `messageUtf8` using JCA `Ed25519` (JDK 15+ / Android API 33+).
-     * Returns `null` only if the host JCA runtime lacks an `Ed25519` provider (in which case JNI Rust verification must confirm).
+     * Verifies a 64-byte RFC 8032 Ed25519 signature over `messageUtf8` across all supported Android
+     * API levels (`minSdk = 29`..`targetSdk = 35+`) and JVM runtimes:
+     * - Uses JCA `Ed25519` when present (JDK 15+ / Android API 33+), AND
+     * - Falls back deterministically to pure-Kotlin cofactor-verified RFC 8032 (`s < L`, canonical `y < p`,
+     *   small-order public-key rejection `[8]A != O`) on Android API 29-32 when JCA lacks `Ed25519`.
      */
-    fun verifyEd25519SignatureOrNull(
+    fun verifyEd25519Signature(
         publicKey32: ByteArray,
         messageUtf8: ByteArray,
         signature64: ByteArray
-    ): Boolean? {
+    ): Boolean {
         if (publicKey32.size != 32 || signature64.size != 64) return false
-        return try {
+        // Always reject non-canonical S >= L or small-order public keys per RFC 8032 §5.1.7 even if JCA is permissive.
+        if (!isCanonicalEd25519Scalar(signature64, 32)) return false
+        val jcaOutcome: Boolean? = try {
             val spki = ByteArray(ED25519_SPKI_PREFIX.size + 32)
             System.arraycopy(ED25519_SPKI_PREFIX, 0, spki, 0, ED25519_SPKI_PREFIX.size)
             System.arraycopy(publicKey32, 0, spki, ED25519_SPKI_PREFIX.size, 32)
@@ -1168,6 +1267,164 @@ object MeshWireValidator {
         } catch (_: Exception) {
             false
         }
+        if (jcaOutcome == false) return false
+        // Verify small-order rejection & RFC 8032 equation (sole verifier on API 29-32, defense-in-depth on API 33+).
+        return verifyEd25519PureRfc8032(publicKey32, messageUtf8, signature64)
+    }
+
+    fun verifyEd25519SignatureOrNull(
+        publicKey32: ByteArray,
+        messageUtf8: ByteArray,
+        signature64: ByteArray
+    ): Boolean? = verifyEd25519Signature(publicKey32, messageUtf8, signature64)
+
+    // Pure-Kotlin RFC 8032 Ed25519 implementation for API 29-35+ deterministic verification
+    private val ED_P: java.math.BigInteger =
+        java.math.BigInteger.ONE.shiftLeft(255).subtract(java.math.BigInteger.valueOf(19L))
+    private val ED_L: java.math.BigInteger =
+        java.math.BigInteger.ONE.shiftLeft(252)
+            .add(java.math.BigInteger("27742317777372353535851937790883648493"))
+    private val ED_D: java.math.BigInteger =
+        java.math.BigInteger.valueOf(-121665L)
+            .multiply(java.math.BigInteger.valueOf(121666L).modInverse(ED_P))
+            .mod(ED_P)
+    private val ED_2D: java.math.BigInteger =
+        ED_D.add(ED_D).mod(ED_P)
+    private val ED_SQRT_M1: java.math.BigInteger =
+        java.math.BigInteger.valueOf(2L)
+            .modPow(ED_P.subtract(java.math.BigInteger.ONE).divide(java.math.BigInteger.valueOf(4L)), ED_P)
+    private val ED_EXP_P3_8: java.math.BigInteger =
+        ED_P.add(java.math.BigInteger.valueOf(3L)).divide(java.math.BigInteger.valueOf(8L))
+    private val ED_EIGHT: java.math.BigInteger = java.math.BigInteger.valueOf(8L)
+
+    private data class EdExtPoint(
+        val x: java.math.BigInteger,
+        val y: java.math.BigInteger,
+        val z: java.math.BigInteger,
+        val t: java.math.BigInteger
+    )
+
+    private val ED_NEUTRAL = EdExtPoint(
+        x = java.math.BigInteger.ZERO,
+        y = java.math.BigInteger.ONE,
+        z = java.math.BigInteger.ONE,
+        t = java.math.BigInteger.ZERO
+    )
+
+    private val ED_BASE_POINT: EdExtPoint by lazy {
+        val by = java.math.BigInteger.valueOf(4L)
+            .multiply(java.math.BigInteger.valueOf(5L).modInverse(ED_P))
+            .mod(ED_P)
+        val bx = java.math.BigInteger("15112221349535400772501151409588531511454012693041857206046113283949847762202")
+        EdExtPoint(x = bx, y = by, z = java.math.BigInteger.ONE, t = bx.multiply(by).mod(ED_P))
+    }
+
+    private fun decodeLittleEndianUnsigned(bytes: ByteArray, offset: Int, len: Int): java.math.BigInteger {
+        val be = ByteArray(len)
+        for (i in 0 until len) {
+            be[i] = bytes[offset + (len - 1 - i)]
+        }
+        return java.math.BigInteger(1, be)
+    }
+
+    private fun isCanonicalEd25519Scalar(buf: ByteArray, offset: Int): Boolean {
+        if (buf.size < offset + 32) return false
+        if ((buf[offset + 31].toInt() and 0xE0) != 0) return false
+        val s = decodeLittleEndianUnsigned(buf, offset, 32)
+        return s < ED_L
+    }
+
+    private fun edwardsAdd(p1: EdExtPoint, p2: EdExtPoint): EdExtPoint {
+        val a = p1.y.subtract(p1.x).mod(ED_P).multiply(p2.y.subtract(p2.x).mod(ED_P)).mod(ED_P)
+        val b = p1.y.add(p1.x).mod(ED_P).multiply(p2.y.add(p2.x).mod(ED_P)).mod(ED_P)
+        val c = p1.t.multiply(ED_2D).mod(ED_P).multiply(p2.t).mod(ED_P)
+        val d = p1.z.add(p1.z).mod(ED_P).multiply(p2.z).mod(ED_P)
+        val e = b.subtract(a).mod(ED_P)
+        val f = d.subtract(c).mod(ED_P)
+        val g = d.add(c).mod(ED_P)
+        val h = b.add(a).mod(ED_P)
+        return EdExtPoint(
+            x = e.multiply(f).mod(ED_P),
+            y = g.multiply(h).mod(ED_P),
+            z = f.multiply(g).mod(ED_P),
+            t = e.multiply(h).mod(ED_P)
+        )
+    }
+
+    private fun edwardsScalarMul(point: EdExtPoint, scalar: java.math.BigInteger): EdExtPoint {
+        var acc = ED_NEUTRAL
+        var addend = point
+        var k = scalar
+        while (k.signum() > 0) {
+            if (k.testBit(0)) {
+                acc = edwardsAdd(acc, addend)
+            }
+            addend = edwardsAdd(addend, addend)
+            k = k.shiftRight(1)
+        }
+        return acc
+    }
+
+    private fun isEdNeutral(pt: EdExtPoint): Boolean =
+        pt.x.mod(ED_P).signum() == 0 && pt.y.subtract(pt.z).mod(ED_P).signum() == 0
+
+    private fun edPointsEqual(p1: EdExtPoint, p2: EdExtPoint): Boolean =
+        p1.x.multiply(p2.z).subtract(p2.x.multiply(p1.z)).mod(ED_P).signum() == 0 &&
+            p1.y.multiply(p2.z).subtract(p2.y.multiply(p1.z)).mod(ED_P).signum() == 0
+
+    private fun decodeEd25519Point(encoded32: ByteArray): EdExtPoint? {
+        if (encoded32.size != 32) return null
+        val x0 = (encoded32[31].toInt() ushr 7) and 1
+        val copy = encoded32.copyOf()
+        copy[31] = (copy[31].toInt() and 0x7F).toByte()
+        val y = decodeLittleEndianUnsigned(copy, 0, 32)
+        if (y >= ED_P) return null
+        val y2 = y.multiply(y).mod(ED_P)
+        val u = y2.subtract(java.math.BigInteger.ONE).mod(ED_P)
+        val v = ED_D.multiply(y2).add(java.math.BigInteger.ONE).mod(ED_P)
+        if (v.signum() == 0) return null
+        val beta = u.multiply(v.modInverse(ED_P)).mod(ED_P)
+        var x = beta.modPow(ED_EXP_P3_8, ED_P)
+        if (x.multiply(x).mod(ED_P) != beta) {
+            x = x.multiply(ED_SQRT_M1).mod(ED_P)
+        }
+        if (x.multiply(x).mod(ED_P) != beta) return null
+        if (x.signum() == 0 && x0 == 1) return null
+        val xLsb = if (x.testBit(0)) 1 else 0
+        if (xLsb != x0) {
+            x = ED_P.subtract(x)
+        }
+        return EdExtPoint(
+            x = x,
+            y = y,
+            z = java.math.BigInteger.ONE,
+            t = x.multiply(y).mod(ED_P)
+        )
+    }
+
+    internal fun verifyEd25519PureRfc8032(
+        publicKey32: ByteArray,
+        messageUtf8: ByteArray,
+        signature64: ByteArray
+    ): Boolean {
+        if (publicKey32.size != 32 || signature64.size != 64) return false
+        if (!isCanonicalEd25519Scalar(signature64, 32)) return false
+        val aPoint = decodeEd25519Point(publicKey32) ?: return false
+        if (isEdNeutral(edwardsScalarMul(aPoint, ED_EIGHT))) return false
+        val rPoint = decodeEd25519Point(signature64.copyOfRange(0, 32)) ?: return false
+        val sScalar = decodeLittleEndianUnsigned(signature64, 32, 32)
+        val sha512 = MessageDigest.getInstance("SHA-512")
+        sha512.update(signature64, 0, 32)
+        sha512.update(publicKey32)
+        sha512.update(messageUtf8)
+        val hDigest = sha512.digest()
+        val kScalar = decodeLittleEndianUnsigned(hDigest, 0, 64).mod(ED_L)
+        val lhs = edwardsScalarMul(ED_BASE_POINT, ED_EIGHT.multiply(sScalar))
+        val rhs = edwardsAdd(
+            edwardsScalarMul(rPoint, ED_EIGHT),
+            edwardsScalarMul(aPoint, ED_EIGHT.multiply(kScalar))
+        )
+        return edPointsEqual(lhs, rhs)
     }
 }
 
@@ -1255,7 +1512,13 @@ data class MeshRemoteApprovalCard(
     val payloadSha256: String,
     val biometricChallengeNonce: String,
     val createdAtMs: Long = 0L,
-    val expiresAtMs: Long = 0L
+    val expiresAtMs: Long = 0L,
+    val hubId: String = "",
+    val toctouMode: String = "none",
+    val desktopPublicKeyHex: String = "",
+    val cardTranscriptSha256: String = "",
+    val desktopSignatureHex: String = "",
+    val isPreviewFixture: Boolean = false
 ) {
     val expiresAtUnixMs: Long
         get() = expiresAtMs
@@ -1264,7 +1527,8 @@ data class MeshRemoteApprovalCard(
         expiresAtUnixMs <= nowUnixMs
 
     val hasValidWireFields: Boolean
-        get() = MeshWireValidator.isValidMeshSlug(approvalId, 4, 64) &&
+        get() = !isPreviewFixture &&
+            MeshWireValidator.isValidMeshSlug(approvalId, 4, 64) &&
             toolName.isNotBlank() &&
             MeshWireValidator.isValidHex(payloadSha256, 32) &&
             MeshWireValidator.isValidMeshSlug(biometricChallengeNonce, 8, 128)
@@ -1274,7 +1538,11 @@ data class MeshRemoteApprovalCard(
 data class MeshPollApprovalsEnvelope(
     val approvals: List<MeshRemoteApprovalCard>,
     val count: Int,
-    val cloudBytesSent: Long = 0L
+    val cloudBytesSent: Long = 0L,
+    val hubId: String = "",
+    val desktopPublicKeyHex: String = "",
+    val approvalsTranscriptSha256: String = "",
+    val desktopSignatureHex: String = ""
 )
 
 /** Verified desktop response from `POST /api/mesh/pair`. */
@@ -3141,6 +3409,8 @@ object SelfwareJsonParser {
 
     fun parseDeviceProbeReport(json: String): DeviceProbeReport {
         val obj = JSONObject(json)
+        val ok = obj.optBoolean("ok", true)
+        val errMsg = obj.firstNonBlankString("error", "detail")
         val hardware = obj.optJSONObject("hardware")
         val profile = obj.optJSONObject("profile")
         val plan = obj.optJSONObject("plan")
@@ -3181,7 +3451,9 @@ object SelfwareJsonParser {
             cpuIsa = hardware?.firstNonBlankString("cpu_isa", "cpuIsa") ?: "unknown",
             gpuName = hardware?.firstNonBlankString("gpu_name", "gpuName"),
             gpuUnifiedMemory = hardware?.firstBool("gpu_unified_memory", "gpuUnifiedMemory", defaultValue = false) ?: false,
-            ramMeasurementSource = hardware?.firstNonBlankString("ram_measurement_source", "ramMeasurementSource") ?: "unknown"
+            ramMeasurementSource = hardware?.firstNonBlankString("ram_measurement_source", "ramMeasurementSource") ?: "unknown",
+            ok = ok,
+            error = errMsg
         )
     }
 
@@ -3577,7 +3849,13 @@ object SelfwareJsonParser {
         )
     }
 
-    fun parseMeshPollApprovalsEnvelope(json: String): MeshPollApprovalsEnvelope {
+    fun parseMeshPollApprovalsEnvelope(
+        json: String,
+        expectedDesktopPubkeyHex: String? = null,
+        expectedDeviceId: String? = null,
+        expectedRequestTimestampMs: Long? = null,
+        requireDesktopSignatures: Boolean = true
+    ): MeshPollApprovalsEnvelope {
         val root = JSONObject(json)
         if (root.has("error") && !root.isNull("error") && !root.has("approvals")) {
             val err = root.firstNonBlankString("error") ?: "mesh_poll_error"
@@ -3603,9 +3881,35 @@ object SelfwareJsonParser {
             throw IllegalStateException("Desktop mesh approvals envelope reported non-zero cloud_bytes_sent ($cloudBytes)")
         }
 
+        val expectedDesktopPkBytes = expectedDesktopPubkeyHex?.trim()?.takeIf { it.isNotEmpty() }?.let { hex ->
+            MeshWireValidator.decodeHexOrNull(hex, 32)
+                ?: throw SecurityException("Malformed pinned expectedDesktopPubkeyHex")
+        }
+        val envelopeHubId = root.firstNonBlankString("hub_id", "hubId")?.trim().orEmpty()
+        val envelopeDesktopPkHex = root.firstNonBlankString("desktop_public_key_hex", "desktopPublicKeyHex")
+            ?.trim()
+            ?.lowercase(Locale.US)
+            .orEmpty()
+        val envelopeTxSha = root.firstNonBlankString("approvals_transcript_sha256", "approvalsTranscriptSha256")
+            ?.trim()
+            ?.lowercase(Locale.US)
+            .orEmpty()
+        val envelopeSigHex = root.firstNonBlankString("desktop_signature_hex", "desktopSignatureHex")
+            ?.trim()
+            ?.lowercase(Locale.US)
+            .orEmpty()
+
+        val computedCardTxShaList = ArrayList<String>(arr.length())
         val cards = List(arr.length()) { idx ->
             val c = arr.optJSONObject(idx)
                 ?: throw IllegalArgumentException("Malformed approval card at index $idx")
+            if (c.optBoolean("is_local_preview", false) ||
+                c.optBoolean("isLocalPreview", false) ||
+                c.optBoolean("is_preview_fixture", false) ||
+                c.optBoolean("isPreviewFixture", false)
+            ) {
+                throw SecurityException("Approval card at index $idx attempted to smuggle preview fixture flag")
+            }
             val approvalId = c.firstNonBlankString("approval_id", "approvalId")?.trim()
                 ?: throw IllegalArgumentException("Approval card at index $idx missing approval_id")
             if (!MeshWireValidator.isValidMeshSlug(approvalId, 4, 64)) {
@@ -3627,23 +3931,157 @@ object SelfwareJsonParser {
             if (!MeshWireValidator.isValidMeshSlug(challengeNonce, 8, 128)) {
                 throw IllegalArgumentException("Approval card '$approvalId' has invalid biometric_challenge_nonce")
             }
+            val riskLabel = (c.firstNonBlankString("risk_label", "riskLabel") ?: "[review]").trim()
+            val summary = if (c.has("summary") && !c.isNull("summary")) c.optString("summary", "") else ""
+            val diffOrPreview = when {
+                c.has("diff_or_preview") && !c.isNull("diff_or_preview") -> c.optString("diff_or_preview", "")
+                c.has("diffOrPreview") && !c.isNull("diffOrPreview") -> c.optString("diffOrPreview", "")
+                else -> ""
+            }
+            val toctouMode = (c.firstNonBlankString("toctou_mode", "toctouMode") ?: "none").trim()
+            val createdAtMs = c.firstLong("created_at_ms", "createdAtMs", defaultValue = 0L)
+            val expiresAtMs = c.firstLong("expires_at_ms", "expiresAtMs", defaultValue = 0L)
+            val cardHubId = (c.firstNonBlankString("hub_id", "hubId") ?: envelopeHubId).trim()
+            val cardDesktopPkHex = (
+                c.firstNonBlankString("desktop_public_key_hex", "desktopPublicKeyHex")
+                    ?: envelopeDesktopPkHex
+                ).trim().lowercase(Locale.US)
+            val cardTxSha = c.firstNonBlankString("card_transcript_sha256", "cardTranscriptSha256")
+                ?.trim()
+                ?.lowercase(Locale.US)
+                .orEmpty()
+            val cardSigHex = c.firstNonBlankString("desktop_signature_hex", "desktopSignatureHex")
+                ?.trim()
+                ?.lowercase(Locale.US)
+                .orEmpty()
+
+            val shouldVerifyCardSig = requireDesktopSignatures ||
+                expectedDesktopPkBytes != null ||
+                cardSigHex.isNotEmpty() ||
+                cardDesktopPkHex.isNotEmpty() ||
+                cardTxSha.isNotEmpty()
+
+            val cardTx = MeshWireValidator.buildApprovalCardTranscriptV1(
+                hubId = cardHubId,
+                approvalId = approvalId,
+                toolName = toolName,
+                riskLabel = riskLabel,
+                summary = summary,
+                diffOrPreview = diffOrPreview,
+                payloadSha256 = payloadSha256,
+                biometricChallengeNonce = challengeNonce,
+                toctouMode = toctouMode,
+                createdAtMs = createdAtMs,
+                expiresAtMs = expiresAtMs
+            )
+            val expectedCardTxSha = MeshWireValidator.sha256Hex(cardTx.toByteArray(StandardCharsets.UTF_8))
+            computedCardTxShaList.add(expectedCardTxSha)
+
+            if (shouldVerifyCardSig) {
+                if (cardHubId.isEmpty()) {
+                    throw SecurityException("Approval card '$approvalId' missing hub_id for desktop v1 signature verification")
+                }
+                val cardPkBytes = MeshWireValidator.decodeHexOrNull(cardDesktopPkHex, 32)
+                    ?: throw SecurityException("Approval card '$approvalId' missing or malformed 32-byte desktop_public_key_hex")
+                if (expectedDesktopPkBytes != null &&
+                    !MeshWireValidator.constantTimeEquals(cardPkBytes, expectedDesktopPkBytes)
+                ) {
+                    throw SecurityException("Approval card '$approvalId' desktop_public_key_hex diverged from enrolled desktop key")
+                }
+                val verifyKey = expectedDesktopPkBytes ?: cardPkBytes
+                if (cardTxSha.isNotEmpty() &&
+                    !MeshWireValidator.constantTimeHexEquals(cardTxSha, expectedCardTxSha)
+                ) {
+                    throw SecurityException("Approval card '$approvalId' card_transcript_sha256 mismatch against canonical desktop v1 transcript")
+                }
+                val sigBytes = MeshWireValidator.decodeHexOrNull(cardSigHex, 64)
+                    ?: throw SecurityException("Approval card '$approvalId' missing or malformed 64-byte desktop_signature_hex")
+                if (!MeshWireValidator.verifyEd25519Signature(
+                        publicKey32 = verifyKey,
+                        messageUtf8 = cardTx.toByteArray(StandardCharsets.UTF_8),
+                        signature64 = sigBytes
+                    )
+                ) {
+                    throw SecurityException("Approval card '$approvalId' failed desktop Ed25519 v1 signature verification")
+                }
+            }
+
             MeshRemoteApprovalCard(
                 approvalId = approvalId,
                 toolName = toolName,
-                riskLabel = c.firstNonBlankString("risk_label", "riskLabel") ?: "[review]",
-                summary = c.firstString("summary") ?: "",
-                diffOrPreview = c.firstString("diff_or_preview", "diffOrPreview") ?: "",
+                riskLabel = riskLabel,
+                summary = summary,
+                diffOrPreview = diffOrPreview,
                 payloadSha256 = payloadSha256,
                 biometricChallengeNonce = challengeNonce,
-                createdAtMs = c.firstLong("created_at_ms", "createdAtMs", defaultValue = 0L),
-                expiresAtMs = c.firstLong("expires_at_ms", "expiresAtMs", defaultValue = 0L)
+                createdAtMs = createdAtMs,
+                expiresAtMs = expiresAtMs,
+                hubId = cardHubId,
+                toctouMode = toctouMode,
+                desktopPublicKeyHex = cardDesktopPkHex,
+                cardTranscriptSha256 = expectedCardTxSha,
+                desktopSignatureHex = cardSigHex,
+                isPreviewFixture = false
             )
+        }
+
+        val shouldVerifyEnvelopeSig = (expectedDesktopPkBytes != null &&
+            !expectedDeviceId.isNullOrBlank() &&
+            expectedRequestTimestampMs != null) ||
+            envelopeSigHex.isNotEmpty() ||
+            envelopeTxSha.isNotEmpty()
+
+        if (shouldVerifyEnvelopeSig) {
+            if (envelopeHubId.isEmpty()) {
+                throw SecurityException("Poll approvals envelope missing hub_id for desktop v1 signature verification")
+            }
+            val envPkBytes = MeshWireValidator.decodeHexOrNull(envelopeDesktopPkHex, 32)
+                ?: throw SecurityException("Poll approvals envelope missing or malformed 32-byte desktop_public_key_hex")
+            if (expectedDesktopPkBytes != null &&
+                !MeshWireValidator.constantTimeEquals(envPkBytes, expectedDesktopPkBytes)
+            ) {
+                throw SecurityException("Poll approvals envelope desktop_public_key_hex diverged from enrolled desktop key")
+            }
+            val devId = expectedDeviceId?.trim()?.takeIf { it.isNotEmpty() }
+                ?: root.firstNonBlankString("device_id", "deviceId")?.trim()
+                ?: throw SecurityException("Poll approvals envelope verification requires device_id")
+            val reqTsMs = expectedRequestTimestampMs
+                ?: root.firstNullableLong("request_timestamp_ms", "requestTimestampMs", "timestamp_ms")
+                ?: throw SecurityException("Poll approvals envelope verification requires requestTimestampMs")
+            val cardsDigestLower = MeshWireValidator.computeApprovalCardsDigestSha256(computedCardTxShaList)
+            val listTx = MeshWireValidator.buildPollApprovalsListTranscriptV1(
+                hubId = envelopeHubId,
+                deviceId = devId,
+                requestTimestampMs = reqTsMs,
+                cardsDigestSha256 = cardsDigestLower
+            )
+            val expectedListTxSha = MeshWireValidator.sha256Hex(listTx.toByteArray(StandardCharsets.UTF_8))
+            if (envelopeTxSha.isNotEmpty() &&
+                !MeshWireValidator.constantTimeHexEquals(envelopeTxSha, expectedListTxSha)
+            ) {
+                throw SecurityException("Poll approvals envelope approvals_transcript_sha256 mismatch against canonical desktop v1 transcript")
+            }
+            val envSigBytes = MeshWireValidator.decodeHexOrNull(envelopeSigHex, 64)
+                ?: throw SecurityException("Poll approvals envelope missing or malformed 64-byte desktop_signature_hex")
+            val verifyKey = expectedDesktopPkBytes ?: envPkBytes
+            if (!MeshWireValidator.verifyEd25519Signature(
+                    publicKey32 = verifyKey,
+                    messageUtf8 = listTx.toByteArray(StandardCharsets.UTF_8),
+                    signature64 = envSigBytes
+                )
+            ) {
+                throw SecurityException("Poll approvals envelope failed desktop Ed25519 v1 signature verification")
+            }
         }
 
         return MeshPollApprovalsEnvelope(
             approvals = cards,
             count = declaredCount,
-            cloudBytesSent = cloudBytes
+            cloudBytesSent = cloudBytes,
+            hubId = envelopeHubId,
+            desktopPublicKeyHex = envelopeDesktopPkHex,
+            approvalsTranscriptSha256 = envelopeTxSha,
+            desktopSignatureHex = envelopeSigHex
         )
     }
 
@@ -3735,7 +4173,11 @@ object SelfwareJsonParser {
         approvalExpiresAtUnixMs: Long? = null,
         approvalCreatedAtUnixMs: Long? = null,
         nowUnixMs: Long = System.currentTimeMillis(),
-        maxDecidedAtSkewMs: Long = MeshDecideAckEnvelope.DEFAULT_MAX_DECIDED_AT_SKEW_MS
+        maxDecidedAtSkewMs: Long = MeshDecideAckEnvelope.DEFAULT_MAX_DECIDED_AT_SKEW_MS,
+        expectedDesktopPubkeyHex: String? = null,
+        expectedDeviceId: String? = null,
+        expectedChallengeNonce: String? = null,
+        requireDesktopSignature: Boolean = true
     ): MeshDecideAckEnvelope = parseAndVerifyMeshDecisionServerAck(
         json = json,
         expectedApprovalId = expectedApprovalId,
@@ -3744,7 +4186,11 @@ object SelfwareJsonParser {
         approvalExpiresAtUnixMs = approvalExpiresAtUnixMs,
         approvalCreatedAtUnixMs = approvalCreatedAtUnixMs,
         nowUnixMs = nowUnixMs,
-        maxDecidedAtSkewMs = maxDecidedAtSkewMs
+        maxDecidedAtSkewMs = maxDecidedAtSkewMs,
+        expectedDesktopPubkeyHex = expectedDesktopPubkeyHex,
+        expectedDeviceId = expectedDeviceId,
+        expectedChallengeNonce = expectedChallengeNonce,
+        requireDesktopSignature = requireDesktopSignature
     )
 
     fun parseAndVerifyMeshDecisionServerAck(
@@ -3755,12 +4201,13 @@ object SelfwareJsonParser {
         approvalExpiresAtUnixMs: Long? = null,
         approvalCreatedAtUnixMs: Long? = null,
         nowUnixMs: Long = System.currentTimeMillis(),
-        maxDecidedAtSkewMs: Long = MeshDecideAckEnvelope.DEFAULT_MAX_DECIDED_AT_SKEW_MS
+        maxDecidedAtSkewMs: Long = MeshDecideAckEnvelope.DEFAULT_MAX_DECIDED_AT_SKEW_MS,
+        expectedDesktopPubkeyHex: String? = null,
+        expectedDeviceId: String? = null,
+        expectedChallengeNonce: String? = null,
+        requireDesktopSignature: Boolean = true
     ): MeshDecisionServerAck {
-        when (requestedDecision.trim().lowercase(Locale.US)) {
-            "once", "approve_once", "deny", "reject" -> Unit
-            else -> throw IllegalArgumentException("Unsupported remote approval decision '$requestedDecision'")
-        }
+        val canonicalRequested = MeshWireValidator.normalizeCanonicalApprovalDecision(requestedDecision)
         val root = JSONObject(json)
         val status = root.firstNonBlankString("status")
             ?: throw IllegalStateException("Desktop decision response missing 'status'")
@@ -3770,10 +4217,11 @@ object SelfwareJsonParser {
         }
         val approvalId = root.firstNonBlankString("approval_id", "approvalId")
             ?: throw IllegalStateException("Desktop decision ack missing approval_id")
-        val decision = root.firstNonBlankString("decision")?.lowercase(Locale.US)
+        val rawDecision = root.firstNonBlankString("decision")
             ?: throw IllegalStateException("Desktop decision ack missing decision")
+        val decision = MeshWireValidator.normalizeCanonicalApprovalDecision(rawDecision)
         val permissionAnswer = root.firstNonBlankString("permission_answer", "permissionAnswer")
-            ?.lowercase(Locale.US)
+            ?.let { MeshWireValidator.normalizeCanonicalApprovalDecision(it) }
             ?: decision
         val payloadSha = root.firstNonBlankString("payload_sha256", "payloadSha256")?.lowercase(Locale.US)
             ?: throw IllegalStateException("Desktop decision ack missing payload_sha256")
@@ -3787,9 +4235,106 @@ object SelfwareJsonParser {
         val hwAttested = root.firstNullableBool("hardware_attestation_verified", "hardwareAttestationVerified") ?: false
         val bioVerified = root.firstNullableBool("biometric_verified", "biometricVerified") ?: hwAttested
         val toctouVerified = root.firstNullableBool("toctou_verified", "toctouVerified") ?: false
-        val decidedAtUnixMs = root.firstNullableLong("decided_at_unix_ms", "decided_at_ms", "decidedAtUnixMs", "decidedAtMs")
+        val commitTimestampMs = root.firstNullableLong("server_commit_timestamp_ms", "serverCommitTimestampMs")
+        val decidedAtUnixMs = root.firstNullableLong(
+            "decided_at_unix_ms",
+            "decided_at_ms",
+            "decidedAtUnixMs",
+            "decidedAtMs",
+            "server_commit_timestamp_ms",
+            "serverCommitTimestampMs"
+        )
         val expiresAtUnixMs = root.firstNullableLong("expires_at_unix_ms", "expires_at_ms", "expiresAtUnixMs", "expiresAtMs")
         val receipt = root.firstNonBlankString("receipt")
+
+        val expectedDesktopPkBytes = expectedDesktopPubkeyHex?.trim()?.takeIf { it.isNotEmpty() }?.let { hex ->
+            MeshWireValidator.decodeHexOrNull(hex, 32)
+                ?: throw SecurityException("Malformed pinned expectedDesktopPubkeyHex")
+        }
+        val ackHubId = root.firstNonBlankString("hub_id", "hubId")?.trim().orEmpty()
+        val ackDesktopPkHex = root.firstNonBlankString("desktop_public_key_hex", "desktopPublicKeyHex")
+            ?.trim()
+            ?.lowercase(Locale.US)
+            .orEmpty()
+        val ackDeviceId = root.firstNonBlankString("decided_by_device_id", "decidedByDeviceId", "device_id", "deviceId")
+            ?.trim()
+            .orEmpty()
+        val ackNonce = root.firstNonBlankString("biometric_challenge_nonce", "biometricChallengeNonce", "server_nonce")
+            ?.trim()
+            ?.lowercase(Locale.US)
+            .orEmpty()
+        val ackTxSha = root.firstNonBlankString("ack_transcript_sha256", "ackTranscriptSha256")
+            ?.trim()
+            ?.lowercase(Locale.US)
+            .orEmpty()
+        val ackSigHex = root.firstNonBlankString("desktop_signature_hex", "desktopSignatureHex")
+            ?.trim()
+            ?.lowercase(Locale.US)
+            .orEmpty()
+
+        val shouldVerifySig = requireDesktopSignature ||
+            expectedDesktopPkBytes != null ||
+            ackSigHex.isNotEmpty() ||
+            ackDesktopPkHex.isNotEmpty() ||
+            ackTxSha.isNotEmpty()
+
+        if (shouldVerifySig) {
+            if (ackHubId.isEmpty()) {
+                throw SecurityException("Desktop decide ack missing hub_id for v1 signature verification")
+            }
+            val ackPkBytes = MeshWireValidator.decodeHexOrNull(ackDesktopPkHex, 32)
+                ?: throw SecurityException("Desktop decide ack missing or malformed 32-byte desktop_public_key_hex")
+            if (expectedDesktopPkBytes != null &&
+                !MeshWireValidator.constantTimeEquals(ackPkBytes, expectedDesktopPkBytes)
+            ) {
+                throw SecurityException("Desktop decide ack desktop_public_key_hex diverged from enrolled desktop key")
+            }
+            if (ackDeviceId.isEmpty()) {
+                throw SecurityException("Desktop decide ack missing decided_by_device_id for v1 signature verification")
+            }
+            if (!expectedDeviceId.isNullOrBlank() && ackDeviceId != expectedDeviceId.trim()) {
+                throw SecurityException("Desktop decide ack decided_by_device_id '$ackDeviceId' != expected '${expectedDeviceId.trim()}'")
+            }
+            if (ackNonce.isEmpty()) {
+                throw SecurityException("Desktop decide ack missing biometric_challenge_nonce for v1 signature verification")
+            }
+            if (!expectedChallengeNonce.isNullOrBlank() &&
+                !MeshWireValidator.constantTimeHexEquals(ackNonce, expectedChallengeNonce)
+            ) {
+                throw SecurityException("Desktop decide ack biometric_challenge_nonce diverged from approval card nonce")
+            }
+            val serverCommitTs = commitTimestampMs
+                ?: throw SecurityException("Desktop decide ack missing server_commit_timestamp_ms for v1 signature verification")
+            if (serverCommitTs <= 0L) {
+                throw SecurityException("Desktop decide ack contained invalid server_commit_timestamp_ms ($serverCommitTs)")
+            }
+            val ackTx = MeshWireValidator.buildApprovalDecideAckTranscriptV1(
+                hubId = ackHubId,
+                approvalId = approvalId,
+                deviceId = ackDeviceId,
+                decision = decision,
+                payloadSha256 = payloadSha,
+                biometricChallengeNonce = ackNonce,
+                serverCommitTimestampMs = serverCommitTs
+            )
+            val expectedAckTxSha = MeshWireValidator.sha256Hex(ackTx.toByteArray(StandardCharsets.UTF_8))
+            if (ackTxSha.isNotEmpty() &&
+                !MeshWireValidator.constantTimeHexEquals(ackTxSha, expectedAckTxSha)
+            ) {
+                throw SecurityException("Desktop decide ack ack_transcript_sha256 mismatch against canonical desktop v1 transcript")
+            }
+            val sigBytes = MeshWireValidator.decodeHexOrNull(ackSigHex, 64)
+                ?: throw SecurityException("Desktop decide ack missing or malformed 64-byte desktop_signature_hex")
+            val verifyKey = expectedDesktopPkBytes ?: ackPkBytes
+            if (!MeshWireValidator.verifyEd25519Signature(
+                    publicKey32 = verifyKey,
+                    messageUtf8 = ackTx.toByteArray(StandardCharsets.UTF_8),
+                    signature64 = sigBytes
+                )
+            ) {
+                throw SecurityException("Desktop decide ack failed desktop Ed25519 v1 signature verification")
+            }
+        }
 
         val envelope = MeshDecideAckEnvelope(
             status = status,
@@ -3809,7 +4354,7 @@ object SelfwareJsonParser {
         return envelope.verifyForCommit(
             expectedApprovalId = expectedApprovalId,
             expectedPayloadSha256 = expectedPayloadSha256,
-            requestedDecision = requestedDecision,
+            requestedDecision = canonicalRequested,
             approvalExpiresAtUnixMs = approvalExpiresAtUnixMs,
             approvalCreatedAtUnixMs = approvalCreatedAtUnixMs,
             nowUnixMs = nowUnixMs,

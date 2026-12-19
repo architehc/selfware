@@ -126,62 +126,6 @@ pub(crate) fn teardown_fallback_reason(
     })
 }
 
-fn sync_event_log_file_with<FSync>(path: &std::path::Path, sync_fn: FSync) -> std::io::Result<()>
-where
-    FSync: FnOnce(&std::fs::File) -> std::io::Result<()>,
-{
-    let meta = std::fs::symlink_metadata(path)?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!(
-                "refusing to sync symlink or non-regular lifecycle event log {}",
-                path.display()
-            ),
-        ));
-    }
-    let mut opts = std::fs::OpenOptions::new();
-    opts.append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        opts.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    let file = opts.open(path)?;
-    let file_meta = file.metadata()?;
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if file_meta.file_attributes()
-            & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
-            != 0
-        {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!(
-                    "refusing to sync reparse-point lifecycle event log {}",
-                    path.display()
-                ),
-            ));
-        }
-    }
-    if !file_meta.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!(
-                "refusing to sync non-regular lifecycle event log {}",
-                path.display()
-            ),
-        ));
-    }
-    sync_fn(&file)
-}
-
 /// A failure caused by a clock running out (the run's own timeout, the wall
 /// budget, or the per-call time cap), as opposed to any other failure.
 /// Typed causes only.
@@ -532,8 +476,9 @@ impl Agent {
                     ));
                 }
                 if persistence_err.is_none() && wrote_done {
-                    if let Some(log_path) = self.event_log.path() {
-                        if let Err(err) = sync_event_log_file_with(log_path, sync_fn) {
+                    if let Some(log_path) = self.event_log.path().map(std::path::Path::to_path_buf)
+                    {
+                        if let Err(err) = self.event_log.try_sync_data_with(sync_fn) {
                             persistence_err = Some(anyhow::Error::new(err).context(format!(
                                 "task lifecycle ({id}) failed to sync terminal EventLog {}",
                                 log_path.display()
@@ -603,13 +548,13 @@ impl Agent {
             }
         }
         if persistence_err.is_none() {
-            if let Some(log_path) = self.event_log.path() {
+            if let Some(log_path) = self.event_log.path().map(std::path::Path::to_path_buf) {
                 let id = self
                     .task_lifecycle
                     .as_ref()
                     .map(|t| t.id().to_string())
                     .unwrap_or_else(|| "unknown".to_string());
-                if let Err(err) = sync_event_log_file_with(log_path, sync_fn) {
+                if let Err(err) = self.event_log.try_sync_data_with(sync_fn) {
                     persistence_err = Some(anyhow::Error::new(err).context(format!(
                         "task lifecycle ({id}) failed to sync terminal EventLog {}",
                         log_path.display()
@@ -1234,5 +1179,43 @@ mod resume_log_error_tests {
                 && rendered.contains("injected terminal EventLog sync_data failure"),
             "unexpected error: {rendered}"
         );
+        assert!(
+            agent_fail.event_log.is_persistence_degraded(),
+            "sync_data() failure must latch EventLog::is_persistence_degraded"
+        );
+        assert_eq!(agent_fail.event_log.write_failures(), 1);
+        assert!(
+            agent_fail
+                .event_log
+                .last_write_error()
+                .as_deref()
+                .is_some_and(|e| e.contains("injected terminal EventLog sync_data failure")),
+            "last_write_error must capture sync_data failure: {:?}",
+            agent_fail.event_log.last_write_error()
+        );
+        assert!(
+            agent_fail.event_log.read_all_strict().is_err(),
+            "degraded EventLog after sync_data failure must fail read_all_strict closed"
+        );
+
+        #[cfg(unix)]
+        {
+            let real_dir = dir.path().join("real_sync_dir");
+            std::fs::create_dir_all(&real_dir).unwrap();
+            let real_log = real_dir.join("events.jsonl");
+            std::fs::write(&real_log, "{}\n").unwrap();
+            let link_dir = dir.path().join("symlink_sync_dir");
+            std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+            let symlinked_parent_log = EventLog::at(link_dir.join("events.jsonl"));
+            let sym_err = symlinked_parent_log
+                .try_sync_data_with(|f| f.sync_data())
+                .expect_err("try_sync_data_with must reject symlinked parent directory");
+            assert!(
+                sym_err.to_string().contains("symlink"),
+                "expected symlink ancestor error, got: {sym_err}"
+            );
+            assert!(symlinked_parent_log.is_persistence_degraded());
+            assert_eq!(symlinked_parent_log.write_failures(), 1);
+        }
     }
 }

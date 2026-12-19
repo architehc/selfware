@@ -170,6 +170,10 @@ import design.selfware.substrate.bridge.RenderedAppState
 import design.selfware.substrate.bridge.SelfwareCoreJni
 import design.selfware.substrate.bridge.SelfwarePersonaFallback
 import design.selfware.substrate.bridge.SelfwareSubstrateClient
+import design.selfware.substrate.bridge.AndroidJobSchedulerWorkDriver
+import design.selfware.substrate.bridge.SovereignBackgroundDeviceSnapshot
+import design.selfware.substrate.bridge.SovereignBackgroundPolicyEngine
+import design.selfware.substrate.bridge.SovereignBackgroundScheduler
 import design.selfware.substrate.bridge.SovereignLanChannelValidator
 import design.selfware.substrate.bridge.StrongBoxKeystoreManager
 import design.selfware.substrate.bridge.VaultSecurityPayload
@@ -178,7 +182,10 @@ import design.selfware.substrate.bridge.VisionContextDigest
 import design.selfware.substrate.bridge.VoiceClarificationPayload
 import design.selfware.substrate.peripherals.AndroidPeripheralBridge
 import design.selfware.substrate.ui.AmbientCurveBackdrop
+import design.selfware.substrate.ui.AllPinnedModelCatalog
 import design.selfware.substrate.ui.AndroidBiometricGateManager
+import design.selfware.substrate.ui.BiometricGateAuthenticating
+import design.selfware.substrate.ui.ExecutionMode
 import design.selfware.substrate.ui.AutomationDataflowStudioScreen
 import design.selfware.substrate.ui.ChainExecutionTimelineCard
 import design.selfware.substrate.ui.ClarificationSheet
@@ -278,10 +285,21 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
+import java.io.InputStream
+import java.nio.channels.FileChannel
 import java.nio.charset.StandardCharsets
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.StandardCopyOption
+import java.nio.file.StandardOpenOption
+import java.security.MessageDigest
 import java.util.Locale
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
 import kotlin.math.max
 
 class MainActivity : FragmentActivity(), ComponentCallbacks2 {
@@ -324,6 +342,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
     private var clientInitError by mutableStateOf<String?>(null)
     private var lastOperationSucceeded by mutableStateOf(false)
     private var lastOperationFailed by mutableStateOf(false)
+    private var lastOperationCancelled by mutableStateOf(false)
     private var thermalLevel by mutableStateOf(MobileThermalLevel.UNMEASURED)
     private var reduceMotionEnabled by mutableStateOf(false)
     private var ledger by mutableStateOf(defaultEmptyLedger())
@@ -332,6 +351,9 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
     private var pairedLanEndpoint by mutableStateOf<String?>(null)
     private var livePendingApprovals by mutableStateOf<List<MobilePendingApproval>>(emptyList())
     private var controlPreviewSandboxMode by mutableStateOf(false)
+    private var selectedExecutionMode by mutableStateOf(ExecutionMode.ASK_FIRST)
+    private var readAloudEnabled by mutableStateOf(false)
+    internal var biometricGateOverrideForTest: BiometricGateAuthenticating? = null
     private var activePersona by mutableStateOf(SelfwarePersonaFallback.DEFAULT_PERSONA)
     private var personaProfiles by mutableStateOf(SelfwarePersonaFallback.profiles)
     private var activePeripheral by mutableStateOf<String?>(null)
@@ -436,6 +458,64 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
         }
     }
 
+    private val blePermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { grants ->
+        val allGranted = grants.isNotEmpty() && grants.values.all { it }
+        statusMessage = if (allGranted) {
+            "Local BLE GATT permissions granted (neverForLocation, 0 B location access)."
+        } else {
+            "Local BLE GATT runtime permission not granted (neverForLocation)."
+        }
+        deviceConditionBridge.refresh()
+    }
+
+    internal fun requestBlePermissionsIfNeeded(): Boolean {
+        val perms = AndroidPeripheralBridge.requiredBleRuntimePermissions()
+        if (perms.isEmpty()) {
+            statusMessage =
+                "Unbonded BLE scan unavailable on API < 31 under zero-location privacy policy (requires Android 12+)."
+            return false
+        }
+        val missing = perms.filter {
+            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+        }
+        if (missing.isEmpty()) return true
+        blePermissionLauncher.launch(missing.toTypedArray())
+        return false
+    }
+
+    private fun speakIfReadAloudEnabled(reply: String) {
+        if (readAloudEnabled) {
+            voiceGuide.speakLocalReply(reply)
+        } else if (voiceGuide.captureMode.value == VoiceCaptureMode.HANDS_FREE) {
+            rearmHandsFreeListeningIfEligible()
+        }
+    }
+
+    private fun speakProgressIfReadAloudEnabled(status: String, maxWords: Int = 24) {
+        if (readAloudEnabled) {
+            voiceGuide.speakBackgroundProgress(status, maxWords = maxWords)
+        }
+    }
+
+    private fun rearmHandsFreeListeningIfEligible() {
+        if (voiceGuide.captureMode.value != VoiceCaptureMode.HANDS_FREE) return
+        if (isMorphing || isFinishing || isDestroyed) return
+        val hasMic = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        if (hasMic) {
+            runOnUiThread {
+                if (!isMorphing && !isFinishing && !isDestroyed &&
+                    voiceGuide.captureMode.value == VoiceCaptureMode.HANDS_FREE &&
+                    voiceGuide.state.value is VoiceGuideState.Idle
+                ) {
+                    voiceGuide.startListening(mode = VoiceCaptureMode.HANDS_FREE)
+                }
+            }
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.auto(
@@ -449,16 +529,20 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
         )
         super.onCreate(savedInstanceState)
 
-        modelsDir = File(noBackupFilesDir, "models").apply { mkdirs() }
-        stageBundledModelsFromAssetsIfPresent(modelsDir)
-        vaultDir = File(noBackupFilesDir, "vault").apply { mkdirs() }
+        modelsDir = File(noBackupFilesDir, "models")
+        vaultDir = File(noBackupFilesDir, "vault")
         keystoreManager = StrongBoxKeystoreManager(this)
         biometricGateManager = AndroidBiometricGateManager(this, keystoreManager)
         strongBoxBacked = keystoreManager.isStrongBoxSupportedByDevice
         reduceMotionEnabled = readSystemReduceMotion()
+        restoreSavedUiState(savedInstanceState)
 
         voiceGuide = VoiceGuideManager(this) { transcript ->
             handleInstruction(transcript)
+        }.also { mgr ->
+            mgr.onTurnSpeechCompleted = {
+                rearmHandsFreeListeningIfEligible()
+            }
         }
 
         offlineSpeechRecognizer = AndroidOfflineSpeechRecognizer(
@@ -510,10 +594,58 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
         }
 
         applyControlPreviewIntent(intent)
-        initializeClient(PrivacyMode.SOVEREIGN_DEVICE_ONLY)
-        applyTestSeedIntent(intent)
-        handleInboundShareIntent(intent)
-        refreshJepaSuggestions()
+        val launchIntent = intent
+        val requestedHardenedModelsOnStart =
+            launchIntent?.getBooleanExtra(EXTRA_OPEN_MODELS_SHEET, false) == true
+        val requestedHardenedPrivacyOnStart =
+            launchIntent?.getBooleanExtra(EXTRA_OPEN_PRIVACY_SHEET, false) == true
+        lifecycleScope.launch(Dispatchers.IO) {
+            modelsDir.mkdirs()
+            vaultDir.mkdirs()
+            stageBundledModelsFromAssetsIfPresent(modelsDir)
+            runCatching {
+                val bgDriver = AndroidJobSchedulerWorkDriver(applicationContext)
+                val bgScheduler = SovereignBackgroundScheduler(driver = bgDriver)
+                bgScheduler.reconcileAndEnqueue(
+                    blueprints = SovereignBackgroundPolicyEngine.canonicalStarterBlueprints(),
+                    snapshot = SovereignBackgroundDeviceSnapshot.nominalFlagship()
+                )
+            }
+            val initResult = clientInitMutex.withLock {
+                runCatching {
+                    ensureClientForModeLocked(
+                        mode = PrivacyMode.SOVEREIGN_DEVICE_ONLY,
+                        forceAirGapLocked = true
+                    )
+                }
+            }
+            initResult.onSuccess {
+                refreshFromCore()
+                loadLocalModels()
+                withContext(Dispatchers.Main) {
+                    applyTestSeedIntent(launchIntent)
+                    handleInboundShareIntent(launchIntent)
+                    refreshJepaSuggestions()
+                    if (requestedHardenedModelsOnStart) {
+                        evaluateLiveModelCompatibility()
+                    }
+                    if (requestedHardenedPrivacyOnStart) {
+                        verifyPrivacyAirlock()
+                    }
+                }
+            }.onFailure { err ->
+                withContext(Dispatchers.Main) {
+                    lastOperationFailed = true
+                    clientInitError = err.message ?: err.javaClass.simpleName
+                    statusMessage = resolveSubstrateUnavailableMessage(
+                        jniLoaded = SelfwareCoreJni.isLoaded,
+                        jniLoadError = SelfwareCoreJni.loadError,
+                        clientInitError = clientInitError
+                    )
+                    applyTestSeedIntent(launchIntent)
+                }
+            }
+        }
         if (intent?.getBooleanExtra(EXTRA_OPEN_HEALTH_DIAGNOSTICS, false) == true) {
             showHealthDiagnosticsSheet = true
         }
@@ -622,7 +754,8 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                                 }
                             },
                             modifier = Modifier.fillMaxSize(),
-                            trimResetTrigger = healthTrimResetGeneration
+                            trimResetTrigger = healthTrimResetGeneration,
+                            biometricGate = biometricGateOverrideForTest ?: biometricGateManager
                         )
                     }
                     val customizingBundle = activeApp
@@ -636,8 +769,8 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                         ) {
                             CustomizeAppSheet(
                                 bundle = customizingBundle,
-                                onApplyPatchJson = { appId, patchJson ->
-                                    applyDirectCustomization(appId, patchJson)
+                                onApplyPatchJsonSuspend = { appId, patchJson ->
+                                    applyDirectCustomizationSuspend(appId, patchJson)
                                 },
                                 onRollback = { appId -> rollbackApp(appId) },
                                 onClose = { showCustomizeAppSheet = false },
@@ -784,7 +917,11 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                         SovereignFlowyLoadingGalleryScreen(
                             initialSelectedStyle = previewLoadingCanvasStyle,
                             reduceMotion = reduceMotionEnabled || isThermalThrottled,
-                            zeroEgressVerified = airGapHardLock && ledger.cloudBytesSent == 0L,
+                            zeroEgressVerified = isMeasuredZeroCloudEgress(
+                                airGapHardLock = airGapHardLock,
+                                ledgerMeasuredFromCore = ledgerMeasuredFromCore,
+                                ledger = ledger
+                            ),
                             measuredLoadedMiB = modelHydrationLoadedMiB,
                             measuredTotalMiB = modelHydrationTotalMiB,
                             onClose = {
@@ -817,6 +954,9 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                     }
                     if (showSingularityJourneySheet) {
                         SovereignSingularityJourneySheet(
+                            client = client,
+                            airGapHardLock = airGapHardLock,
+                            ledgerMeasuredFromCore = ledgerMeasuredFromCore,
                             reduceMotion = isThermalThrottled,
                             onClose = { showSingularityJourneySheet = false }
                         )
@@ -844,6 +984,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                                 .testTag("sheet_endpoint_enablement")
                         ) {
                             EndpointEnablementStudioScreen(
+                                client = client,
                                 reduceMotion = reduceMotionEnabled || isThermalThrottled,
                                 onClose = { showEndpointEnablementSheet = false }
                             )
@@ -979,13 +1120,16 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                         visible = showControlPlaneSheet,
                         airGapHardLock = airGapHardLock,
                         pairedEndpoint = pairedLanEndpoint,
+                        expectedDesktopPubkeyHex = deviceMeshClient?.activePairedSession?.qrPinnedDesktopPubkeyHex,
+                        expectedDeviceId = deviceMeshClient?.activePairedSession?.deviceId,
                         initialPreviewSandboxMode = controlPreviewSandboxMode,
-                        onClose = { showControlPlaneSheet = false },
-                        initialLiveApprovals = if (livePendingApprovals.isNotEmpty()) {
-                            livePendingApprovals
-                        } else {
-                            listOf(DEFAULT_HARDENED_LIVE_GATE_APPROVAL)
+                        showLocalPreviewSandbox = controlPreviewSandboxMode,
+                        selectedExecutionMode = selectedExecutionMode,
+                        onExecutionModeChanged = { nextMode ->
+                            selectedExecutionMode = nextMode
                         },
+                        onClose = { showControlPlaneSheet = false },
+                        initialLiveApprovals = livePendingApprovals,
                         liveCheckpoints = buildLiveVaultCheckpoints(apps),
                         liveBudget = ControlPlaneBudgetTelemetry(),
                         onPollLiveApprovals = { pollLiveMeshApprovalsSuspend() },
@@ -993,10 +1137,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                             decideLiveMeshApprovalSuspend(approval, decision)
                         },
                         onAbortActiveOperation = {
-                            bumpOpGeneration()
-                            val rc = client?.cancelOperation(0L) ?: -1
-                            isMorphing = false
-                            rc
+                            cancelActiveSynthesisImmediately()
                         },
                         onResumeCheckpoint = { ckpt ->
                             resumeVaultCheckpointSuspend(ckpt)
@@ -1071,10 +1212,14 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                             TrafficStats.getUidTxBytes(Process.myUid())
                         }
                         val activeTransfers = AirGapTransferPolicyController.global.activeCount
+                        val coreMeasuredZero = isMeasuredZeroCloudEgress(
+                            airGapHardLock = airGapHardLock,
+                            ledgerMeasuredFromCore = ledgerMeasuredFromCore,
+                            ledger = ledger
+                        )
                         val honestAirGapZero =
-                            airGapHardLock &&
-                                ledger.cloudBytesSent == 0L &&
-                                liveUidTx >= 0L &&
+                            coreMeasuredZero &&
+                                liveUidTx == 0L &&
                                 activeTransfers == 0
                         Surface(
                             color = SelfwareColors.Canvas,
@@ -1102,12 +1247,17 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                                             color = SelfwareColors.TextPrimary
                                         )
                                         Text(
-                                            text = if (honestAirGapZero) {
-                                                "AIR-GAP 0 B OK · active_transfers=$activeTransfers"
-                                            } else if (liveUidTx < 0L) {
-                                                "TrafficStats UNSUPPORTED · active_transfers=$activeTransfers"
-                                            } else {
-                                                "LAN/UNLOCKED · active_transfers=$activeTransfers"
+                                            text = when {
+                                                honestAirGapZero ->
+                                                    "AIR-GAP 0 B OK · active_transfers=$activeTransfers · Measured 0 B"
+                                                airGapHardLock && liveUidTx > 0L ->
+                                                    "OS EGRESS · ${design.selfware.substrate.ui.formatBytes(liveUidTx)} · active_transfers=$activeTransfers"
+                                                !ledgerMeasuredFromCore || !ledger.cloudBytesMeasured ->
+                                                    "AIR-GAP UNMEASURED · active_transfers=$activeTransfers"
+                                                liveUidTx < 0L ->
+                                                    "TrafficStats UNSUPPORTED · active_transfers=$activeTransfers"
+                                                else ->
+                                                    "LAN/UNLOCKED · active_transfers=$activeTransfers"
                                             },
                                             style = SelfwareTypography.MonoCode,
                                             color = if (honestAirGapZero) {
@@ -1422,10 +1572,49 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
         clearBurnableConfidantUiStateIfActive()
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putString(STATE_EXECUTION_MODE, selectedExecutionMode.name)
+        outState.putBoolean(STATE_READ_ALOUD_ENABLED, readAloudEnabled)
+        outState.putBoolean(STATE_SHOW_CONTROL_PLANE, showControlPlaneSheet)
+        outState.putBoolean(STATE_SHOW_HARDENED_MODELS, showHardenedModelsSheet)
+        outState.putBoolean(STATE_SHOW_HARDENED_PRIVACY, showHardenedPrivacySheet)
+        outState.putBoolean(STATE_SHOW_HEALTH_SHEET, showHealthDiagnosticsSheet)
+        outState.putBoolean(STATE_SHOW_SINGULARITY_SHEET, showSingularityJourneySheet)
+        outState.putBoolean(STATE_SHOW_MODEL_HEALTH_SHEET, showModelHealthSheet)
+        outState.putBoolean(STATE_SHOW_ENDPOINT_STUDIO_SHEET, showEndpointEnablementSheet)
+        outState.putString(STATE_TYPED_INSTRUCTION, typedInstruction)
+        activeStudioRoute?.let { outState.putString(STATE_ACTIVE_STUDIO_ROUTE, it.wireId) }
+    }
+
+    private fun restoreSavedUiState(savedInstanceState: Bundle?) {
+        if (savedInstanceState == null) return
+        savedInstanceState.getString(STATE_EXECUTION_MODE)?.let { raw ->
+            runCatching { ExecutionMode.valueOf(raw) }.getOrNull()?.let { selectedExecutionMode = it }
+        }
+        readAloudEnabled = savedInstanceState.getBoolean(STATE_READ_ALOUD_ENABLED, false)
+        showControlPlaneSheet = savedInstanceState.getBoolean(STATE_SHOW_CONTROL_PLANE, showControlPlaneSheet)
+        showHardenedModelsSheet = savedInstanceState.getBoolean(STATE_SHOW_HARDENED_MODELS, showHardenedModelsSheet)
+        showHardenedPrivacySheet = savedInstanceState.getBoolean(STATE_SHOW_HARDENED_PRIVACY, showHardenedPrivacySheet)
+        showHealthDiagnosticsSheet = savedInstanceState.getBoolean(STATE_SHOW_HEALTH_SHEET, showHealthDiagnosticsSheet)
+        showSingularityJourneySheet = savedInstanceState.getBoolean(STATE_SHOW_SINGULARITY_SHEET, showSingularityJourneySheet)
+        showModelHealthSheet = savedInstanceState.getBoolean(STATE_SHOW_MODEL_HEALTH_SHEET, showModelHealthSheet)
+        showEndpointEnablementSheet = savedInstanceState.getBoolean(STATE_SHOW_ENDPOINT_STUDIO_SHEET, showEndpointEnablementSheet)
+        savedInstanceState.getString(STATE_TYPED_INSTRUCTION)?.let { typedInstruction = it }
+        UnifiedStudioRoute.fromWireId(savedInstanceState.getString(STATE_ACTIVE_STUDIO_ROUTE))?.let {
+            activeStudioRoute = it
+        }
+    }
+
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
-            client?.onLifecycleEvent(MobileLifecycleEvent.MEMORY_WARNING, thermalLevel)
+            val activeClient = client
+            val snapThermal = thermalLevel
+            activeClient?.notifyLifecycleUrgent(MobileLifecycleEvent.MEMORY_WARNING, snapThermal)
+            lifecycleScope.launch(Dispatchers.IO) {
+                runCatching { activeClient?.onLifecycleEvent(MobileLifecycleEvent.MEMORY_WARNING, snapThermal) }
+            }
             clearBurnableConfidantUiStateIfActive()
             healthTrimResetGeneration++
             statusMessage = "Android onTrimMemory($level) triggered; notified Rust core to trim KV cache."
@@ -1445,7 +1634,11 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
         deviceMeshClient = null
         AirGapNetworkController.shared.bindCoreBridge(null)
         closing?.cancelOperation(0L)
-        closing?.close()
+        if (closing != null) {
+            CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+                runCatching { closing.close() }
+            }
+        }
         super.onDestroy()
     }
 
@@ -1854,6 +2047,11 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                     val isVoiceCommandRunning = isMorphing ||
                         voiceState is VoiceGuideState.RoutingIntent ||
                         voiceState is VoiceGuideState.BuildingMicroApp
+                    val measuredZeroEgress = isMeasuredZeroCloudEgress(
+                        airGapHardLock = airGapHardLock,
+                        ledgerMeasuredFromCore = ledgerMeasuredFromCore,
+                        ledger = ledger
+                    )
                     val activeWaitingContext = SovereignLoadingRouter.resolveActiveContext(
                         isHydratingModels = isHydratingModels,
                         isVoiceCommandRunning = isVoiceCommandRunning,
@@ -1865,7 +2063,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                         detailSubtitle = activeWaitingDetail,
                         loadedMiB = modelHydrationLoadedMiB,
                         totalMiB = modelHydrationTotalMiB,
-                        zeroEgressVerified = airGapHardLock && ledger.cloudBytesSent == 0L,
+                        zeroEgressVerified = measuredZeroEgress,
                         isCancellable = isVoiceCommandRunning
                     )
                     val currentChain = activeChainExecution
@@ -1949,7 +2147,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                                             subtitle = morphPrompt.takeIf { it.isNotBlank() }?.let {
                                                 "Morphing \"$it\" strictly on-device (FunctionGemma + LFM3)."
                                             },
-                                            zeroEgressVerified = airGapHardLock && ledger.cloudBytesSent == 0L,
+                                            zeroEgressVerified = measuredZeroEgress,
                                             isCancellable = true
                                         )
                                         SovereignFlowyLoadingScreen(
@@ -1957,7 +2155,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                                             reduceMotion = calmMode,
                                             compact = true,
                                             scrollable = false,
-                                            onCancel = { voiceGuide.cancel() }
+                                            onCancel = { cancelActiveSynthesisImmediately() }
                                         )
                                         Text(
                                             text = "\"$morphPrompt\"",
@@ -1981,7 +2179,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                                     compact = true,
                                     scrollable = false,
                                     onCancel = if (activeWaitingContext.isCancellable) {
-                                        { voiceGuide.cancel() }
+                                        { cancelActiveSynthesisImmediately() }
                                     } else {
                                         null
                                     }
@@ -2114,6 +2312,27 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                                                     )
                                                 },
                                                 modifier = Modifier.testTag("morph_local_vision_attach")
+                                            )
+                                            FilterChip(
+                                                selected = readAloudEnabled,
+                                                onClick = {
+                                                    readAloudEnabled = !readAloudEnabled
+                                                    if (!readAloudEnabled) {
+                                                        voiceGuide.cancel()
+                                                    }
+                                                },
+                                                label = {
+                                                    Text(
+                                                        text = if (readAloudEnabled) {
+                                                            "Read Aloud: ON"
+                                                        } else {
+                                                            "Read Aloud: OFF"
+                                                        },
+                                                        fontFamily = FontFamily.Monospace,
+                                                        fontSize = 11.sp
+                                                    )
+                                                },
+                                                modifier = Modifier.testTag("morph_read_aloud_toggle")
                                             )
                                         }
                                         offlineDictationStatus?.let { sttNote ->
@@ -2759,6 +2978,17 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                 }
 
                 val stackHomeCardBadges = LocalDensity.current.fontScale >= 1.5f
+                val measuredZeroEgressLevel = if (
+                    isMeasuredZeroCloudEgress(
+                        airGapHardLock = airGapHardLock,
+                        ledgerMeasuredFromCore = ledgerMeasuredFromCore,
+                        ledger = ledger
+                    )
+                ) {
+                    HonestStatusLevel.VERIFIED
+                } else {
+                    HonestStatusLevel.INFO
+                }
                 Card(
                     colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel.copy(alpha = 0.95f)),
                     border = BorderStroke(1.dp, accentColor.copy(alpha = 0.40f)),
@@ -2809,11 +3039,11 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                                 )
                             }
                             if (!stackHomeCardBadges) {
-                                HonestStatusBadge(ZERO_BYTES_NBSP, HonestStatusLevel.VERIFIED)
+                                HonestStatusBadge(ZERO_BYTES_NBSP, measuredZeroEgressLevel)
                             }
                         }
                         if (stackHomeCardBadges) {
-                            HonestStatusBadge(ZERO_BYTES_NBSP, HonestStatusLevel.VERIFIED)
+                            HonestStatusBadge(ZERO_BYTES_NBSP, measuredZeroEgressLevel)
                         }
                     }
                 }
@@ -2866,11 +3096,11 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                                 )
                             }
                             if (!stackHomeCardBadges) {
-                                HonestStatusBadge(ZERO_BYTES_NBSP, HonestStatusLevel.VERIFIED)
+                                HonestStatusBadge(ZERO_BYTES_NBSP, measuredZeroEgressLevel)
                             }
                         }
                         if (stackHomeCardBadges) {
-                            HonestStatusBadge(ZERO_BYTES_NBSP, HonestStatusLevel.VERIFIED)
+                            HonestStatusBadge(ZERO_BYTES_NBSP, measuredZeroEgressLevel)
                         }
                     }
                 }
@@ -3194,7 +3424,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                             )
                         }
                         if (!stackHomeCardBadges) {
-                            HonestStatusBadge("0 B WAN", HonestStatusLevel.VERIFIED)
+                            HonestStatusBadge("0 B WAN", measuredZeroEgressLevel)
                         }
                     }
                 }
@@ -3389,7 +3619,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                     },
                     fontFamily = FontFamily.Monospace,
                     fontSize = 11.sp,
-                    color = if (isLocalPcmOnly) HonestStatusLevel.VERIFIED.textColor() else bannerAccentInk,
+                    color = if (isLocalPcmOnly) HonestStatusLevel.PARTIAL.textColor() else bannerAccentInk,
                     modifier = Modifier.weight(1f)
                 )
             }
@@ -3968,6 +4198,13 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
         approval: MobilePendingApproval,
         decision: String
     ): TransactionalDecisionOutcome = withContext(Dispatchers.IO) {
+        if (approval.isFixtureOrPreview) {
+            return@withContext TransactionalDecisionOutcome.keepPendingFailure(
+                approvalId = approval.approvalId,
+                errorCode = "preview_fixture_rejected",
+                errorMessage = "Refused preview/demo fixture approval card at live MainActivity /decide boundary."
+            )
+        }
         val mesh = deviceMeshClient ?: return@withContext TransactionalDecisionOutcome.keepPendingFailure(
             approvalId = approval.approvalId,
             errorCode = "endpoint_unpaired",
@@ -4026,8 +4263,9 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
     /**
      * Stages any pre-bundled FunctionGemma router payloads embedded under `assets/models/`
      * (staged by `scripts/stage_bundled_functiongemma.sh` with `noCompress` in Gradle) into
-     * `noBackupFilesDir/models/` via atomic temp-file rename so Rust `load_models_from_dir`
-     * verifies and loads FunctionGemma on first launch with zero network access.
+     * `noBackupFilesDir/models/` via SHA-256 verified atomic temp-file promotion (`§4.3`):
+     * NEVER deletes an existing verified destination file before the new replacement is
+     * completely written, `fsync`ed, SHA-256 verified, and atomically promoted.
      */
     private fun stageBundledModelsFromAssetsIfPresent(targetDir: File) {
         val allowedNames = setOf(
@@ -4040,27 +4278,29 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
         )
         val entries = runCatching { assets.list("models")?.toList().orEmpty() }.getOrDefault(emptyList())
         if (entries.isEmpty()) return
+        val pinnedShaByFilename = AllPinnedModelCatalog.associate {
+            it.filename to it.expectedSha256.trim().lowercase(Locale.US)
+        }
         for (name in entries) {
             if (name !in allowedNames) continue
             val dst = File(targetDir, name)
+            val expectedSha = pinnedShaByFilename[name]
             val assetSize = runCatching {
                 assets.openFd("models/$name").use { it.length }
             }.getOrDefault(-1L)
-            if (dst.isFile && assetSize > 0L && dst.length() == assetSize) continue
-            val tmp = File(targetDir, ".$name.stage.tmp")
+            if (dst.isFile && assetSize > 0L && dst.length() == assetSize) {
+                if (expectedSha.isNullOrEmpty() || computeRegularFileSha256Hex(dst).equals(expectedSha, ignoreCase = true)) {
+                    continue
+                }
+            }
             runCatching {
                 assets.open("models/$name").use { input ->
-                    tmp.outputStream().use { output ->
-                        input.copyTo(output, bufferSize = 256 * 1024)
-                    }
+                    stageAssetStreamAtomicallyWithSha256(
+                        input = input,
+                        dst = dst,
+                        expectedSha256Hex = expectedSha
+                    )
                 }
-                if (dst.exists()) dst.delete()
-                if (!tmp.renameTo(dst)) {
-                    tmp.copyTo(dst, overwrite = true)
-                    tmp.delete()
-                }
-            }.onFailure {
-                tmp.delete()
             }
         }
     }
@@ -4442,6 +4682,8 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
         activeWorkspaceId?.let { put("active_workspace_id", it) }
         put("installed_app_count", apps.size)
         put("air_gap_hard_lock", airGapHardLock)
+        put("execution_mode", selectedExecutionMode.name.lowercase(Locale.US))
+        put("read_aloud_enabled", readAloudEnabled)
         val isDarkUi = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
             Configuration.UI_MODE_NIGHT_YES
         put("dark_mode", isDarkUi)
@@ -4620,7 +4862,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                         lastOperationFailed = false
                         val msg = "Biometric approval confirmed for '$option' (${proof.hsmPosture}, 0 B cloud)."
                         statusMessage = msg
-                        voiceGuide.speakLocalReply(msg)
+                        speakIfReadAloudEnabled(msg)
                         refreshFromCore()
                     } else {
                         lastOperationSucceeded = false
@@ -4706,7 +4948,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                     lastOperationSucceeded = true
                     lastOperationFailed = false
                     statusMessage = summary
-                    voiceGuide.speakLocalReply("Rolled back chained changes to pre-chain snapshot.")
+                    speakIfReadAloudEnabled("Rolled back chained changes to pre-chain snapshot.")
                 }
             } catch (err: Exception) {
                 val msg = err.message ?: "Atomic chain rollback failed."
@@ -4728,6 +4970,13 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
     ) {
         val trimmed = instruction.trim()
         if (trimmed.isEmpty()) return
+        if (selectedExecutionMode == ExecutionMode.SAFE && isMutatingInstructionInSafeMode(trimmed)) {
+            lastOperationSucceeded = false
+            lastOperationFailed = true
+            statusMessage =
+                "Blocked by ExecutionMode.SAFE (read-only mode): switch Execution Mode to Ask-First or Auto-Edit in Control Plane before mutating apps."
+            return
+        }
         val activeClient = client ?: run {
             lastOperationFailed = true
             statusMessage = resolveSubstrateUnavailableMessage(
@@ -4741,6 +4990,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
         val turnGeneration = bumpOpGeneration()
         lastVoiceTranscript = trimmed
         statusMessage = null
+        lastOperationCancelled = false
         lastOperationFailed = false
         lastOperationSucceeded = false
         isMorphing = true
@@ -4753,7 +5003,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
             activeAppTitle = activeApp?.name
         )
         val speakableAck = PhiPersonaVoiceBridge.formatSpeakableAcknowledgment(ack)
-        voiceGuide.speakBackgroundProgress(speakableAck, maxWords = 24)
+        speakProgressIfReadAloudEnabled(speakableAck, maxWords = 24)
         val currentAppId = activeApp?.appId
         val currentWsId = activeWorkspaceId
         val uxContextJson = buildUxContextJson()
@@ -4828,7 +5078,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                         val refusal = result.abstainedReason
                             ?: result.spokenReply.ifBlank { "Request refused by local safety policy (0 B cloud)." }
                         statusMessage = refusal
-                        voiceGuide.speakLocalReply(refusal)
+                        speakIfReadAloudEnabled(refusal)
                         return@withContext
                     }
 
@@ -4921,7 +5171,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
 
                     val spoken = result.spokenReply.ifEmpty { "Ready." }
                     refreshJepaSuggestions(trimmed)
-                    voiceGuide.speakLocalReply(spoken)
+                    speakIfReadAloudEnabled(spoken)
                 }
             } catch (err: Exception) {
                 withContext(Dispatchers.Main) {
@@ -5075,7 +5325,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                         statusMessage = "Exported encrypted file locally: $path"
                     }
                     result.spokenReply?.takeIf { it.isNotEmpty() }?.let { reply ->
-                        voiceGuide.speakLocalReply(reply)
+                        speakIfReadAloudEnabled(reply)
                     }
                 }
             } catch (err: Exception) {
@@ -5098,50 +5348,72 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
         }
     }
 
-    private fun applyDirectCustomization(appId: String, patchJson: String): String? {
-        if (!isValidMicroAppId(appId)) {
-            val msg = "Invalid Micro-App identifier '$appId'."
-            lastOperationSucceeded = false
-            lastOperationFailed = true
-            statusMessage = msg
-            return msg
+    private suspend fun applyDirectCustomizationSuspend(appId: String, patchJson: String): String? =
+        withContext(Dispatchers.IO) {
+            if (selectedExecutionMode == ExecutionMode.SAFE) {
+                val msg =
+                    "Blocked by ExecutionMode.SAFE (read-only mode): switch Execution Mode to Ask-First or Auto-Edit before customizing."
+                withContext(Dispatchers.Main) {
+                    lastOperationSucceeded = false
+                    lastOperationFailed = true
+                    statusMessage = msg
+                }
+                return@withContext msg
+            }
+            if (!isValidMicroAppId(appId)) {
+                val msg = "Invalid Micro-App identifier '$appId'."
+                withContext(Dispatchers.Main) {
+                    lastOperationSucceeded = false
+                    lastOperationFailed = true
+                    statusMessage = msg
+                }
+                return@withContext msg
+            }
+            val activeClient = client ?: return@withContext "Native Selfware core handle unavailable."
+            try {
+                val resp = activeClient.editMicroAppDirectJson(appId, patchJson)
+                if (!resp.optBoolean("ok", false)) {
+                    val msg = resp.optString("error", "Direct customization failed")
+                    withContext(Dispatchers.Main) {
+                        lastOperationSucceeded = false
+                        lastOperationFailed = true
+                        statusMessage = msg
+                    }
+                    return@withContext msg
+                }
+                val respAppId = resp.optString("app_id", resp.optString("appId", appId))
+                if (!isValidMicroAppId(respAppId) || respAppId != appId) {
+                    val msg = "Direct customization returned mismatched appId '$respAppId' (expected '$appId')."
+                    withContext(Dispatchers.Main) {
+                        lastOperationSucceeded = false
+                        lastOperationFailed = true
+                        statusMessage = msg
+                    }
+                    return@withContext msg
+                }
+                val updated = activeClient.getMicroApp(appId)
+                check(isValidMicroAppId(updated.appId) && updated.appId == appId) {
+                    "Loaded Micro-App '${updated.appId}' did not match '$appId'."
+                }
+                val updatedList = activeClient.listMicroApps()
+                withContext(Dispatchers.Main) {
+                    lastOperationSucceeded = true
+                    lastOperationFailed = false
+                    apps = updatedList
+                    selectApp(updated)
+                    statusMessage = "Customized ${updated.name} -> v${updated.version} (<2ms, 0 B egress)"
+                }
+                null
+            } catch (err: Exception) {
+                val msg = err.message ?: "Direct customization failed"
+                withContext(Dispatchers.Main) {
+                    lastOperationSucceeded = false
+                    lastOperationFailed = true
+                    statusMessage = msg
+                }
+                msg
+            }
         }
-        val activeClient = client ?: return "Native Selfware core handle unavailable."
-        return try {
-            val resp = activeClient.editMicroAppDirectJson(appId, patchJson)
-            if (!resp.optBoolean("ok", false)) {
-                val msg = resp.optString("error", "Direct customization failed")
-                lastOperationSucceeded = false
-                lastOperationFailed = true
-                statusMessage = msg
-                return msg
-            }
-            val respAppId = resp.optString("app_id", resp.optString("appId", appId))
-            if (!isValidMicroAppId(respAppId) || respAppId != appId) {
-                val msg = "Direct customization returned mismatched appId '$respAppId' (expected '$appId')."
-                lastOperationSucceeded = false
-                lastOperationFailed = true
-                statusMessage = msg
-                return msg
-            }
-            val updated = activeClient.getMicroApp(appId)
-            check(isValidMicroAppId(updated.appId) && updated.appId == appId) {
-                "Loaded Micro-App '${updated.appId}' did not match '$appId'."
-            }
-            val updatedList = activeClient.listMicroApps()
-            lastOperationSucceeded = true
-            lastOperationFailed = false
-            apps = updatedList
-            selectApp(updated)
-            statusMessage = "Customized ${updated.name} -> v${updated.version} (<2ms, 0 B egress)"
-            null
-        } catch (err: Exception) {
-            lastOperationSucceeded = false
-            lastOperationFailed = true
-            statusMessage = err.message
-            err.message ?: "Direct customization failed"
-        }
-    }
 
     private fun rollbackApp(appId: String) {
         if (!isValidMicroAppId(appId)) {
@@ -5175,7 +5447,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                     lastOperationFailed = false
                     apps = updatedList
                     selectApp(reverted, bumpGeneration = false)
-                    voiceGuide.speakLocalReply("Rolled back ${reverted.name} to version ${reverted.version}.")
+                    speakIfReadAloudEnabled("Rolled back ${reverted.name} to version ${reverted.version}.")
                 }
             } catch (err: Exception) {
                 withContext(Dispatchers.Main) {
@@ -5343,7 +5615,37 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
         return client
     }
 
+    /**
+     * Cancels active TTS voice output AND native JNI synthesis/operation immediately,
+     * fencing in-flight token callbacks and updating UI to terminal cancelled state.
+     */
+    internal fun cancelActiveSynthesisImmediately(): Int {
+        bumpOpGeneration()
+        voiceGuide.cancel()
+        val activeClient = client
+        val rc = runCatching { activeClient?.cancelOperation(0L) }.getOrNull() ?: -1
+        runCatching { activeClient?.cancelActiveOperation() }
+        isMorphing = false
+        activeWaitingDetail = null
+        morphStreamPreview = ""
+        lastOperationFailed = false
+        lastOperationSucceeded = false
+        lastOperationCancelled = true
+        statusMessage = "Operation cancelled."
+        return rc
+    }
+
     companion object {
+        internal fun isMeasuredZeroCloudEgress(
+            airGapHardLock: Boolean,
+            ledgerMeasuredFromCore: Boolean,
+            ledger: PrivacyLedger
+        ): Boolean =
+            airGapHardLock &&
+                ledgerMeasuredFromCore &&
+                !ledger.isFailClosedBlocked &&
+                ledger.cloudBytesMeasured &&
+                ledger.cloudBytesSent == 0L
         const val SEED_27_WIDGETS_APP_ID = "seed-27-widgets"
         const val EXTRA_OPEN_HEALTH_DIAGNOSTICS = "open_health_diagnostics"
         const val EXTRA_OPEN_INVISIBLE_FORCES = "design.selfware.substrate.EXTRA_OPEN_INVISIBLE_FORCES"
@@ -5365,25 +5667,121 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
         const val EXTRA_OPEN_PRIVACY_SHEET = "selfware_open_privacy_sheet"
         const val EXTRA_OPEN_STUDIO_ROUTE = "open_studio_route"
 
-        private const val HARDENED_GATE_DIFF_PREVIEW = """@@ -41,4 +41,4 @@
--    conn.instanceFollowRedirects = true
--    val hostOk = url.host.endsWith(".local")
-+    conn.instanceFollowRedirects = false // P0 #4 zero-redirect pinned IP
-+    val pinned = SovereignLanChannelValidator.resolveAndPinEndpoint(url)"""
+        private const val STATE_EXECUTION_MODE = "sw_state_execution_mode"
+        private const val STATE_READ_ALOUD_ENABLED = "sw_state_read_aloud_enabled"
+        private const val STATE_SHOW_CONTROL_PLANE = "sw_state_show_control_plane"
+        private const val STATE_SHOW_HARDENED_MODELS = "sw_state_show_hardened_models"
+        private const val STATE_SHOW_HARDENED_PRIVACY = "sw_state_show_hardened_privacy"
+        private const val STATE_SHOW_HEALTH_SHEET = "sw_state_show_health_sheet"
+        private const val STATE_SHOW_SINGULARITY_SHEET = "sw_state_show_singularity_sheet"
+        private const val STATE_SHOW_MODEL_HEALTH_SHEET = "sw_state_show_model_health_sheet"
+        private const val STATE_SHOW_ENDPOINT_STUDIO_SHEET = "sw_state_show_endpoint_studio_sheet"
+        private const val STATE_TYPED_INSTRUCTION = "sw_state_typed_instruction"
+        private const val STATE_ACTIVE_STUDIO_ROUTE = "sw_state_active_studio_route"
 
-        internal val DEFAULT_HARDENED_LIVE_GATE_APPROVAL = MobilePendingApproval(
-            approvalId = "appr_live_gate_01",
-            toolName = "file_edit",
-            riskLabel = "[remote gate · non-sandbox]",
-            summary = "Enforce resolved-IP LAN pinning & hardware-signed approval receipt",
-            diffOrPreview = HARDENED_GATE_DIFF_PREVIEW,
-            payloadSha256 = SovereignLanChannelValidator.computeApprovalPayloadSha256(
-                "file_edit",
-                HARDENED_GATE_DIFF_PREVIEW
-            ),
-            serverNonce = "a9f8e7d6c5b4a3928171615141312110",
-            isLocalPreview = false
-        )
+        internal fun isMutatingInstructionInSafeMode(instruction: String): Boolean {
+            val lower = instruction.trim().lowercase(Locale.US)
+            if (lower.isEmpty()) return false
+            val mutatingPrefixes = listOf(
+                "become ",
+                "build ",
+                "create ",
+                "make ",
+                "add ",
+                "delete ",
+                "remove ",
+                "wipe ",
+                "shred ",
+                "edit ",
+                "modify ",
+                "update ",
+                "change ",
+                "restyle ",
+                "rollback "
+            )
+            return mutatingPrefixes.any { lower.startsWith(it) }
+        }
+
+        internal fun computeRegularFileSha256Hex(file: File): String {
+            val path = file.toPath()
+            check(!Files.isSymbolicLink(path) && Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) {
+                "Refusing to hash non-regular or symlink file: ${file.name}"
+            }
+            val digest = MessageDigest.getInstance("SHA-256")
+            val buf = ByteArray(256 * 1024)
+            Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS).use { input ->
+                while (true) {
+                    val n = input.read(buf)
+                    if (n <= 0) break
+                    digest.update(buf, 0, n)
+                }
+            }
+            return digest.digest().joinToString("") { "%02x".format(it) }
+        }
+
+        /**
+         * Atomically stages [input] into a sibling `.stage-<uuid>.tmp` file, `fsync`s it,
+         * verifies [expectedSha256Hex] when non-blank, and promotes onto [dst] via
+         * `Files.move(..., REPLACE_EXISTING, ATOMIC_MOVE)` — NEVER deleting an existing [dst]
+         * before replacement SHA-256 verification succeeds (`§4.3`).
+         */
+        internal fun stageAssetStreamAtomicallyWithSha256(
+            input: InputStream,
+            dst: File,
+            expectedSha256Hex: String? = null
+        ): String {
+            val parent = dst.parentFile ?: error("Destination '${dst.path}' missing parent directory")
+            parent.mkdirs()
+            val parentPath = parent.toPath()
+            val dstPath = dst.toPath()
+            check(!Files.isSymbolicLink(parentPath) && !Files.isSymbolicLink(dstPath)) {
+                "Refusing symbolic link during bundled model staging: ${dst.name}"
+            }
+            val tmp = File(parent, ".${dst.name}.stage-${UUID.randomUUID()}.tmp")
+            val tmpPath = tmp.toPath()
+            try {
+                val digest = MessageDigest.getInstance("SHA-256")
+                tmp.outputStream().use { out ->
+                    val buf = ByteArray(256 * 1024)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        digest.update(buf, 0, n)
+                        out.write(buf, 0, n)
+                    }
+                    out.flush()
+                }
+                FileChannel.open(tmpPath, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS).use { ch ->
+                    ch.force(true)
+                }
+                val computedSha = digest.digest().joinToString("") { "%02x".format(it) }
+                val expected = expectedSha256Hex?.trim().orEmpty()
+                if (expected.isNotEmpty() && !computedSha.equals(expected, ignoreCase = true)) {
+                    throw SecurityException(
+                        "Staged bundled asset '${dst.name}' SHA-256 mismatch ($computedSha != $expected); existing model preserved."
+                    )
+                }
+                try {
+                    Files.move(
+                        tmpPath,
+                        dstPath,
+                        StandardCopyOption.REPLACE_EXISTING,
+                        StandardCopyOption.ATOMIC_MOVE
+                    )
+                } catch (_: AtomicMoveNotSupportedException) {
+                    Files.move(
+                        tmpPath,
+                        dstPath,
+                        StandardCopyOption.REPLACE_EXISTING
+                    )
+                }
+                return computedSha
+            } finally {
+                if (Files.exists(tmpPath, LinkOption.NOFOLLOW_LINKS)) {
+                    runCatching { Files.deleteIfExists(tmpPath) }
+                }
+            }
+        }
 
         internal fun dispatchUrgentLifecycleJni(
             rawHandle: Long,

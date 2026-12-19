@@ -547,9 +547,10 @@ impl EvolveServer {
             Some(web_dir) => with_web_fallback(router, Path::new(&web_dir)),
             None => router.fallback(embedded_web),
         };
+        let state = Arc::new(self.clone());
         let mut router = router
-            .with_state(Arc::new(self.clone()))
-            .layer(middleware::from_fn(security_headers));
+            .with_state(Arc::clone(&state))
+            .layer(middleware::from_fn_with_state(state, security_headers));
         if self.mesh_hub.is_lan_mesh_enabled() {
             router = router.layer(middleware::from_fn(
                 device_mesh::enforce_lan_surface_isolation,
@@ -584,18 +585,29 @@ impl EvolveServer {
     ) -> Result<()> {
         let address = format!("127.0.0.1:{port}");
         let listener = TcpListener::bind(&address).await?;
-        println!("Evolve workspace listening on http://{address}");
         // The bound port is this session's for as long as it serves; listed
         // by `selfware resources`, released once the listener is dropped.
         let registry = crate::resources::ResourceRegistry::global();
         let bound = listener.local_addr().map(|a| a.port()).unwrap_or(port);
         self.bound_port
             .store(bound, std::sync::atomic::Ordering::Release);
+        println!("Evolve workspace listening on http://127.0.0.1:{bound}");
+        if std::io::IsTerminal::is_terminal(&std::io::stdout()) {
+            println!(
+                "Evolve authenticated panel URL: http://127.0.0.1:{bound}/panel?token={}",
+                self.session_token()
+            );
+        } else {
+            tracing::info!(
+                panel_url = %format!("http://127.0.0.1:{bound}/panel?token=[REDACTED]"),
+                "Evolve workspace ready (bootstrap token redacted outside interactive terminal)"
+            );
+        }
         let entry = match registry.register_owned(
             crate::resources::NewResource::new(
                 crate::resources::ResourceKind::Port,
                 crate::resources::ResourceHandle::Port { port: bound },
-                format!("evolve workspace http://{address}"),
+                format!("evolve workspace http://127.0.0.1:{bound}"),
             )
             .keep(true),
             crate::resources::context::session_owner(),
@@ -900,7 +912,10 @@ fn reject_over_budget(
     Ok(())
 }
 
-async fn workspace_handler(State(server): State<Arc<EvolveServer>>) -> ApiResult<Json<Value>> {
+async fn workspace_handler(
+    headers: HeaderMap,
+    State(server): State<Arc<EvolveServer>>,
+) -> ApiResult<Json<Value>> {
     let graph = server.graph_snapshot().map_err(internal_error)?;
     let context = server.context_summary().map_err(internal_error)?;
     // Editing and grounded review also work before a project has a Git HEAD.
@@ -949,13 +964,12 @@ async fn workspace_handler(State(server): State<Arc<EvolveServer>>) -> ApiResult
         envelope.as_ref(),
     )
     .map_err(internal_error)?;
-    Ok(Json(json!({
+    let mut payload = json!({
         "name": workspace_name,
         "root": server.project_root.to_string_lossy(),
         "model": server.configured_model.as_str(),
         "endpoint_host": server.endpoint_host.as_str(),
         "context_length": server.context_length,
-        "session_token": server.session_token.as_str(),
         "graph_revision": revision,
         "graph": { "nodes": graph.nodes.len(), "edges": graph.edges.len() },
         "context": context_value,
@@ -973,7 +987,13 @@ async fn workspace_handler(State(server): State<Arc<EvolveServer>>) -> ApiResult
             "deletion_preview": true,
             "deletion_execute": false
         }
-    })))
+    });
+    if is_workspace_session_authenticated(&headers, &server) {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("session_token".into(), json!(server.session_token.as_str()));
+        }
+    }
+    Ok(Json(payload))
 }
 
 async fn graph_handler(State(server): State<Arc<EvolveServer>>) -> ApiResult<Json<Value>> {
@@ -4283,25 +4303,168 @@ fn is_allowed_mesh_host(host: Option<&str>) -> bool {
     lower.ends_with(".ts.net") || lower.ends_with(".local") || lower.ends_with(".lan")
 }
 
-async fn security_headers(request: Request, next: Next) -> Response {
-    let host = request
-        .headers()
-        .get("host")
-        .and_then(|value| value.to_str().ok());
-    let host_ok = if device_mesh::is_mesh_api_path(request.uri().path()) {
-        is_allowed_mesh_host(host)
-    } else {
-        is_loopback_host(host)
-    };
-    if !host_ok {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({"error": "loopback host required (DNS-rebinding protection)"})),
-        )
-            .into_response();
+const SESSION_BOOTSTRAP_COOKIE: &str = "selfware_evolve_session";
+
+fn ct_session_token_eq(supplied: &str, expected: &str) -> bool {
+    if expected.is_empty() {
+        return false;
     }
-    let mut response = next.run(request).await;
-    let headers = response.headers_mut();
+    let supplied_digest = Sha256::digest(supplied.as_bytes());
+    let expected_digest = Sha256::digest(expected.as_bytes());
+    let mut diff = u8::from(supplied.len() != expected.len());
+    for (a, b) in supplied_digest.iter().zip(expected_digest.iter()) {
+        diff |= a ^ b;
+    }
+    std::hint::black_box(diff) == 0
+}
+
+fn is_html_bootstrap_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/" | "/index.html"
+            | "/panel"
+            | "/panel/"
+            | "/panel.html"
+            | "/phi"
+            | "/phi/"
+            | "/phi/index.html"
+            | "/phi/scenarios.html"
+            | "/phi/gallery.html"
+            | "/editor.html"
+    )
+}
+
+fn is_same_origin_cookie_request(headers: &HeaderMap, server: &EvolveServer) -> bool {
+    if let Some(sec_site) = headers
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+    {
+        if !matches!(sec_site, "same-origin" | "none") {
+            return false;
+        }
+    }
+    if require_loopback_origin(headers, server).is_err() {
+        return false;
+    }
+    if let Some(origin) = headers
+        .get(axum::http::header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+    {
+        let Some((o_host, o_port)) = parse_loopback_origin_url(origin) else {
+            return false;
+        };
+        if !is_loopback_host(Some(&o_host)) {
+            return false;
+        }
+        if let Some(host_hdr) = headers
+            .get(axum::http::header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+        {
+            if let Some((h_host, h_port)) = parse_loopback_authority(host_hdr) {
+                if !o_host.eq_ignore_ascii_case(&h_host)
+                    || o_port.unwrap_or(80) != h_port.unwrap_or(80)
+                {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn extract_bootstrap_cookie(headers: &HeaderMap) -> Option<&str> {
+    for val in headers.get_all(axum::http::header::COOKIE) {
+        let Ok(raw) = val.to_str() else { continue };
+        for part in raw.split(';') {
+            let trimmed = part.trim();
+            if let Some(rest) = trimmed.strip_prefix(SESSION_BOOTSTRAP_COOKIE) {
+                if let Some(tok) = rest.strip_prefix('=') {
+                    let tok = tok.trim();
+                    if !tok.is_empty() {
+                        return Some(tok);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|auth| {
+            let trimmed = auth.trim();
+            trimmed
+                .strip_prefix("Bearer ")
+                .or_else(|| trimmed.strip_prefix("bearer "))
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn extract_bootstrap_query_token(uri: &axum::http::Uri) -> Option<(String, String)> {
+    let query = uri.query()?;
+    let mut found_token: Option<String> = None;
+    let mut kept_pairs: Vec<&str> = Vec::new();
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (raw_key, raw_val) = match pair.split_once('=') {
+            Some((k, v)) => (k, v),
+            None => (pair, ""),
+        };
+        if raw_key == "token" {
+            let plus_normalized = raw_val.replace('+', " ");
+            let decoded = percent_decode_uri_path(&plus_normalized).unwrap_or_default();
+            found_token = Some(decoded.trim().to_string());
+        } else {
+            kept_pairs.push(pair);
+        }
+    }
+    let token = found_token?;
+    let base_path = if uri.path() == "/phi" {
+        "/phi/"
+    } else {
+        uri.path()
+    };
+    let redirect_location = if kept_pairs.is_empty() {
+        base_path.to_string()
+    } else {
+        format!("{base_path}?{}", kept_pairs.join("&"))
+    };
+    Some((token, redirect_location))
+}
+
+fn is_workspace_session_authenticated(headers: &HeaderMap, server: &EvolveServer) -> bool {
+    let expected = server.session_token();
+    if headers
+        .get(SESSION_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .is_some_and(|tok| ct_session_token_eq(tok, expected))
+    {
+        return true;
+    }
+    if extract_bearer_token(headers).is_some_and(|tok| ct_session_token_eq(tok, expected)) {
+        return true;
+    }
+    if is_same_origin_cookie_request(headers, server)
+        && extract_bootstrap_cookie(headers).is_some_and(|tok| ct_session_token_eq(tok, expected))
+    {
+        return true;
+    }
+    false
+}
+
+fn apply_standard_security_headers(headers: &mut HeaderMap) {
     headers.insert(
         "content-security-policy",
         HeaderValue::from_static(CONTENT_SECURITY_POLICY),
@@ -4317,6 +4480,84 @@ async fn security_headers(request: Request, next: Next) -> Response {
         HeaderValue::from_static("camera=(), microphone=(), geolocation=()"),
     );
     headers.insert("cache-control", HeaderValue::from_static("no-store"));
+}
+
+fn append_bootstrap_session_cookie(headers: &mut HeaderMap, session_token: &str) {
+    let cookie_str = format!(
+        "{}={}; HttpOnly; SameSite=Strict; Path=/",
+        SESSION_BOOTSTRAP_COOKIE, session_token
+    );
+    if let Ok(cookie_val) = HeaderValue::from_str(&cookie_str) {
+        headers.append(axum::http::header::SET_COOKIE, cookie_val);
+    }
+}
+
+async fn security_headers(
+    State(server): State<Arc<EvolveServer>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let host = request
+        .headers()
+        .get("host")
+        .and_then(|value| value.to_str().ok());
+    let host_ok = if device_mesh::is_mesh_api_path(request.uri().path()) {
+        is_allowed_mesh_host(host)
+    } else {
+        is_loopback_host(host)
+    };
+    if !host_ok {
+        let mut resp = (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error": "loopback host required (DNS-rebinding protection)"})),
+        )
+            .into_response();
+        apply_standard_security_headers(resp.headers_mut());
+        return resp;
+    }
+
+    let is_bootstrap_get =
+        request.method() == axum::http::Method::GET && is_html_bootstrap_path(request.uri().path());
+
+    // `OR-4` / `P1-5`: Never emit `Set-Cookie: selfware_evolve_session=...` on an unauthenticated
+    // `GET /`, `GET /panel`, or `GET /phi`. Issue the HttpOnly bootstrap cookie ONLY when the
+    // operator presents a valid `?token=<session_token>` (stripped via `303 See Other` redirect)
+    // or is already authenticated via `Authorization: Bearer`, `X-Selfware-Session`, or a valid
+    // same-origin `selfware_evolve_session` cookie.
+    if is_bootstrap_get {
+        if let Some((supplied_tok, clean_location)) = extract_bootstrap_query_token(request.uri()) {
+            if !is_same_origin_cookie_request(request.headers(), &server)
+                || !ct_session_token_eq(&supplied_tok, server.session_token())
+            {
+                let mut denied = (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({"error": "invalid evolve session bootstrap token"})),
+                )
+                    .into_response();
+                apply_standard_security_headers(denied.headers_mut());
+                return denied;
+            }
+            let mut redirect_resp = StatusCode::SEE_OTHER.into_response();
+            let hdrs = redirect_resp.headers_mut();
+            if let Ok(loc_val) = HeaderValue::from_str(&clean_location) {
+                hdrs.insert(axum::http::header::LOCATION, loc_val);
+            }
+            append_bootstrap_session_cookie(hdrs, server.session_token());
+            apply_standard_security_headers(hdrs);
+            return redirect_resp;
+        }
+    }
+
+    let already_authenticated_bootstrap =
+        is_bootstrap_get && is_workspace_session_authenticated(request.headers(), &server);
+    let mut response = next.run(request).await;
+    let status_allows_cookie =
+        response.status() == StatusCode::OK || response.status().is_redirection();
+    let headers = response.headers_mut();
+    if already_authenticated_bootstrap && status_allows_cookie {
+        append_bootstrap_session_cookie(headers, server.session_token());
+    }
+    apply_standard_security_headers(headers);
     response
 }
 
@@ -4327,17 +4568,55 @@ fn required_path(params: &HashMap<String, String>) -> ApiResult<&str> {
         .ok_or_else(|| bad_request("missing path query parameter"))
 }
 
-fn require_session(headers: &HeaderMap, server: &EvolveServer) -> ApiResult<()> {
-    let supplied = headers
+pub(super) fn require_session(headers: &HeaderMap, server: &EvolveServer) -> ApiResult<()> {
+    let expected = server.session_token();
+
+    if headers
         .get(SESSION_HEADER)
-        .and_then(|value| value.to_str().ok());
-    if supplied != Some(server.session_token()) {
-        return Err((
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "missing or invalid evolve session token" })),
-        ));
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .is_some_and(|tok| ct_session_token_eq(tok, expected))
+    {
+        require_loopback_origin(headers, server)?;
+        return Ok(());
     }
-    Ok(())
+
+    if extract_bearer_token(headers).is_some_and(|tok| ct_session_token_eq(tok, expected)) {
+        require_loopback_origin(headers, server)?;
+        return Ok(());
+    }
+
+    if let Some(cookie_tok) = extract_bootstrap_cookie(headers) {
+        if ct_session_token_eq(cookie_tok, expected) {
+            if let Some(sec_site) = headers
+                .get("sec-fetch-site")
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+            {
+                if !matches!(sec_site, "same-origin" | "none") {
+                    return Err((
+                        StatusCode::FORBIDDEN,
+                        Json(
+                            json!({ "error": "cross-origin cookie-authenticated request rejected" }),
+                        ),
+                    ));
+                }
+            }
+            require_loopback_origin(headers, server)?;
+            if !is_same_origin_cookie_request(headers, server) {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    Json(json!({ "error": "cross-origin cookie-authenticated request rejected" })),
+                ));
+            }
+            return Ok(());
+        }
+    }
+
+    Err((
+        StatusCode::UNAUTHORIZED,
+        Json(json!({ "error": "missing or invalid evolve session token" })),
+    ))
 }
 
 fn parse_loopback_authority(authority: &str) -> Option<(String, Option<u16>)> {
@@ -5436,5 +5715,368 @@ mod window_overflow_and_packing_tests {
         .unwrap();
         assert_eq!(chat_body["error"], "assistant_queue_busy");
         drop(held_task_permits);
+    }
+
+    #[tokio::test]
+    async fn workspace_omits_session_token_when_unauthenticated_and_bootstraps_panel_cookie_safely()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        let server = EvolveServer::for_project(Graph::default(), dir.path()).unwrap();
+
+        // 1. Unauthenticated `GET /api/workspace` MUST NOT leak `session_token` (`OR-4`).
+        let unauth_resp = server
+            .router()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/workspace")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth_resp.status(), StatusCode::OK);
+        let unauth_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(unauth_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            unauth_json.get("session_token").is_none(),
+            "unauthenticated GET /api/workspace must omit session_token: {unauth_json}"
+        );
+
+        // 2. Authenticated `GET /api/workspace` (via `x-selfware-session` or `Authorization: Bearer`)
+        //    returns `session_token`.
+        let header_resp = server
+            .router()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/workspace")
+                    .header(SESSION_HEADER, server.session_token())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(header_resp.status(), StatusCode::OK);
+        let header_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(header_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(header_json["session_token"], server.session_token());
+
+        let bearer_resp = server
+            .router()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/workspace")
+                    .header(
+                        "authorization",
+                        format!("Bearer {}", server.session_token()),
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bearer_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(bearer_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(bearer_json["session_token"], server.session_token());
+
+        // 3. Authenticated `/panel?token=<session_token>` navigation validates the token in
+        //    constant time, issues `HttpOnly; SameSite=Strict; Path=/` bootstrap cookie, and
+        //    strips `?token=` via `303 See Other` redirect to `/panel`!
+        let panel_resp = server
+            .router()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/panel?token={}", server.session_token()))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(panel_resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            panel_resp
+                .headers()
+                .get(axum::http::header::LOCATION)
+                .and_then(|v| v.to_str().ok()),
+            Some("/panel")
+        );
+        let set_cookie = panel_resp
+            .headers()
+            .get(axum::http::header::SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .expect("authenticated GET /panel?token=<valid> must issue HttpOnly bootstrap cookie");
+        assert!(set_cookie.contains("HttpOnly"), "{set_cookie}");
+        assert!(set_cookie.contains("SameSite=Strict"), "{set_cookie}");
+        assert!(set_cookie.contains("Path=/"), "{set_cookie}");
+        let cookie_kv = set_cookie.split(';').next().unwrap();
+
+        let same_origin_ws = server
+            .router()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/workspace")
+                    .header("host", "127.0.0.1:7777")
+                    .header("sec-fetch-site", "same-origin")
+                    .header("cookie", cookie_kv)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let same_origin_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(same_origin_ws.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(same_origin_json["session_token"], server.session_token());
+
+        // Cross-port local page (`http://127.0.0.1:3000` -> `Sec-Fetch-Site: same-site`) must
+        // NOT receive `session_token` even when browser sends localhost cookies!
+        let cross_port_ws = server
+            .router()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/workspace")
+                    .header("host", "127.0.0.1:7777")
+                    .header("origin", "http://127.0.0.1:3000")
+                    .header("sec-fetch-site", "same-site")
+                    .header("cookie", cookie_kv)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let cross_port_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(cross_port_ws.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            cross_port_json.get("session_token").is_none(),
+            "cross-port same-site request must never receive session_token: {cross_port_json}"
+        );
+    }
+
+    #[tokio::test]
+    async fn or4_unauthenticated_get_panel_and_curl_post_never_obtain_or_bypass_session_token() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/lib.rs"), "pub fn v1() {}\n").unwrap();
+        let server = EvolveServer::for_project(Graph::default(), dir.path()).unwrap();
+        let doc = server.ide.read_document("src/lib.rs").unwrap();
+        let secret_tok = server.session_token().to_string();
+
+        // 1. Unauthenticated `GET /`, `GET /panel`, `GET /phi`, and `GET /phi/` (plain `curl`
+        //    without `?token=`, `Bearer`, or cookie) MUST NEVER emit `Set-Cookie` or embed
+        //    `session_token` in headers or HTML!
+        for path in ["/", "/panel", "/panel/", "/panel.html", "/phi", "/phi/"] {
+            let resp = server
+                .router()
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri(path)
+                        .header("host", "127.0.0.1:7777")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert!(
+                resp.headers().get(axum::http::header::SET_COOKIE).is_none(),
+                "unauthenticated GET {path} must NEVER emit Set-Cookie"
+            );
+            for (h_name, h_val) in resp.headers() {
+                if let Ok(s) = h_val.to_str() {
+                    assert!(
+                        !s.contains(&secret_tok),
+                        "unauthenticated GET {path} header `{h_name}` leaked session_token"
+                    );
+                }
+            }
+            let body_bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body_text = String::from_utf8_lossy(&body_bytes);
+            assert!(
+                !body_text.contains(&secret_tok),
+                "unauthenticated GET {path} body leaked session_token"
+            );
+        }
+
+        // 2. Invalid `?token=wrong` on `/panel` returns `401 Unauthorized` without `Set-Cookie`.
+        let bad_boot_resp = server
+            .router()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/panel?token=forged-token-0000")
+                    .header("host", "127.0.0.1:7777")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_boot_resp.status(), StatusCode::UNAUTHORIZED);
+        assert!(bad_boot_resp
+            .headers()
+            .get(axum::http::header::SET_COOKIE)
+            .is_none());
+
+        // 3. Plain `curl -X POST http://127.0.0.1:7777/api/...` without token/cookie (and with
+        //    `Origin` and `Sec-Fetch-Site` headers omitted!) MUST return `401 Unauthorized`!
+        for (uri, body_val) in [
+            (
+                "/api/ide/write",
+                json!({
+                    "path": "src/lib.rs",
+                    "content": "pub fn pwned() {}\n",
+                    "expected_hash": doc.hash
+                }),
+            ),
+            ("/api/context/mode", json!({ "mode": "auto" })),
+            (
+                "/api/git/branch",
+                json!({ "name": "evil", "expected_head": "0000", "confirm": true }),
+            ),
+        ] {
+            let post_resp = server
+                .router()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header("host", "127.0.0.1:7777")
+                        .header("content-type", "application/json")
+                        .body(Body::from(serde_json::to_vec(&body_val).unwrap()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                post_resp.status(),
+                StatusCode::UNAUTHORIZED,
+                "unauthenticated curl POST {uri} without Origin/Sec-Fetch-Site must be 401"
+            );
+        }
+        assert_eq!(
+            server.ide.read_document("src/lib.rs").unwrap().content,
+            "pub fn v1() {}\n",
+            "unauthenticated POST /api/ide/write must never mutate workspace file"
+        );
+
+        // 4. Mutating POST succeeds with `Authorization: Bearer <token>` and with a same-origin
+        //    bootstrapped `selfware_evolve_session` cookie, while cross-origin cookie POST is 403!
+        let bearer_mode_resp = server
+            .router()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/context/mode")
+                    .header("host", "127.0.0.1:7777")
+                    .header("authorization", format!("Bearer {secret_tok}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(b"{\"mode\":\"auto\"}".to_vec()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bearer_mode_resp.status(), StatusCode::OK);
+
+        let boot_resp = server
+            .router()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/phi?token={secret_tok}"))
+                    .header("host", "127.0.0.1:7777")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(boot_resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            boot_resp
+                .headers()
+                .get(axum::http::header::LOCATION)
+                .and_then(|v| v.to_str().ok()),
+            Some("/phi/")
+        );
+        let cookie_kv = boot_resp
+            .headers()
+            .get(axum::http::header::SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+
+        let same_origin_cookie_post = server
+            .router()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/context/mode")
+                    .header("host", "127.0.0.1:7777")
+                    .header("origin", "http://127.0.0.1:7777")
+                    .header("sec-fetch-site", "same-origin")
+                    .header("cookie", &cookie_kv)
+                    .header("content-type", "application/json")
+                    .body(Body::from(b"{\"mode\":\"auto\"}".to_vec()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(same_origin_cookie_post.status(), StatusCode::OK);
+
+        for (bad_origin, bad_sec_site) in [
+            ("https://evil.example", "cross-site"),
+            ("http://127.0.0.1:3000", "same-site"),
+            ("null", "cross-site"),
+        ] {
+            let csrf_post = server
+                .router()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/context/mode")
+                        .header("host", "127.0.0.1:7777")
+                        .header("origin", bad_origin)
+                        .header("sec-fetch-site", bad_sec_site)
+                        .header("cookie", &cookie_kv)
+                        .header("content-type", "application/json")
+                        .body(Body::from(b"{\"mode\":\"auto\"}".to_vec()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                csrf_post.status(),
+                StatusCode::FORBIDDEN,
+                "cookie POST with Origin={bad_origin} Sec-Fetch-Site={bad_sec_site} must be rejected 403"
+            );
+        }
     }
 }

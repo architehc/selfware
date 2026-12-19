@@ -1151,11 +1151,11 @@ public struct JepaNextStepChip: Identifiable, Equatable, Hashable, Sendable {
             ? "\(featureEval.statusLabel) · \(resolvedDeviceLabel)"
             : "Fallback: \(featureEval.statusLabel)"
 
-        // 4. Share / PQ Lock progression
+        // 4. Share / PQ Lock progression (honest staged draft labels until an actual export/lock/DLP FFI operation runs)
         let shareCandidates: [(key: String, title: String, subtitle: String, receipt: String)] = [
-            ("share_export_swzip", "Export Signed .swzip", "ML-DSA-65 bundle · 0 B cloud", "SIGNED .SWZIP READY · 0 B"),
-            ("share_pq_vault_lock", "Lock PQ Vault", "Secure Enclave + 0 B egress", "PQ VAULT LOCKED · 0 B"),
-            ("share_verify_dlp_clean", "Run DLP Receipt Check", "Zero secrets / PII verified", "DLP VERIFIED CLEAN · 0 B"),
+            ("share_export_swzip", "Export Signed .swzip", "ML-DSA-65 bundle · 0 B cloud", "STAGED .SWZIP EXPORT · UNVERIFIED"),
+            ("share_pq_vault_lock", "Lock PQ Vault", "Secure Enclave + 0 B egress", "STAGED PQ VAULT LOCK · UNVERIFIED"),
+            ("share_verify_dlp_clean", "Run DLP Receipt Check", "Zero secrets / PII verified", "STAGED DLP CHECK · UNVERIFIED"),
         ]
         let chosenShare = shareCandidates.first { !appliedSuggestionKeys.contains($0.key) } ?? shareCandidates.last!
 
@@ -1253,6 +1253,7 @@ public struct StudioSculptSnapshot: Equatable, Hashable, Sendable {
     public let addedObjects: [String]
     public let boundFeatures: Set<IosDeviceFeatureBadge>
     public let exportReceiptLabel: String?
+    public let exportReceiptVerified: Bool
     public let appliedSuggestionKeys: Set<String>
     public let lastActionSummary: String
 
@@ -1270,6 +1271,7 @@ public struct StudioSculptSnapshot: Equatable, Hashable, Sendable {
         addedObjects: [String] = [],
         boundFeatures: Set<IosDeviceFeatureBadge> = [],
         exportReceiptLabel: String? = nil,
+        exportReceiptVerified: Bool = false,
         appliedSuggestionKeys: Set<String> = [],
         lastActionSummary: String = "Initial Canvas"
     ) {
@@ -1284,6 +1286,7 @@ public struct StudioSculptSnapshot: Equatable, Hashable, Sendable {
         self.addedObjects = addedObjects
         self.boundFeatures = boundFeatures
         self.exportReceiptLabel = exportReceiptLabel
+        self.exportReceiptVerified = exportReceiptVerified && exportReceiptLabel != nil
         self.appliedSuggestionKeys = appliedSuggestionKeys
         self.lastActionSummary = lastActionSummary
     }
@@ -1628,6 +1631,7 @@ public struct LiveUiSculptorState: Equatable, Sendable {
                 addedObjects: current.addedObjects,
                 boundFeatures: current.boundFeatures,
                 exportReceiptLabel: receiptLabel,
+                exportReceiptVerified: false,
                 appliedSuggestionKeys: nextKeys,
                 lastActionSummary: "1-Click #4: \(chip.title)"
             ))
@@ -2045,8 +2049,11 @@ public struct LiveUiSculptorCanvasView: View {
                         .accessibilityIdentifier("sculptor_added_objects_badge")
                 }
                 if let receipt = state.current.exportReceiptLabel {
-                    HonestStatusBadge(DeviceHardwareIdentity.withNonBreakingZeroBytes(receipt), level: .verified)
-                        .accessibilityIdentifier("sculptor_export_receipt_badge")
+                    HonestStatusBadge(
+                        DeviceHardwareIdentity.withNonBreakingZeroBytes(receipt),
+                        level: state.current.exportReceiptVerified ? .verified : .partial
+                    )
+                    .accessibilityIdentifier("sculptor_export_receipt_badge")
                 }
             }
         }
@@ -2055,7 +2062,7 @@ public struct LiveUiSculptorCanvasView: View {
     private var headerTitleGroup: some View {
         HStack(alignment: .center, spacing: 10) {
             FoxWaxSealStampView(
-                state: state.current.exportReceiptLabel != nil ? .sealedVerified : .idleBreathing,
+                state: state.current.exportReceiptVerified ? .sealedVerified : .idleBreathing,
                 palette: state.current.highContrastAaa ? .obsidianAaa : .crimsonClassic,
                 size: 46
             )

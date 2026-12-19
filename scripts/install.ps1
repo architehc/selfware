@@ -154,6 +154,9 @@ $asset = if (-not [string]::IsNullOrWhiteSpace($FromArchive)) {
 
 $BaseUrl = $BaseUrl.TrimEnd("/")
 $ApiUrl = $ApiUrl.TrimEnd("/")
+$installerScriptPath = $PSCommandPath
+$versionExplicit = $PSBoundParameters.ContainsKey("Version") -or (-not [string]::IsNullOrWhiteSpace($env:SELFWARE_VERSION))
+$installDirExplicit = $PSBoundParameters.ContainsKey("InstallDir") -or (-not [string]::IsNullOrWhiteSpace($env:SELFWARE_INSTALL_DIR))
 $apiUrlExplicit = $PSBoundParameters.ContainsKey("ApiUrl") -or (-not [string]::IsNullOrWhiteSpace($env:SELFWARE_API_URL))
 
 if ($Repo -notmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$') {
@@ -221,9 +224,6 @@ if ($DryRun) {
     return
 }
 
-$tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("selfware-install-" + [System.Guid]::NewGuid().ToString("N"))
-New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
-
 function Test-IsReparsePoint {
     param([System.IO.FileSystemInfo]$Item)
     if ($null -eq $Item) {
@@ -240,6 +240,331 @@ function Test-InstallEntryExists {
     $item = Get-Item -LiteralPath $LiteralPath -Force -ErrorAction SilentlyContinue
     return ($null -ne $item)
 }
+
+function Format-PsQuote {
+    param([AllowEmptyString()][string]$Value)
+    if ([string]::IsNullOrEmpty($Value)) {
+        return "''"
+    }
+    if ($Value -match '^[A-Za-z0-9_./:\\@=-]+$') {
+        return $Value
+    }
+    return "'" + ($Value -replace "'", "''") + "'"
+}
+
+function Format-InstallerRerunCommand {
+    param(
+        [string]$Mode = "Full",
+        [string]$ScriptPath,
+        [string]$Repository,
+        [string]$TargetVersion,
+        [bool]$IsVersionExplicit,
+        [string]$TargetInstallDir,
+        [bool]$IsInstallDirExplicit,
+        [string]$ArchiveSource,
+        [string]$AssetBaseUrl,
+        [string]$ReleaseApiUrl,
+        [bool]$IsApiUrlExplicit,
+        [string]$ManifestUrl,
+        [string]$PinnedSha256,
+        [bool]$IsCallerPinnedSha256,
+        [bool]$IsHotpatch,
+        [bool]$SkipModifyPath,
+        [bool]$IsAllowUnverified,
+        [bool]$IsAllowUnverifiedCosign
+    )
+    $parts = New-Object System.Collections.Generic.List[string]
+    if ((-not [string]::IsNullOrWhiteSpace($ScriptPath)) -and (Test-Path -LiteralPath $ScriptPath -PathType Leaf)) {
+        [void]$parts.Add("pwsh -NoProfile -ExecutionPolicy Bypass -File $(Format-PsQuote $ScriptPath)")
+    } else {
+        $remotePs1Url = if ($TargetVersion -ne "latest") {
+            "https://github.com/$Repository/releases/download/$TargetVersion/install.ps1"
+        } else {
+            "https://github.com/$Repository/releases/latest/download/install.ps1"
+        }
+        [void]$parts.Add("& ([scriptblock]::Create((irm $remotePs1Url)))")
+    }
+    if ($IsVersionExplicit -or ($TargetVersion -ne "latest")) {
+        [void]$parts.Add("-Version $(Format-PsQuote $TargetVersion)")
+    }
+    if (-not [string]::IsNullOrWhiteSpace($ArchiveSource)) {
+        [void]$parts.Add("-FromArchive $(Format-PsQuote $ArchiveSource)")
+    }
+    if (-not [string]::IsNullOrWhiteSpace($AssetBaseUrl)) {
+        [void]$parts.Add("-BaseUrl $(Format-PsQuote $AssetBaseUrl)")
+    }
+    if ($IsApiUrlExplicit) {
+        [void]$parts.Add("-ApiUrl $(Format-PsQuote $ReleaseApiUrl)")
+    }
+    if (-not [string]::IsNullOrWhiteSpace($ManifestUrl)) {
+        [void]$parts.Add("-ChecksumsUrl $(Format-PsQuote $ManifestUrl)")
+    }
+    if ($IsCallerPinnedSha256 -and ($Mode -ne "WithoutSha")) {
+        [void]$parts.Add("-Sha256 $(Format-PsQuote $PinnedSha256)")
+    }
+    if ($Mode -eq "UserLocal") {
+        [void]$parts.Add('-InstallDir "$env:LOCALAPPDATA\selfware\bin"')
+    } elseif ($IsInstallDirExplicit) {
+        [void]$parts.Add("-InstallDir $(Format-PsQuote $TargetInstallDir)")
+    }
+    if ($IsHotpatch) {
+        [void]$parts.Add("-Hotpatch")
+    }
+    if ($SkipModifyPath) {
+        [void]$parts.Add("-NoModifyPath")
+    }
+    if ($IsAllowUnverified) {
+        [void]$parts.Add("-AllowUnverified")
+    }
+    if ($IsAllowUnverifiedCosign -and ($Mode -ne "WithoutSha")) {
+        [void]$parts.Add("-AllowUnverifiedCosign")
+    }
+    return ($parts -join " ")
+}
+
+function Assert-InstallerPrerequisites {
+    param(
+        [string]$ArchiveSource,
+        [string]$ManifestUrl,
+        [string]$RerunCmd
+    )
+    $missingItems = New-Object System.Collections.Generic.List[string]
+    $recoveryLines = New-Object System.Collections.Generic.List[string]
+
+    if ([string]::IsNullOrWhiteSpace($ArchiveSource) -or (-not [string]::IsNullOrWhiteSpace($ManifestUrl))) {
+        if ($null -eq (Get-Command Invoke-WebRequest -ErrorAction SilentlyContinue)) {
+            [void]$missingItems.Add("Invoke-WebRequest (Microsoft.PowerShell.Utility)")
+            [void]$recoveryLines.Add("  Import-Module Microsoft.PowerShell.Utility")
+        }
+    }
+
+    if ($null -eq (Get-Command Get-FileHash -ErrorAction SilentlyContinue)) {
+        [void]$missingItems.Add("Get-FileHash (SHA-256 cmdlet in Microsoft.PowerShell.Utility)")
+        [void]$recoveryLines.Add("  Import-Module Microsoft.PowerShell.Utility")
+    }
+
+    if ($null -eq (Get-Command Expand-Archive -ErrorAction SilentlyContinue)) {
+        [void]$missingItems.Add("Expand-Archive (Microsoft.PowerShell.Archive)")
+        [void]$recoveryLines.Add("  Install-Module -Name Microsoft.PowerShell.Archive -Scope CurrentUser -Force; Import-Module Microsoft.PowerShell.Archive")
+    }
+
+    $zipTypeReady = $false
+    try {
+        if ($null -eq ("System.IO.Compression.ZipFile" -as [type])) {
+            Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction SilentlyContinue
+        }
+    } catch {
+        # Handled below via type check
+    }
+    if ($null -ne ("System.IO.Compression.ZipFile" -as [type])) {
+        $zipTypeReady = $true
+    }
+    if (-not $zipTypeReady) {
+        [void]$missingItems.Add("System.IO.Compression.ZipFile (.NET compression assembly)")
+        [void]$recoveryLines.Add("  winget install --exact --id Microsoft.PowerShell")
+    }
+
+    if ($missingItems.Count -gt 0) {
+        $uniqueRecovery = @($recoveryLines | Select-Object -Unique)
+        $msg = @(
+            "Missing required PowerShell installer prerequisite(s): $($missingItems -join ', ').",
+            "No files were downloaded and no system changes were made.",
+            "",
+            "Install or enable the missing prerequisite(s) and re-run:",
+            ($uniqueRecovery -join [Environment]::NewLine),
+            "  $RerunCmd"
+        ) -join [Environment]::NewLine
+        throw $msg
+    }
+}
+
+function Assert-InstallDirWritable {
+    param(
+        [string]$TargetDir,
+        [string]$UserLocalCmd,
+        [string]$FullCmd
+    )
+    if ([string]::IsNullOrWhiteSpace($TargetDir)) {
+        throw "-InstallDir must not be empty."
+    }
+
+    $normTarget = $TargetDir
+    while (($normTarget.Length -gt 1) -and ($normTarget -notmatch '^[A-Za-z]:[\\/]$') -and ($normTarget.EndsWith("\") -or $normTarget.EndsWith("/"))) {
+        $normTarget = $normTarget.Substring(0, $normTarget.Length - 1)
+    }
+
+    $failureReason = $null
+    $checkedPath = $normTarget
+
+    if (Test-InstallEntryExists -LiteralPath $normTarget) {
+        $existingTarget = Get-Item -LiteralPath $normTarget -Force -ErrorAction Stop
+        if (Test-IsReparsePoint $existingTarget) {
+            throw "Refusing to install into reparse point / symbolic link destination '$TargetDir'."
+        }
+        if (-not $existingTarget.PSIsContainer) {
+            $failureReason = "'$normTarget' exists and is not a directory"
+        }
+    }
+
+    if ($null -eq $failureReason) {
+        $ancestor = $normTarget
+        while (-not (Test-InstallEntryExists -LiteralPath $ancestor)) {
+            $parent = Split-Path -Parent $ancestor
+            if ([string]::IsNullOrWhiteSpace($parent) -or ($parent -eq $ancestor)) {
+                $ancestor = (Get-Location).Path
+                break
+            }
+            $ancestor = $parent
+        }
+        $checkedPath = $ancestor
+        $ancestorItem = Get-Item -LiteralPath $ancestor -Force -ErrorAction SilentlyContinue
+        if ($null -eq $ancestorItem) {
+            $failureReason = "ancestor '$ancestor' does not exist"
+        } elseif ((Test-IsReparsePoint $ancestorItem) -and (-not (Test-Path -LiteralPath $ancestor -PathType Container))) {
+            $failureReason = "ancestor '$ancestor' is a broken reparse point / symbolic link"
+        } elseif (-not $ancestorItem.PSIsContainer) {
+            $failureReason = "ancestor '$ancestor' exists and is not a directory"
+        } else {
+            $probePath = Join-Path $ancestor (".selfware-write-probe-" + [System.Guid]::NewGuid().ToString("N"))
+            try {
+                $probeStream = [System.IO.FileStream]::new(
+                    $probePath,
+                    [System.IO.FileMode]::CreateNew,
+                    [System.IO.FileAccess]::Write,
+                    [System.IO.FileShare]::None,
+                    1,
+                    [System.IO.FileOptions]::DeleteOnClose
+                )
+                $probeStream.Dispose()
+            } catch {
+                $failureReason = "current user does not have write permission on '$checkedPath' ($($_.Exception.Message))"
+            }
+        }
+    }
+
+    if ($null -ne $failureReason) {
+        $msg = @(
+            "Install directory '$TargetDir' is not writable ($failureReason).",
+            "No files were downloaded and no system changes were made.",
+            "",
+            "Choose one of these copyable recovery options:",
+            "",
+            "  1. User-local install (Recommended - no Administrator elevation required):",
+            "     $UserLocalCmd",
+            "",
+            "  2. System-wide install from an elevated (Run as Administrator) PowerShell prompt:",
+            "     $FullCmd"
+        ) -join [Environment]::NewLine
+        throw $msg
+    }
+}
+
+function Format-MissingCosignRecoveryMessage {
+    param(
+        [string]$AssetName,
+        [string]$CosignExecutable,
+        [string]$Repository,
+        [string]$TargetVersion,
+        [string]$ResolvedReleaseTag,
+        [string]$ObservedDigest,
+        [string]$ObservedDigestSource,
+        [string]$FullCmd,
+        [string]$WithoutShaCmd
+    )
+    $releasePage = if (-not [string]::IsNullOrWhiteSpace($ResolvedReleaseTag)) {
+        "https://github.com/$Repository/releases/tag/$ResolvedReleaseTag"
+    } elseif ($TargetVersion -eq "latest") {
+        "https://github.com/$Repository/releases/latest"
+    } else {
+        "https://github.com/$Repository/releases/tag/$TargetVersion"
+    }
+
+    $lines = New-Object System.Collections.Generic.List[string]
+    [void]$lines.Add("Cannot cryptographically verify remote release archive '$AssetName': '$CosignExecutable' is not installed and no explicit -Sha256 <64-hex> pin was supplied.")
+    [void]$lines.Add("Stopped before downloading $AssetName (0 archive bytes transferred).")
+    [void]$lines.Add("")
+    [void]$lines.Add("Choose one of these copyable recovery options:")
+    [void]$lines.Add("")
+    [void]$lines.Add("  1. Install Sigstore cosign (Recommended) and re-run:")
+    [void]$lines.Add("     winget install --exact --id Sigstore.Cosign")
+    [void]$lines.Add("     # Or with Scoop: scoop install cosign")
+    [void]$lines.Add("     $FullCmd")
+    [void]$lines.Add("")
+    [void]$lines.Add("  2. Or verify the SHA-256 checksum out-of-band ($releasePage) and pin it explicitly:")
+    if (-not [string]::IsNullOrWhiteSpace($ObservedDigest)) {
+        $srcLabel = if (-not [string]::IsNullOrWhiteSpace($ObservedDigestSource)) { $ObservedDigestSource } else { "remote manifest" }
+        [void]$lines.Add("     Observed digest from ${srcLabel}:")
+        [void]$lines.Add("       $ObservedDigest (unauthenticated remote digest - verify out-of-band before pinning)")
+    }
+    [void]$lines.Add("     $WithoutShaCmd -Sha256 <64-hex> -AllowUnverifiedCosign")
+    return ($lines -join [Environment]::NewLine)
+}
+
+$rerunFullCmd = Format-InstallerRerunCommand `
+    -Mode "Full" `
+    -ScriptPath $installerScriptPath `
+    -Repository $Repo `
+    -TargetVersion $Version `
+    -IsVersionExplicit $versionExplicit `
+    -TargetInstallDir $InstallDir `
+    -IsInstallDirExplicit $installDirExplicit `
+    -ArchiveSource $FromArchive `
+    -AssetBaseUrl $BaseUrl `
+    -ReleaseApiUrl $ApiUrl `
+    -IsApiUrlExplicit $apiUrlExplicit `
+    -ManifestUrl $ChecksumsUrl `
+    -PinnedSha256 $Sha256 `
+    -IsCallerPinnedSha256 $callerPinnedSha256 `
+    -IsHotpatch $Hotpatch.IsPresent `
+    -SkipModifyPath $NoModifyPath.IsPresent `
+    -IsAllowUnverified $allowUnverifiedFlag `
+    -IsAllowUnverifiedCosign $allowUnverifiedCosignFlag
+
+$rerunUserLocalCmd = Format-InstallerRerunCommand `
+    -Mode "UserLocal" `
+    -ScriptPath $installerScriptPath `
+    -Repository $Repo `
+    -TargetVersion $Version `
+    -IsVersionExplicit $versionExplicit `
+    -TargetInstallDir $InstallDir `
+    -IsInstallDirExplicit $installDirExplicit `
+    -ArchiveSource $FromArchive `
+    -AssetBaseUrl $BaseUrl `
+    -ReleaseApiUrl $ApiUrl `
+    -IsApiUrlExplicit $apiUrlExplicit `
+    -ManifestUrl $ChecksumsUrl `
+    -PinnedSha256 $Sha256 `
+    -IsCallerPinnedSha256 $callerPinnedSha256 `
+    -IsHotpatch $Hotpatch.IsPresent `
+    -SkipModifyPath $NoModifyPath.IsPresent `
+    -IsAllowUnverified $allowUnverifiedFlag `
+    -IsAllowUnverifiedCosign $allowUnverifiedCosignFlag
+
+$rerunWithoutShaCmd = Format-InstallerRerunCommand `
+    -Mode "WithoutSha" `
+    -ScriptPath $installerScriptPath `
+    -Repository $Repo `
+    -TargetVersion $Version `
+    -IsVersionExplicit $versionExplicit `
+    -TargetInstallDir $InstallDir `
+    -IsInstallDirExplicit $installDirExplicit `
+    -ArchiveSource $FromArchive `
+    -AssetBaseUrl $BaseUrl `
+    -ReleaseApiUrl $ApiUrl `
+    -IsApiUrlExplicit $apiUrlExplicit `
+    -ManifestUrl $ChecksumsUrl `
+    -PinnedSha256 $Sha256 `
+    -IsCallerPinnedSha256 $callerPinnedSha256 `
+    -IsHotpatch $Hotpatch.IsPresent `
+    -SkipModifyPath $NoModifyPath.IsPresent `
+    -IsAllowUnverified $allowUnverifiedFlag `
+    -IsAllowUnverifiedCosign $allowUnverifiedCosignFlag
+
+Assert-InstallerPrerequisites -ArchiveSource $FromArchive -ManifestUrl $ChecksumsUrl -RerunCmd $rerunFullCmd
+Assert-InstallDirWritable -TargetDir $InstallDir -UserLocalCmd $rerunUserLocalCmd -FullCmd $rerunFullCmd
+
+$tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("selfware-install-" + [System.Guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
 
 function Remove-ReparsePointLink {
     param([Parameter(Mandatory = $true)][string]$LiteralPath)
@@ -632,6 +957,108 @@ try {
         return $result
     }
 
+    function Resolve-BoundedArchiveLimit {
+        param(
+            [string]$EnvValue,
+            [int64]$HardMax
+        )
+        if ([string]::IsNullOrWhiteSpace($EnvValue)) {
+            return $HardMax
+        }
+        $trimmed = $EnvValue.Trim()
+        $parsed = [int64]0
+        if ((-not [int64]::TryParse($trimmed, [ref]$parsed)) -or $parsed -le 0 -or $parsed -gt $HardMax) {
+            return $HardMax
+        }
+        return $parsed
+    }
+
+    function Assert-CompressedArchiveSize {
+        param(
+            [string]$LiteralPath,
+            [string]$Label,
+            [int64]$MaxBytes
+        )
+        $item = Get-Item -LiteralPath $LiteralPath -Force -ErrorAction Stop
+        if ($item.Length -le 0) {
+            throw "Refusing empty archive '$Label' (0 bytes)."
+        }
+        if ($item.Length -gt $MaxBytes) {
+            throw "Refusing archive '$Label': compressed archive size ($($item.Length) bytes) exceeds $MaxBytes-byte safety limit."
+        }
+    }
+
+    function Assert-BoundedZipArchive {
+        param(
+            [string]$ArchiveFile,
+            [string]$AssetLabel,
+            [int64]$MaxArchiveBytes,
+            [int64]$MaxUncompressedBytes,
+            [int]$MaxEntries
+        )
+        Assert-CompressedArchiveSize -LiteralPath $ArchiveFile -Label $AssetLabel -MaxBytes $MaxArchiveBytes
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $zip = [System.IO.Compression.ZipFile]::OpenRead($ArchiveFile)
+        try {
+            $entryCount = $zip.Entries.Count
+            if ($entryCount -le 0) {
+                throw "Refusing archive '$AssetLabel': archive contains 0 entries."
+            }
+            if ($entryCount -gt $MaxEntries) {
+                throw "Refusing archive '$AssetLabel': entry count ($entryCount) exceeds $MaxEntries-entry safety limit."
+            }
+            $declaredTotal = [int64]0
+            $actualTotal = [int64]0
+            $buffer = New-Object byte[] 65536
+            foreach ($entry in $zip.Entries) {
+                $rawName = $entry.FullName
+                $normName = $rawName.Replace("\", "/")
+                if ([string]::IsNullOrWhiteSpace($normName) -or $normName.StartsWith("/") -or ($normName.Split("/")[0] -like "*:*")) {
+                    throw "Refusing archive '$AssetLabel': unsafe rooted or drive-qualified path '$rawName'."
+                }
+                foreach ($seg in $normName.Split("/")) {
+                    if ($seg -eq "..") {
+                        throw "Refusing archive '$AssetLabel': path traversal entry '$rawName' is not allowed."
+                    }
+                }
+                $unixMode = (($entry.ExternalAttributes -shr 16) -band 0xF000)
+                if ($unixMode -eq 0xA000) {
+                    throw "Refusing archive '$AssetLabel': unsafe symbolic link entry '$rawName'."
+                }
+                if ($entry.Length -lt 0 -or $entry.Length -gt $MaxUncompressedBytes) {
+                    throw "Refusing archive '$AssetLabel': uncompressed payload exceeds $MaxUncompressedBytes-byte safety limit."
+                }
+                $declaredTotal += $entry.Length
+                if ($declaredTotal -gt $MaxUncompressedBytes) {
+                    throw "Refusing archive '$AssetLabel': uncompressed payload ($declaredTotal bytes) exceeds $MaxUncompressedBytes-byte safety limit."
+                }
+                if (-not $normName.EndsWith("/")) {
+                    $stream = $entry.Open()
+                    try {
+                        while ($true) {
+                            $read = $stream.Read($buffer, 0, $buffer.Length)
+                            if ($read -le 0) {
+                                break
+                            }
+                            $actualTotal += $read
+                            if ($actualTotal -gt $MaxUncompressedBytes) {
+                                throw "Refusing archive '$AssetLabel': decompressed stream exceeds $MaxUncompressedBytes-byte safety limit."
+                            }
+                        }
+                    } finally {
+                        $stream.Dispose()
+                    }
+                }
+            }
+        } finally {
+            $zip.Dispose()
+        }
+    }
+
+    $maxArchiveBytes = Resolve-BoundedArchiveLimit -EnvValue $env:SELFWARE_MAX_ARCHIVE_BYTES -HardMax 536870912L
+    $maxUncompressedBytes = Resolve-BoundedArchiveLimit -EnvValue $env:SELFWARE_MAX_UNCOMPRESSED_BYTES -HardMax 1610612736L
+    $maxArchiveEntries = [int](Resolve-BoundedArchiveLimit -EnvValue $env:SELFWARE_MAX_ARCHIVE_ENTRIES -HardMax 256L)
+
     $expectedSha = $null
     $checksumSource = $null
     $callerTrustPin = $false
@@ -649,6 +1076,7 @@ try {
         if ($fromArchiveItem.PSIsContainer) {
             throw "-FromArchive file does not exist or is not a regular file: $FromArchive"
         }
+        Assert-CompressedArchiveSize -LiteralPath $fromArchiveItem.FullName -Label $FromArchive -MaxBytes $maxArchiveBytes
         if (-not [string]::IsNullOrWhiteSpace($Sha256)) {
             $expectedSha = $Sha256
             $checksumSource = "explicit -Sha256"
@@ -754,12 +1182,29 @@ try {
             if ($allowUnverifiedFlag) {
                 Write-Warning "No SHA-256 checksum source found for $asset; proceeding only because -AllowUnverified was passed."
             } else {
-                throw "No SHA-256 checksum found for $asset (checked -Sha256, -ChecksumsUrl, sidecar/SHA256SUMS, and GitHub API digest). Refusing to install unverified archive; pass -Sha256, -ChecksumsUrl, or -AllowUnverified."
+                throw "No SHA-256 checksum found for $asset (checked -Sha256, -ChecksumsUrl, sidecar/SHA256SUMS, and GitHub API digest). Refusing to install unverified archive; pass -Sha256 <64-hex> (or -ChecksumsUrl <URL> when cosign is installed), or -AllowUnverified."
+            }
+        }
+
+        if ((-not $allowUnverifiedFlag) -and (-not $allowUnverifiedCosignFlag) -and (-not $callerPinnedSha256)) {
+            $preDownloadCosignCmd = Get-Command $cosignBin -ErrorAction SilentlyContinue
+            if ($null -eq $preDownloadCosignCmd) {
+                throw (Format-MissingCosignRecoveryMessage `
+                    -AssetName $asset `
+                    -CosignExecutable $cosignBin `
+                    -Repository $Repo `
+                    -TargetVersion $Version `
+                    -ResolvedReleaseTag $resolvedTag `
+                    -ObservedDigest $expectedSha `
+                    -ObservedDigestSource $checksumSource `
+                    -FullCmd $rerunFullCmd `
+                    -WithoutShaCmd $rerunWithoutShaCmd)
             }
         }
 
         Write-Host "Downloading $assetUrl..."
         Invoke-WebRequest -Uri $assetUrl -OutFile $archivePath -UseBasicParsing
+        Assert-CompressedArchiveSize -LiteralPath $archivePath -Label $asset -MaxBytes $maxArchiveBytes
     }
 
     $actualSha = (Get-FileHash -Path $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -884,11 +1329,23 @@ try {
             Write-Host "Verified cosign keyless signature ($Repo)"
         } elseif ($callerPinnedSha256) {
             Write-Warning "'$cosignBin' is not installed; relying on explicit caller-pinned -Sha256 ($expectedSha). Install sigstore cosign for keyless OIDC signature verification."
+        } elseif ($allowUnverifiedFlag) {
+            Write-Warning "'$cosignBin' is not installed; proceeding without cosign signature verification only because -AllowUnverified was passed."
         } else {
-            throw "Cannot cryptographically verify remote release archive '$asset': '$cosignBin' is not installed and no explicit -Sha256 <64-hex> pin was supplied. Remediation: install sigstore cosign (https://docs.sigstore.dev/cosign/system_config/installation/) or pass an explicit -Sha256 <64-hex> digest."
+            throw (Format-MissingCosignRecoveryMessage `
+                -AssetName $asset `
+                -CosignExecutable $cosignBin `
+                -Repository $Repo `
+                -TargetVersion $Version `
+                -ResolvedReleaseTag $resolvedTag `
+                -ObservedDigest $expectedSha `
+                -ObservedDigestSource $checksumSource `
+                -FullCmd $rerunFullCmd `
+                -WithoutShaCmd $rerunWithoutShaCmd)
         }
     }
 
+    Assert-BoundedZipArchive -ArchiveFile $archivePath -AssetLabel $asset -MaxArchiveBytes $maxArchiveBytes -MaxUncompressedBytes $maxUncompressedBytes -MaxEntries $maxArchiveEntries
     $stageDir = Join-Path $tmpDir "stage"
     New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
     Expand-Archive -Path $archivePath -DestinationPath $stageDir -Force

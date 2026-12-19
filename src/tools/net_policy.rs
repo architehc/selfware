@@ -102,8 +102,25 @@ pub fn validate_url_target(url: &url::Url, allow_private: bool) -> Result<Networ
         anyhow::bail!("Only HTTP and HTTPS URLs are allowed");
     }
 
-    let allow_localhost = is_local_endpoint(url.as_str())
-        || url.host_str().is_some_and(is_trusted_local_network_host);
+    let offline = crate::boot::offline_fallback::is_process_offline_mode();
+    if offline {
+        crate::tools::enforce_offline_loopback_url(url.as_str(), "net_policy")?;
+    }
+    let allow_private = !offline && allow_private;
+
+    let allow_localhost = if offline {
+        crate::boot::offline_fallback::is_offline_loopback_url(url.as_str())
+    } else {
+        is_local_endpoint(url.as_str()) || url.host_str().is_some_and(is_trusted_local_network_host)
+    };
+    if offline && !allow_localhost {
+        return Err(anyhow::Error::new(
+            crate::boot::offline_fallback::OfflineEgressBlockedError::for_endpoint(
+                "net_policy",
+                url.as_str(),
+            ),
+        ));
+    }
 
     if let Some(host) = url.host_str() {
         if is_cloud_metadata_hostname(host) {
@@ -163,7 +180,7 @@ pub fn is_cloud_metadata_ip(ip: &IpAddr) -> bool {
     }
 }
 
-fn is_cloud_metadata_hostname(host: &str) -> bool {
+pub(crate) fn is_cloud_metadata_hostname(host: &str) -> bool {
     let clean = normalize_host(host);
     matches!(
         clean.as_str(),
@@ -171,7 +188,9 @@ fn is_cloud_metadata_hostname(host: &str) -> bool {
             | "metadata.goog"
             | "instance-data.ec2.internal"
             | "metadata.azure.internal"
+            | "metadata.azure.com"
     ) || clean.ends_with(".metadata.google.internal")
+        || clean.ends_with(".metadata.azure.com")
 }
 
 /// Return whether an individual resolved address may be used for `host`.
@@ -188,6 +207,16 @@ pub fn resolved_address_allowed(
 ) -> bool {
     if is_cloud_metadata_ip(&ip) || is_cloud_metadata_hostname(host) {
         return false;
+    }
+    if crate::boot::offline_fallback::is_process_offline_mode() {
+        let clean = normalize_host(host);
+        let host_is_strict_loopback = matches!(clean.as_str(), "localhost" | "127.0.0.1" | "::1");
+        return allow_localhost
+            && host_is_strict_loopback
+            && match ip {
+                IpAddr::V4(v4) => v4 == std::net::Ipv4Addr::LOCALHOST,
+                IpAddr::V6(v6) => v6 == std::net::Ipv6Addr::LOCALHOST,
+            };
     }
     if !is_private_or_internal_ip(&ip) {
         return true;
@@ -224,7 +253,7 @@ pub fn validate_redirect_target(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct LocalAuthority {
+pub(crate) struct LocalAuthority {
     host: String,
     port: u16,
 }
@@ -468,12 +497,23 @@ fn parse_authority(authority: &str, default_port: u16) -> Result<(String, u16)> 
     Ok((host.to_string(), url.port().unwrap_or(default_port)))
 }
 
-async fn connect_permitted(
+pub(crate) async fn connect_permitted(
     host: &str,
     port: u16,
     allow_private: bool,
     allowed_local: &RwLock<HashSet<LocalAuthority>>,
 ) -> Result<TcpStream> {
+    if crate::boot::offline_fallback::is_process_offline_mode() {
+        let clean = normalize_host(host);
+        let strict_offline_loopback = matches!(clean.as_str(), "localhost" | "127.0.0.1" | "::1");
+        if !is_trusted_local_network_host(host) || !strict_offline_loopback {
+            return Err(crate::boot::offline_fallback::offline_egress_blocked_error(
+                "guarded_browser_proxy",
+                format!("{host}:{port}"),
+                "non-loopback browser proxy target refused before DNS lookup in `--offline` mode",
+            ));
+        }
+    }
     let local_allowed = allowed_local
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -507,6 +547,36 @@ async fn connect_permitted(
 // ============================================================================
 // Tests
 // ============================================================================
+
+#[cfg(test)]
+mod shard_m1_offline_pre_dns_tests {
+    use super::*;
+    use crate::boot::offline_fallback::{ScopedProcessOfflineMode, OFFLINE_EGRESS_BLOCKED_CODE};
+
+    #[tokio::test]
+    async fn p1_2_guarded_proxy_rejects_non_loopback_hosts_before_dns_lookup_in_offline_mode() {
+        let _offline = ScopedProcessOfflineMode::enter(true);
+        let allowed = RwLock::new(HashSet::new());
+
+        for host in [
+            "nonexistent-offline-canary-domain.invalid",
+            "evil.example",
+            "sub.localhost",
+            "8.8.8.8",
+            "0.0.0.0",
+        ] {
+            let err = connect_permitted(host, 443, false, &allowed)
+                .await
+                .expect_err("offline guarded proxy must reject non-loopback host before DNS");
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains(OFFLINE_EGRESS_BLOCKED_CODE)
+                    && !msg.contains("Failed to resolve proxy target"),
+                "expected pre-DNS offline_egress_blocked for `{host}`, got: {msg}"
+            );
+        }
+    }
+}
 
 #[cfg(test)]
 #[path = "../../tests/unit/tools/net_policy/net_policy_test.rs"]

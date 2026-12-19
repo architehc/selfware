@@ -628,6 +628,18 @@ pub fn confirmation_required_tool(e: &anyhow::Error) -> Option<String> {
     })
 }
 
+/// Construct an [`anyhow::Error`] backed by [`AgentError::ConfirmationRequired`]
+/// (`exit 6`) while preserving an actionable human context message on `{err}` and `{err:#}`.
+pub fn confirmation_required_with_context(
+    action: impl Into<String>,
+    message: impl Into<String>,
+) -> anyhow::Error {
+    anyhow::Error::new(AgentError::ConfirmationRequired {
+        tool_name: action.into(),
+    })
+    .context(message.into())
+}
+
 /// Check if an anyhow error is a "no action" error (agent failed to take action after multiple prompts)
 /// These are fatal errors - the agent is stuck in a loop describing intent without executing.
 pub fn is_no_action_error(e: &anyhow::Error) -> bool {
@@ -693,12 +705,67 @@ pub const EXIT_SUCCESS: u8 = 0;
 pub const EXIT_ERROR: u8 = 1;
 pub const EXIT_CONFIG_ERROR: u8 = 2;
 pub const EXIT_API_ERROR: u8 = 4;
+/// Cause-specific exit code (`4`) for live LLM endpoint reachability, authentication
+/// (`401`/`403`), or below-`first_task_verified` live capability failures (`§3.1`).
+pub const EXIT_ENDPOINT_ERROR: u8 = EXIT_API_ERROR;
 pub const EXIT_SAFETY_ERROR: u8 = 5;
 pub const EXIT_CONFIRMATION_REQUIRED: u8 = 6;
 pub const EXIT_INTERRUPTED: u8 = 130;
+/// Exit code when our own stdout/stderr pipe was closed by the downstream reader
+/// (`128 + SIGPIPE` = `141`, matching [`crate::output::BROKEN_PIPE_EXIT_CODE`]).
+pub const EXIT_BROKEN_PIPE: u8 = crate::output::BROKEN_PIPE_EXIT_CODE as u8;
 
 /// Exit code for a signal-driven shutdown that ended an otherwise-`Ok` run.
 pub const EXIT_TERMINATED: u8 = 143;
+
+/// Typed error indicating that our own stdout/stderr output pipe was closed
+/// by the downstream consumer (`ErrorKind::BrokenPipe`, exit 141).
+///
+/// Distinct from arbitrary child-process or socket `ErrorKind::BrokenPipe`
+/// failures so only closed CLI output streams exit quietly with `141`.
+#[derive(Error, Debug)]
+#[error("downstream output pipe closed: {0}")]
+pub struct BrokenOutputPipeError(#[source] pub std::io::Error);
+
+/// Convert a CLI stdout/stderr `std::io::Error` into an [`anyhow::Error`],
+/// tagging `ErrorKind::BrokenPipe` with [`BrokenOutputPipeError`] so process
+/// teardown exits quietly with `141` (`EXIT_BROKEN_PIPE`).
+pub fn map_output_io_error(err: std::io::Error) -> anyhow::Error {
+    if err.kind() == std::io::ErrorKind::BrokenPipe {
+        anyhow::Error::new(BrokenOutputPipeError(err))
+    } else {
+        anyhow::Error::new(err)
+    }
+}
+
+/// True when `e`'s cause chain carries a [`BrokenOutputPipeError`] from a
+/// closed CLI stdout/stderr pipe.
+pub fn is_broken_output_pipe_error(e: &anyhow::Error) -> bool {
+    e.chain()
+        .any(|cause| cause.downcast_ref::<BrokenOutputPipeError>().is_some())
+}
+
+/// Typed error returned when an onboarding, setup, or diagnostic command
+/// (`selfware guide`, `selfware boot`, `selfware llm-doctor`) finishes below
+/// `first_task_verified` coding readiness or with active config shadowing (`P0.1`).
+#[derive(Error, Debug, Clone)]
+#[error("{detail}")]
+pub struct SetupReadinessError {
+    pub readiness_level: String,
+    pub shadowed: bool,
+    /// `true` when a live endpoint probe failed (unreachable, DNS/TLS/timeout,
+    /// HTTP 401/403/5xx, missing model on live catalog, StubHarness, or stopped
+    /// below `first_task_verified`), preserving exit `4` ([`EXIT_ENDPOINT_ERROR`])
+    /// rather than flattening live failures into setup exit `2` (`§3.1`).
+    pub live_endpoint_failure: bool,
+    pub detail: String,
+}
+
+/// Extract a [`SetupReadinessError`] from anywhere in `e`'s cause chain.
+pub fn as_setup_readiness_error(e: &anyhow::Error) -> Option<&SetupReadinessError> {
+    e.chain()
+        .find_map(|cause| cause.downcast_ref::<SetupReadinessError>())
+}
 
 /// Whether `cause` is an [`ApiError::ShutdownRequested`], bare or wrapped in
 /// `SelfwareError::Api`.
@@ -708,7 +775,8 @@ fn is_shutdown_api_error(cause: &(dyn std::error::Error + 'static)) -> bool {
 
 /// The process exit code for a finished run: the error mapping of
 /// [`get_exit_code`] on `Err`, and on `Ok` the shutdown signal that ended the
-/// run (143 on SIGTERM, 130 on user interrupt / timeout), else 0.
+/// run (143 on SIGTERM, 130 strictly on user interrupt, 1 on wall-clock timeout),
+/// else 0.
 ///
 /// Single source for `main` and for the structured result's `exit_status`,
 /// so the JSON / stream-json record always equals the real exit code.
@@ -720,9 +788,8 @@ pub fn process_exit_code<T>(
         Err(e) => get_exit_code_with_shutdown(e, shutdown.or_else(crate::shutdown_reason)),
         Ok(_) => match shutdown {
             Some(crate::ShutdownReason::SignalTerminate) => EXIT_TERMINATED,
-            Some(crate::ShutdownReason::UserInterrupt | crate::ShutdownReason::Timeout) => {
-                EXIT_INTERRUPTED
-            }
+            Some(crate::ShutdownReason::UserInterrupt) => EXIT_INTERRUPTED,
+            Some(crate::ShutdownReason::Timeout) => EXIT_ERROR,
             None => EXIT_SUCCESS,
         },
     }
@@ -734,6 +801,9 @@ pub fn get_exit_code(e: &anyhow::Error) -> u8 {
 }
 
 fn get_exit_code_with_shutdown(e: &anyhow::Error, shutdown: Option<crate::ShutdownReason>) -> u8 {
+    if is_broken_output_pipe_error(e) {
+        return EXIT_BROKEN_PIPE;
+    }
     if is_confirmation_error(e) {
         return EXIT_CONFIRMATION_REQUIRED;
     }
@@ -745,7 +815,34 @@ fn get_exit_code_with_shutdown(e: &anyhow::Error, shutdown: Option<crate::Shutdo
         if is_shutdown_api_error(cause) {
             return match shutdown {
                 Some(crate::ShutdownReason::SignalTerminate) => EXIT_TERMINATED,
+                Some(crate::ShutdownReason::Timeout) => EXIT_ERROR,
                 _ => EXIT_INTERRUPTED,
+            };
+        }
+        if cause
+            .downcast_ref::<crate::boot::offline_fallback::OfflineEgressBlockedError>()
+            .is_some()
+        {
+            return EXIT_SAFETY_ERROR;
+        }
+        if cause
+            .downcast_ref::<crate::config::BudgetValidationError>()
+            .is_some()
+        {
+            return EXIT_CONFIG_ERROR;
+        }
+        if let Some(err) = cause.downcast_ref::<SetupReadinessError>() {
+            return if err.shadowed {
+                EXIT_CONFIG_ERROR
+            } else if err.live_endpoint_failure {
+                EXIT_ENDPOINT_ERROR
+            } else if matches!(
+                err.readiness_level.as_str(),
+                "unmeasured" | "unconfigured" | "config_written_unverified"
+            ) {
+                EXIT_CONFIG_ERROR
+            } else {
+                EXIT_ENDPOINT_ERROR
             };
         }
         if let Some(selfware_err) = cause.downcast_ref::<SelfwareError>() {
@@ -755,10 +852,10 @@ fn get_exit_code_with_shutdown(e: &anyhow::Error, shutdown: Option<crate::Shutdo
                 SelfwareError::Safety(_) => EXIT_SAFETY_ERROR,
                 SelfwareError::Interrupted => EXIT_INTERRUPTED,
                 SelfwareError::Agent(AgentError::Terminated(_)) => EXIT_TERMINATED,
-                SelfwareError::Agent(
-                    AgentError::Cancelled | AgentError::CancelledWithReason(_),
-                ) => EXIT_INTERRUPTED,
+                SelfwareError::Agent(AgentError::Cancelled) => EXIT_INTERRUPTED,
+                SelfwareError::Agent(AgentError::CancelledWithReason(_)) => EXIT_ERROR,
                 SelfwareError::Agent(_) => EXIT_ERROR,
+                SelfwareError::Other(inner) => get_exit_code_with_shutdown(inner, shutdown),
                 _ => EXIT_ERROR,
             };
         }
@@ -771,7 +868,8 @@ fn get_exit_code_with_shutdown(e: &anyhow::Error, shutdown: Option<crate::Shutdo
         if let Some(agent_err) = cause.downcast_ref::<AgentError>() {
             return match agent_err {
                 AgentError::Terminated(_) => EXIT_TERMINATED,
-                AgentError::Cancelled | AgentError::CancelledWithReason(_) => EXIT_INTERRUPTED,
+                AgentError::Cancelled => EXIT_INTERRUPTED,
+                AgentError::CancelledWithReason(_) => EXIT_ERROR,
                 _ => EXIT_ERROR,
             };
         }
@@ -886,3 +984,110 @@ impl RunEnd {
 #[cfg(test)]
 #[path = "../tests/unit/errors/errors_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod setup_readiness_and_confirmation_tests {
+    use super::*;
+
+    #[test]
+    fn confirmation_required_with_context_preserves_message_and_exits_6() {
+        let err = confirmation_required_with_context(
+            "guide_clean",
+            "Refusing non-interactive cleanup without `--yes`.",
+        );
+        assert!(is_confirmation_error(&err));
+        assert_eq!(
+            confirmation_required_tool(&err).as_deref(),
+            Some("guide_clean")
+        );
+        assert_eq!(get_exit_code(&err), EXIT_CONFIRMATION_REQUIRED);
+        assert!(err.to_string().contains("--yes"));
+        let full = format!("{err:#}");
+        assert!(full.contains("Refusing non-interactive cleanup without `--yes`."));
+        assert!(full.contains("guide_clean"));
+    }
+
+    #[test]
+    fn setup_readiness_error_maps_shadowed_and_unverified_to_exit_2_and_live_failures_to_exit_4() {
+        for level in ["unmeasured", "unconfigured", "config_written_unverified"] {
+            let err = anyhow::Error::new(SetupReadinessError {
+                readiness_level: level.to_string(),
+                shadowed: false,
+                live_endpoint_failure: false,
+                detail: format!("stopped at {level}"),
+            })
+            .context("setup wrapper");
+            assert_eq!(
+                get_exit_code(&err),
+                EXIT_CONFIG_ERROR,
+                "expected exit 2 for {level}"
+            );
+            assert!(as_setup_readiness_error(&err).is_some());
+        }
+
+        let shadowed_live = anyhow::Error::new(SetupReadinessError {
+            readiness_level: "first_task_verified".to_string(),
+            shadowed: true,
+            live_endpoint_failure: true,
+            detail: "shadowed by ./selfware.toml".to_string(),
+        });
+        assert_eq!(get_exit_code(&shadowed_live), EXIT_CONFIG_ERROR);
+
+        // Live unreachable or 401/403 failure at `config_written_unverified` must preserve exit 4 (`EXIT_ENDPOINT_ERROR`).
+        for live_detail in [
+            "LLM endpoint `http://127.0.0.1:9/v1` is unreachable: connection refused",
+            "LLM endpoint `https://api.example.com/v1` returned HTTP 401 Unauthorized",
+            "LLM endpoint `https://api.example.com/v1` returned HTTP 403 Forbidden",
+        ] {
+            let live_unreach = anyhow::Error::new(SetupReadinessError {
+                readiness_level: "config_written_unverified".to_string(),
+                shadowed: false,
+                live_endpoint_failure: true,
+                detail: live_detail.to_string(),
+            })
+            .context("doctor check");
+            assert_eq!(
+                get_exit_code(&live_unreach),
+                EXIT_ENDPOINT_ERROR,
+                "expected exit 4 for live failure `{live_detail}`"
+            );
+        }
+
+        for live_level in ["endpoint_verified", "tool_use_verified"] {
+            let err = anyhow::Error::new(SetupReadinessError {
+                readiness_level: live_level.to_string(),
+                shadowed: false,
+                live_endpoint_failure: false,
+                detail: format!("server probe stopped at {live_level}"),
+            })
+            .context("readiness check");
+            assert_eq!(
+                get_exit_code(&err),
+                EXIT_API_ERROR,
+                "expected exit 4 for {live_level}"
+            );
+        }
+
+        // Preserve CT-9 contracts: Timeout / CancelledWithReason -> 1, Interrupted -> 130, OfflineEgressBlocked -> 5.
+        let cancelled_reason = anyhow::Error::new(SelfwareError::Agent(
+            AgentError::CancelledWithReason("wall-clock timeout".to_string()),
+        ));
+        assert_eq!(get_exit_code(&cancelled_reason), EXIT_ERROR);
+        assert_eq!(
+            process_exit_code(
+                &Ok::<(), anyhow::Error>(()),
+                Some(crate::ShutdownReason::Timeout)
+            ),
+            EXIT_ERROR
+        );
+        let interrupted = anyhow::Error::new(SelfwareError::Interrupted);
+        assert_eq!(get_exit_code(&interrupted), EXIT_INTERRUPTED);
+        let offline_blocked = anyhow::Error::new(
+            crate::boot::offline_fallback::OfflineEgressBlockedError::for_endpoint(
+                "llm_doctor",
+                "https://llm.selfware.design/v1",
+            ),
+        );
+        assert_eq!(get_exit_code(&offline_blocked), EXIT_SAFETY_ERROR);
+    }
+}

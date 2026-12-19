@@ -12,11 +12,13 @@ import com.intellij.ui.content.ContentFactory
 import com.intellij.ui.jcef.JBCefBrowser
 import java.io.IOException
 import java.nio.charset.StandardCharsets
+import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.InvalidPathException
 import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.Paths
+import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
 import java.security.SecureRandom
 
@@ -144,9 +146,26 @@ class CodeMapPanel(private val project: Project) {
 
     companion object {
         internal const val MAX_CODEGRAPH_BYTES: Long = 32L * 1024L * 1024L
+        internal const val MAX_EDITOR_CONTEXT_BYTES: Long = 4L * 1024L * 1024L
         private const val MAX_BINARY_SYMLINK_HOPS: Int = 40
         private const val NONCE_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
         private val SECURE_RANDOM = SecureRandom()
+
+        /**
+         * Returns `true` when the filesystem supports `"unix:nlink"` and `path` has more than
+         * one hard link (`nlink > 1`), preventing in-place mutation or reading of hardlinked
+         * external files planted inside an untrusted workspace (`P2 #8a`).
+         */
+        internal fun hasMultipleHardLinks(path: Path): Boolean {
+            return try {
+                val nlink = Files.getAttribute(path, "unix:nlink", LinkOption.NOFOLLOW_LINKS)
+                (nlink as? Number)?.toLong()?.let { it > 1L } == true
+            } catch (_: UnsupportedOperationException) {
+                false
+            } catch (_: IllegalArgumentException) {
+                false
+            }
+        }
 
         /**
          * Resolve the real workspace root path while rejecting a symlinked workspace root leaf.
@@ -463,7 +482,11 @@ class ContextAddAction : AnAction(), DumbAware {
 
             val existing = linkedSetOf<String>()
             if (Files.exists(ctxFile, LinkOption.NOFOLLOW_LINKS)) {
-                if (!Files.isRegularFile(ctxFile, LinkOption.NOFOLLOW_LINKS)) {
+                if (
+                    !Files.isRegularFile(ctxFile, LinkOption.NOFOLLOW_LINKS) ||
+                    CodeMapPanel.hasMultipleHardLinks(ctxFile) ||
+                    Files.size(ctxFile) > CodeMapPanel.MAX_EDITOR_CONTEXT_BYTES
+                ) {
                     return
                 }
                 Files.newInputStream(ctxFile, LinkOption.NOFOLLOW_LINKS).use { input ->
@@ -477,14 +500,55 @@ class ContextAddAction : AnAction(), DumbAware {
 
             if (existing.add(relPath)) {
                 val updatedBytes = existing.joinToString("\n", postfix = "\n").toByteArray(StandardCharsets.UTF_8)
-                Files.newOutputStream(
-                    ctxFile,
-                    StandardOpenOption.CREATE,
-                    StandardOpenOption.TRUNCATE_EXISTING,
-                    StandardOpenOption.WRITE,
-                    LinkOption.NOFOLLOW_LINKS,
-                ).use { out ->
-                    out.write(updatedBytes)
+                if (
+                    Files.isSymbolicLink(ctxDirReal) ||
+                    !Files.isDirectory(ctxDirReal, LinkOption.NOFOLLOW_LINKS)
+                ) {
+                    return
+                }
+                val tmpFile = Files.createTempFile(ctxDirReal, ".editor-context-", ".tmp")
+                try {
+                    if (
+                        Files.isSymbolicLink(tmpFile) ||
+                        !Files.isRegularFile(tmpFile, LinkOption.NOFOLLOW_LINKS) ||
+                        CodeMapPanel.hasMultipleHardLinks(tmpFile)
+                    ) {
+                        return
+                    }
+                    Files.newOutputStream(
+                        tmpFile,
+                        StandardOpenOption.WRITE,
+                        StandardOpenOption.TRUNCATE_EXISTING,
+                        LinkOption.NOFOLLOW_LINKS,
+                    ).use { out ->
+                        out.write(updatedBytes)
+                        out.flush()
+                    }
+                    if (Files.exists(ctxFile, LinkOption.NOFOLLOW_LINKS)) {
+                        if (
+                            Files.isSymbolicLink(ctxFile) ||
+                            !Files.isRegularFile(ctxFile, LinkOption.NOFOLLOW_LINKS) ||
+                            CodeMapPanel.hasMultipleHardLinks(ctxFile)
+                        ) {
+                            return
+                        }
+                    }
+                    try {
+                        Files.move(
+                            tmpFile,
+                            ctxFile,
+                            StandardCopyOption.REPLACE_EXISTING,
+                            StandardCopyOption.ATOMIC_MOVE,
+                        )
+                    } catch (_: AtomicMoveNotSupportedException) {
+                        Files.move(tmpFile, ctxFile, StandardCopyOption.REPLACE_EXISTING)
+                    }
+                } finally {
+                    try {
+                        Files.deleteIfExists(tmpFile)
+                    } catch (_: IOException) {
+                        // Best-effort cleanup if move failed before unlinking tmpFile.
+                    }
                 }
             }
         } catch (_: IOException) {

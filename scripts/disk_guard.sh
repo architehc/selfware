@@ -40,6 +40,7 @@ TEST_TEMP_PREFIXES = (
     "selfware-test-session-logs-",
     "selfware-test-state-",
     "selfware-test-learning-",
+    "selfware-unit-checkpoints-",
     "selfware-ci-parity-",
 )
 

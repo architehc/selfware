@@ -364,6 +364,7 @@ mod arena_and_trust_bounds_tests {
 
     #[test]
     fn phi_arena_and_trust_bounds_conform_to_lean_table() {
+        let _env = crate::test_support::EnvGuard::clear_selfware_env();
         let raw = include_str!("../../formal/phi_arena_trust_table.json");
         let rows: Vec<[String; 3]> =
             serde_json::from_str(raw).expect("formal/phi_arena_trust_table.json must parse");
@@ -3681,6 +3682,7 @@ steps:
                             WorkflowBudget {
                                 max_wall_secs: Some(0),
                                 max_tokens: None,
+                                max_tool_calls: None,
                             },
                         );
                         let stop_res = rt
@@ -9700,6 +9702,7 @@ fn f2() -> i32 { 0 }
                                 budget: WorkflowBudget {
                                     max_wall_secs: None,
                                     max_tokens: Some(4096),
+                                    max_tool_calls: None,
                                 },
                             },
                         );
@@ -12115,6 +12118,7 @@ cc = "1.0"
                         let budget = WorkflowBudget {
                             max_wall_secs: Some(10),
                             max_tokens: Some(200),
+                            max_tool_calls: None,
                         };
                         let fmt_stop = |s: Option<WorkflowStopReason>| match s {
                             None => "None".to_string(),
@@ -12131,6 +12135,10 @@ cc = "1.0"
                                     "Token({used_tokens}/{max_tokens},unmet={unmetered_llm_calls})"
                                 )
                             }
+                            Some(WorkflowStopReason::ToolCallBudget {
+                                max_tool_calls,
+                                used_tool_calls,
+                            }) => format!("Tools({used_tool_calls}/{max_tool_calls})"),
                         };
                         let under = fmt_stop(budget.exceeded(5000, &tel_under));
                         let tok_hit = fmt_stop(budget.exceeded(5000, &tel_hit));
@@ -14900,7 +14908,7 @@ cc = "1.0"
                 }
                 (
                     "requirements_audit_status_run_budgets_and_exit_command_lattice",
-                    "formats_audit_ledger_counts_filters_zero_budgets_and_recognizes_exit_commands",
+                    "formats_audit_ledger_counts_preserves_none_uncapped_and_fail_closed_zero_budgets_and_recognizes_exit_commands",
                 ) => {
                     use crate::agent::interactive::is_exit_command;
                     use crate::agent::{RequirementsAuditStatus, RunBudgets};
@@ -16992,6 +17000,7 @@ cc = "1.0"
 
     #[test]
     fn pa50_tool_parser_and_measured_token_accounting_invariants_hold() {
+        let _env = crate::test_support::EnvGuard::clear_selfware_env();
         use crate::api::types::{Message, MessageContent};
         use crate::token_count::{
             estimate_content_tokens, estimate_message_tokens, estimate_tokens,
@@ -17203,6 +17212,7 @@ cc = "1.0"
 
     #[test]
     fn pa54_evolve_context_fit_and_envelope_lattice_invariants_hold() {
+        let _env = crate::test_support::EnvGuard::clear_selfware_env();
         use crate::evolve::context_fit::{fit_tier, FitBudget, RequestedMode, TierMeasurer};
         use crate::evolve::envelope::build_envelope;
         use crate::evolve::{is_protected_path, ContextMode, Graph, Node, NodeLayer};
@@ -18045,6 +18055,7 @@ cc = "1.0"
         let budget = WorkflowBudget {
             max_wall_secs: Some(10),
             max_tokens: Some(200),
+            max_tool_calls: None,
         };
         assert_eq!(
             budget.exceeded(5000, &tel),

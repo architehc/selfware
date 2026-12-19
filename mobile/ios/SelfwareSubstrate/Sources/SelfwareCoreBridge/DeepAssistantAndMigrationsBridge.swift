@@ -1777,17 +1777,17 @@ public extension SelfwareSubstrateClient {
     func prepareBiometricVaultKeyRotation(
         biometricProof: BiometricApprovalProofModel,
         expectedChallengeNonce: String,
+        expectedIntentSummary: String? = nil,
+        expectedPublicKeyHex: String? = nil,
         nowUnix: UInt64 = UInt64(Date().timeIntervalSince1970)
     ) throws -> VaultKeyRotationReceiptModel {
         let trimmedExpected = expectedChallengeNonce.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmedExpected.count >= 16,
-              biometricProof.challengeNonce == trimmedExpected,
-              !biometricProof.attestationPayload.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        else {
-            throw SelfwareCoreError.backendError(
-                "Fail-closed biometric verification rejected: nonce mismatch or missing hardware attestation."
-            )
-        }
+        try biometricProof.verifyCryptographicSignature(
+            expectedChallengeNonce: trimmedExpected,
+            expectedIntentSummary: expectedIntentSummary,
+            expectedPublicKeyHex: expectedPublicKeyHex,
+            nowUnix: nowUnix
+        )
 
         let migrationStatus = try vaultMigrationStatus()
         let health = migrationStatus.health

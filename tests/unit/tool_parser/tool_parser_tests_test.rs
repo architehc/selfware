@@ -377,7 +377,8 @@ fn test_parse_json_block_without_json_marker() {
 
 #[test]
 fn test_parse_json_block_not_tool_call() {
-    // A JSON block that doesn't look like a tool call
+    // A JSON block that doesn't carry a strict tool-call envelope (`T-11`)
+    // must NOT be misparsed as a live tool call.
     let content = r#"```json
 {
     "name": "John",
@@ -387,12 +388,8 @@ fn test_parse_json_block_not_tool_call() {
 
     let result = parse_tool_calls(content);
 
-    // Should not parse as a tool call since it has "name" but no arguments
-    // The "name" key triggers tool parsing, but age isn't "arguments"
-    // Actually let me check - it has "name" key, so it might try
-    // Since there's no arguments/args/parameters, it defaults to {}
-    assert_eq!(result.tool_calls.len(), 1);
-    assert_eq!(result.tool_calls[0].tool_name, "John");
+    assert!(result.tool_calls.is_empty(), "{result:?}");
+    assert!(result.rejections.is_empty(), "{result:?}");
 }
 
 #[test]
@@ -2245,19 +2242,26 @@ fn multiline_json_string_arguments_parse_across_all_syntax_families() {
 
 #[test]
 fn multiline_xml_elements_and_parameter_tags_inside_arguments_parse() {
-    // XML child elements where <content> holds a JSON object: <path> must not be lost!
-    let xml_elem = "<tool>\n<name>file_write</name>\n<arguments>\n<path>config.json</path>\n<content>\n{\n  \"hello\": \"world\"\n}\n</content>\n</arguments>\n</tool>";
+    // XML child elements where <content> holds a JSON object (`T-8` + Fix #3 preserve
+    // string-typed `<content>{...}</content>` as `Value::String` so `file_write` of `.json`
+    // files passes `"type": "string"` schema validation, while `<path>` is retained and
+    // multiline JSON array tags parse into `Value::Array`).
+    let xml_elem = "<tool>\n<name>file_write</name>\n<arguments>\n<path>config.json</path>\n<content>\n{\n  \"hello\": \"world\"\n}\n</content>\n<items>\n[\n  \"alpha\",\n  \"beta\"\n]\n</items>\n</arguments>\n</tool>";
     let res = parse_tool_calls(xml_elem);
     assert!(res.rejections.is_empty(), "{res:?}");
     assert_eq!(res.tool_calls.len(), 1, "{res:?}");
     assert_eq!(res.tool_calls[0].arguments["path"], "config.json");
     assert_eq!(
         res.tool_calls[0].arguments["content"],
-        serde_json::json!({"hello": "world"})
+        serde_json::Value::String("{\n  \"hello\": \"world\"\n}".into())
+    );
+    assert_eq!(
+        res.tool_calls[0].arguments["items"],
+        serde_json::json!(["alpha", "beta"])
     );
 
-    // <parameter=...> tags inside <arguments>...</arguments>
-    let xml_param = "<tool>\n<name>file_write</name>\n<arguments>\n<parameter=path>guide.md</parameter>\n<parameter=content>\nLine 1\nLine 2\n</parameter>\n</arguments>\n</tool>";
+    // <parameter=...> tags inside <arguments>...</arguments> (including multiline JSON array tag)
+    let xml_param = "<tool>\n<name>file_write</name>\n<arguments>\n<parameter=path>guide.md</parameter>\n<parameter=content>\nLine 1\nLine 2\n</parameter>\n<parameter=items>\n[\n  \"alpha\",\n  \"beta\"\n]\n</parameter>\n</arguments>\n</tool>";
     let res_param = parse_tool_calls(xml_param);
     assert!(res_param.rejections.is_empty(), "{res_param:?}");
     assert_eq!(res_param.tool_calls.len(), 1, "{res_param:?}");
@@ -2265,6 +2269,10 @@ fn multiline_xml_elements_and_parameter_tags_inside_arguments_parse() {
     assert_eq!(
         res_param.tool_calls[0].arguments["content"],
         "Line 1\nLine 2"
+    );
+    assert_eq!(
+        res_param.tool_calls[0].arguments["items"],
+        serde_json::json!(["alpha", "beta"])
     );
 }
 

@@ -2425,11 +2425,14 @@ pub(crate) fn written_paths_for_tool_call(
             .filter_map(|e| e.get("path").and_then(|p| p.as_str()))
             .map(std::path::PathBuf::from)
             .collect(),
-        "patch_apply" => args
-            .get("diff")
-            .and_then(|v| v.as_str())
-            .map(patch_target_paths)
-            .unwrap_or_default(),
+        "patch_apply" => crate::tools::patch_apply::extract_authoritative_patch_rel_targets(args)
+            .map(|rels| rels.into_iter().map(std::path::PathBuf::from).collect())
+            .unwrap_or_else(|_| {
+                args.get("diff")
+                    .and_then(|v| v.as_str())
+                    .map(patch_target_paths)
+                    .unwrap_or_default()
+            }),
         _ => Vec::new(),
     }
 }

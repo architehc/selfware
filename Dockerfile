@@ -58,7 +58,7 @@ RUN mkdir -p src/bin crates/selfware-mobile/src crates/selfware-web/src system_t
     echo "" > tests/integration/mod.rs
 
 # Build dependencies only (this layer will be cached)
-RUN cargo build --release && rm -rf src benches tests system_tests experiments crates
+RUN cargo build --release --locked && rm -rf src benches tests system_tests experiments crates
 
 # Copy the actual source code
 COPY src ./src
@@ -76,17 +76,20 @@ COPY templates ./templates
 COPY formal ./formal
 COPY selfware-qa-schema.yaml ./selfware-qa-schema.yaml
 
-# `.git` is intentionally outside the Docker context. CI passes the immutable
-# source revision explicitly so build.rs can retain provenance in --version;
-# local builds remain honest and report the plain package version. Declare it
-# after the dependency layer so a new commit does not invalidate that cache.
+# `.git` is intentionally outside the Docker context. CI and host build runners
+# pass the source revision plus host dirty state and optional build-context
+# SHA-256 explicitly so build.rs never disguises a dirty build context as a
+# clean tagged SHA; local builds without args remain honest (`unknown`).
+# Declare after the dependency layer so a new commit does not bust dep caching.
 ARG SELFWARE_GIT_SHA=unknown
+ARG SELFWARE_BUILD_CONTEXT_DIRTY=""
+ARG SELFWARE_BUILD_CONTEXT_SHA256=""
 
 # Touch source files to ensure cargo rebuilds with actual code
 RUN touch src/main.rs src/lib.rs
 
 # Build the release binary
-RUN cargo build --release --bin selfware
+RUN cargo build --release --locked --bin selfware
 
 # Strip debug symbols for smaller binary
 RUN strip /app/target/release/selfware
@@ -95,6 +98,13 @@ RUN strip /app/target/release/selfware
 # Stage 2: Runtime
 # -----------------------------------------------------------------------------
 FROM docker.io/library/debian:bookworm-slim AS runtime
+
+ARG SELFWARE_GIT_SHA=unknown
+ARG SELFWARE_BUILD_CONTEXT_DIRTY=""
+ARG SELFWARE_BUILD_CONTEXT_SHA256=""
+LABEL org.opencontainers.image.revision="${SELFWARE_GIT_SHA}" \
+      design.selfware.build.context.dirty="${SELFWARE_BUILD_CONTEXT_DIRTY}" \
+      design.selfware.build.context.sha256="${SELFWARE_BUILD_CONTEXT_SHA256}"
 
 # Install runtime dependencies
 # - ca-certificates: Required for HTTPS connections

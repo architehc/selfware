@@ -1,6 +1,6 @@
 //! CLI argument definitions: structs, enums, and subcommands.
 
-use clap::{Parser, Subcommand};
+use clap::Subcommand;
 
 use crate::config::ExecutionMode;
 
@@ -59,20 +59,69 @@ Configuration Precedence (highest to lowest):
 Exit Codes:
   0    Success
   1    General runtime or task failure
-  2    CLI usage or flag validation error
-  3    Configuration or trust validation error
-  4    Endpoint, authentication, or network error
+  2    CLI usage, flag, config/trust, or shadowed/uncredentialed setup error
+  4    Endpoint, auth, network, or live readiness verification failure
   5    Safety, sandbox, or taint policy block
-  6    Interactive confirmation required in --no-input / headless mode
+  6    Confirmation or explicit provider choice required (--no-input/headless)
   130  Interrupted by user (Ctrl+C / SIGINT)
   141  Downstream pipe closed (SIGPIPE)
   143  Terminated by signal (SIGTERM)";
 
-#[derive(Parser)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct UnpackCliLatch;
+
+impl clap::FromArgMatches for UnpackCliLatch {
+    fn from_arg_matches(matches: &clap::ArgMatches) -> Result<Self, clap::Error> {
+        let unattended = matches
+            .try_get_one::<bool>("unattended")
+            .ok()
+            .flatten()
+            .copied()
+            .unwrap_or(false);
+        if let Some(sub) = matches.subcommand_matches("unpack") {
+            let yes = sub
+                .try_get_one::<bool>("yes")
+                .ok()
+                .flatten()
+                .copied()
+                .unwrap_or(false);
+            let save = sub
+                .try_get_one::<bool>("save")
+                .ok()
+                .flatten()
+                .copied()
+                .unwrap_or(false);
+            crate::config::unpack::latch_cli_unpack_flags(true, yes, save, unattended);
+        } else {
+            crate::config::unpack::latch_cli_unpack_flags(false, false, false, false);
+        }
+        Ok(Self)
+    }
+
+    fn update_from_arg_matches(&mut self, matches: &clap::ArgMatches) -> Result<(), clap::Error> {
+        *self = Self::from_arg_matches(matches)?;
+        Ok(())
+    }
+}
+
+impl clap::Args for UnpackCliLatch {
+    fn augment_args(cmd: clap::Command) -> clap::Command {
+        cmd
+    }
+
+    fn augment_args_for_update(cmd: clap::Command) -> clap::Command {
+        cmd
+    }
+}
+
+#[derive(clap::Args)]
 #[command(name = "selfware")]
 #[command(about = "Your personal AI workshop — software you own, software that lasts")]
 #[command(version, before_help = CLI_BEFORE_HELP, after_help = CLI_AFTER_HELP)]
 pub(crate) struct Cli {
+    #[command(flatten)]
+    pub(crate) unpack_latch: UnpackCliLatch,
+
     #[command(subcommand)]
     pub(crate) command: Option<Commands>,
 
@@ -101,6 +150,10 @@ pub(crate) struct Cli {
     /// Quiet mode (minimal output)
     #[arg(short, long, global = true, help_heading = "Output")]
     pub(crate) quiet: bool,
+
+    /// Endpoint URL override for this session (overrides the config `endpoint` key)
+    #[arg(long, value_name = "URL", global = true)]
+    pub(crate) endpoint: Option<String>,
 
     /// Model override for this session (overrides the config `model` key)
     // Long-only on purpose: `-m` stays --mode for existing scripts.
@@ -286,7 +339,36 @@ pub(crate) struct Cli {
     /// Force zero-internet offline mode (0 outbound network bytes; local neural inference only)
     #[arg(long, global = true, help_heading = "Mode & safety")]
     pub(crate) offline: bool,
+
+    /// Explicitly permit automatic failover to local zero-internet neural inference (FunctionGemma 270M)
+    /// when the primary endpoint is unreachable initially or mid-run
+    #[arg(long, global = true, help_heading = "Mode & safety")]
+    pub(crate) allow_offline_fallback: bool,
 }
+
+impl clap::CommandFactory for Cli {
+    fn command() -> clap::Command {
+        use clap::Command as ClapApp;
+        let cmd = <Self as clap::Args>::augment_args(ClapApp::new("selfware"));
+        cmd.mut_subcommand("unpack", |sub| {
+            sub.arg(
+                clap::Arg::new("yes")
+                    .long("yes")
+                    .visible_alias("force")
+                    .action(clap::ArgAction::SetTrue)
+                    .help(
+                        "Approve starting Ollama, pulling a model, and writing selfware.toml without interactive confirmation",
+                    ),
+            )
+        })
+    }
+
+    fn command_for_update() -> clap::Command {
+        Self::command()
+    }
+}
+
+impl clap::Parser for Cli {}
 
 /// Color theme for terminal output
 #[derive(Debug, Clone, Copy, Default, clap::ValueEnum)]
@@ -541,7 +623,7 @@ pub(crate) enum Commands {
     #[command(
         alias = "up",
         display_order = 26,
-        before_help = "Examples:\n  selfware unpack --dry-run\n  selfware unpack --scan\n  selfware unpack --save"
+        before_help = "Examples:\n  selfware unpack --dry-run\n  selfware unpack --scan\n  selfware unpack --save --yes"
     )]
     Unpack {
         /// Just scan without writing config
@@ -1102,6 +1184,7 @@ pub(crate) enum EngineCommands {
     /// Plan runtime family, backend, and exact safe flags for a cohort model id
     Plan {
         /// Cohort model ID or alias (e.g. `ternary-bonsai-2.5-27b-ptq1`, `inkling-2-mini-gsq-rco-q2k-xl`)
+        #[arg(id = "cohort_model", value_name = "MODEL")]
         model: String,
         /// Optional context window override
         #[arg(long)]
@@ -1348,7 +1431,7 @@ pub(crate) struct BootArgs {
     /// Chain into `selfware guide` (model catalog, downloads, and interactive tour) after `boot`
     #[arg(long)]
     pub guide: bool,
-    /// Run the always-on bounded device/resource monitor (`<= 300 MiB` Reflex target)
+    /// Run the always-on bounded device/resource monitor (lightweight idle watchdog; FunctionGemma 270M uses 273 MiB GGUF weights, ~520 MiB+ RAM with KV & scratch when loaded)
     #[arg(long)]
     pub monitor: bool,
     /// Polling interval in seconds for `boot --monitor` (default: 15, clamped 1..=3600)
@@ -1392,9 +1475,12 @@ pub(crate) struct AutoConfigArgs {
     /// Model name to test (auto-detected if not provided)
     #[arg(long)]
     pub model: Option<String>,
-    /// API key for authenticated endpoints
-    #[arg(long)]
+    /// API key for authenticated endpoints (prefer `--api-key-stdin` or `SELFWARE_API_KEY`)
+    #[arg(long, conflicts_with = "api_key_stdin")]
     pub api_key: Option<String>,
+    /// Read the API key from stdin instead of exposing it in CLI arguments
+    #[arg(long)]
+    pub api_key_stdin: bool,
     /// Output the detected configuration as TOML
     #[arg(long)]
     pub toml: bool,
@@ -1937,8 +2023,21 @@ pub(crate) enum ConfigCommands {
 
     /// Store an API key in the OS keyring for the configured endpoint
     SetKey {
-        /// The API key to store (kept out of files; omit to be prompted)
+        /// The API key to store (kept out of files; omit to be prompted or use `--api-key-stdin` / `--from-env`)
+        #[arg(conflicts_with_all = ["from_env", "api_key_stdin"])]
         key: Option<String>,
+        /// Read the API key from an environment variable (default: `SELFWARE_API_KEY`) without prompting
+        #[arg(
+            long,
+            value_name = "ENV_VAR",
+            num_args = 0..=1,
+            default_missing_value = "SELFWARE_API_KEY",
+            conflicts_with = "api_key_stdin"
+        )]
+        from_env: Option<String>,
+        /// Read the API key from stdin without interactive prompt or argv exposure
+        #[arg(long = "api-key-stdin", visible_alias = "stdin")]
+        api_key_stdin: bool,
     },
 }
 
@@ -2517,17 +2616,165 @@ pub(crate) enum AccessCommands {
     },
 }
 
+/// Security warning emitted to `stderr` whenever an API key is supplied directly on CLI `argv`
+/// for `selfware access set api-key` (`A-P2-12`: `ps` / `/proc/*/cmdline` exposure).
+pub(crate) const ACCESS_SET_ARGV_SECRET_WARNING: &str =
+    "Security notice: passing an API key directly on the CLI command line exposes it in process listings (`ps`) and shell history. Prefer `selfware access set api-key --api-key-stdin` or an interactive prompt (`selfware config set-key`).";
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_ACCESS_ARGV_WARNINGS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    static TEST_ACCESS_STDIN_OVERRIDE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+fn emit_access_set_argv_secret_warning() {
+    #[cfg(test)]
+    TEST_ACCESS_ARGV_WARNINGS.with(|w| {
+        w.borrow_mut()
+            .push(ACCESS_SET_ARGV_SECRET_WARNING.to_string());
+    });
+    eprintln!("{ACCESS_SET_ARGV_SECRET_WARNING}");
+}
+
+fn parse_access_set_api_key_argv_with_warning(raw: &str) -> Result<String, String> {
+    emit_access_set_argv_secret_warning();
+    Ok(raw.to_string())
+}
+
+pub(crate) fn read_access_set_api_key_from_reader<R: std::io::Read>(
+    mut reader: R,
+) -> Result<String, String> {
+    let mut raw = String::new();
+    reader
+        .read_to_string(&mut raw)
+        .map_err(|e| format!("Failed reading API key from stdin: {e}"))?;
+    let trimmed = raw.trim().to_string();
+    if trimmed.is_empty() {
+        return Err(
+            "No API key received on stdin for `selfware access set api-key --api-key-stdin`; refusing to use an empty secret."
+                .to_string(),
+        );
+    }
+    Ok(trimmed)
+}
+
 /// Target domains for `selfware access set`.
-#[derive(Subcommand, Clone, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) enum AccessSetCommands {
+    /// Store an API key in the OS keyring for an endpoint (never plaintext in selfware.toml)
+    ApiKey {
+        /// Target endpoint URL (defaults to active config endpoint or default endpoint)
+        endpoint: Option<String>,
+        /// API key secret value (prefer `--api-key-stdin` or interactive prompt to avoid `ps` exposure)
+        value: Option<String>,
+        /// Read the API key secret from stdin instead of exposing it on the CLI command line (`ps`)
+        api_key_stdin: bool,
+        /// Explicitly allow plaintext http:// for a trusted remote LAN endpoint
+        allow_plaintext_remote: bool,
+        /// Persist changes (default is dry-run)
+        apply: bool,
+        /// Force dry-run without persisting
+        dry_run: bool,
+        /// Output machine-readable JSON
+        json: bool,
+    },
+    /// Add or remove a path in `[safety] allowed_paths` or `denied_paths`
+    Folder {
+        /// Project folder path or pattern
+        path: String,
+        /// Remove entry instead of adding
+        remove: bool,
+        /// Safety list to update (`allowed` or `denied`)
+        list: AccessFolderListArg,
+        /// Record trust in `~/.selfware/trusted_repos` after applying
+        trust: bool,
+        /// Persist changes (default is dry-run)
+        apply: bool,
+        /// Force dry-run without persisting
+        dry_run: bool,
+        /// Output machine-readable JSON
+        json: bool,
+    },
+    /// Record or revoke SHA-256 trust for a `selfware.toml` file
+    Trust {
+        /// Path to `selfware.toml` (defaults to `./selfware.toml`)
+        path: String,
+        /// Revoke trust for the config file instead of adding it
+        revoke: bool,
+        /// Persist changes (default is dry-run)
+        apply: bool,
+        /// Force dry-run without persisting
+        dry_run: bool,
+        /// Output machine-readable JSON
+        json: bool,
+    },
+    /// Validate proxy and TLS CA environment variables and generate safe exports
+    Proxy {
+        /// Proposed `HTTP_PROXY` URL
+        http_proxy: Option<String>,
+        /// Proposed `HTTPS_PROXY` URL
+        https_proxy: Option<String>,
+        /// Proposed `ALL_PROXY` URL
+        all_proxy: Option<String>,
+        /// Proposed `NO_PROXY` list (must bypass `127.0.0.1` and `localhost` when proxies are set)
+        no_proxy: Option<String>,
+        /// Proposed `SSL_CERT_FILE` PEM path
+        ssl_cert_file: Option<String>,
+        /// Proposed `SSL_CERT_DIR` directory path
+        ssl_cert_dir: Option<String>,
+        /// Proposed `REQUESTS_CA_BUNDLE` PEM path
+        requests_ca_bundle: Option<String>,
+        /// Include `SELFWARE_ALLOW_PLAINTEXT_REMOTE=1` in planned exports
+        allow_plaintext_remote: bool,
+        /// Apply/emit active configuration (default is dry-run)
+        apply: bool,
+        /// Force dry-run
+        dry_run: bool,
+        /// Output machine-readable JSON
+        json: bool,
+    },
+    /// Tighten local file/directory modes (0600/0700) or record foreground peripheral consent (refuses OS TCC mutation)
+    Device {
+        /// Target (`modes`, peripheral interface name, or path)
+        target: String,
+        /// Optional mode (e.g. `0600`) or peripheral interface name
+        value: Option<String>,
+        /// Simulate app in background (blocks foreground-only peripherals)
+        background: bool,
+        /// Explicit user confirmation for sensitive peripherals
+        user_confirmed: bool,
+        /// Persist changes (default is dry-run)
+        apply: bool,
+        /// Force dry-run without persisting
+        dry_run: bool,
+        /// Output machine-readable JSON
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Clone, Debug)]
+enum RawAccessSetCommands {
     /// Store an API key in the OS keyring for an endpoint (never plaintext in selfware.toml)
     ApiKey {
         /// Target endpoint URL (defaults to active config endpoint or default endpoint)
         #[arg(long, value_name = "URL")]
         endpoint: Option<String>,
-        /// API key secret value
-        #[arg(long, visible_alias = "key", value_name = "KEY")]
+        /// API key secret value (prefer `--api-key-stdin` or interactive prompt to avoid `ps` exposure)
+        #[arg(
+            long,
+            visible_alias = "key",
+            value_name = "KEY",
+            conflicts_with = "api_key_stdin",
+            value_parser = parse_access_set_api_key_argv_with_warning
+        )]
         value: Option<String>,
+        /// Read the API key secret from stdin instead of exposing it on the CLI command line (`ps`)
+        #[arg(
+            long = "api-key-stdin",
+            visible_alias = "stdin",
+            conflicts_with = "value"
+        )]
+        api_key_stdin: bool,
         /// Explicitly allow plaintext http:// for a trusted remote LAN endpoint
         #[arg(long)]
         allow_plaintext_remote: bool,
@@ -2642,6 +2889,156 @@ pub(crate) enum AccessSetCommands {
         #[arg(long)]
         json: bool,
     },
+}
+
+impl AccessSetCommands {
+    fn from_raw(raw: RawAccessSetCommands) -> Result<Self, clap::Error> {
+        match raw {
+            RawAccessSetCommands::ApiKey {
+                endpoint,
+                mut value,
+                api_key_stdin,
+                allow_plaintext_remote,
+                apply,
+                dry_run,
+                json,
+            } => {
+                if api_key_stdin && value.is_none() {
+                    #[cfg(test)]
+                    {
+                        let injected =
+                            TEST_ACCESS_STDIN_OVERRIDE.with(|slot| slot.borrow().clone());
+                        if let Some(buf) = injected {
+                            let secret =
+                                read_access_set_api_key_from_reader(std::io::Cursor::new(buf))
+                                    .map_err(|msg| {
+                                        clap::Error::raw(
+                                            clap::error::ErrorKind::ValueValidation,
+                                            msg,
+                                        )
+                                    })?;
+                            value = Some(secret);
+                        }
+                    }
+                    #[cfg(not(test))]
+                    {
+                        let secret = read_access_set_api_key_from_reader(std::io::stdin().lock())
+                            .map_err(|msg| {
+                            clap::Error::raw(clap::error::ErrorKind::ValueValidation, msg)
+                        })?;
+                        value = Some(secret);
+                    }
+                }
+                Ok(Self::ApiKey {
+                    endpoint,
+                    value,
+                    api_key_stdin,
+                    allow_plaintext_remote,
+                    apply,
+                    dry_run,
+                    json,
+                })
+            }
+            RawAccessSetCommands::Folder {
+                path,
+                remove,
+                list,
+                trust,
+                apply,
+                dry_run,
+                json,
+            } => Ok(Self::Folder {
+                path,
+                remove,
+                list,
+                trust,
+                apply,
+                dry_run,
+                json,
+            }),
+            RawAccessSetCommands::Trust {
+                path,
+                revoke,
+                apply,
+                dry_run,
+                json,
+            } => Ok(Self::Trust {
+                path,
+                revoke,
+                apply,
+                dry_run,
+                json,
+            }),
+            RawAccessSetCommands::Proxy {
+                http_proxy,
+                https_proxy,
+                all_proxy,
+                no_proxy,
+                ssl_cert_file,
+                ssl_cert_dir,
+                requests_ca_bundle,
+                allow_plaintext_remote,
+                apply,
+                dry_run,
+                json,
+            } => Ok(Self::Proxy {
+                http_proxy,
+                https_proxy,
+                all_proxy,
+                no_proxy,
+                ssl_cert_file,
+                ssl_cert_dir,
+                requests_ca_bundle,
+                allow_plaintext_remote,
+                apply,
+                dry_run,
+                json,
+            }),
+            RawAccessSetCommands::Device {
+                target,
+                value,
+                background,
+                user_confirmed,
+                apply,
+                dry_run,
+                json,
+            } => Ok(Self::Device {
+                target,
+                value,
+                background,
+                user_confirmed,
+                apply,
+                dry_run,
+                json,
+            }),
+        }
+    }
+}
+
+impl clap::FromArgMatches for AccessSetCommands {
+    fn from_arg_matches(matches: &clap::ArgMatches) -> Result<Self, clap::Error> {
+        let raw = RawAccessSetCommands::from_arg_matches(matches)?;
+        Self::from_raw(raw)
+    }
+
+    fn update_from_arg_matches(&mut self, matches: &clap::ArgMatches) -> Result<(), clap::Error> {
+        *self = Self::from_arg_matches(matches)?;
+        Ok(())
+    }
+}
+
+impl clap::Subcommand for AccessSetCommands {
+    fn augment_subcommands(cmd: clap::Command) -> clap::Command {
+        RawAccessSetCommands::augment_subcommands(cmd)
+    }
+
+    fn augment_subcommands_for_update(cmd: clap::Command) -> clap::Command {
+        RawAccessSetCommands::augment_subcommands_for_update(cmd)
+    }
+
+    fn has_subcommand(name: &str) -> bool {
+        RawAccessSetCommands::has_subcommand(name)
+    }
 }
 
 /// Subcommands of `selfware schedule` (alias `cron`).
@@ -3014,4 +3411,173 @@ pub(crate) enum PhiProjectCommands {
         #[arg(long)]
         json: bool,
     },
+}
+
+#[cfg(test)]
+mod a_p2_12_access_and_unpack_args_tests {
+    use super::*;
+    use clap::{CommandFactory, Parser};
+
+    fn drain_test_warnings() -> Vec<String> {
+        TEST_ACCESS_ARGV_WARNINGS.with(|w| std::mem::take(&mut *w.borrow_mut()))
+    }
+
+    fn with_test_stdin<F, R>(input: Option<&str>, f: F) -> R
+    where
+        F: FnOnce() -> R,
+    {
+        TEST_ACCESS_STDIN_OVERRIDE.with(|slot| {
+            *slot.borrow_mut() = input.map(str::to_string);
+        });
+        let res = f();
+        TEST_ACCESS_STDIN_OVERRIDE.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+        res
+    }
+
+    #[test]
+    fn access_set_api_key_stdin_parses_reads_stdin_and_avoids_argv_warning() {
+        Cli::command().debug_assert();
+        let _ = drain_test_warnings();
+
+        // 1. Flag parse without blocking when no stdin override is injected in tests.
+        let parsed = Cli::try_parse_from([
+            "selfware",
+            "access",
+            "set",
+            "api-key",
+            "--endpoint",
+            "https://api.example.com/v1",
+            "--api-key-stdin",
+        ])
+        .expect("access set api-key --api-key-stdin must parse");
+        assert!(drain_test_warnings().is_empty());
+        assert!(matches!(
+            parsed.command,
+            Some(Commands::Access {
+                command: AccessCommands::Set {
+                    target: AccessSetCommands::ApiKey {
+                        api_key_stdin: true,
+                        value: None,
+                        ..
+                    }
+                }
+            })
+        ));
+
+        // 2. With stdin payload, trims secret into `value` without emitting argv warning.
+        let parsed_with_stdin = with_test_stdin(Some("  sk-stdin-secret-42 \r\n"), || {
+            Cli::try_parse_from(["selfware", "access", "set", "api-key", "--stdin", "--apply"])
+                .expect("stdin alias must parse and read trimmed key")
+        });
+        assert!(drain_test_warnings().is_empty());
+        match parsed_with_stdin.command {
+            Some(Commands::Access {
+                command:
+                    AccessCommands::Set {
+                        target:
+                            AccessSetCommands::ApiKey {
+                                value,
+                                api_key_stdin,
+                                apply,
+                                ..
+                            },
+                    },
+            }) => {
+                assert!(api_key_stdin);
+                assert!(apply);
+                assert_eq!(value.as_deref(), Some("sk-stdin-secret-42"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // 3. Empty stdin payload fails closed.
+        let empty_err = match with_test_stdin(Some("   \n\t "), || {
+            Cli::try_parse_from(["selfware", "access", "set", "api-key", "--api-key-stdin"])
+        }) {
+            Ok(_) => panic!("empty stdin secret must fail validation"),
+            Err(e) => e,
+        };
+        assert!(empty_err.to_string().contains("empty secret"));
+
+        // 4. Combining `--value` and `--api-key-stdin` is rejected.
+        assert!(Cli::try_parse_from([
+            "selfware",
+            "access",
+            "set",
+            "api-key",
+            "--value",
+            "sk-conflict",
+            "--api-key-stdin",
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn access_set_api_key_argv_value_emits_ps_exposure_warning_without_leaking_secret() {
+        let _ = drain_test_warnings();
+
+        for flag in ["--value", "--key"] {
+            let parsed = Cli::try_parse_from([
+                "selfware",
+                "access",
+                "set",
+                "api-key",
+                flag,
+                "sk-do-not-echo-999",
+            ])
+            .expect("argv --value / --key must parse");
+            let warnings = drain_test_warnings();
+            assert_eq!(warnings.len(), 1, "expected 1 warning for {flag}");
+            let w = &warnings[0];
+            assert!(w.contains("ps"), "warning must mention ps exposure: {w}");
+            assert!(
+                w.contains("--api-key-stdin"),
+                "warning must recommend --api-key-stdin: {w}"
+            );
+            assert!(
+                w.contains("interactive prompt"),
+                "warning must recommend interactive prompt: {w}"
+            );
+            assert!(
+                !w.contains("sk-do-not-echo-999"),
+                "warning must never echo the raw credential: {w}"
+            );
+            assert!(matches!(
+                parsed.command,
+                Some(Commands::Access {
+                    command: AccessCommands::Set {
+                        target: AccessSetCommands::ApiKey {
+                            value: Some(_),
+                            api_key_stdin: false,
+                            ..
+                        }
+                    }
+                })
+            ));
+        }
+    }
+
+    #[test]
+    fn unpack_yes_flag_parses_and_latches_consent() {
+        let _env = crate::test_support::EnvGuard::capture(&[]);
+        crate::config::unpack::latch_cli_unpack_flags(false, false, false, false);
+        let parsed = Cli::try_parse_from(["selfware", "unpack", "--save", "--yes"])
+            .expect("unpack --save --yes must parse");
+        assert!(matches!(
+            parsed.command,
+            Some(Commands::Unpack {
+                scan: false,
+                save: true,
+                dry_run: false,
+            })
+        ));
+        assert!(crate::config::unpack::is_unpack_yes_approved());
+
+        let _ = Cli::try_parse_from(["selfware", "unpack", "--dry-run"])
+            .expect("unpack --dry-run must parse");
+        assert!(!crate::config::unpack::is_unpack_yes_approved());
+        crate::config::unpack::latch_cli_unpack_flags(false, false, false, false);
+    }
 }

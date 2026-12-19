@@ -86,6 +86,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import design.selfware.substrate.bridge.PrivacyLedger
 import java.security.MessageDigest
 import java.util.Locale
 
@@ -1562,11 +1563,21 @@ fun UniversalCommandPaletteSheet(
     onSelectStudio: (Int) -> Unit = {},
     onLaunchCommand: (UniversalPaletteCommand) -> Unit = {},
     onClose: (() -> Unit)? = null,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    hasMeasuredZeroEgressReceipt: Boolean = false,
+    ledgerSnapshot: PrivacyLedgerSnapshot? = null,
+    privacyLedger: PrivacyLedger? = null
 ) {
     var state by remember { mutableStateOf(initialState) }
     val fontScale = LocalDensity.current.fontScale
     val isLargeFont = fontScale >= 1.5f
+    val egressBadge = resolveHonestZeroEgressBadge(
+        hasMeasuredZeroEgressReceipt = hasMeasuredZeroEgressReceipt,
+        ledgerSnapshot = ledgerSnapshot,
+        privacyLedger = privacyLedger,
+        verifiedLabel = MEASURED_ZERO_BYTES_NBSP,
+        unmeasuredLabel = UNMEASURED_ZERO_BYTES_CLOUD_NBSP
+    )
 
     FlagSecureEffect(enabled = state.requiresFlagSecure)
 
@@ -1589,6 +1600,7 @@ fun UniversalCommandPaletteSheet(
                 UniversalPaletteHeader(
                     state = state,
                     isLargeFont = isLargeFont,
+                    egressBadge = egressBadge,
                     onTogglePalette = {
                         state = if (state.isPaletteOpen) state.closePalette() else state.openPalette()
                     },
@@ -1609,7 +1621,11 @@ fun UniversalCommandPaletteSheet(
                     Icon(
                         imageVector = Icons.Default.VerifiedUser,
                         contentDescription = null,
-                        tint = SelfwareColors.StatusVerified,
+                        tint = if (egressBadge.isMeasuredVerified) {
+                            SelfwareColors.StatusVerified
+                        } else {
+                            SelfwareColors.StatusPartial
+                        },
                         modifier = Modifier.size(18.dp)
                     )
                     Text(
@@ -1643,6 +1659,7 @@ fun UniversalCommandPaletteSheet(
                             state = state,
                             isLargeFont = isLargeFont,
                             maxVisibleResults = maxVisiblePaletteResults,
+                            egressBadge = egressBadge,
                             onCommandTap = { cmd ->
                                 state = state.selectCommand(cmd)
                                 if (!cmd.requiresConfirm) {
@@ -1679,6 +1696,7 @@ fun UniversalCommandPaletteSheet(
                         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                             ProgressiveDisclosureAndAirlockCard(
                                 state = state,
+                                egressBadge = egressBadge,
                                 onToggleDrawer = { state = state.toggleStudioDrawer() },
                                 onTestSafeShare = {
                                     state = state.ingestOsEntryPayload(
@@ -1733,6 +1751,7 @@ fun UniversalCommandPaletteSheet(
 private fun UniversalPaletteHeader(
     state: UniversalCommandPaletteState,
     isLargeFont: Boolean,
+    egressBadge: HonestZeroEgressBadgeSpec,
     onTogglePalette: () -> Unit,
     onClose: (() -> Unit)?
 ) {
@@ -1751,7 +1770,7 @@ private fun UniversalPaletteHeader(
                         if (state.isPaletteOpen) {
                             "Search 10 Studios, 16 SaaS, Hardware Lab, Fresh Styles & Offline STT"
                         } else {
-                            "First-60-Seconds Launcher · ${UniversalCommandPaletteTokens.ZERO_BYTES_CLOUD_NBSP}"
+                            "First-60-Seconds Launcher · ${egressBadge.label}"
                         }
                     ),
                     color = SelfwareColors.TextSecondary,
@@ -1832,7 +1851,7 @@ private fun UniversalPaletteHeader(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            HonestStatusBadge(UniversalCommandPaletteTokens.ZERO_BYTES_CLOUD_NBSP, HonestStatusLevel.VERIFIED)
+            HonestStatusBadge(egressBadge.label, egressBadge.level)
             HonestStatusBadge("<= 2 Taps · 10 Studios", HonestStatusLevel.INFO)
             if (state.demoModeState.isDemoModeActive) {
                 HonestStatusBadge("Reviewer Demo · Local", HonestStatusLevel.PARTIAL)
@@ -1957,6 +1976,7 @@ fun CalmFirst60SecondsLauncherCard(
 @Composable
 private fun ProgressiveDisclosureAndAirlockCard(
     state: UniversalCommandPaletteState,
+    egressBadge: HonestZeroEgressBadgeSpec,
     onToggleDrawer: () -> Unit,
     onTestSafeShare: () -> Unit,
     onProbeInjection: () -> Unit
@@ -2067,7 +2087,7 @@ private fun ProgressiveDisclosureAndAirlockCard(
                 ) {
                     HonestStatusBadge(inbound.verdict.badgeTitle, inbound.verdict.badgeLevel)
                     HonestStatusBadge("Silent Auto-Exec Blocked", HonestStatusLevel.BLOCKED)
-                    HonestStatusBadge(UniversalCommandPaletteTokens.ZERO_BYTES_CLOUD_NBSP, HonestStatusLevel.VERIFIED)
+                    HonestStatusBadge(egressBadge.label, egressBadge.level)
                 }
                 Text(
                     text = ltrToken(inbound.auditSummary),
@@ -2285,6 +2305,7 @@ private fun UniversalPaletteResultsCard(
     state: UniversalCommandPaletteState,
     isLargeFont: Boolean,
     maxVisibleResults: Int,
+    egressBadge: HonestZeroEgressBadgeSpec,
     onCommandTap: (UniversalPaletteCommand) -> Unit
 ) {
     val hits = state.filteredHits
@@ -2312,11 +2333,11 @@ private fun UniversalPaletteResultsCard(
                 color = SelfwareColors.TextMuted
             )
             Text(
-                text = ltrToken(UniversalCommandPaletteTokens.ZERO_BYTES_CLOUD_NBSP),
+                text = ltrToken(egressBadge.label),
                 fontFamily = FontFamily.Monospace,
                 fontSize = 11.sp,
                 fontWeight = FontWeight.SemiBold,
-                color = SelfwareColors.StatusVerified
+                color = egressBadge.level.textColor()
             )
         }
 

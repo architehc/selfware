@@ -2307,6 +2307,722 @@ impl<'a> BootToolExecutionContext<'a> {
             cwd: None,
         }
     }
+
+    /// Enable only the explicitly approved [`BootToolCapabilities`] on this context.
+    pub(crate) fn apply_capabilities(&mut self, capabilities: BootToolCapabilities) {
+        self.allow_network = capabilities.allow_network;
+        self.allow_disk_write = capabilities.allow_disk_write;
+        self.allow_live_spawn = capabilities.allow_live_spawn;
+        self.allow_adb_live = capabilities.allow_adb_live;
+    }
+
+    /// Snapshot the four privileged capability flags currently enabled on this context.
+    #[cfg(test)]
+    pub(crate) fn capabilities(&self) -> BootToolCapabilities {
+        BootToolCapabilities {
+            allow_network: self.allow_network,
+            allow_disk_write: self.allow_disk_write,
+            allow_live_spawn: self.allow_live_spawn,
+            allow_adb_live: self.allow_adb_live,
+        }
+    }
+}
+
+/// Minimal privileged capability flags required for a proposed `boot --chat` tool call (`P0.3`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct BootToolCapabilities {
+    pub allow_network: bool,
+    pub allow_disk_write: bool,
+    pub allow_live_spawn: bool,
+    pub allow_adb_live: bool,
+}
+
+impl BootToolCapabilities {
+    /// Zero-privilege capability profile for pure local read-only inspection tools.
+    pub const READ_ONLY_OFFLINE: Self = Self {
+        allow_network: false,
+        allow_disk_write: false,
+        allow_live_spawn: false,
+        allow_adb_live: false,
+    };
+
+    /// Returns `true` when any privileged host capability is requested.
+    pub const fn requires_approval(&self) -> bool {
+        self.allow_network || self.allow_disk_write || self.allow_live_spawn || self.allow_adb_live
+    }
+
+    /// Returns `true` only if all four privileged flags are simultaneously requested.
+    pub const fn grants_all_four(&self) -> bool {
+        self.allow_network && self.allow_disk_write && self.allow_live_spawn && self.allow_adb_live
+    }
+
+    /// Ordered human-readable capability identifiers for operator proposal output.
+    pub fn requested_labels(&self) -> Vec<&'static str> {
+        let mut labels = Vec::new();
+        if self.allow_network {
+            labels.push("network");
+        }
+        if self.allow_disk_write {
+            labels.push("disk_write");
+        }
+        if self.allow_live_spawn {
+            labels.push("live_spawn");
+        }
+        if self.allow_adb_live {
+            labels.push("adb_live");
+        }
+        labels
+    }
+
+    /// ASCII/`NO_COLOR`-friendly bracketed list (e.g. `[network, disk_write]`).
+    pub fn display_bracketed(&self) -> String {
+        let labels = self.requested_labels();
+        if labels.is_empty() {
+            "[none]".to_string()
+        } else {
+            format!("[{}]", labels.join(", "))
+        }
+    }
+}
+
+/// Structured proposal describing a `boot --chat` tool call, its target/impact,
+/// and the exact minimal [`BootToolCapabilities`] it requests (`P0.3`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BootToolProposal {
+    pub tool_name: String,
+    pub target_summary: String,
+    pub capabilities: BootToolCapabilities,
+}
+
+/// Classify the minimal [`BootToolCapabilities`] and operator-facing impact summary
+/// for any tool in [`functiongemma_desktop_tools_json`] using the default boot config
+/// and model cache paths.
+pub fn classify_boot_tool_capability_proposal(
+    tool_name: &str,
+    tool_args: &serde_json::Value,
+) -> BootToolProposal {
+    let default_cfg = super::wizard::default_config_path();
+    let default_cache = model::boot_dir();
+    classify_boot_tool_capability_proposal_with_paths(
+        tool_name,
+        tool_args,
+        Some(&default_cfg),
+        Some(&default_cache),
+    )
+}
+
+/// Classify a `boot --chat` tool proposal against explicit destination config and
+/// model cache paths so proposal descriptions display exact file targets, rollback
+/// `.prev.bak` locations, remote hosts, and verified byte counts.
+pub fn classify_boot_tool_capability_proposal_with_paths(
+    tool_name: &str,
+    tool_args: &serde_json::Value,
+    config_path: Option<&Path>,
+    boot_cache_dir: Option<&Path>,
+) -> BootToolProposal {
+    let cfg_path = config_path
+        .map(Path::to_path_buf)
+        .unwrap_or_else(super::wizard::default_config_path);
+    let bak_path = super::wizard::previous_config_backup_path(&cfg_path);
+    let cache_dir = boot_cache_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(model::boot_dir);
+
+    let Some(tool) = DesktopBootTool::from_name(tool_name) else {
+        return BootToolProposal {
+            tool_name: tool_name.trim().to_string(),
+            target_summary: format!(
+                "Unrecognized boot tool `{}` (will be rejected read-only)",
+                tool_name.trim()
+            ),
+            capabilities: BootToolCapabilities::READ_ONLY_OFFLINE,
+        };
+    };
+    let canonical = tool.tool_name().to_string();
+
+    match tool {
+        DesktopBootTool::DiagnoseHardware => {
+            let target = tool_args
+                .get("device_target")
+                .and_then(|v| v.as_str())
+                .unwrap_or("auto")
+                .trim()
+                .to_ascii_lowercase();
+            if matches!(target.as_str(), "android" | "mobile" | "seeker") {
+                BootToolProposal {
+                    tool_name: canonical,
+                    target_summary: format!(
+                        "Probe attached `{target}` device via live read-only ADB"
+                    ),
+                    capabilities: BootToolCapabilities {
+                        allow_adb_live: true,
+                        ..BootToolCapabilities::READ_ONLY_OFFLINE
+                    },
+                }
+            } else {
+                BootToolProposal {
+                    tool_name: canonical,
+                    target_summary: "Read-only local host hardware & memory inspection".to_string(),
+                    capabilities: BootToolCapabilities::READ_ONLY_OFFLINE,
+                }
+            }
+        }
+        DesktopBootTool::DiagnoseEnvironment => BootToolProposal {
+            tool_name: canonical,
+            target_summary:
+                "Read-only local environment, proxy, TLS, port, and boot cache inspection"
+                    .to_string(),
+            capabilities: BootToolCapabilities::READ_ONLY_OFFLINE,
+        },
+        DesktopBootTool::DiagnoseEndpoint => {
+            let ep = tool_args
+                .get("endpoint_url")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(super::env_doctor::sanitize_url_for_display)
+                .unwrap_or_else(|| "configured host endpoint".to_string());
+            BootToolProposal {
+                tool_name: canonical,
+                target_summary: format!("Read-only HTTP health & /v1/models probe against `{ep}`"),
+                capabilities: BootToolCapabilities {
+                    allow_network: true,
+                    ..BootToolCapabilities::READ_ONLY_OFFLINE
+                },
+            }
+        }
+        DesktopBootTool::RecommendModel => BootToolProposal {
+            tool_name: canonical,
+            target_summary: "Read-only local hardware-fit & model catalog recommendation"
+                .to_string(),
+            capabilities: BootToolCapabilities::READ_ONLY_OFFLINE,
+        },
+        DesktopBootTool::ConfigureRecommended => {
+            let apply = tool_args
+                .get("apply")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let card_id = tool_args
+                .get("card_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("recommended recipe card");
+            if apply {
+                BootToolProposal {
+                    tool_name: canonical,
+                    target_summary: format!(
+                        "Write `{card_id}` to `{}` (rollback backup at `{}`)",
+                        cfg_path.display(),
+                        bak_path.display()
+                    ),
+                    capabilities: BootToolCapabilities {
+                        allow_disk_write: true,
+                        ..BootToolCapabilities::READ_ONLY_OFFLINE
+                    },
+                }
+            } else {
+                BootToolProposal {
+                    tool_name: canonical,
+                    target_summary: format!(
+                        "Read-only preview of `{card_id}` configuration (no disk write)"
+                    ),
+                    capabilities: BootToolCapabilities::READ_ONLY_OFFLINE,
+                }
+            }
+        }
+        DesktopBootTool::ShowDownloadCommands => BootToolProposal {
+            tool_name: canonical,
+            target_summary: "Read-only display of local model download & runtime CLI commands"
+                .to_string(),
+            capabilities: BootToolCapabilities::READ_ONLY_OFFLINE,
+        },
+        DesktopBootTool::ExplainCapabilities => BootToolProposal {
+            tool_name: canonical,
+            target_summary: "Read-only comparison of model tiers, context windows, and speeds"
+                .to_string(),
+            capabilities: BootToolCapabilities::READ_ONLY_OFFLINE,
+        },
+        DesktopBootTool::RepairPlan => {
+            let explicit_ep = tool_args
+                .get("endpoint_url")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(ep) = explicit_ep {
+                let safe_ep = super::env_doctor::sanitize_url_for_display(ep);
+                BootToolProposal {
+                    tool_name: canonical,
+                    target_summary: format!(
+                        "Read-only HTTP endpoint probe on `{safe_ep}` for repair checklist"
+                    ),
+                    capabilities: BootToolCapabilities {
+                        allow_network: true,
+                        ..BootToolCapabilities::READ_ONLY_OFFLINE
+                    },
+                }
+            } else {
+                BootToolProposal {
+                    tool_name: canonical,
+                    target_summary:
+                        "Read-only local diagnostic repair checklist (no network probe)".to_string(),
+                    capabilities: BootToolCapabilities::READ_ONLY_OFFLINE,
+                }
+            }
+        }
+        DesktopBootTool::DiagnoseCompute => BootToolProposal {
+            tool_name: canonical,
+            target_summary: "Read-only local pure-Rust compute backend & SIMD/GPU kernel probe"
+                .to_string(),
+            capabilities: BootToolCapabilities::READ_ONLY_OFFLINE,
+        },
+        DesktopBootTool::DiagnoseFolderAccess => BootToolProposal {
+            tool_name: canonical,
+            target_summary: "Read-only local `[safety] allowed_paths` & config trust diagnosis"
+                .to_string(),
+            capabilities: BootToolCapabilities::READ_ONLY_OFFLINE,
+        },
+        DesktopBootTool::ConfigureAllowedPaths => {
+            let apply = tool_args
+                .get("apply")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let folder = tool_args
+                .get("folder_path")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("<missing folder_path>");
+            if apply {
+                BootToolProposal {
+                    tool_name: canonical,
+                    target_summary: format!(
+                        "Persist `[safety] allowed_paths` entry for `{folder}` into `{}` (rollback backup at `{}`)",
+                        cfg_path.display(),
+                        bak_path.display()
+                    ),
+                    capabilities: BootToolCapabilities {
+                        allow_disk_write: true,
+                        ..BootToolCapabilities::READ_ONLY_OFFLINE
+                    },
+                }
+            } else {
+                BootToolProposal {
+                    tool_name: canonical,
+                    target_summary: format!(
+                        "Dry-run normalization of `{folder}` for `[safety] allowed_paths` (no disk write)"
+                    ),
+                    capabilities: BootToolCapabilities::READ_ONLY_OFFLINE,
+                }
+            }
+        }
+        DesktopBootTool::DownloadModel => {
+            let slug = tool_args
+                .get("model_slug")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            let target_summary = if let Some(spec) = crate::cli::guide_cmd::find_guide_model(slug)
+                .and_then(|e| model::find_boot_model_spec(e.model_id))
+            {
+                let dest = cache_dir.join(spec.file_name);
+                let host = url::Url::parse(spec.url)
+                    .ok()
+                    .and_then(|u| u.host_str().map(str::to_string))
+                    .unwrap_or_else(|| "huggingface.co".to_string());
+                format!(
+                    "Download `{}` ({} bytes, SHA-256 verified) from `{host}` to `{}`",
+                    slug,
+                    spec.size_bytes,
+                    dest.display()
+                )
+            } else {
+                format!(
+                    "Download curated GGUF `{slug}` into `{}` (SHA-256 verified)",
+                    cache_dir.display()
+                )
+            };
+            BootToolProposal {
+                tool_name: canonical,
+                target_summary,
+                capabilities: BootToolCapabilities {
+                    allow_network: true,
+                    allow_disk_write: true,
+                    allow_live_spawn: false,
+                    allow_adb_live: false,
+                },
+            }
+        }
+        DesktopBootTool::SwitchModel => {
+            let slug = tool_args
+                .get("model_slug")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            let target = tool_args
+                .get("target")
+                .and_then(|v| v.as_str())
+                .unwrap_or("guide")
+                .trim()
+                .to_ascii_lowercase();
+            if target == "mobile" {
+                BootToolProposal {
+                    tool_name: canonical,
+                    target_summary: format!(
+                        "Read-only in-memory mobile tier selection (`model_slug={slug}`)"
+                    ),
+                    capabilities: BootToolCapabilities::READ_ONLY_OFFLINE,
+                }
+            } else if let Some(entry) = crate::cli::guide_cmd::find_guide_model(slug) {
+                let model_detail = if let Some(spec) = model::find_boot_model_spec(entry.model_id) {
+                    let dest = cache_dir.join(spec.file_name);
+                    let host = url::Url::parse(spec.url)
+                        .ok()
+                        .and_then(|u| u.host_str().map(str::to_string))
+                        .unwrap_or_else(|| "huggingface.co".to_string());
+                    format!(
+                        "`{}` ({} bytes from `{host}` -> `{}`)",
+                        spec.id,
+                        spec.size_bytes,
+                        dest.display()
+                    )
+                } else {
+                    format!("`{}`", entry.model_id)
+                };
+                BootToolProposal {
+                    tool_name: canonical,
+                    target_summary: format!(
+                        "Ensure/launch local engine for {model_detail}, probe loopback health, and write `{}` (rollback backup at `{}`)",
+                        cfg_path.display(),
+                        bak_path.display()
+                    ),
+                    capabilities: BootToolCapabilities {
+                        allow_network: true,
+                        allow_disk_write: true,
+                        allow_live_spawn: true,
+                        allow_adb_live: false,
+                    },
+                }
+            } else {
+                BootToolProposal {
+                    tool_name: canonical,
+                    target_summary: format!(
+                        "Write recipe card `{slug}` to `{}` (rollback backup at `{}`)",
+                        cfg_path.display(),
+                        bak_path.display()
+                    ),
+                    capabilities: BootToolCapabilities {
+                        allow_disk_write: true,
+                        ..BootToolCapabilities::READ_ONLY_OFFLINE
+                    },
+                }
+            }
+        }
+        DesktopBootTool::CleanModelCache => {
+            let clean_target = tool_args
+                .get("target")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("<missing target>");
+            BootToolProposal {
+                tool_name: canonical,
+                target_summary: format!(
+                    "Delete cached GGUF/log artifacts (`target={clean_target}`) in `{}` (active model protected)",
+                    cache_dir.display()
+                ),
+                capabilities: BootToolCapabilities {
+                    allow_disk_write: true,
+                    ..BootToolCapabilities::READ_ONLY_OFFLINE
+                },
+            }
+        }
+        DesktopBootTool::SetupInference => {
+            let port = tool_args
+                .get("port")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(model::SERVER_PORT as u64);
+            let backend = tool_args
+                .get("backend")
+                .and_then(|v| v.as_str())
+                .unwrap_or("auto");
+            BootToolProposal {
+                tool_name: canonical,
+                target_summary: format!(
+                    "Launch local pure-Rust inference server on `127.0.0.1:{port}` (backend=`{backend}`)"
+                ),
+                capabilities: BootToolCapabilities {
+                    allow_live_spawn: true,
+                    ..BootToolCapabilities::READ_ONLY_OFFLINE
+                },
+            }
+        }
+        DesktopBootTool::ProbeMobileDevice => {
+            let platform = tool_args
+                .get("platform")
+                .and_then(|v| v.as_str())
+                .unwrap_or("auto")
+                .trim()
+                .to_ascii_lowercase();
+            if platform == "ios" {
+                BootToolProposal {
+                    tool_name: canonical,
+                    target_summary:
+                        "Read-only reference iOS fleet capability profiles (no live ADB)"
+                            .to_string(),
+                    capabilities: BootToolCapabilities::READ_ONLY_OFFLINE,
+                }
+            } else {
+                BootToolProposal {
+                    tool_name: canonical,
+                    target_summary: format!(
+                        "Probe attached `{platform}` mobile device via read-only ADB"
+                    ),
+                    capabilities: BootToolCapabilities {
+                        allow_adb_live: true,
+                        ..BootToolCapabilities::READ_ONLY_OFFLINE
+                    },
+                }
+            }
+        }
+        DesktopBootTool::SetupMobileTunnel => {
+            let port = tool_args
+                .get("port")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(8787);
+            let remote_port = tool_args
+                .get("remote_port")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(7777);
+            BootToolProposal {
+                tool_name: canonical,
+                target_summary: format!(
+                    "Establish live ADB reverse loopback tunnel (`remote:{remote_port} -> 127.0.0.1:{port}`)"
+                ),
+                capabilities: BootToolCapabilities {
+                    allow_adb_live: true,
+                    ..BootToolCapabilities::READ_ONLY_OFFLINE
+                },
+            }
+        }
+        DesktopBootTool::RequestForegroundConsent => {
+            let iface = tool_args
+                .get("interface_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("<interface>");
+            BootToolProposal {
+                tool_name: canonical,
+                target_summary: format!("Evaluate foreground consent gate for `{iface}`"),
+                capabilities: BootToolCapabilities::READ_ONLY_OFFLINE,
+            }
+        }
+        DesktopBootTool::SelectEndpoint => {
+            let idx = tool_args
+                .get("candidate_index")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(-1);
+            BootToolProposal {
+                tool_name: canonical,
+                target_summary: format!(
+                    "Record in-memory endpoint candidate selection (index {idx})"
+                ),
+                capabilities: BootToolCapabilities::READ_ONLY_OFFLINE,
+            }
+        }
+        DesktopBootTool::AccessCheck => {
+            let kind = tool_args
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .unwrap_or("all")
+                .trim()
+                .to_ascii_lowercase();
+            let explicit_ep = tool_args
+                .get("endpoint")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if kind == "endpoint" || explicit_ep.is_some() {
+                let ep_label = explicit_ep
+                    .map(super::env_doctor::sanitize_url_for_display)
+                    .unwrap_or_else(|| "configured endpoint".to_string());
+                BootToolProposal {
+                    tool_name: canonical,
+                    target_summary: format!(
+                        "Inspect transport safety and run read-only HTTP probe on `{ep_label}`"
+                    ),
+                    capabilities: BootToolCapabilities {
+                        allow_network: true,
+                        ..BootToolCapabilities::READ_ONLY_OFFLINE
+                    },
+                }
+            } else {
+                BootToolProposal {
+                    tool_name: canonical,
+                    target_summary: format!(
+                        "Read-only local access check (`kind={kind}`, offline)"
+                    ),
+                    capabilities: BootToolCapabilities::READ_ONLY_OFFLINE,
+                }
+            }
+        }
+        DesktopBootTool::AccessSet => {
+            let apply = tool_args
+                .get("apply")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let kind = tool_args
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .unwrap_or("<kind>");
+            let target = tool_args
+                .get("target")
+                .and_then(|v| v.as_str())
+                .unwrap_or("<target>");
+            if apply {
+                BootToolProposal {
+                    tool_name: canonical,
+                    target_summary: format!(
+                        "Persist guarded access setting (`kind={kind}`, `target={target}`) affecting `{}` (rollback backup at `{}`)",
+                        cfg_path.display(),
+                        bak_path.display()
+                    ),
+                    capabilities: BootToolCapabilities {
+                        allow_disk_write: true,
+                        ..BootToolCapabilities::READ_ONLY_OFFLINE
+                    },
+                }
+            } else {
+                BootToolProposal {
+                    tool_name: canonical,
+                    target_summary: format!(
+                        "Dry-run validation of `access_set` (`kind={kind}`, `target={target}`, no write)"
+                    ),
+                    capabilities: BootToolCapabilities::READ_ONLY_OFFLINE,
+                }
+            }
+        }
+        DesktopBootTool::ScheduleList => BootToolProposal {
+            tool_name: canonical,
+            target_summary: "Read-only listing of scheduled cron jobs".to_string(),
+            capabilities: BootToolCapabilities::READ_ONLY_OFFLINE,
+        },
+        DesktopBootTool::ScheduleCheck => BootToolProposal {
+            tool_name: canonical,
+            target_summary: "Read-only validation of cron schedule expression & safety guardrails"
+                .to_string(),
+            capabilities: BootToolCapabilities::READ_ONLY_OFFLINE,
+        },
+        DesktopBootTool::ScheduleSet => {
+            let name = tool_args
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("<job>");
+            let store = tool_args
+                .get("store_path")
+                .and_then(|v| v.as_str())
+                .unwrap_or("~/.selfware/schedules.json");
+            BootToolProposal {
+                tool_name: canonical,
+                target_summary: format!("Persist scheduled job `{name}` to `{store}`"),
+                capabilities: BootToolCapabilities {
+                    allow_disk_write: true,
+                    ..BootToolCapabilities::READ_ONLY_OFFLINE
+                },
+            }
+        }
+        DesktopBootTool::ScheduleRemove => {
+            let id = tool_args
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("<job>");
+            let store = tool_args
+                .get("store_path")
+                .and_then(|v| v.as_str())
+                .unwrap_or("~/.selfware/schedules.json");
+            BootToolProposal {
+                tool_name: canonical,
+                target_summary: format!("Remove scheduled job `{id}` from `{store}`"),
+                capabilities: BootToolCapabilities {
+                    allow_disk_write: true,
+                    ..BootToolCapabilities::READ_ONLY_OFFLINE
+                },
+            }
+        }
+        DesktopBootTool::ScheduleRunDue => {
+            let dry_run = tool_args
+                .get("dry_run")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let store = tool_args
+                .get("store_path")
+                .and_then(|v| v.as_str())
+                .unwrap_or("~/.selfware/schedules.json");
+            if dry_run {
+                BootToolProposal {
+                    tool_name: canonical,
+                    target_summary: format!("Dry-run preview of due scheduled jobs in `{store}`"),
+                    capabilities: BootToolCapabilities::READ_ONLY_OFFLINE,
+                }
+            } else {
+                BootToolProposal {
+                    tool_name: canonical,
+                    target_summary: format!(
+                        "Execute due scheduled jobs and update run state in `{store}`"
+                    ),
+                    capabilities: BootToolCapabilities {
+                        allow_disk_write: true,
+                        allow_live_spawn: true,
+                        ..BootToolCapabilities::READ_ONLY_OFFLINE
+                    },
+                }
+            }
+        }
+    }
+}
+
+/// Enforce the `boot --chat` proposal/approval capability boundary (`P0.3`):
+/// - Pure local read-only proposals (`!proposal.capabilities.requires_approval()`)
+///   execute immediately with [`BootToolCapabilities::READ_ONLY_OFFLINE`].
+/// - Non-interactive (`!is_tty`) callers fail closed (`Ok(None)`) with a clear diagnostic
+///   naming the requested capabilities and interactive/CLI alternatives.
+/// - Interactive TTY callers see an ASCII/`NO_COLOR`-friendly proposal banner and must
+///   explicitly answer `y`/`yes` to grant ONLY `proposal.capabilities`.
+pub fn approve_boot_tool_proposal_io(
+    proposal: &BootToolProposal,
+    is_tty: bool,
+    io: Option<&mut dyn super::wizard::BootIo>,
+) -> Result<Option<BootToolCapabilities>> {
+    if !proposal.capabilities.requires_approval() {
+        return Ok(Some(BootToolCapabilities::READ_ONLY_OFFLINE));
+    }
+    let caps_bracketed = proposal.capabilities.display_bracketed();
+    if !is_tty {
+        let refusal = format!(
+            "  [Capability Boundary] Refused `{}` on non-interactive stdin: privileged capabilities {} require interactive approval. Run `selfware boot --chat` in an interactive TTY or use explicit CLI flags (`selfware boot --auto`, `selfware guide --use <model>`).",
+            proposal.tool_name,
+            caps_bracketed
+        );
+        if let Some(io) = io {
+            io.say(&refusal);
+        }
+        return Ok(None);
+    }
+    let Some(io) = io else {
+        return Ok(None);
+    };
+    io.say(&format!(
+        "  Proposed boot tool action:\n    Tool: {}\n    Target/Impact: {}\n    Capabilities requested: {}",
+        crate::output::live::escape_controls(&proposal.tool_name),
+        crate::output::live::escape_controls(&proposal.target_summary),
+        caps_bracketed,
+    ));
+    let answer = io.ask("  Approve this action? [y/N]: ")?;
+    if matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+        Ok(Some(proposal.capabilities))
+    } else {
+        io.say("  Operator declined tool execution.");
+        Ok(None)
+    }
 }
 
 fn confirm_trust_write(ctx: &mut BootToolExecutionContext<'_>, cfg_path: &Path) -> bool {
@@ -2986,10 +3702,18 @@ pub(crate) async fn execute_boot_tool_call_async(
                 .unwrap_or(true);
             match target.as_str() {
                 "android" | "mobile" | "seeker" => {
-                    let adb =
-                        crate::cli::mobile_cmd::probe_android_device_via_adb(None, ctx.adb_runner)
-                            .await;
-                    if adb.ok {
+                    let adb = if ctx.allow_adb_live {
+                        Some(
+                            crate::cli::mobile_cmd::probe_android_device_via_adb(
+                                None,
+                                ctx.adb_runner,
+                            )
+                            .await,
+                        )
+                    } else {
+                        None
+                    };
+                    if let Some(adb) = adb.as_ref().filter(|a| a.ok) {
                         BootToolOutcome {
                             ok: true,
                             tool_name: canonical,
@@ -3024,21 +3748,26 @@ pub(crate) async fn execute_boot_tool_call_async(
                                 })
                             })
                             .collect();
+                        let adb_error = adb
+                            .as_ref()
+                            .and_then(|a| a.error.clone())
+                            .or_else(|| (!ctx.allow_adb_live).then(|| "live ADB disabled".into()));
+                        let remediation = adb.and_then(|a| a.remediation);
                         BootToolOutcome {
                             ok: true,
                             tool_name: canonical,
                             summary: format!(
                                 "No live ADB device attached ({}); showing reference Android/Seeker capability profiles (verified_live=false).",
-                                adb.error.as_deref().unwrap_or("unprobed")
+                                adb_error.as_deref().unwrap_or("unprobed")
                             ),
                             data: serde_json::json!({
                                 "device_target": target,
                                 "verified_live": false,
-                                "adb_error": adb.error,
+                                "adb_error": adb_error,
                                 "reference_profiles": android_rows,
                             }),
                             safety_violation: None,
-                            next_step: adb.remediation,
+                            next_step: remediation,
                         }
                     }
                 }
@@ -5081,6 +5810,19 @@ pub(crate) async fn execute_boot_tool_call_async(
                     safety_violation: None,
                     next_step: None,
                 }
+            } else if !ctx.allow_adb_live {
+                BootToolOutcome {
+                    ok: false,
+                    tool_name: canonical,
+                    summary: "Refused live `probe_mobile_device` while `allow_adb_live` is false."
+                        .to_string(),
+                    data: serde_json::json!({
+                        "platform": platform,
+                        "allow_adb_live": false,
+                    }),
+                    safety_violation: Some("adb_live_disabled".to_string()),
+                    next_step: None,
+                }
             } else {
                 let adb =
                     crate::cli::mobile_cmd::probe_android_device_via_adb(serial, ctx.adb_runner)
@@ -5675,14 +6417,27 @@ pub(crate) async fn execute_boot_tool_call_async(
                 .get("dry_run")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            if !dry_run && !ctx.allow_live_spawn {
+            if !dry_run && (!ctx.allow_live_spawn || !ctx.allow_disk_write) {
+                let (summary, violation) = if !ctx.allow_live_spawn {
+                    (
+                        "Refused live `schedule_run_due` while `allow_live_spawn` is false (pass `dry_run: true`).",
+                        "live_spawn_disabled",
+                    )
+                } else {
+                    (
+                        "Refused live `schedule_run_due` while `allow_disk_write` is false (pass `dry_run: true`).",
+                        "disk_write_disabled",
+                    )
+                };
                 return redact_outcome(BootToolOutcome {
                     ok: false,
                     tool_name: canonical,
-                    summary: "Refused live `schedule_run_due` while `allow_live_spawn` is false (pass `dry_run: true`)."
-                        .to_string(),
-                    data: serde_json::json!({ "allow_live_spawn": false }),
-                    safety_violation: Some("live_spawn_disabled".to_string()),
+                    summary: summary.to_string(),
+                    data: serde_json::json!({
+                        "allow_live_spawn": ctx.allow_live_spawn,
+                        "allow_disk_write": ctx.allow_disk_write,
+                    }),
+                    safety_violation: Some(violation.to_string()),
                     next_step: Some("Retry with `dry_run: true`.".to_string()),
                 });
             }
@@ -6534,21 +7289,50 @@ fn validate_and_resolve_desktop_calls(
     Ok(resolved)
 }
 
-/// One round-trip against the boot-assistant server, returning both `message.content`
-/// and OpenAI `message.tool_calls` while rejecting non-neural `StubHarness` replies.
-pub async fn ask_once_structured(
+async fn read_bounded_http_error_body(mut resp: reqwest::Response) -> String {
+    const MAX_BOOT_CHAT_ERROR_BODY_BYTES: usize = 8 * 1024;
+    let mut buf = Vec::new();
+    while buf.len() < MAX_BOOT_CHAT_ERROR_BODY_BYTES {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                let take = chunk.len().min(MAX_BOOT_CHAT_ERROR_BODY_BYTES - buf.len());
+                buf.extend_from_slice(&chunk[..take]);
+            }
+            _ => break,
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+pub(crate) async fn ask_once_structured_with_api_key(
     client: &reqwest::Client,
     base_url: &str,
     body: &serde_json::Value,
+    api_key: Option<&str>,
 ) -> Result<BootChatReply> {
     let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
-    let resp = client.post(&url).json(body).send().await?;
+    let resp = client.post(&url).json(body).send().await.map_err(|e| {
+        anyhow::anyhow!(
+            "boot assistant request failed: {}",
+            crate::llm_doctor::redact_reqwest_error(&e, &[&url, base_url])
+        )
+    })?;
     if !resp.status().is_success() {
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        anyhow::bail!("boot assistant returned HTTP {}: {}", status, text);
+        let raw_body = read_bounded_http_error_body(resp).await;
+        let env_key = std::env::var("SELFWARE_API_KEY").ok();
+        let safe_body = crate::llm_doctor::format_redacted_http_error_body(
+            &raw_body,
+            api_key.or(env_key.as_deref()),
+        );
+        anyhow::bail!("boot assistant returned HTTP {}: {}", status, safe_body);
     }
-    let json: serde_json::Value = resp.json().await?;
+    let json: serde_json::Value = resp.json().await.map_err(|e| {
+        anyhow::anyhow!(
+            "failed to parse boot assistant JSON reply: {}",
+            crate::llm_doctor::redact_reqwest_error(&e, &[&url, base_url])
+        )
+    })?;
     if model::is_stub_json_value(&json) {
         anyhow::bail!("boot assistant returned non-neural StubHarness reply");
     }
@@ -6563,6 +7347,16 @@ pub async fn ask_once_structured(
         anyhow::bail!("boot assistant reply had no message content or tool_calls");
     }
     Ok(reply)
+}
+
+/// One round-trip against the boot-assistant server, returning both `message.content`
+/// and OpenAI `message.tool_calls` while rejecting non-neural `StubHarness` replies.
+pub async fn ask_once_structured(
+    client: &reqwest::Client,
+    base_url: &str,
+    body: &serde_json::Value,
+) -> Result<BootChatReply> {
+    ask_once_structured_with_api_key(client, base_url, body, None).await
 }
 
 /// One round-trip against the boot-assistant server; returns the reply text
@@ -6802,6 +7596,38 @@ fn next_boot_chat_question(
     Ok(Some(normalize_boot_piped_line(&line)))
 }
 
+pub(crate) async fn ensure_verified_boot_chat_engine_with<Boot, BootFut, KindFn, ShutdownFn>(
+    boot: Boot,
+    active_kind: KindFn,
+    shutdown_stub: ShutdownFn,
+) -> Result<String>
+where
+    Boot: FnOnce() -> BootFut,
+    BootFut: std::future::Future<Output = Result<String>>,
+    KindFn: FnOnce() -> Option<crate::engine::EngineKind>,
+    ShutdownFn: FnOnce() -> model::LlamaShutdownOutcome,
+{
+    let base_url = match boot().await {
+        Ok(url) => url,
+        Err(err) => {
+            return Err(anyhow::anyhow!(
+                "Could not start local FunctionGemma 270M engine: {err:#}\nRun `selfware boot --auto` or `selfware boot` to write a verified recipe card."
+            ));
+        }
+    };
+    if active_kind() == Some(crate::engine::EngineKind::StubHarness) {
+        if let model::LlamaShutdownOutcome::TimedOutDetached { pid } = shutdown_stub() {
+            eprintln!(
+                "  Warning: boot server process group (pid {pid}) timed out during shutdown and remains detached."
+            );
+        }
+        return Err(anyhow::anyhow!(
+            "Active listener is non-neural StubHarness — refusing `boot --chat` ready state. Run `selfware boot --check` to verify local model files."
+        ));
+    }
+    Ok(base_url)
+}
+
 /// `selfware boot --chat`: probe hardware, boot FunctionGemma 270M in-process
 /// via Selfware's built-in pure-Rust engine by default (zero external
 /// `llama-server` required unless `SELFWARE_USE_LLAMA_SERVER=1`), print the
@@ -6814,34 +7640,18 @@ pub async fn run_boot_chat() -> Result<()> {
         "  Booting FunctionGemma 270M hardware-guided onboarding (pure-Rust backend: {})...",
         env.capabilities.selected_compute_backend.as_str()
     );
-    let base_url = match model::ensure_background_boot_server_for_model_with_context(
-        Some(model::SHIPPED_BOOT_MODEL_ID),
-        Some(model::FUNCTIONGEMMA_CTX_32K),
+    let base_url = ensure_verified_boot_chat_engine_with(
+        || async {
+            model::ensure_background_boot_server_for_model_with_context(
+                Some(model::SHIPPED_BOOT_MODEL_ID),
+                Some(model::FUNCTIONGEMMA_CTX_32K),
+            )
+            .await
+        },
+        model::active_boot_server_kind,
+        model::shutdown_background_boot_server,
     )
-    .await
-    {
-        Ok(url) => url,
-        Err(err) => {
-            println!("  Could not start local FunctionGemma 270M engine ({err:#}).");
-            println!(
-                "  Run `selfware boot --auto` or `selfware boot` to write a verified recipe card."
-            );
-            return Ok(());
-        }
-    };
-    if model::active_boot_server_kind() == Some(crate::engine::EngineKind::StubHarness) {
-        println!(
-            "  Active listener is non-neural StubHarness — run `selfware boot --check` to verify local model files."
-        );
-        if let model::LlamaShutdownOutcome::TimedOutDetached { pid } =
-            model::shutdown_background_boot_server()
-        {
-            eprintln!(
-                "  Warning: boot server process group (pid {pid}) timed out during shutdown and remains detached."
-            );
-        }
-        return Ok(());
-    }
+    .await?;
     println!("{}", format_boot_chat_welcome_banner(&env, &base_url));
 
     let client = reqwest::Client::builder()
@@ -6890,31 +7700,41 @@ pub async fn run_boot_chat() -> Result<()> {
                     let sub = rest.trim();
                     let parts: Vec<&str> = sub.split_whitespace().collect();
                     if matches!(parts.first().copied(), Some("use")) && parts.len() >= 2 {
-                        let mut boot_io = super::wizard::StdinIo;
-                        let mut ctx = BootToolExecutionContext::offline(&mut env, &adb_runner);
-                        ctx.active_model = active_model.clone();
-                        ctx.config_path = Some(super::wizard::default_config_path());
-                        ctx.allow_network = true;
-                        ctx.allow_disk_write = true;
-                        ctx.allow_live_spawn = true;
-                        ctx.allow_adb_live = true;
-                        if is_tty {
-                            ctx.io = Some(&mut boot_io);
-                        }
-                        let outcome = execute_boot_tool_call_async(
+                        let tool_args = serde_json::json!({
+                            "model_slug": parts[1],
+                            "target": "guide"
+                        });
+                        let cfg_path = super::wizard::default_config_path();
+                        let proposal = classify_boot_tool_capability_proposal_with_paths(
                             "switch_model",
-                            &serde_json::json!({
-                                "model_slug": parts[1],
-                                "target": "guide"
-                            }),
-                            &mut ctx,
-                        )
-                        .await;
-                        active_model = ctx.active_model;
-                        println!(
-                            "\n{}\n",
-                            crate::output::live::escape_controls(&outcome.summary)
+                            &tool_args,
+                            Some(&cfg_path),
+                            Some(&boot_dir),
                         );
+                        let mut boot_io = super::wizard::StdinIo;
+                        if let Some(approved_caps) = approve_boot_tool_proposal_io(
+                            &proposal,
+                            is_tty,
+                            Some(&mut boot_io),
+                        )? {
+                            let mut ctx = BootToolExecutionContext::offline(&mut env, &adb_runner);
+                            ctx.active_model = active_model.clone();
+                            ctx.config_path = Some(cfg_path);
+                            ctx.apply_capabilities(approved_caps);
+                            if is_tty {
+                                ctx.io = Some(&mut boot_io);
+                            }
+                            let outcome =
+                                execute_boot_tool_call_async("switch_model", &tool_args, &mut ctx)
+                                    .await;
+                            active_model = ctx.active_model;
+                            println!(
+                                "\n{}\n",
+                                crate::output::live::escape_controls(&outcome.summary)
+                            );
+                        } else {
+                            println!();
+                        }
                     } else {
                         let text = crate::cli::guide_cmd::guide_slash_text(
                             sub,
@@ -6932,22 +7752,32 @@ pub async fn run_boot_chat() -> Result<()> {
                     } else {
                         ("probe_mobile_device", serde_json::json!({ "platform": "auto" }))
                     };
-                    let mut boot_io = super::wizard::StdinIo;
-                    let mut ctx = BootToolExecutionContext::offline(&mut env, &adb_runner);
-                    ctx.active_model = active_model.clone();
-                    ctx.config_path = Some(super::wizard::default_config_path());
-                    ctx.allow_network = true;
-                    ctx.allow_disk_write = true;
-                    ctx.allow_live_spawn = true;
-                    ctx.allow_adb_live = true;
-                    if is_tty {
-                        ctx.io = Some(&mut boot_io);
-                    }
-                    let outcome = execute_boot_tool_call_async(tool, &args, &mut ctx).await;
-                    println!(
-                        "\n{}\n",
-                        crate::output::live::escape_controls(&outcome.summary)
+                    let cfg_path = super::wizard::default_config_path();
+                    let proposal = classify_boot_tool_capability_proposal_with_paths(
+                        tool,
+                        &args,
+                        Some(&cfg_path),
+                        Some(&boot_dir),
                     );
+                    let mut boot_io = super::wizard::StdinIo;
+                    if let Some(approved_caps) =
+                        approve_boot_tool_proposal_io(&proposal, is_tty, Some(&mut boot_io))?
+                    {
+                        let mut ctx = BootToolExecutionContext::offline(&mut env, &adb_runner);
+                        ctx.active_model = active_model.clone();
+                        ctx.config_path = Some(cfg_path);
+                        ctx.apply_capabilities(approved_caps);
+                        if is_tty {
+                            ctx.io = Some(&mut boot_io);
+                        }
+                        let outcome = execute_boot_tool_call_async(tool, &args, &mut ctx).await;
+                        println!(
+                            "\n{}\n",
+                            crate::output::live::escape_controls(&outcome.summary)
+                        );
+                    } else {
+                        println!();
+                    }
                     continue;
                 }
             }
@@ -6985,21 +7815,38 @@ pub async fn run_boot_chat() -> Result<()> {
                     };
 
                     if let Some((tool_name, tool_args)) = resolved_call {
+                        let cfg_path = super::wizard::default_config_path();
+                        let proposal = classify_boot_tool_capability_proposal_with_paths(
+                            &tool_name,
+                            &tool_args,
+                            Some(&cfg_path),
+                            Some(&boot_dir),
+                        );
                         let mut boot_io = super::wizard::StdinIo;
-                        let mut ctx = BootToolExecutionContext::offline(&mut env, &adb_runner);
-                        ctx.active_model = active_model.clone();
-                        ctx.config_path = Some(super::wizard::default_config_path());
-                        ctx.allow_network = true;
-                        ctx.allow_disk_write = true;
-                        ctx.allow_live_spawn = true;
-                        ctx.allow_adb_live = true;
-                        if is_tty {
-                            ctx.io = Some(&mut boot_io);
-                        }
-                        let outcome =
-                            execute_boot_tool_call_async(&tool_name, &tool_args, &mut ctx).await;
-                        active_model = ctx.active_model;
-                        let tool_output = outcome.summary;
+                        let approved_caps =
+                            approve_boot_tool_proposal_io(&proposal, is_tty, Some(&mut boot_io))?;
+                        let tool_output = if let Some(caps) = approved_caps {
+                            let mut ctx = BootToolExecutionContext::offline(&mut env, &adb_runner);
+                            ctx.active_model = active_model.clone();
+                            ctx.config_path = Some(cfg_path);
+                            ctx.apply_capabilities(caps);
+                            if is_tty {
+                                ctx.io = Some(&mut boot_io);
+                            }
+                            let outcome =
+                                execute_boot_tool_call_async(&tool_name, &tool_args, &mut ctx)
+                                    .await;
+                            active_model = ctx.active_model;
+                            outcome.summary
+                        } else if is_tty {
+                            "Operator declined tool execution.".to_string()
+                        } else {
+                            format!(
+                                "Refused privileged tool `{}` on non-interactive stdin (capabilities requested: {}).",
+                                proposal.tool_name,
+                                proposal.capabilities.display_bracketed()
+                            )
+                        };
                         let follow_up_question = format!(
                             "{question}\n\n[FunctionGemma tool `{tool_name}` result]\n{tool_output}\n\nSummarize this clearly and concisely for the user.",
                         );
@@ -7220,5 +8067,543 @@ mod audit17_bearer_isolation_tests {
             "http://127.0.0.1:8000/v1",
             "http://127.0.0.1:9000/v1"
         ));
+    }
+
+    #[tokio::test]
+    async fn boot_chat_engine_gate_returns_err_on_engine_failure_and_stub_harness() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        // 1. Engine startup error MUST return Err (never Ok(()))
+        let err_res = ensure_verified_boot_chat_engine_with(
+            || async { Err(anyhow::anyhow!("missing GGUF weights")) },
+            || None,
+            || model::LlamaShutdownOutcome::NoActiveServer,
+        )
+        .await;
+        let err_msg = err_res
+            .expect_err("engine failure must fail closed")
+            .to_string();
+        assert!(err_msg.contains("Could not start local FunctionGemma 270M engine"));
+        assert!(err_msg.contains("missing GGUF weights"));
+
+        // 2. StubHarness listener MUST shut down stub and return Err (never Ok(()))
+        let shutdown_called = Arc::new(AtomicBool::new(false));
+        let shutdown_flag = Arc::clone(&shutdown_called);
+        let stub_res = ensure_verified_boot_chat_engine_with(
+            || async { Ok("http://127.0.0.1:8787/v1".to_string()) },
+            || Some(crate::engine::EngineKind::StubHarness),
+            move || {
+                shutdown_flag.store(true, Ordering::SeqCst);
+                model::LlamaShutdownOutcome::NoActiveServer
+            },
+        )
+        .await;
+        let stub_msg = stub_res
+            .expect_err("StubHarness listener must fail closed")
+            .to_string();
+        assert!(shutdown_called.load(Ordering::SeqCst));
+        assert!(stub_msg.contains("StubHarness"));
+        assert!(stub_msg.contains("refusing `boot --chat` ready state"));
+
+        // 3. Real neural listener succeeds
+        let ok_url = ensure_verified_boot_chat_engine_with(
+            || async { Ok("http://127.0.0.1:8787/v1".to_string()) },
+            || Some(crate::engine::EngineKind::InProcessRust),
+            || model::LlamaShutdownOutcome::NoActiveServer,
+        )
+        .await
+        .expect("InProcessRust neural engine must pass");
+        assert_eq!(ok_url, "http://127.0.0.1:8787/v1");
+    }
+}
+
+#[cfg(test)]
+mod p0_3_capability_boundary_tests {
+    use super::*;
+    use crate::boot::wizard::ScriptedIo;
+
+    struct NullAdb;
+    #[async_trait::async_trait]
+    impl crate::cli::mobile_cmd::AdbRunner for NullAdb {
+        async fn run_adb(
+            &self,
+            _args: &[&str],
+            _timeout: std::time::Duration,
+        ) -> anyhow::Result<crate::cli::mobile_cmd::AdbExecResult> {
+            anyhow::bail!("unexpected live adb invocation")
+        }
+    }
+
+    fn sample_boot_env(boot_dir: &Path) -> BootChatEnvironment {
+        let mut hw = crate::engine::HardwareProfile::from_json_str(
+            r#"{"os":"macos","arch":"aarch64","cpu_brand":"Apple M2 Max","cpu_cores":12,"cpu_isa":"Arm64NeonDotProd","ram_total_mb":32768,"ram_available_mb":24576,"ram_available_measured":true,"gpus":[]}"#,
+        )
+        .unwrap();
+        hw.simulated = true;
+        build_boot_chat_environment_from_parts(
+            hw,
+            model::BootMemorySnapshot {
+                system_total_mb: 32768,
+                system_available_mb: 24576,
+                measured: true,
+                selfware_rss_mb: 48,
+                llama_server_rss_mb: None,
+                llama_server_pid: None,
+                llama_server_ctx: None,
+                combined_rss_mb: 48,
+            },
+            50_000,
+            true,
+            boot_dir,
+            InstalledLocalRuntimes::default(),
+        )
+    }
+
+    #[test]
+    fn classify_covers_all_26_desktop_tools_and_never_grants_all_four_capabilities() {
+        let tools_val = functiongemma_desktop_tools_json();
+        let tools = tools_val.as_array().expect("desktop tools array");
+        assert_eq!(tools.len(), DesktopBootTool::ALL.len());
+
+        // Representative calls across every tool in `functiongemma_desktop_tools_json()`.
+        let cases: Vec<(&str, serde_json::Value, BootToolCapabilities)> = vec![
+            (
+                "diagnose_hardware",
+                serde_json::json!({"device_target": "desktop"}),
+                BootToolCapabilities::READ_ONLY_OFFLINE,
+            ),
+            (
+                "diagnose_environment",
+                serde_json::json!({"scope": "all"}),
+                BootToolCapabilities::READ_ONLY_OFFLINE,
+            ),
+            (
+                "diagnose_endpoint",
+                serde_json::json!({"endpoint_url": "http://127.0.0.1:8000/v1"}),
+                BootToolCapabilities {
+                    allow_network: true,
+                    ..BootToolCapabilities::READ_ONLY_OFFLINE
+                },
+            ),
+            (
+                "recommend_model",
+                serde_json::json!({}),
+                BootToolCapabilities::READ_ONLY_OFFLINE,
+            ),
+            (
+                "configure_recommended",
+                serde_json::json!({"apply": false}),
+                BootToolCapabilities::READ_ONLY_OFFLINE,
+            ),
+            (
+                "configure_recommended",
+                serde_json::json!({"card_id": "local-bundled", "apply": true}),
+                BootToolCapabilities {
+                    allow_disk_write: true,
+                    ..BootToolCapabilities::READ_ONLY_OFFLINE
+                },
+            ),
+            (
+                "show_download_commands",
+                serde_json::json!({"model_slug": "lfm3"}),
+                BootToolCapabilities::READ_ONLY_OFFLINE,
+            ),
+            (
+                "explain_capabilities",
+                serde_json::json!({}),
+                BootToolCapabilities::READ_ONLY_OFFLINE,
+            ),
+            (
+                "repair_plan",
+                serde_json::json!({"failure_class": "proxy_localhost_trap"}),
+                BootToolCapabilities::READ_ONLY_OFFLINE,
+            ),
+            (
+                "repair_plan",
+                serde_json::json!({"endpoint_url": "http://127.0.0.1:8080/v1"}),
+                BootToolCapabilities {
+                    allow_network: true,
+                    ..BootToolCapabilities::READ_ONLY_OFFLINE
+                },
+            ),
+            (
+                "diagnose_compute",
+                serde_json::json!({"backend_pref": "auto"}),
+                BootToolCapabilities::READ_ONLY_OFFLINE,
+            ),
+            (
+                "diagnose_folder_access",
+                serde_json::json!({"target_path": "./src"}),
+                BootToolCapabilities::READ_ONLY_OFFLINE,
+            ),
+            (
+                "configure_allowed_paths",
+                serde_json::json!({"folder_path": "/tmp/demo", "apply": false}),
+                BootToolCapabilities::READ_ONLY_OFFLINE,
+            ),
+            (
+                "configure_allowed_paths",
+                serde_json::json!({"folder_path": "/tmp/demo", "apply": true}),
+                BootToolCapabilities {
+                    allow_disk_write: true,
+                    ..BootToolCapabilities::READ_ONLY_OFFLINE
+                },
+            ),
+            (
+                "download_model",
+                serde_json::json!({"model_slug": "gemma"}),
+                BootToolCapabilities {
+                    allow_network: true,
+                    allow_disk_write: true,
+                    allow_live_spawn: false,
+                    allow_adb_live: false,
+                },
+            ),
+            (
+                "switch_model",
+                serde_json::json!({"model_slug": "tier1_router_only", "target": "mobile"}),
+                BootToolCapabilities::READ_ONLY_OFFLINE,
+            ),
+            (
+                "switch_model",
+                serde_json::json!({"model_slug": "openrouter-free"}),
+                BootToolCapabilities {
+                    allow_disk_write: true,
+                    ..BootToolCapabilities::READ_ONLY_OFFLINE
+                },
+            ),
+            (
+                "switch_model",
+                serde_json::json!({"model_slug": "lfm3", "target": "guide"}),
+                BootToolCapabilities {
+                    allow_network: true,
+                    allow_disk_write: true,
+                    allow_live_spawn: true,
+                    allow_adb_live: false,
+                },
+            ),
+            (
+                "clean_model_cache",
+                serde_json::json!({"target": "unused"}),
+                BootToolCapabilities {
+                    allow_disk_write: true,
+                    ..BootToolCapabilities::READ_ONLY_OFFLINE
+                },
+            ),
+            (
+                "setup_inference",
+                serde_json::json!({"backend": "auto", "port": 8787}),
+                BootToolCapabilities {
+                    allow_live_spawn: true,
+                    ..BootToolCapabilities::READ_ONLY_OFFLINE
+                },
+            ),
+            (
+                "probe_mobile_device",
+                serde_json::json!({"platform": "ios"}),
+                BootToolCapabilities::READ_ONLY_OFFLINE,
+            ),
+            (
+                "probe_mobile_device",
+                serde_json::json!({"platform": "seeker"}),
+                BootToolCapabilities {
+                    allow_adb_live: true,
+                    ..BootToolCapabilities::READ_ONLY_OFFLINE
+                },
+            ),
+            (
+                "setup_mobile_tunnel",
+                serde_json::json!({"port": 8787, "remote_port": 7777}),
+                BootToolCapabilities {
+                    allow_adb_live: true,
+                    ..BootToolCapabilities::READ_ONLY_OFFLINE
+                },
+            ),
+            (
+                "request_foreground_consent",
+                serde_json::json!({"interface_name": "audio_mic", "reason": "voice"}),
+                BootToolCapabilities::READ_ONLY_OFFLINE,
+            ),
+            (
+                "select_endpoint",
+                serde_json::json!({"candidate_index": 0}),
+                BootToolCapabilities::READ_ONLY_OFFLINE,
+            ),
+            (
+                "access_check",
+                serde_json::json!({"kind": "folder"}),
+                BootToolCapabilities::READ_ONLY_OFFLINE,
+            ),
+            (
+                "access_check",
+                serde_json::json!({"kind": "endpoint", "endpoint": "https://openrouter.ai/api/v1"}),
+                BootToolCapabilities {
+                    allow_network: true,
+                    ..BootToolCapabilities::READ_ONLY_OFFLINE
+                },
+            ),
+            (
+                "access_set",
+                serde_json::json!({"kind": "folder", "target": "./src", "apply": false}),
+                BootToolCapabilities::READ_ONLY_OFFLINE,
+            ),
+            (
+                "access_set",
+                serde_json::json!({"kind": "folder", "target": "./src", "apply": true}),
+                BootToolCapabilities {
+                    allow_disk_write: true,
+                    ..BootToolCapabilities::READ_ONLY_OFFLINE
+                },
+            ),
+            (
+                "schedule_list",
+                serde_json::json!({}),
+                BootToolCapabilities::READ_ONLY_OFFLINE,
+            ),
+            (
+                "schedule_check",
+                serde_json::json!({"cron_expr": "@hourly", "task": "audit"}),
+                BootToolCapabilities::READ_ONLY_OFFLINE,
+            ),
+            (
+                "schedule_set",
+                serde_json::json!({"name": "hourly", "cron_expr": "@hourly", "task": "audit"}),
+                BootToolCapabilities {
+                    allow_disk_write: true,
+                    ..BootToolCapabilities::READ_ONLY_OFFLINE
+                },
+            ),
+            (
+                "schedule_remove",
+                serde_json::json!({"id": "hourly"}),
+                BootToolCapabilities {
+                    allow_disk_write: true,
+                    ..BootToolCapabilities::READ_ONLY_OFFLINE
+                },
+            ),
+            (
+                "schedule_run_due",
+                serde_json::json!({"dry_run": true}),
+                BootToolCapabilities::READ_ONLY_OFFLINE,
+            ),
+            (
+                "schedule_run_due",
+                serde_json::json!({"dry_run": false}),
+                BootToolCapabilities {
+                    allow_disk_write: true,
+                    allow_live_spawn: true,
+                    ..BootToolCapabilities::READ_ONLY_OFFLINE
+                },
+            ),
+        ];
+
+        let mut seen = BTreeSet::new();
+        for (name, args, expected_caps) in &cases {
+            let proposal = classify_boot_tool_capability_proposal(name, args);
+            assert_eq!(
+                proposal.capabilities, *expected_caps,
+                "unexpected capabilities for `{name}` with args {args}"
+            );
+            assert!(
+                !proposal.capabilities.grants_all_four(),
+                "tool `{name}` must never grant all 4 privileged capabilities together"
+            );
+            seen.insert(proposal.tool_name);
+        }
+        for tool_json in tools {
+            let wire_name = tool_json["function"]["name"].as_str().unwrap();
+            assert!(
+                seen.contains(wire_name),
+                "missing capability classification coverage for desktop tool `{wire_name}`"
+            );
+        }
+
+        // Verify detailed metadata in config-write and model-download proposals.
+        let cfg_write = classify_boot_tool_capability_proposal_with_paths(
+            "configure_recommended",
+            &serde_json::json!({"card_id": "local-bundled", "apply": true}),
+            Some(Path::new("/tmp/test-sw/config.toml")),
+            Some(Path::new("/tmp/test-sw/boot")),
+        );
+        assert!(cfg_write
+            .target_summary
+            .contains("/tmp/test-sw/config.toml"));
+        assert!(cfg_write
+            .target_summary
+            .contains("/tmp/test-sw/config.toml.prev.bak"));
+
+        let dl = classify_boot_tool_capability_proposal_with_paths(
+            "download_model",
+            &serde_json::json!({"model_slug": "gemma"}),
+            Some(Path::new("/tmp/test-sw/config.toml")),
+            Some(Path::new("/tmp/test-sw/boot")),
+        );
+        assert!(dl.target_summary.contains("/tmp/test-sw/boot/"));
+        assert!(dl.target_summary.contains("huggingface.co"));
+        assert!(dl
+            .target_summary
+            .contains(&format!("{} bytes", model::MODEL_SIZE_BYTES)));
+    }
+
+    #[tokio::test]
+    async fn approval_boundary_auto_allows_readonly_fails_closed_non_tty_and_scopes_tty_grants() {
+        let tmp = tempfile::tempdir().unwrap();
+        let boot_dir = tmp.path().join("boot");
+        std::fs::create_dir_all(&boot_dir).unwrap();
+        let cfg_path = tmp.path().join("config.toml");
+        let mut env = sample_boot_env(&boot_dir);
+        let adb = NullAdb;
+
+        // 1. Read-only inspection tool grants 0 privileged capabilities without prompting (even on non-TTY / no Io).
+        let ro_prop = classify_boot_tool_capability_proposal_with_paths(
+            "diagnose_hardware",
+            &serde_json::json!({"device_target": "desktop"}),
+            Some(&cfg_path),
+            Some(&boot_dir),
+        );
+        assert!(!ro_prop.capabilities.requires_approval());
+        let mut untouched_io = ScriptedIo::new(Vec::<String>::new());
+        let ro_approved =
+            approve_boot_tool_proposal_io(&ro_prop, false, Some(&mut untouched_io)).unwrap();
+        assert_eq!(ro_approved, Some(BootToolCapabilities::READ_ONLY_OFFLINE));
+        assert!(
+            untouched_io.said.is_empty(),
+            "read-only tools must not nag or emit approval banners"
+        );
+        let mut ctx = BootToolExecutionContext::offline(&mut env, &adb);
+        ctx.apply_capabilities(ro_approved.unwrap());
+        assert_eq!(ctx.capabilities(), BootToolCapabilities::READ_ONLY_OFFLINE);
+        let ro_out = execute_boot_tool_call_async(
+            "diagnose_hardware",
+            &serde_json::json!({"device_target": "desktop"}),
+            &mut ctx,
+        )
+        .await;
+        assert!(ro_out.ok);
+
+        // 2. Non-TTY refuses privileged capability elevation fail-closed even if stdin would feed "y".
+        let write_args = serde_json::json!({"card_id": "local-bundled", "apply": true});
+        let write_prop = classify_boot_tool_capability_proposal_with_paths(
+            "configure_recommended",
+            &write_args,
+            Some(&cfg_path),
+            Some(&boot_dir),
+        );
+        assert!(write_prop.capabilities.requires_approval());
+        let mut non_tty_io = ScriptedIo::new(["y"]);
+        let non_tty_res =
+            approve_boot_tool_proposal_io(&write_prop, false, Some(&mut non_tty_io)).unwrap();
+        assert_eq!(non_tty_res, None);
+        assert!(non_tty_io
+            .said
+            .iter()
+            .any(|l| l.contains("[disk_write]") && l.contains("non-interactive stdin")));
+        assert!(!cfg_path.exists());
+
+        // 3. TTY decline ("n" or empty default) refuses execution and leaves disk untouched.
+        let mut decline_io = ScriptedIo::new(["n"]);
+        let declined =
+            approve_boot_tool_proposal_io(&write_prop, true, Some(&mut decline_io)).unwrap();
+        assert_eq!(declined, None);
+        assert!(decline_io
+            .said
+            .iter()
+            .any(|l| l.contains("Operator declined tool execution.")));
+        assert!(!cfg_path.exists());
+
+        // 4. TTY explicit "y" grants ONLY `allow_disk_write` (never network, live_spawn, or adb_live) and writes config.
+        let mut approve_io = ScriptedIo::new(["y"]);
+        let granted = approve_boot_tool_proposal_io(&write_prop, true, Some(&mut approve_io))
+            .unwrap()
+            .expect("explicit y on TTY must approve proposal");
+        assert_eq!(
+            granted,
+            BootToolCapabilities {
+                allow_network: false,
+                allow_disk_write: true,
+                allow_live_spawn: false,
+                allow_adb_live: false,
+            }
+        );
+        let mut write_ctx = BootToolExecutionContext::offline(&mut env, &adb);
+        write_ctx.config_path = Some(cfg_path.clone());
+        write_ctx.apply_capabilities(granted);
+        assert!(write_ctx.allow_disk_write);
+        assert!(!write_ctx.allow_network);
+        assert!(!write_ctx.allow_live_spawn);
+        assert!(!write_ctx.allow_adb_live);
+        let write_out =
+            execute_boot_tool_call_async("configure_recommended", &write_args, &mut write_ctx)
+                .await;
+        assert!(write_out.ok, "{write_out:?}");
+        assert!(cfg_path.is_file());
+    }
+
+    #[tokio::test]
+    async fn p2_11_ask_once_structured_redacts_echoed_secrets_and_bounds_non_2xx_error_bodies() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let custom_key = "custom-boot-gateway-secret-77889900";
+        let sk_key = "sk-proj-abcdefghijklmnopqrstuvwxyz123456";
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf).await;
+                let huge_dump = format!(
+                    "{{\"error\":{{\"message\":\"Upstream auth failed for {} and {}\",\"trace\":\"{}\"}}}}",
+                    custom_key,
+                    sk_key,
+                    "E".repeat(4096)
+                );
+                let resp = format!(
+                    "HTTP/1.1 502 Bad Gateway\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{huge_dump}",
+                    huge_dump.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base_url = format!("http://{addr}/v1");
+        let req_body = serde_json::json!({
+            "model": "boot-assistant",
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+
+        let err1 =
+            ask_once_structured_with_api_key(&client, &base_url, &req_body, Some(custom_key))
+                .await
+                .expect_err("HTTP 502 must return error");
+        let msg1 = format!("{err1:#}");
+        assert!(msg1.contains("502"));
+        assert!(
+            !msg1.contains(custom_key) && !msg1.contains(sk_key),
+            "ask_once_structured leaked echoed secret: {msg1}"
+        );
+        assert!(msg1.contains("[REDACTED]"));
+        assert!(
+            msg1.chars().count() <= 320,
+            "error body preview must be bounded, got {} chars: {msg1}",
+            msg1.chars().count()
+        );
+
+        let env_guard = crate::test_support::EnvGuard::capture(&["SELFWARE_API_KEY"]);
+        env_guard.set("SELFWARE_API_KEY", custom_key);
+        let err2 = ask_once(&client, &base_url, &req_body)
+            .await
+            .expect_err("ask_once must propagate redacted bounded HTTP error");
+        let msg2 = format!("{err2:#}");
+        assert!(!msg2.contains(custom_key) && !msg2.contains(sk_key));
+        assert!(msg2.chars().count() <= 320);
+
+        srv.abort();
     }
 }

@@ -12,10 +12,10 @@ use anyhow::{bail, Result};
 use serde_json::json;
 
 use crate::boot::model::{
-    active_boot_server_kind, boot_dir, bundled_model_candidates, find_boot_model_spec,
-    find_llama_server, measure_memory_snapshot, required_ram_mb_for_spec,
-    resolve_boot_model_context, BONSAI_27B_MODEL_ID, BOOT_MODELS, BOOT_PORT_RANGE,
-    INKLING_2_MINI_MODEL_ID, LFM3_CTX_128K, LFM3_CTX_256K, LFM3_CTX_64K,
+    active_boot_server_kind, boot_dir, find_boot_model_spec, find_llama_server,
+    measure_memory_snapshot, required_ram_mb_for_spec, resolve_boot_model_context,
+    BONSAI_27B_MODEL_ID, BOOT_MODELS, BOOT_PORT_RANGE, INKLING_2_MINI_MODEL_ID, LFM3_CTX_128K,
+    LFM3_CTX_256K, LFM3_CTX_64K,
 };
 use crate::cli::args::{EngineCommands, ModelsCommands};
 use crate::engine::native_server::{
@@ -56,10 +56,18 @@ pub(crate) fn open_native_model_with_provenance(
     let preflight = inspect_gguf_file(path)?;
     let meta = std::fs::symlink_metadata(path)
         .map_err(|e| anyhow::anyhow!("inspecting GGUF metadata `{}`: {e}", path.display()))?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+    if crate::boot::model::metadata_is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
         bail!(
             "refusing symlinked or non-regular GGUF path `{}`",
             path.display()
+        );
+    }
+    if preflight.tensor_count == 0 || preflight.total_tensor_bytes == 0 {
+        bail!(
+            "incomplete_gguf_kv_metadata: model `{}` GGUF header declares zero tensors (`tensor_count={}`, `total_tensor_bytes={}`)",
+            path.display(),
+            preflight.tensor_count,
+            preflight.total_tensor_bytes
         );
     }
     let weight_mb = meta.len().div_ceil(1024 * 1024);
@@ -119,6 +127,12 @@ pub(crate) fn open_native_model_with_provenance(
         !preflight.is_inkling2_loop(),
         128,
     );
+    if measured_budget.defaults_used {
+        bail!(
+            "incomplete_gguf_kv_metadata: model `{}` GGUF header omits mandatory KV/scratch geometry (`defaults_used=true`); refusing live native engine startup from heuristic KV fallback",
+            path.display()
+        );
+    }
     if !preflight_budget_fits_hardware(&hw, &measured_budget) {
         bail!(
             "insufficient_verified_kv_ram: model `{}` measured GGUF weight + KV budget ({} MiB at ctx={}, kv={:?}) exceeds measured available hardware memory ({} MiB free host RAM, {} MiB effective accelerator)",
@@ -759,17 +773,52 @@ fn run_engine_command_inner(
                 pf.estimate_memory_budget(effective_ctx, KvCacheDtype::Q8_0, 1, swa_full, 512);
             let budget_q4 =
                 pf.estimate_memory_budget(effective_ctx, KvCacheDtype::Q4_0, 1, swa_full, 512);
-            let header_kv_complete =
-                !budget_f16.defaults_used && !budget_q8.defaults_used && !budget_q4.defaults_used;
+            let has_valid_tensors = pf.tensor_count > 0 && pf.total_tensor_bytes > 0;
+            let inspect_dir = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let (avail_disk_mb, raw_disk_measured) = if hw.simulated {
+                (hw.disk_available_mb.unwrap_or(0), false)
+            } else {
+                crate::boot::detect_available_disk_measured(inspect_dir)
+            };
+            let disk_measured = !hw.simulated && raw_disk_measured;
+            let disk_simulated = hw.simulated && hw.disk_available_mb.is_some();
+            let disk_reserve_ok = crate::boot::model::check_download_disk_reserve_with_provenance(
+                &path.display().to_string(),
+                pf.total_tensor_bytes,
+                true,
+                avail_disk_mb,
+                disk_measured,
+                false,
+            )
+            .is_ok();
+            let disk_projected_ok =
+                crate::boot::model::check_download_disk_reserve_with_provenance(
+                    &path.display().to_string(),
+                    pf.total_tensor_bytes,
+                    true,
+                    avail_disk_mb,
+                    disk_measured,
+                    disk_simulated,
+                )
+                .is_ok();
+            let header_kv_complete = has_valid_tensors
+                && !budget_f16.defaults_used
+                && !budget_q8.defaults_used
+                && !budget_q4.defaults_used;
             let kv_projection_heuristic = !header_kv_complete;
             let kv_fit_estimated = kv_projection_heuristic;
             let kv_fit_measured = !hw.simulated && header_kv_complete;
             let fits_f16 = preflight_budget_fits_hardware(&hw, &budget_f16);
             let fits_q8 = preflight_budget_fits_hardware(&hw, &budget_q8);
             let fits_q4 = preflight_budget_fits_hardware(&hw, &budget_q4);
-            let hardware_fits = fits_f16 && fits_q8 && fits_q4;
+            let hardware_fits =
+                has_valid_tensors && fits_f16 && fits_q8 && fits_q4 && disk_projected_ok;
             let weight_mb = pf.total_tensor_bytes.div_ceil(1024 * 1024);
             let weights_fit_measured = !hw.simulated
+                && has_valid_tensors
                 && hw.ram_available_measured
                 && (hw.ram_available_mb >= weight_mb
                     || (hw.can_offload_gpu_memory(weight_mb.max(3_072))
@@ -777,17 +826,25 @@ fn run_engine_command_inner(
                             .primary_gpu()
                             .is_some_and(|g| !g.unified_memory && g.vram_free_measured)
                         && hw.usable_discrete_vram_mb() >= weight_mb));
-            let fit_verification_status =
+            let fit_verification_status = if !has_valid_tensors || (!hw.simulated && !disk_measured)
+            {
+                "unverified"
+            } else {
                 crate::engine::hardware_probe::classify_fit_verification_status_with_fit(
                     hw.simulated,
-                    !hw.simulated && hw.ram_available_measured,
+                    !hw.simulated && hw.ram_available_measured && disk_measured,
                     hardware_fits,
                     weights_fit_measured,
                     kv_projection_heuristic,
-                );
-            let fit_verified = fit_verification_status == "verified";
+                )
+            };
+            let fit_verified = has_valid_tensors
+                && disk_measured
+                && disk_reserve_ok
+                && fit_verification_status == "verified";
             let projected_fit = hardware_fits;
-            let authorized_fit = fit_verified && hardware_fits && !hw.simulated;
+            let authorized_fit =
+                fit_verified && hardware_fits && !hw.simulated && disk_measured && disk_reserve_ok;
             let ready = authorized_fit;
             let emit_json = *as_json || json_global;
             if emit_json {
@@ -795,6 +852,9 @@ fn run_engine_command_inner(
                     "preflight": pf,
                     "effective_context": effective_ctx,
                     "simulated": hw.simulated,
+                    "disk_measured": disk_measured,
+                    "available_disk_mb": avail_disk_mb,
+                    "disk_reserve_ok": disk_reserve_ok,
                     "hardware_fits": hardware_fits,
                     "projected_fit": projected_fit,
                     "authorized_fit": authorized_fit,
@@ -1269,6 +1329,7 @@ fn detect_installed_external_runtimes() -> Vec<serde_json::Value> {
 #[derive(Debug, Clone, Copy)]
 struct DiskFitState {
     measured: bool,
+    simulated: bool,
     ok: bool,
     required_mb: u64,
     available_mb: u64,
@@ -1295,19 +1356,19 @@ fn describe_model_fit_reason(
         return "Host available RAM was not measured; refusing to claim fit.".to_string();
     }
 
-    if !disk.measured && memory_ok {
+    if !disk.measured && !disk.simulated && memory_ok {
         return "Free disk space was not measured; refusing to claim fit without a disk measurement."
             .to_string();
     }
 
-    if disk.measured && !disk.ok {
+    if (disk.measured || disk.simulated) && !disk.ok {
         return format!(
-            "Insufficient free disk space ({} MiB free < {} MiB needed including atomic download buffer).",
+            "Insufficient free disk space ({} MiB free < {} MiB needed including 4096 MiB reserve).",
             disk.available_mb, disk.required_mb
         );
     }
 
-    let disk_unmeasured_suffix = if !disk.measured {
+    let disk_unmeasured_suffix = if !disk.measured && !disk.simulated {
         " Free disk space was also not measured."
     } else {
         ""
@@ -1411,6 +1472,8 @@ fn evaluate_models_fit_cohort_with_paths(
     disk_measured: bool,
     resolve_local_model: impl Fn(&crate::boot::model::BootModelSpec) -> Option<(Option<PathBuf>, bool)>,
 ) -> Vec<serde_json::Value> {
+    let effective_disk_measured = !hw.simulated && disk_measured;
+    let disk_simulated = hw.simulated && hw.disk_available_mb.is_some();
     let has_discrete_gpu = hw.preferred_backend().is_gpu()
         && hw
             .primary_gpu()
@@ -1427,6 +1490,7 @@ fn evaluate_models_fit_cohort_with_paths(
         let inspected_budget = local_entry
             .and_then(|(path_opt, _)| path_opt)
             .and_then(|path| inspect_gguf_file(&path).ok())
+            .filter(|pf| pf.tensor_count > 0 && pf.total_tensor_bytes > 0)
             .map(|pf| {
                 let kv_dtype = cohort_default_preflight_kv_dtype(spec.id);
                 let budget =
@@ -1442,14 +1506,22 @@ fn evaluate_models_fit_cohort_with_paths(
         let req_disk_mb = if downloaded {
             64
         } else {
-            model_mb.saturating_add(64)
+            model_mb.saturating_add(crate::boot::model::GUIDE_MIN_FREE_DISK_RESERVE_MB)
         };
         let fits_hw = hw.can_fit_cohort_model(spec.id, ctx);
         let preflight_fits = inspected_budget
             .as_ref()
             .is_none_or(|(_, budget)| preflight_budget_fits_hardware(hw, budget));
         let memory_ok = hw.ram_available_measured && fits_hw && preflight_fits;
-        let disk_ok = disk_measured && avail_disk_mb >= req_disk_mb;
+        let disk_ok = crate::boot::model::check_download_disk_reserve_with_provenance(
+            spec.id,
+            spec.size_bytes,
+            downloaded,
+            avail_disk_mb,
+            effective_disk_measured,
+            disk_simulated,
+        )
+        .is_ok();
         let projected_fit = memory_ok && disk_ok;
 
         let min_weight_mb = model_mb.saturating_add(128);
@@ -1491,7 +1563,7 @@ fn evaluate_models_fit_cohort_with_paths(
             && projected_fit
             && !hw.simulated
             && hw.ram_available_measured
-            && disk_measured
+            && effective_disk_measured
             && disk_ok;
         let ready = authorized_fit;
 
@@ -1502,7 +1574,8 @@ fn evaluate_models_fit_cohort_with_paths(
             memory_ok,
             fit_verified,
             DiskFitState {
-                measured: disk_measured,
+                measured: effective_disk_measured,
+                simulated: disk_simulated,
                 ok: disk_ok,
                 required_mb: req_disk_mb,
                 available_mb: avail_disk_mb,
@@ -1527,7 +1600,8 @@ fn evaluate_models_fit_cohort_with_paths(
             "authorized_fit": authorized_fit,
             "memory_ok": memory_ok,
             "ram_ok": memory_ok,
-            "disk_measured": disk_measured,
+            "disk_measured": effective_disk_measured,
+            "disk_simulated": disk_simulated,
             "required_disk_mb": req_disk_mb,
             "available_disk_mb": avail_disk_mb,
             "disk_ok": disk_ok,
@@ -1684,6 +1758,76 @@ pub(crate) async fn run_models_command_with_offline_tracked(
     }
 }
 
+fn config_path_requests_offline_mode(config_path: Option<&Path>) -> bool {
+    let env_cfg = std::env::var("SELFWARE_CONFIG")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let Some(cp) = config_path.map(Path::to_path_buf).or(env_cfg) else {
+        return false;
+    };
+    if let Ok(raw) = std::fs::read_to_string(&cp) {
+        if let Ok(val) = toml::from_str::<toml::Value>(&raw) {
+            if val
+                .get("agent")
+                .and_then(|a| a.get("offline_mode"))
+                .and_then(|v| v.as_bool())
+                == Some(true)
+            {
+                return true;
+            }
+        }
+    }
+    let prev = crate::config::config_line_suppressed();
+    crate::config::set_config_line_suppressed(true);
+    let loaded = crate::config::Config::load(cp.to_str()).ok();
+    crate::config::set_config_line_suppressed(prev);
+    loaded.is_some_and(|c| c.agent.offline_mode)
+}
+
+fn resolve_verified_fit_catalog_path(
+    boot_cache_dir: &Path,
+    exe_dir: Option<&Path>,
+    env_boot_model: Option<&str>,
+    spec: &crate::boot::model::BootModelSpec,
+) -> Option<(Option<PathBuf>, bool)> {
+    let direct = boot_cache_dir.join(spec.file_name);
+    if crate::boot::hf_hub::check_verified_catalog_spec_cached(&direct, spec) {
+        return Some((Some(direct), true));
+    }
+    if let Some(raw_env) = env_boot_model.map(str::trim).filter(|s| !s.is_empty()) {
+        let env_path = PathBuf::from(raw_env);
+        let matches_other_catalog_name =
+            env_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|fname| {
+                    !fname.eq_ignore_ascii_case(spec.file_name)
+                        && BOOT_MODELS.iter().any(|other| {
+                            other.id != spec.id && other.file_name.eq_ignore_ascii_case(fname)
+                        })
+                });
+        if !matches_other_catalog_name
+            && crate::boot::hf_hub::check_verified_catalog_spec_cached(&env_path, spec)
+        {
+            return Some((Some(env_path), true));
+        }
+    }
+    if let Some(exe) = exe_dir {
+        for cand in [
+            exe.join("models").join(spec.file_name),
+            exe.join(spec.file_name),
+            exe.join("boot").join(spec.file_name),
+        ] {
+            if crate::boot::hf_hub::check_verified_catalog_spec_cached(&cand, spec) {
+                return Some((Some(cand), true));
+            }
+        }
+    }
+    None
+}
+
 async fn run_models_command_inner(
     cmd: &ModelsCommands,
     config_path: Option<&Path>,
@@ -1693,7 +1837,8 @@ async fn run_models_command_inner(
 ) -> Result<()> {
     let effective_offline = offline_global
         || crate::boot::offline_fallback::is_process_offline_mode()
-        || crate::boot::hf_hub::is_hf_offline_env();
+        || crate::boot::hf_hub::is_hf_offline_env()
+        || config_path_requests_offline_mode(config_path);
     use std::io::IsTerminal;
 
     match cmd {
@@ -1743,13 +1888,11 @@ async fn run_models_command_inner(
             }
             let dir = boot_dir();
             let (avail_disk_mb, disk_measured) = if hw.simulated {
-                match hw.disk_available_mb {
-                    Some(mb) => (mb, true),
-                    None => (0, false),
-                }
+                (hw.disk_available_mb.unwrap_or(0), false)
             } else {
                 crate::boot::detect_available_disk_measured(&dir)
             };
+            let disk_simulated = hw.simulated && hw.disk_available_mb.is_some();
             let exe_dir = std::env::current_exe()
                 .ok()
                 .and_then(|p| p.parent().map(Path::to_path_buf));
@@ -1757,23 +1900,12 @@ async fn run_models_command_inner(
 
             let rows =
                 evaluate_models_fit_cohort_with_paths(&hw, avail_disk_mb, disk_measured, |spec| {
-                    let has_sized_file = |p: &Path| {
-                        std::fs::symlink_metadata(p)
-                            .map(|m| {
-                                !m.file_type().is_symlink()
-                                    && m.file_type().is_file()
-                                    && m.len() == spec.size_bytes
-                            })
-                            .unwrap_or(false)
-                    };
-                    let direct = dir.join(spec.file_name);
-                    if has_sized_file(&direct) {
-                        return Some((Some(direct), true));
-                    }
-                    bundled_model_candidates(exe_dir.as_deref(), env_model.as_deref())
-                        .into_iter()
-                        .find(|p| has_sized_file(p))
-                        .map(|p| (Some(p), true))
+                    resolve_verified_fit_catalog_path(
+                        &dir,
+                        exe_dir.as_deref(),
+                        env_model.as_deref(),
+                        spec,
+                    )
                 });
 
             let recommended_id = hw.recommended_cohort_model_id();
@@ -1837,7 +1969,7 @@ async fn run_models_command_inner(
                 write_stdout_line(&format!("Cohort Fit Check — {}", hw.summary_line()))?;
                 write_stdout_line(&format!("  Recommended model : {recommended_id}"))?;
                 write_stdout_line(&format!("  Why               : {hardware_explanation}"))?;
-                if !disk_measured {
+                if !disk_measured && !disk_simulated {
                     write_stdout_line(
                         "  Disk status       : UNMEASURED (free disk space was not measured)",
                     )?;
@@ -1917,7 +2049,7 @@ async fn run_models_command_inner(
                 return Err(err);
             }
             if let Ok(meta) = std::fs::symlink_metadata(path) {
-                if meta.file_type().is_symlink() {
+                if crate::boot::model::metadata_is_symlink_or_reparse(&meta) {
                     let msg = format!("refusing symlinked GGUF path {}", path.display());
                     if emit_json {
                         write_json_stdout(&json!({
@@ -2165,10 +2297,10 @@ async fn run_models_command_inner(
 
             let raw = slug_or_repo.trim();
             let allow_local_gguf_dry_run_path =
-                *dry_run && raw.to_ascii_lowercase().ends_with(".gguf");
+                *dry_run && crate::boot::hf_hub::is_valid_local_gguf_dry_run_path(raw);
             if raw.is_empty()
                 || raw.contains("..")
-                || raw.contains('\\')
+                || (raw.contains('\\') && !allow_local_gguf_dry_run_path)
                 || raw.contains("://")
                 || (raw.starts_with('/') && !allow_local_gguf_dry_run_path)
                 || raw.chars().any(|c| c.is_control())
@@ -2217,7 +2349,7 @@ async fn run_models_command_inner(
                         }
                     };
                 if let Ok(meta) = std::fs::symlink_metadata(&dest) {
-                    if meta.file_type().is_symlink() {
+                    if crate::boot::model::metadata_is_symlink_or_reparse(&meta) {
                         return emit_refusal(
                             "symlink_target_refused",
                             format!("Refusing symlinked download target at {}", dest.display()),
@@ -2227,7 +2359,8 @@ async fn run_models_command_inner(
                 }
                 let cached_ok = !disk_simulated
                     && std::fs::symlink_metadata(&dest).is_ok_and(|m| m.file_type().is_file())
-                    && crate::boot::verify_model_file_spec(&dest, spec).unwrap_or(false);
+                    && crate::boot::verify_model_file_spec(&dest, spec).unwrap_or(false)
+                    && inspect_gguf_file(&dest).is_ok_and(|pf| pf.tensor_count > 0);
 
                 if let Err(err) = crate::boot::model::check_download_disk_reserve_with_provenance(
                     spec.id,
@@ -2333,6 +2466,30 @@ async fn run_models_command_inner(
                             "Check network connectivity or cached SHA-256 digest and retry.",
                         );
                     }
+                    let invalid_gguf = match inspect_gguf_file(&dest) {
+                        Ok(pf) if pf.tensor_count > 0 => None,
+                        Ok(_) => Some(format!(
+                            "Downloaded file at {} is a 0-tensor GGUF (`tensor_count == 0`)",
+                            dest.display()
+                        )),
+                        Err(err) => Some(format!(
+                            "Downloaded file at {} is not a valid GGUF: {err:#}",
+                            dest.display()
+                        )),
+                    };
+                    if let Some(err_msg) = invalid_gguf {
+                        if std::fs::symlink_metadata(&dest).is_ok_and(|m| {
+                            !crate::boot::model::metadata_is_symlink_or_reparse(&m)
+                                && m.file_type().is_file()
+                        }) {
+                            let _ = std::fs::remove_file(&dest);
+                        }
+                        return emit_refusal(
+                            "invalid_gguf_header",
+                            err_msg,
+                            "Unlinked invalid download; verify remote GGUF artifact and retry.",
+                        );
+                    }
                 }
 
                 if emit_json {
@@ -2368,7 +2525,10 @@ async fn run_models_command_inner(
 
             // 1b. Zero-network offline `--dry-run` planning for locally cached `.gguf` files
             //     (direct `.gguf` filename/path or `owner/repo[:file.gguf]` already cached in `target_dir`).
-            if *dry_run && (effective_offline || raw.to_ascii_lowercase().ends_with(".gguf")) {
+            if *dry_run
+                && (effective_offline
+                    || crate::boot::hf_hub::should_use_online_local_gguf_dry_run_shortcut(raw))
+            {
                 match crate::boot::hf_hub::resolve_offline_cached_gguf_plan(raw, &target_dir) {
                     Ok(Some(local_art)) => {
                         let dest = match crate::boot::hf_hub::join_safe_model_dest(
@@ -2561,7 +2721,7 @@ async fn run_models_command_inner(
                         }
                     };
                 if let Ok(meta) = std::fs::symlink_metadata(&dest) {
-                    if meta.file_type().is_symlink() {
+                    if crate::boot::model::metadata_is_symlink_or_reparse(&meta) {
                         return emit_refusal(
                             "symlink_target_refused",
                             format!("Refusing symlinked download target at {}", dest.display()),
@@ -2575,7 +2735,8 @@ async fn run_models_command_inner(
                         .is_ok_and(|h| h.eq_ignore_ascii_case(&art.sha256))
                     && art
                         .size_bytes
-                        .is_none_or(|sz| std::fs::metadata(&dest).is_ok_and(|m| m.len() == sz));
+                        .is_none_or(|sz| std::fs::metadata(&dest).is_ok_and(|m| m.len() == sz))
+                    && inspect_gguf_file(&dest).is_ok_and(|pf| pf.tensor_count > 0);
 
                 if let Err(err) = crate::boot::model::check_download_disk_reserve_with_provenance(
                     &art.repo_id,
@@ -2661,6 +2822,30 @@ async fn run_models_command_inner(
                             "download_sha256_failed",
                             format!("{err:#}"),
                             "Existing files remain untouched; verify checksum and disk space.",
+                        );
+                    }
+                    let invalid_gguf = match inspect_gguf_file(&dest) {
+                        Ok(pf) if pf.tensor_count > 0 => None,
+                        Ok(_) => Some(format!(
+                            "Downloaded file at {} is a 0-tensor GGUF (`tensor_count == 0`)",
+                            dest.display()
+                        )),
+                        Err(err) => Some(format!(
+                            "Downloaded file at {} is not a valid GGUF: {err:#}",
+                            dest.display()
+                        )),
+                    };
+                    if let Some(err_msg) = invalid_gguf {
+                        if std::fs::symlink_metadata(&dest).is_ok_and(|m| {
+                            !crate::boot::model::metadata_is_symlink_or_reparse(&m)
+                                && m.file_type().is_file()
+                        }) {
+                            let _ = std::fs::remove_file(&dest);
+                        }
+                        return emit_refusal(
+                            "invalid_gguf_header",
+                            err_msg,
+                            "Unlinked invalid download; verify Hugging Face GGUF artifact and retry.",
                         );
                     }
                 }
@@ -3108,7 +3293,16 @@ mod tests {
         let spec = SyntheticGgufSpec {
             architecture: "mistral_unknown".into(),
             name: "synthetic-mistral".into(),
-            u32_kvs: vec![("mistral_unknown.block_count".into(), 1)],
+            u32_kvs: vec![
+                ("mistral_unknown.context_length".into(), 4096),
+                ("mistral_unknown.block_count".into(), 1),
+                ("mistral_unknown.embedding_length".into(), 64),
+                ("mistral_unknown.feed_forward_length".into(), 128),
+                ("mistral_unknown.attention.head_count".into(), 2),
+                ("mistral_unknown.attention.head_count_kv".into(), 2),
+                ("mistral_unknown.attention.key_length".into(), 32),
+                ("mistral_unknown.attention.value_length".into(), 32),
+            ],
             bool_kvs: vec![],
             u32_array_kvs: vec![],
             string_array_kvs: vec![],
@@ -4035,6 +4229,212 @@ mod tests {
             weight_hits.load(std::sync::atomic::Ordering::SeqCst),
             0,
             "dry-run metadata resolution must download zero weight bytes"
+        );
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn fit_reserve_and_sha256_offline_config_partial_metadata_and_zero_tensor_download_gates()
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1. `evaluate_models_fit_cohort_with_paths` forces `disk_measured = false` when `hw.simulated`
+        //    even if caller passed `disk_measured = true`, and requires `model_mb + 4096 MiB` for uncached!
+        let sim_with_disk = HardwareProfile::from_json_str(
+            r#"{"os":"linux","arch":"x86_64","cpu_brand":"Sim","cpu_cores":8,"cpu_isa":"X86Avx2Fma","ram_total_mb":16384,"ram_available_mb":12000,"ram_available_measured":true,"disk_available_mb":4200,"gpus":[]}"#,
+        )
+        .unwrap();
+        let sim_rows = evaluate_models_fit_cohort_with_paths(&sim_with_disk, 4200, true, |_| None);
+        let fg_sim = sim_rows
+            .iter()
+            .find(|r| r["id"] == "boot-assistant")
+            .unwrap();
+        assert_eq!(
+            fg_sim["disk_measured"], false,
+            "simulated hardware must always report disk_measured=false"
+        );
+        assert_eq!(fg_sim["disk_simulated"], true);
+        // FunctionGemma (~274 MiB) + 4096 MiB reserve = ~4370 MiB > 4200 MiB -> `disk_ok = false`!
+        assert!(fg_sim["required_disk_mb"].as_u64().unwrap() > 4096);
+        assert_eq!(fg_sim["disk_ok"], false);
+        assert_eq!(fg_sim["projected_fit"], false);
+
+        // 2. `resolve_verified_fit_catalog_path` verifies SHA-256 (rejecting wrong-digest file of exact
+        //    `spec.size_bytes` and matching `SELFWARE_BOOT_MODEL` only to its own filename/digest).
+        let fg_spec = find_boot_model_spec("boot-assistant").unwrap();
+        let lfm3_spec = find_boot_model_spec("lfm3-1.7b-gsq-1gb").unwrap();
+        let fake_fg = tmp.path().join(fg_spec.file_name);
+        // Small fake file -> rejected immediately without matching
+        std::fs::write(&fake_fg, b"wrong-bytes").unwrap();
+        assert!(resolve_verified_fit_catalog_path(tmp.path(), None, None, fg_spec).is_none());
+        assert!(resolve_verified_fit_catalog_path(
+            tmp.path(),
+            None,
+            Some(&fake_fg.display().to_string()),
+            lfm3_spec
+        )
+        .is_none());
+
+        // 3. `config_path` with `[agent]\noffline_mode = true` blocks online HF download even when `offline_global = false`!
+        let offline_cfg = tmp.path().join("offline_selfware.toml");
+        std::fs::write(&offline_cfg, "[agent]\noffline_mode = true\n").unwrap();
+        let mut emitted = false;
+        let cfg_offline_err = run_models_command_with_offline_tracked(
+            &ModelsCommands::Download {
+                slug_or_repo: "acme/uncached-hf-repo-GGUF".to_string(),
+                yes: true,
+                dry_run: false,
+                dir: Some(tmp.path().to_path_buf()),
+                simulate_free_disk_mb: None,
+                json: true,
+            },
+            Some(&offline_cfg),
+            true,
+            false,
+            &mut emitted,
+        )
+        .await
+        .expect_err("agent.offline_mode = true in config_path must enforce effective_offline");
+        assert!(cfg_offline_err
+            .to_string()
+            .contains("offline_egress_blocked"));
+
+        // 4. `open_native_model_with_provenance` rejects 0-tensor and partial-metadata (`defaults_used=true`) GGUFs!
+        let zero_tensor_path = tmp.path().join("zero_tensors.gguf");
+        let zero_tensor_bytes =
+            crate::engine::encode_synthetic_gguf_v3(&crate::engine::SyntheticGgufSpec {
+                architecture: "gemma3".into(),
+                name: "zero-tensors".into(),
+                u32_kvs: vec![
+                    ("gemma3.context_length".into(), 4096),
+                    ("gemma3.block_count".into(), 2),
+                    ("gemma3.embedding_length".into(), 64),
+                    ("gemma3.feed_forward_length".into(), 128),
+                    ("gemma3.attention.head_count".into(), 2),
+                    ("gemma3.attention.head_count_kv".into(), 1),
+                ],
+                bool_kvs: vec![],
+                u32_array_kvs: vec![],
+                string_array_kvs: vec![],
+                tensors: vec![],
+            });
+        std::fs::write(&zero_tensor_path, &zero_tensor_bytes).unwrap();
+        let zt_err = match open_native_model_with_provenance(&zero_tensor_path, 512, None, false) {
+            Ok(_) => panic!("0-tensor GGUF must fail open_native_model_with_provenance"),
+            Err(e) => e,
+        };
+        assert!(zt_err.to_string().contains("incomplete_gguf_kv_metadata"));
+
+        let partial_path = tmp.path().join("partial_kv.gguf");
+        let partial_bytes =
+            crate::engine::encode_synthetic_gguf_v3(&crate::engine::SyntheticGgufSpec {
+                architecture: "gemma3".into(),
+                name: "partial-kv".into(),
+                u32_kvs: vec![
+                    ("gemma3.context_length".into(), 4096),
+                    ("gemma3.block_count".into(), 2),
+                ],
+                bool_kvs: vec![],
+                u32_array_kvs: vec![],
+                string_array_kvs: vec![],
+                tensors: vec![(
+                    "output_norm.weight".into(),
+                    vec![64],
+                    crate::engine::GgmlType::F32,
+                )],
+            });
+        std::fs::write(&partial_path, &partial_bytes).unwrap();
+        let p_err = match open_native_model_with_provenance(&partial_path, 512, None, false) {
+            Ok(_) => panic!("partial-metadata GGUF (defaults_used=true) must fail open_native_model_with_provenance"),
+            Err(e) => e,
+        };
+        assert!(p_err.to_string().contains("incomplete_gguf_kv_metadata"));
+
+        // 5. `models download` post-download GGUF gate unlinks and fails closed on 0-tensor GGUF!
+        let sha_zt = {
+            use sha2::{Digest, Sha256};
+            let mut h = Sha256::new();
+            h.update(&zero_tensor_bytes);
+            hex::encode(h.finalize())
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let zt_clone = zero_tensor_bytes.clone();
+        let sha_clone = sha_zt.clone();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let b = zt_clone.clone();
+                let sh = sha_clone.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.contains("/api/models/acme/zero-tensor") {
+                        let body = serde_json::json!({
+                            "id": "acme/zero-tensor",
+                            "sha": "rev1",
+                            "siblings": [{
+                                "rfilename": "zero.gguf",
+                                "size": b.len(),
+                                "lfs": { "sha256": sh, "size": b.len() }
+                            }]
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    } else {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            b.len()
+                        );
+                        let _ = s.write_all(hdr.as_bytes()).await;
+                        let _ = s.write_all(&b).await;
+                    }
+                });
+            }
+        });
+
+        let _env = crate::test_support::EnvGuard::capture(&[
+            "SELFWARE_HF_API_BASE",
+            "SELFWARE_OFFLINE",
+            "HF_HUB_OFFLINE",
+            "TRANSFORMERS_OFFLINE",
+        ]);
+        std::env::remove_var("SELFWARE_OFFLINE");
+        std::env::remove_var("HF_HUB_OFFLINE");
+        std::env::remove_var("TRANSFORMERS_OFFLINE");
+        std::env::set_var("SELFWARE_HF_API_BASE", format!("http://{addr}"));
+
+        let dl_dir = tmp.path().join("dl_zt");
+        std::fs::create_dir_all(&dl_dir).unwrap();
+        let bad_dl_err = run_models_command_with_offline(
+            &ModelsCommands::Download {
+                slug_or_repo: "acme/zero-tensor".to_string(),
+                yes: true,
+                dry_run: false,
+                dir: Some(dl_dir.clone()),
+                simulate_free_disk_mb: None,
+                json: true,
+            },
+            None,
+            true,
+            false,
+        )
+        .await
+        .expect_err("0-tensor downloaded GGUF must fail closed");
+        assert!(bad_dl_err.to_string().contains("0-tensor GGUF"));
+        assert!(
+            !dl_dir.join("zero.gguf").exists(),
+            "0-tensor GGUF must be unlinked after post-download inspection fails"
         );
         srv.abort();
     }

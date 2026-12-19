@@ -126,6 +126,61 @@ pub struct AuditEvent {
     pub context: Option<String>,
 }
 
+impl AuditEvent {
+    /// Redact any secret material from string fields before persisting (`S-3`).
+    pub fn redacted(mut self) -> Self {
+        self.session_id = crate::safety::redact::redact_secrets(&self.session_id).into_owned();
+        self.tool_name = self
+            .tool_name
+            .map(|s| crate::safety::redact::redact_secrets(&s).into_owned());
+        self.args_hash = self
+            .args_hash
+            .map(|s| crate::safety::redact::redact_secrets(&s).into_owned());
+        self.user_decision = self
+            .user_decision
+            .map(|s| crate::safety::redact::redact_secrets(&s).into_owned());
+        self.context = self
+            .context
+            .map(|s| crate::safety::redact::redact_secrets(&s).into_owned());
+        self
+    }
+}
+
+/// Open or create a daily audit JSONL file with `0o600` owner-only permissions,
+/// refusing symlinks (`O_NOFOLLOW`), non-regular files, and multiply-hardlinked
+/// targets on Unix (`S-3`).
+fn open_audit_log_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        let file = opts.open(path)?;
+        let meta = file.metadata()?;
+        if !meta.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "audit log target is not a regular file",
+            ));
+        }
+        if meta.nlink() > 1 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "audit log target must not have multiple hard links",
+            ));
+        }
+        if (meta.mode() & 0o777) != 0o600 {
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        Ok(file)
+    }
+    #[cfg(not(unix))]
+    {
+        opts.open(path)
+    }
+}
+
 /// Types of auditable events.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -204,6 +259,11 @@ impl AuditLogger {
             warn!("Failed to create audit directory {:?}: {}", dir, e);
             return None;
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        }
 
         Some(dir)
     }
@@ -215,22 +275,19 @@ impl AuditLogger {
         let mut current_date = String::new();
         let mut file: Option<tokio::fs::File> = None;
 
-        while let Some(event) = rx.recv().await {
+        while let Some(raw_event) = rx.recv().await {
+            let event = raw_event.redacted();
             let date = event.timestamp.format("%Y-%m-%d").to_string();
 
             // Rotate file if the date changed
             if date != current_date {
                 current_date = date.clone();
                 let path = audit_dir.join(format!("{}.jsonl", date));
-                match tokio::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&path)
-                    .await
-                {
-                    Ok(f) => file = Some(f),
+                match open_audit_log_file(&path) {
+                    Ok(std_file) => file = Some(tokio::fs::File::from_std(std_file)),
                     Err(e) => {
                         warn!("Failed to open audit file {:?}: {}", path, e);
+                        file = None;
                         continue;
                     }
                 }
@@ -268,32 +325,38 @@ impl AuditLogger {
         duration_ms: u64,
         user_decision: Option<&str>,
     ) {
-        let _ = self.tx.send(AuditEvent {
-            timestamp: Utc::now(),
-            session_id: self.session_id.clone(),
-            event_type: AuditEventType::ToolExecution,
-            tool_name: Some(tool_name.to_string()),
-            args_hash: Some(args_hash.to_string()),
-            success,
-            duration_ms: Some(duration_ms),
-            user_decision: user_decision.map(String::from),
-            context: None,
-        });
+        let _ = self.tx.send(
+            AuditEvent {
+                timestamp: Utc::now(),
+                session_id: self.session_id.clone(),
+                event_type: AuditEventType::ToolExecution,
+                tool_name: Some(tool_name.to_string()),
+                args_hash: Some(args_hash.to_string()),
+                success,
+                duration_ms: Some(duration_ms),
+                user_decision: user_decision.map(String::from),
+                context: None,
+            }
+            .redacted(),
+        );
     }
 
     /// Log a safety block event.
     pub fn log_safety_block(&self, tool_name: &str, reason: &str) {
-        let _ = self.tx.send(AuditEvent {
-            timestamp: Utc::now(),
-            session_id: self.session_id.clone(),
-            event_type: AuditEventType::SafetyBlock,
-            tool_name: Some(tool_name.to_string()),
-            args_hash: None,
-            success: false,
-            duration_ms: None,
-            user_decision: None,
-            context: Some(reason.to_string()),
-        });
+        let _ = self.tx.send(
+            AuditEvent {
+                timestamp: Utc::now(),
+                session_id: self.session_id.clone(),
+                event_type: AuditEventType::SafetyBlock,
+                tool_name: Some(tool_name.to_string()),
+                args_hash: None,
+                success: false,
+                duration_ms: None,
+                user_decision: None,
+                context: Some(reason.to_string()),
+            }
+            .redacted(),
+        );
     }
 
     /// Log a session start event.
@@ -330,3 +393,82 @@ impl AuditLogger {
 #[cfg(test)]
 #[path = "../../tests/unit/safety/audit/audit_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod s3_audit_hardening_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn s3_audit_writer_redacts_block_reasons_and_enforces_0600_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let dir_path = dir.path().to_path_buf();
+        let writer = tokio::spawn(async move {
+            AuditLogger::writer_loop(rx, dir_path).await;
+        });
+
+        // Pre-create today's file with overly permissive 0o644 mode to verify `chmod 0o600` tightening.
+        let now = Utc::now();
+        let today_path = dir.path().join(format!("{}.jsonl", now.format("%Y-%m-%d")));
+        std::fs::write(&today_path, b"").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&today_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+
+        tx.send(AuditEvent {
+            timestamp: now,
+            session_id: "sess-1".into(),
+            event_type: AuditEventType::SafetyBlock,
+            tool_name: Some("shell_exec".into()),
+            args_hash: Some("api_key=sk-123456789012345678901234".into()),
+            success: false,
+            duration_ms: None,
+            user_decision: Some("denied DB_PASS=AuditDecisionPass99".into()),
+            context: Some(
+                "Blocked command containing Authorization: Bearer AuditSecretToken1234567890 and {\"api_secret\":\"AuditBracket[Secret99\"}"
+                    .into(),
+            ),
+        })
+        .unwrap();
+        drop(tx);
+        writer.await.unwrap();
+
+        let written = std::fs::read_to_string(&today_path).unwrap();
+        for leak in [
+            "sk-123456789012345678901234",
+            "AuditDecisionPass99",
+            "AuditSecretToken1234567890",
+            "AuditBracket[Secret99",
+        ] {
+            assert!(
+                !written.contains(leak),
+                "audit JSONL persisted unredacted secret `{leak}`: {written}"
+            );
+        }
+        assert!(written.contains("[REDACTED]"), "{written}");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&today_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                mode, 0o600,
+                "audit JSONL must be tightened to 0o600, got {mode:o}"
+            );
+
+            let new_path = dir.path().join("2099-12-31.jsonl");
+            drop(open_audit_log_file(&new_path).unwrap());
+            let new_mode = std::fs::metadata(&new_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(new_mode, 0o600, "newly created audit JSONL must be 0o600");
+
+            let sym_path = dir.path().join("2099-12-30.jsonl");
+            std::os::unix::fs::symlink(&new_path, &sym_path).unwrap();
+            assert!(
+                open_audit_log_file(&sym_path).is_err(),
+                "open_audit_log_file must reject symlinks via O_NOFOLLOW"
+            );
+        }
+    }
+}

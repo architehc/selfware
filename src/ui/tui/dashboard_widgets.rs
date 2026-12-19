@@ -717,8 +717,33 @@ pub fn render_status_bar(frame: &mut Frame, area: Rect, state: &DashboardState) 
             || status_lower.contains(" 0/")
             || status_lower.starts_with("0/")
             || status_lower.contains(": 0/"));
-    let fox_emotion = if status_lower.contains("error") || guardrail_failed {
+    let has_recent_error_log = state
+        .logs
+        .last()
+        .is_some_and(|entry| entry.level == LogLevel::Error);
+    let has_degraded_log = state.logs.iter().any(|entry| {
+        let lower = entry.message.to_ascii_lowercase();
+        lower.contains("incomplete/estimated") || lower.contains("degraded")
+    });
+    let has_warning_log = state
+        .logs
+        .iter()
+        .any(|entry| entry.level == LogLevel::Warning);
+    let has_degraded_status = status_lower.contains("degraded")
+        || status_lower.contains("incomplete")
+        || status_lower.contains("unmetered");
+    let has_warning_status = status_lower.contains("warn")
+        || status_lower.contains("caveat")
+        || status_lower.contains("taint")
+        || status_lower.contains("stale")
+        || status_lower.contains("unverified");
+    let fox_emotion = if status_lower.contains("error") || guardrail_failed || has_recent_error_log
+    {
         "error"
+    } else if has_degraded_status || has_degraded_log {
+        "degraded"
+    } else if has_warning_status || (state.active_tools.is_empty() && has_warning_log) {
+        "warning"
     } else if !state.active_tools.is_empty()
         || status_lower.contains("agent working")
         || status_lower.contains("running")
@@ -733,7 +758,12 @@ pub fn render_status_bar(frame: &mut Frame, area: Rect, state: &DashboardState) 
         "curious"
     };
     let fox_badge = if ascii {
-        "[fox]".to_string()
+        match fox_emotion {
+            "error" => "[fox:err]".to_string(),
+            "degraded" => "[fox:deg]".to_string(),
+            "warning" => "[fox:warn]".to_string(),
+            _ => "[fox]".to_string(),
+        }
     } else {
         super::phi_arena::compact_fox_status_badge(fox_emotion, state.fox_tick)
     };
@@ -754,12 +784,26 @@ pub fn render_status_bar(frame: &mut Frame, area: Rect, state: &DashboardState) 
         status_trimmed.as_str(),
     ));
     let status_label = format!("{status_trimmed}{}", " ".repeat(status_pad));
-    let status_style = if status_lower.contains("error") || guardrail_failed {
+    let status_style = if status_lower.contains("error")
+        || guardrail_failed
+        || fox_emotion == "error"
+        || fox_emotion == "degraded"
+    {
         TuiPalette::error_style()
-    } else if status_lower.contains("agent asks") || status_lower.contains("permission") {
+    } else if status_lower.contains("agent asks")
+        || status_lower.contains("permission")
+        || fox_emotion == "warning"
+    {
         TuiPalette::warning_style()
     } else {
         TuiPalette::muted_style()
+    };
+    let fox_style = match fox_emotion {
+        "error" | "degraded" => TuiPalette::error_style(),
+        "warning" => TuiPalette::warning_style(),
+        _ => Style::default()
+            .fg(TuiPalette::AMBER)
+            .add_modifier(Modifier::BOLD),
     };
 
     let sep = if ascii { " | " } else { " │ " };
@@ -768,16 +812,19 @@ pub fn render_status_bar(frame: &mut Frame, area: Rect, state: &DashboardState) 
         Span::styled(
             if is_narrow {
                 if ascii {
-                    "[f] ".to_string()
+                    match fox_emotion {
+                        "error" => "[f!] ".to_string(),
+                        "degraded" => "[f~] ".to_string(),
+                        "warning" => "[f?] ".to_string(),
+                        _ => "[f] ".to_string(),
+                    }
                 } else {
                     "🦊 ".to_string()
                 }
             } else {
                 format!("{fox_badge} ")
             },
-            Style::default()
-                .fg(TuiPalette::AMBER)
-                .add_modifier(Modifier::BOLD),
+            fox_style,
         ),
         Span::styled(
             format!("{model_label} "),

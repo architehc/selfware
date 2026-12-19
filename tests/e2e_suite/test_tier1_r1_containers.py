@@ -276,7 +276,7 @@ class TestTier1R1Containers(unittest.TestCase):
     @r1_r4_meta(tier=1, req="R1", feature_id="F1", test_id="T1-R1-F1-04")
     def test_doctor_reports_container_runtime_and_compose_readiness(self) -> None:
         with IsolatedEnv("t1_r1_f1_04") as env:
-            with MockCanaryOpenAIServer(model_id="mock-r1-model", mode="valid_completion") as srv:
+            with MockCanaryOpenAIServer(model_id="mock-r1-model", mode="valid_tool_call") as srv:
                 with FakeContainerRuntimeBin(
                     present_bins=("podman", "podman-compose"),
                     root_dir=env.root,

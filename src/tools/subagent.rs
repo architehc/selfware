@@ -580,6 +580,9 @@ impl Tool for SubagentTool {
             }
             "list" => {
                 let snapshots = self.supervisor.list_detailed().await;
+                for snap in &snapshots {
+                    self.merge_child_taint(&snap.session_taint);
+                }
                 let items: Vec<Value> = snapshots.iter().map(snapshot_to_json).collect();
                 Ok(json!({
                     "subagents": items,
@@ -597,6 +600,7 @@ impl Tool for SubagentTool {
                     .status_detailed(&id)
                     .await
                     .ok_or_else(|| anyhow::anyhow!("Unknown subagent run id: {id}"))?;
+                self.merge_child_taint(&snap.session_taint);
                 Ok(snapshot_to_json(&snap))
             }
             "logs" => {
@@ -614,6 +618,7 @@ impl Tool for SubagentTool {
                     .logs_with_meta(&id, tail)
                     .await
                     .ok_or_else(|| anyhow::anyhow!("Unknown subagent run id: {id}"))?;
+                self.merge_child_taint(&snap.session_taint);
                 Ok(json!({
                     "id": id.to_string(),
                     "run_id": id.0,
@@ -625,6 +630,8 @@ impl Tool for SubagentTool {
                     "omitted_logs": snap.omitted_logs,
                     "messages_char_truncated": snap.messages_char_truncated,
                     "truncated": snap.truncated,
+                    "tainted": snap.session_taint.is_tainted(),
+                    "session_taint": snap.session_taint,
                 }))
             }
             "pause" => {
@@ -666,7 +673,17 @@ impl Tool for SubagentTool {
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| anyhow::anyhow!("Missing required 'message' parameter for action='{action}'"))?
                     .to_string();
+                let caller_taint = self.session_taint();
+                if caller_taint.is_tainted() {
+                    self.supervisor.merge_taint_into_run(&id, &caller_taint);
+                }
                 let outcome = self.supervisor.steer(&id, message).await?;
+                if let SteerOutcome::SpawnedFollowUp { follow_up_id, .. } = &outcome {
+                    if caller_taint.is_tainted() {
+                        self.supervisor
+                            .merge_taint_into_run(follow_up_id, &caller_taint);
+                    }
+                }
                 match outcome {
                     SteerOutcome::Queued { id, queue_len } => Ok(json!({
                         "id": id.to_string(),
@@ -1074,6 +1091,95 @@ mod tier_and_taint_schema_tests {
             sup.validate_subagent_spec_taint_generation(&post_clear_spec),
             Ok(1)
         );
+    }
+
+    #[tokio::test]
+    async fn subagent_tool_propagates_taint_across_steer_send_status_list_and_logs() {
+        let sup = Arc::new(RunSupervisor::new());
+        let hold = Arc::new(tokio::sync::Notify::new());
+        let hold_c = Arc::clone(&hold);
+        let child_id = sup
+            .spawn_controlled("steerable-child".to_string(), move |_gate| async move {
+                hold_c.notified().await;
+                Ok(())
+            })
+            .await;
+
+        let parent_taint = Arc::new(SyncRwLock::new(SessionTaintState::default()));
+        parent_taint.write().unwrap().mark(
+            TaintKind::UntrustedExternalIngested,
+            "http_request(https://parent-steerer.example)",
+        );
+        let steerer_tool = SubagentTool::with_runtime(
+            Arc::clone(&sup),
+            Config::default(),
+            0,
+            2,
+            WorkspaceRoot::follow_process_cwd(),
+            None,
+        )
+        .with_session_taint_handle(Arc::clone(&parent_taint));
+
+        // 1. `steer` / `send` from a tainted parent propagates taint into the target run AND supervisor latch.
+        let steered = steerer_tool
+            .execute(json!({
+                "action": "steer",
+                "id": child_id.0,
+                "message": "incorporate external context"
+            }))
+            .await
+            .unwrap();
+        assert_eq!(steered["mode"], json!("queued"));
+        assert!(
+            sup.run_session_taint(&child_id)
+                .await
+                .unwrap()
+                .untrusted_external_ingested,
+            "steering a live subagent from a tainted parent must taint the target subagent"
+        );
+
+        // Now mark personal outside-workspace taint on the child and verify `status`, `list`, and `logs`
+        // each merge child taint into a clean reader's parent taint handle!
+        let mut child_personal = SessionTaintState::default();
+        child_personal.mark(
+            TaintKind::PersonalOutsideWorkspaceIngested,
+            "file_read(/Users/bob/private.env)",
+        );
+        assert!(sup.merge_taint_into_run(&child_id, &child_personal));
+
+        for observe_args in [
+            json!({"action": "status", "id": child_id.0}),
+            json!({"action": "list"}),
+            json!({"action": "logs", "id": child_id.0, "tail": 10}),
+        ] {
+            let clean_handle = Arc::new(SyncRwLock::new(SessionTaintState::default()));
+            let observer = SubagentTool::with_runtime(
+                Arc::clone(&sup),
+                Config::default(),
+                0,
+                2,
+                WorkspaceRoot::follow_process_cwd(),
+                None,
+            )
+            .with_session_taint_handle(Arc::clone(&clean_handle));
+            // `with_runtime` seeded supervisor taint only onto its internal temporary handle before
+            // `with_session_taint_handle` replaced it with `clean_handle`; verify `clean_handle`
+            // itself is clean BEFORE executing `status`/`list`/`logs`, and tainted AFTER!
+            assert!(!clean_handle.read().unwrap().is_tainted());
+            observer.execute(observe_args.clone()).await.unwrap();
+            assert!(
+                clean_handle
+                    .read()
+                    .unwrap()
+                    .has_combined_external_and_personal_taint(),
+                "{observe_args} must merge tainted child output/logs into parent taint handle"
+            );
+        }
+
+        hold.notify_one();
+        sup.wait_result(&child_id, Some(Duration::from_secs(2)))
+            .await
+            .unwrap();
     }
 }
 

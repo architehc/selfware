@@ -8,6 +8,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -129,7 +130,8 @@ fun HealthDiagnosticsScreen(
     onRequestReinitAfterWipe: () -> SelfwareSubstrateClient? = { client },
     onSyncWipePendingState: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier,
-    trimResetTrigger: Int = 0
+    trimResetTrigger: Int = 0,
+    biometricGate: BiometricGateAuthenticating? = null
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -1171,22 +1173,48 @@ fun HealthDiagnosticsScreen(
                         }
 
                         latestWipe?.let { w ->
+                            val wipeVerifiedComplete =
+                                w.ok && w.keystoreVerifiedEmpty && w.residualArtifacts == 0 && w.isCompleteVerifiedErasure
                             val keyNeedsReprovision = wipePendingReinit || (client?.vaultWipedPendingReinit == true)
+                            val panelBorderColor = if (wipeVerifiedComplete) {
+                                HonestStatusLevel.VERIFIED.color().copy(alpha = 0.55f)
+                            } else {
+                                HonestStatusLevel.BLOCKED.color().copy(alpha = 0.75f)
+                            }
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .background(SelfwareColors.PanelAlt, RoundedCornerShape(8.dp))
+                                    .border(1.dp, panelBorderColor, RoundedCornerShape(8.dp))
                                     .padding(10.dp)
                                     .testTag("health_wipe_receipt"),
                                 verticalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
-                                Text(
-                                    text = "Cryptographic Wipe Complete · files_wiped=${w.filesWiped} · key_zeroized=${w.keyZeroized} · kv_zeroized=${w.kvZeroized} · strongbox_deleted=${w.platformKeyDeleted}",
-                                    fontFamily = FontFamily.Monospace,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = HonestStatusLevel.VERIFIED.textColor()
-                                )
+                                if (wipeVerifiedComplete) {
+                                    Text(
+                                        text = "Cryptographic Wipe Complete · files_wiped=${w.filesWiped} · key_zeroized=${w.keyZeroized} · kv_zeroized=${w.kvZeroized} · strongbox_deleted=${w.platformKeyDeleted} · keystore_empty=${w.keystoreVerifiedEmpty} · residual=${w.residualArtifacts}",
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = HonestStatusLevel.VERIFIED.textColor(),
+                                        modifier = Modifier.testTag("health_wipe_verified_banner")
+                                    )
+                                } else {
+                                    Text(
+                                        text = w.failureBannerTitle,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = HonestStatusLevel.BLOCKED.textColor(),
+                                        modifier = Modifier.testTag("health_wipe_failure_banner")
+                                    )
+                                    Text(
+                                        text = "ok=${w.ok} · files_wiped=${w.filesWiped} · key_zeroized=${w.keyZeroized} · keystore_empty=${w.keystoreVerifiedEmpty} · residual_artifacts=${w.residualArtifacts}",
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 10.sp,
+                                        color = HonestStatusLevel.PARTIAL.textColor()
+                                    )
+                                }
                                 Text(
                                     text = w.offlinePqKeyNotice,
                                     style = MaterialTheme.typography.bodySmall,
@@ -1209,7 +1237,7 @@ fun HealthDiagnosticsScreen(
                                     ) {
                                         Text("Provision Fresh Hardware Vault Key")
                                     }
-                                } else {
+                                } else if (wipeVerifiedComplete) {
                                     Text(
                                         text = "Fresh hardware vault key active · ready for encrypted timeline or PQ restore.",
                                         fontFamily = FontFamily.Monospace,
@@ -1605,42 +1633,101 @@ fun HealthDiagnosticsScreen(
                         val activeClient = client ?: return@Button
                         errorMessage = null
                         isBusy = true
-                        scope.launch(Dispatchers.IO) {
-                            val wipeRes = runCatching { activeClient.wipeAllHealthRecords() }
-                            withContext(Dispatchers.Main) {
-                                isBusy = false
-                                refreshUidTx()
-                                wipeRes.onSuccess { w ->
-                                    if (w.ok) {
-                                        latestWipe = w
-                                        latestInteraction = null
-                                        failedUrgentEscalation = null
-                                        latestBurn = null
-                                        latestOverview = null
-                                        calcResult = null
-                                        timelineRecords = emptyList()
-                                        promptText = ""
-                                        attachedImageName = null
-                                        attachedAudioName = null
-                                        attachedAudioSampleRateHz = null
-                                        attachedAudioDurationMs = null
-                                        skippedAll = false
-                                        selectedAgeGroup = null
-                                        selectedPhysio = null
-                                        selectedGoals = emptySet()
-                                        selectedUrgency = null
-                                        selectedBaseline = emptySet()
-                                        recoveryKeyHex = ""
-                                        snapshotPayload = ""
-                                        latestExport = null
-                                        latestRestore = null
-                                        persistenceMode = HealthPersistenceMode.EPHEMERAL_BURN
-                                        statusBanner = "Cryptographic Panic-Wipe complete (0 B cloud egress)."
-                                        onWipeCompleted()
-                                    } else {
-                                        errorMessage = w.error ?: "Panic-wipe failed."
-                                    }
-                                }.onFailure { errorMessage = it.message }
+                        scope.launch {
+                            var biometricOk = true
+                            val requireBiometric = biometricGate != null
+                            if (biometricGate != null) {
+                                val challengeBytes = ByteArray(16).also { SecureRandom().nextBytes(it) }
+                                val challengeHex = challengeBytes.joinToString("") { "%02x".format(it) }
+                                val authResult = runCatching {
+                                    biometricGate.authenticate(
+                                        nonce = challengeHex,
+                                        intentSummary = "whole_vault_cryptographic_wipe",
+                                        title = "Confirm Cryptographic Vault Wipe",
+                                        subtitle = "Permanent erasure of encrypted vault records and StrongBox/Keystore keys"
+                                    )
+                                }.getOrElse { err ->
+                                    BiometricGateResult.Failed(
+                                        err.message ?: "Class 3 biometric authentication failed."
+                                    )
+                                }
+                                if (authResult !is BiometricGateResult.Approved) {
+                                    biometricOk = false
+                                    val failureDetail = when (authResult) {
+                                        is BiometricGateResult.Cancelled -> authResult.reason
+                                        is BiometricGateResult.Failed -> authResult.message
+                                        is BiometricGateResult.Approved -> ""
+                                    }.ifBlank { "Class 3 Biometric Authentication Required" }
+                                    val blockedResult = HealthWipeResult(
+                                        ok = false,
+                                        filesWiped = 0,
+                                        keyZeroized = false,
+                                        kvZeroized = false,
+                                        requiresPlatformKeyDelete = true,
+                                        offlinePqKeyNotice = "Vault untouched: Class 3 biometric authentication was not completed.",
+                                        egressCloudBytes = 0L,
+                                        platformKeyDeleted = false,
+                                        keystoreVerifiedEmpty = false,
+                                        residualArtifacts = -1,
+                                        failedSubsystems = listOf(failureDetail),
+                                        biometricVerified = false,
+                                        error = "Wipe Blocked: $failureDetail"
+                                    )
+                                    isBusy = false
+                                    latestWipe = blockedResult
+                                    errorMessage = blockedResult.failureBannerTitle
+                                    return@launch
+                                }
+                            }
+
+                            val wipeRes = withContext(Dispatchers.IO) {
+                                runCatching {
+                                    activeClient.wipeAllHealthRecords(
+                                        biometricVerified = biometricOk,
+                                        requireBiometricVerification = requireBiometric
+                                    )
+                                }
+                            }
+                            isBusy = false
+                            refreshUidTx()
+                            wipeRes.onSuccess { w ->
+                                latestWipe = w
+                                val wipeVerifiedComplete =
+                                    w.ok && w.keystoreVerifiedEmpty && w.residualArtifacts == 0 && w.isCompleteVerifiedErasure
+                                if (w.keyZeroized || wipeVerifiedComplete) {
+                                    latestInteraction = null
+                                    failedUrgentEscalation = null
+                                    latestBurn = null
+                                    latestOverview = null
+                                    calcResult = null
+                                    timelineRecords = emptyList()
+                                    promptText = ""
+                                    attachedImageName = null
+                                    attachedAudioName = null
+                                    attachedAudioSampleRateHz = null
+                                    attachedAudioDurationMs = null
+                                    skippedAll = false
+                                    selectedAgeGroup = null
+                                    selectedPhysio = null
+                                    selectedGoals = emptySet()
+                                    selectedUrgency = null
+                                    selectedBaseline = emptySet()
+                                    recoveryKeyHex = ""
+                                    snapshotPayload = ""
+                                    latestExport = null
+                                    latestRestore = null
+                                    persistenceMode = HealthPersistenceMode.EPHEMERAL_BURN
+                                }
+                                if (wipeVerifiedComplete) {
+                                    statusBanner = "Cryptographic Panic-Wipe complete (0 B cloud egress)."
+                                    onWipeCompleted()
+                                } else {
+                                    statusBanner = null
+                                    onSyncWipePendingState(activeClient.vaultWipedPendingReinit)
+                                    errorMessage = w.failureBannerTitle
+                                }
+                            }.onFailure {
+                                errorMessage = it.message ?: "Wipe Incomplete: Cryptographic Erasure Verification Failed"
                             }
                         }
                     },

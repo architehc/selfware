@@ -18,6 +18,10 @@ use crate::boot::model::{
 use crate::boot::state_machine::{build_host_upgrade_scorecard, STANDARD_DISK_RESERVE_MB};
 use crate::boot::wizard::BootIo;
 use crate::engine::hardware_probe::probe_hardware;
+use crate::ui::theme::{
+    sanitize_for_ascii, strip_ansi_if_no_color, wrap_preserving_words_for_width,
+    TerminalAccessibilityProfile,
+};
 
 /// Single concise step in the `<90s` 6-step Selfware interactive walkthrough.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -45,12 +49,14 @@ pub const WALKTHROUGH_STEPS: &[WalkthroughStep] = &[
     WalkthroughStep {
         number: 2,
         id: "monitor_offline_fallback",
-        title: "Always-On FunctionGemma-270M Monitor & Zero-Internet Offline Fallback",
-        summary: "Run FunctionGemma 270M (`<= 300 MiB` RSS) continuously as a background device\n\
-                  monitor. If your primary endpoint drops or `--offline` is active, Selfware\n\
-                  auto-fails over to pure-Rust local `NativeGemma3Engine` (`0` outbound bytes)\n\
-                  and restores cleanly via `/restore-primary` when online.",
-        commands: "CLI: `selfware boot --monitor` · `selfware engine monitor` · `selfware --offline` · Chat: `/restore-primary`",
+        title: "Always-On FunctionGemma-270M Monitor & Explicit Offline Fallback",
+        summary: "FunctionGemma 270M uses 273 MiB GGUF weights (~520-624 MiB RAM with KV & scratch;\n\
+                  idle `boot --monitor` runs lightweight without loaded weights). With `--offline`\n\
+                  (0 outbound bytes air-gap), `--allow-offline-fallback`, or your explicit recovery\n\
+                  approval (never silent background failover without consent), Selfware runs local\n\
+                  loopback `NativeGemma3Engine` (non-air-gapped failover keeps optional primary\n\
+                  health probes) and restores via `/restore-primary`.",
+        commands: "CLI: `selfware --offline` · `selfware --allow-offline-fallback` · `selfware boot --monitor` · Chat: `/restore-primary`",
         live_action_hint: "Checks cached local FunctionGemma 270M GGUFs & current RSS footprint",
     },
     WalkthroughStep {
@@ -105,9 +111,115 @@ pub struct WalkthroughOutcome {
     pub completed: bool,
 }
 
-/// Execute a safe, zero-network local live preview for step `1..=6`.
-pub fn run_step_live_preview(step_number: usize, workspace_dir: &Path) -> String {
-    match step_number {
+/// Sanitize a static walkthrough UI-chrome fragment according to `profile` (`NO_COLOR` + `ASCII`).
+///
+/// Use ONLY for built-in tour chrome/copy (headers, dividers, control legends, static step prose)
+/// — never for user workspace paths, filenames, or file contents (use [`apply_profile_content_text`]).
+fn apply_profile_chrome_text(text: &str, profile: &TerminalAccessibilityProfile) -> String {
+    let stripped = strip_ansi_if_no_color(text, profile.no_color);
+    if profile.ascii_only {
+        sanitize_for_ascii(&stripped)
+    } else {
+        stripped
+    }
+}
+
+/// Prepare dynamic workspace/file/host content according to `profile`: strips ANSI escape
+/// sequences under `no_color` and escapes terminal control characters while preserving all
+/// UTF-8 codepoints byte-for-byte even when `profile.ascii_only` is active.
+fn apply_profile_content_text(text: &str, profile: &TerminalAccessibilityProfile) -> String {
+    let stripped = strip_ansi_if_no_color(text, profile.no_color);
+    crate::output::live::escape_controls(&stripped)
+}
+
+/// Reflow a multi-line static walkthrough chrome paragraph into wrapped lines fitting `profile.columns`.
+fn format_tour_lines(
+    indent: &str,
+    raw_text: &str,
+    profile: &TerminalAccessibilityProfile,
+) -> Vec<String> {
+    let collapsed = raw_text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let prepared = apply_profile_chrome_text(&format!("{indent}{collapsed}"), profile);
+    wrap_preserving_words_for_width(&prepared, profile.columns.max(20))
+}
+
+/// Reflow a live preview / workspace-content line into wrapped lines fitting `profile.columns`
+/// while preserving UTF-8 workspace paths, filenames, and user content byte-for-byte.
+fn format_tour_content_lines(
+    indent: &str,
+    content_text: &str,
+    profile: &TerminalAccessibilityProfile,
+) -> Vec<String> {
+    let collapsed = content_text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let prepared = apply_profile_content_text(&format!("{indent}{collapsed}"), profile);
+    wrap_preserving_words_for_width(&prepared, profile.columns.max(20))
+}
+
+/// Clamp divider column width to `profile.columns.clamp(32, 72)` while never exceeding
+/// `profile.columns` even on extreme `< 32`-column terminals.
+fn tour_divider_width(profile: &TerminalAccessibilityProfile) -> usize {
+    profile.columns.clamp(32, 72).min(profile.columns.max(20))
+}
+
+/// Build an interactive prompt string guaranteed to fit within `profile.columns`
+/// and respect `profile.ascii_only` / `profile.no_color`.
+fn build_tour_prompt(profile: &TerminalAccessibilityProfile) -> String {
+    let cols = profile.columns.max(20);
+    let raw = if cols >= 66 {
+        "  [Enter/n=Next | p=Back | t=Try | 1-6=Jump | ?=Help | q=Quit]: "
+    } else if cols >= 46 {
+        "  [n=Next|p=Back|t=Try|1-6|?=Help|q=Quit]: "
+    } else if cols >= 34 {
+        "  [Enter/n|p=Back|t=Try|1-6|?|q]: "
+    } else {
+        " [n/p/t/1-6/?/q]: "
+    };
+    let clean = apply_profile_chrome_text(raw, profile);
+    crate::ui::components::truncate_to_display_width(&clean, cols)
+}
+
+fn emit_tour_lines(
+    io: &mut dyn BootIo,
+    indent: &str,
+    text: &str,
+    profile: &TerminalAccessibilityProfile,
+) {
+    for line in format_tour_lines(indent, text, profile) {
+        io.say(&line);
+    }
+}
+
+fn emit_tour_content_lines(
+    io: &mut dyn BootIo,
+    indent: &str,
+    content_text: &str,
+    profile: &TerminalAccessibilityProfile,
+) {
+    for line in format_tour_content_lines(indent, content_text, profile) {
+        io.say(&line);
+    }
+}
+
+/// Execute a safe, zero-network local live preview for step `1..=6` honoring `profile`
+/// (converting only decorative chrome separators under `ascii_only` while preserving
+/// UTF-8 workspace paths, filenames, and hardware identifiers byte-for-byte).
+pub fn run_step_live_preview_with_profile(
+    step_number: usize,
+    workspace_dir: &Path,
+    profile: &TerminalAccessibilityProfile,
+) -> String {
+    let sep = if profile.ascii_only { "*" } else { "·" };
+    let raw = match step_number {
         1 => {
             let hw = probe_hardware();
             let (disk_mb, disk_measured) = detect_available_disk_measured(&boot_dir());
@@ -119,7 +231,7 @@ pub fn run_step_live_preview(step_number: usize, workspace_dir: &Path) -> String
             );
             let fit_count = scorecard.candidates.iter().filter(|c| c.fits_memory).count();
             format!(
-                "[Live Step 1] CPU={} ({} cores) · usable_ram={} MiB · disk={} MiB (reserve={} MiB) · {}/{} cohort models fit in RAM",
+                "[Live Step 1] CPU={} ({} cores) {sep} usable_ram={} MiB {sep} disk={} MiB (reserve={} MiB) {sep} {}/{} cohort models fit in RAM",
                 hw.cpu_brand,
                 hw.cpu_cores,
                 scorecard.usable_memory_mb.unwrap_or(0),
@@ -138,7 +250,7 @@ pub fn run_step_live_preview(step_number: usize, workspace_dir: &Path) -> String
                     .join("models/boot-assistant-ft/functiongemma-270m-boot-rlvr-v6.1-q8_0.gguf")
                     .is_file();
             format!(
-                "[Live Step 2] selfware_rss={} MiB (monitor target <=300 MiB) · fg270m_base_cached={} · fg270m_v6_1_q8_cached={}",
+                "[Live Step 2] selfware_rss={} MiB (fg270m: 273 MiB GGUF weights, ~520-624 MiB RAM with KV & scratch; idle monitor runs without loaded weights) {sep} fg270m_base_cached={} {sep} fg270m_v6_1_q8_cached={}",
                 mem.selfware_rss_mb, base_cached, v6_cached
             )
         }
@@ -147,7 +259,7 @@ pub fn run_step_live_preview(step_number: usize, workspace_dir: &Path) -> String
             let has_git = workspace_dir.join(".git").exists();
             let has_pkg = workspace_dir.join("package.json").is_file();
             format!(
-                "[Live Step 3] workspace=`{}` · manifests(Cargo={}, package.json={}, .git={}) · hard-denied secrets remain locked",
+                "[Live Step 3] workspace=`{}` {sep} manifests(Cargo={}, package.json={}, .git={}) {sep} hard-denied secrets remain locked",
                 workspace_dir.display(),
                 has_cargo,
                 has_pkg,
@@ -162,7 +274,7 @@ pub fn run_step_live_preview(step_number: usize, workspace_dir: &Path) -> String
                 .filter(|r| !r.state.is_released())
                 .count();
             format!(
-                "[Live Step 4] Active tracked resources in registry={active_resources} · Caveated runs never mask as Verified"
+                "[Live Step 4] Active tracked resources in registry={active_resources} {sep} Caveated runs never mask as Verified"
             )
         }
         5 => {
@@ -175,33 +287,64 @@ pub fn run_step_live_preview(step_number: usize, workspace_dir: &Path) -> String
                 0
             };
             format!(
-                "[Live Step 5] tracker_store_exists={} · tracked_projects={proj_count} · default checkpoints=[50%, 80%]",
+                "[Live Step 5] tracker_store_exists={} {sep} tracked_projects={proj_count} {sep} default checkpoints=[50%, 80%]",
                 store_path.is_file()
             )
         }
-        6 => "[Live Step 6] Web Panel URL: http://127.0.0.1:7777/panel (via `selfware self-evolve`) · Sovereign Mesh: `selfware mobile pair --qr`"
-            .to_string(),
+        6 => format!(
+            "[Live Step 6] Web Panel URL: http://127.0.0.1:7777/panel (via `selfware self-evolve`) {sep} Sovereign Mesh: `selfware mobile pair --qr`"
+        ),
         _ => "Unknown walkthrough step (expected 1..=6).".to_string(),
-    }
+    };
+    apply_profile_content_text(&raw, profile)
 }
 
-/// Interactive 6-step walkthrough over [`BootIo`] (testable via `ScriptedIo`).
+/// Execute a safe, zero-network local live preview for step `1..=6`.
+#[allow(dead_code)]
+pub fn run_step_live_preview(step_number: usize, workspace_dir: &Path) -> String {
+    run_step_live_preview_with_profile(
+        step_number,
+        workspace_dir,
+        &TerminalAccessibilityProfile::detect(),
+    )
+}
+
+/// Interactive 6-step walkthrough over [`BootIo`] with an explicit
+/// [`TerminalAccessibilityProfile`] (width-aware, `NO_COLOR`, ASCII, keyboard-only).
 ///
-/// Controls:
-/// - `Enter` / `n` / `next`: advance to next step
-/// - `t` / `try`: run live read-only step preview
-/// - `1`..`6`: jump directly to step `1..6`
-/// - `s` / `q` / `skip` / `quit`: skip/exit walkthrough
-pub fn run_interactive_walkthrough_io(
+/// Keyboard controls:
+/// - `Enter` / `n` / `next` / `]` / `j`: Next step
+/// - `p` / `prev` / `previous` / `b` / `back` / `[` / `k`: Previous step (clamped at Step 1)
+/// - `t` / `try` / `try live` / `live`: Run live read-only step preview
+/// - `1`..`6` or `jump 1`..`jump 6`: Jump directly to step
+/// - `?` / `h` / `help`: Print compact keyboard controls legend wrapped to `profile.columns`
+/// - `s` / `q` / `skip` / `quit` / `exit` / `\x1b` (ESC): Exit walkthrough cleanly
+pub fn run_interactive_walkthrough_io_with_profile(
     io: &mut dyn BootIo,
     workspace_dir: &Path,
+    profile: &TerminalAccessibilityProfile,
 ) -> Result<WalkthroughOutcome> {
-    io.say("");
-    io.say("======================================================================");
-    io.say("  Selfware 6-Step Interactive Walkthrough (<90s)");
-    io.say("  Controls: [Enter/n]=Next · [t]=Try live · [1-6]=Jump · [s/q]=Skip");
-    io.say("======================================================================");
+    let div_w = tour_divider_width(profile);
+    let eq_div = "=".repeat(div_w);
+    let sub_div = format!("  {}", "-".repeat(div_w.saturating_sub(2)));
 
+    io.say("");
+    io.say(&eq_div);
+    emit_tour_lines(
+        io,
+        "  ",
+        "Selfware 6-Step Interactive Walkthrough (<90s)",
+        profile,
+    );
+    emit_tour_lines(
+        io,
+        "  ",
+        "Controls: [Enter/n/j/]]=Next · [p/b/k/[]=Back · [t]=Try live · [1-6]=Jump · [?]=Help · [s/q/Esc]=Quit",
+        profile,
+    );
+    io.say(&eq_div);
+
+    let prompt = build_tour_prompt(profile);
     let mut idx = 0usize;
     let mut steps_viewed = Vec::new();
     let mut live_checks_run = Vec::new();
@@ -213,42 +356,88 @@ pub fn run_interactive_walkthrough_io(
         }
 
         io.say("");
-        io.say(&format!(
-            "  [{}/{}] {}",
-            step.number,
-            WALKTHROUGH_STEPS.len(),
-            step.title
-        ));
-        io.say("  --------------------------------------------------------------------");
-        for line in step.summary.lines() {
-            io.say(&format!("  {line}"));
-        }
-        io.say(&format!("  Commands -> {}", step.commands));
-        io.say(&format!("  Live     -> {}", step.live_action_hint));
+        emit_tour_lines(
+            io,
+            "  ",
+            &format!(
+                "[{}/{}] {}",
+                step.number,
+                WALKTHROUGH_STEPS.len(),
+                step.title
+            ),
+            profile,
+        );
+        io.say(&sub_div);
+        emit_tour_lines(io, "  ", step.summary, profile);
+        emit_tour_lines(io, "  ", &format!("Commands -> {}", step.commands), profile);
+        emit_tour_lines(
+            io,
+            "  ",
+            &format!("Live -> {}", step.live_action_hint),
+            profile,
+        );
 
         loop {
-            let raw = io.ask("  [Enter=Next | t=Try live | 1-6=Jump | s/q=Skip]: ")?;
+            let raw = io.ask(&prompt)?;
+            let is_esc_line = raw.contains('\x1b')
+                && raw
+                    .trim_matches(|c: char| c.is_whitespace() || c == '\x1b')
+                    .is_empty();
             let cmd = raw.trim().to_ascii_lowercase();
+            if is_esc_line
+                || matches!(
+                    cmd.as_str(),
+                    "s" | "q" | "skip" | "quit" | "exit" | "\x1b" | "esc" | "escape"
+                )
+            {
+                emit_tour_lines(
+                    io,
+                    "  ",
+                    "Walkthrough skipped. Run `/tour` or `selfware tour` anytime.",
+                    profile,
+                );
+                return Ok(WalkthroughOutcome {
+                    steps_viewed,
+                    live_checks_run,
+                    skipped: true,
+                    completed: false,
+                });
+            }
+
             match cmd.as_str() {
-                "" | "n" | "next" => {
+                "" | "n" | "next" | "]" | "j" => {
                     idx += 1;
                     break;
                 }
-                "s" | "q" | "skip" | "quit" | "exit" => {
-                    io.say("  Walkthrough skipped. Run `/tour` or `selfware tour` anytime.");
-                    return Ok(WalkthroughOutcome {
-                        steps_viewed,
-                        live_checks_run,
-                        skipped: true,
-                        completed: false,
-                    });
+                "p" | "prev" | "previous" | "b" | "back" | "[" | "k" => {
+                    if idx == 0 {
+                        emit_tour_lines(
+                            io,
+                            "  ",
+                            &format!("Already at step 1/{}.", WALKTHROUGH_STEPS.len()),
+                            profile,
+                        );
+                        continue;
+                    }
+                    idx -= 1;
+                    break;
                 }
                 "t" | "try" | "try live" | "live" => {
-                    let preview = run_step_live_preview(step.number, workspace_dir);
-                    io.say(&format!("  {preview}"));
+                    let preview =
+                        run_step_live_preview_with_profile(step.number, workspace_dir, profile);
+                    emit_tour_content_lines(io, "  ", &preview, profile);
                     if !live_checks_run.contains(&step.number) {
                         live_checks_run.push(step.number);
                     }
+                    continue;
+                }
+                "?" | "h" | "help" => {
+                    emit_tour_lines(
+                        io,
+                        "  ",
+                        "Keyboard controls: Enter/n/j/] = Next step · p/b/k/[ = Previous step · t/live = Run live check · 1-6 (or jump 1-6) = Jump to step · ?/h = Help · s/q/Esc = Exit tour.",
+                        profile,
+                    );
                     continue;
                 }
                 _ => {
@@ -259,14 +448,24 @@ pub fn run_interactive_walkthrough_io(
                             break;
                         }
                     }
-                    io.say("  Enter=Next, `t`=Try live, `1`..`6`=Jump, or `s`/`q`=Skip.");
+                    emit_tour_lines(
+                        io,
+                        "  ",
+                        "Enter/n=Next, p=Back, t=Try live, 1..6=Jump, ?=Help, or s/q/Esc=Quit.",
+                        profile,
+                    );
                 }
             }
         }
     }
 
     io.say("");
-    io.say("  Walkthrough complete! Use `/tour` inside chat or open `/panel` in `selfware self-evolve`.");
+    emit_tour_lines(
+        io,
+        "  ",
+        "Walkthrough complete! Use `/tour` inside chat or open `/panel` in `selfware self-evolve`.",
+        profile,
+    );
     Ok(WalkthroughOutcome {
         steps_viewed,
         live_checks_run,
@@ -275,44 +474,87 @@ pub fn run_interactive_walkthrough_io(
     })
 }
 
-/// Format all 6 walkthrough steps (or a single `1..=6` step) as clean text.
-pub fn format_walkthrough_text(step_filter: Option<usize>, workspace_dir: &Path) -> String {
+/// Interactive 6-step walkthrough over [`BootIo`] (testable via `ScriptedIo`).
+pub fn run_interactive_walkthrough_io(
+    io: &mut dyn BootIo,
+    workspace_dir: &Path,
+) -> Result<WalkthroughOutcome> {
+    run_interactive_walkthrough_io_with_profile(
+        io,
+        workspace_dir,
+        &TerminalAccessibilityProfile::detect(),
+    )
+}
+
+/// Format all 6 walkthrough steps (or a single `1..=6` step) honoring `profile`
+/// (`columns` wrapping, `ascii_only`, and `no_color`).
+pub fn format_walkthrough_text_with_profile(
+    step_filter: Option<usize>,
+    workspace_dir: &Path,
+    profile: &TerminalAccessibilityProfile,
+) -> String {
     let steps: Vec<&WalkthroughStep> = match step_filter {
         Some(n) => WALKTHROUGH_STEPS.iter().filter(|s| s.number == n).collect(),
         None => WALKTHROUGH_STEPS.iter().collect(),
     };
     if steps.is_empty() {
-        return "Usage: `/tour` (all 6 steps) or `/tour <1..6>` (also `/walkthrough`).".to_string();
+        return format_tour_lines(
+            "",
+            "Usage: `/tour` (all 6 steps) or `/tour <1..6>` (also `/walkthrough`).",
+            profile,
+        )
+        .join("\n");
     }
 
-    let mut out = String::new();
-    out.push_str("Selfware 6-Step Interactive Walkthrough (<90s)\n");
-    out.push_str("----------------------------------------------------------------------\n");
+    let div_w = tour_divider_width(profile);
+    let mut lines: Vec<String> = Vec::new();
+    lines.extend(format_tour_lines(
+        "",
+        "Selfware 6-Step Interactive Walkthrough (<90s)",
+        profile,
+    ));
+    lines.push("-".repeat(div_w));
+
     for (i, step) in steps.iter().enumerate() {
         if i > 0 {
-            out.push('\n');
+            lines.push(String::new());
         }
-        out.push_str(&format!(
-            "  [{}/{}] {}\n",
-            step.number,
-            WALKTHROUGH_STEPS.len(),
-            step.title
+        lines.extend(format_tour_lines(
+            "  ",
+            &format!(
+                "[{}/{}] {}",
+                step.number,
+                WALKTHROUGH_STEPS.len(),
+                step.title
+            ),
+            profile,
         ));
-        for line in step.summary.lines() {
-            out.push_str(&format!("    {line}\n"));
-        }
-        out.push_str(&format!("    Commands -> {}\n", step.commands));
+        lines.extend(format_tour_lines("    ", step.summary, profile));
+        lines.extend(format_tour_lines(
+            "    ",
+            &format!("Commands -> {}", step.commands),
+            profile,
+        ));
     }
+
     if step_filter.is_some() {
         if let Some(s) = steps.first() {
-            out.push('\n');
-            out.push_str(&format!(
-                "  {}\n",
-                run_step_live_preview(s.number, workspace_dir)
-            ));
+            lines.push(String::new());
+            let preview = run_step_live_preview_with_profile(s.number, workspace_dir, profile);
+            lines.extend(format_tour_content_lines("  ", &preview, profile));
         }
     }
-    out.trim_end().to_string()
+
+    lines.join("\n").trim_end().to_string()
+}
+
+/// Format all 6 walkthrough steps (or a single `1..=6` step) as clean text.
+pub fn format_walkthrough_text(step_filter: Option<usize>, workspace_dir: &Path) -> String {
+    format_walkthrough_text_with_profile(
+        step_filter,
+        workspace_dir,
+        &TerminalAccessibilityProfile::detect(),
+    )
 }
 
 /// JSON payload for `selfware tour --json`.
@@ -346,7 +588,7 @@ impl MicroTipKind {
     pub const fn tip_text(self) -> &'static str {
         match self {
             Self::OfflineFallback => {
-                "Did you know? Selfware switched to local FunctionGemma 270M (0 outbound bytes). Run `/restore-primary` when online, or `/tour 2` to learn more."
+                "Did you know? With explicit offline fallback (`--offline` for 0-outbound-byte air-gap, `--allow-offline-fallback`, or approved recovery), Selfware runs local loopback FunctionGemma 270M (273 MiB GGUF weights, ~520 MiB+ RAM with KV & scratch). Run `/restore-primary` when online, or `/tour 2` to learn more."
             }
             Self::JitWorkdirAssist => {
                 "Did you know? Use `/undo` anytime to revert both file edits and working-dir/config updates; `.git`, `.env`, and credential paths remain hard-locked (`/tour 3`)."
@@ -391,12 +633,54 @@ impl MicroTipRegistry {
         self.shown.insert(kind);
         Some(kind.tip_text())
     }
+
+    /// Profile-formatted micro-explanation wrapped to `profile.columns` and honoring
+    /// `profile.ascii_only` / `profile.no_color`.
+    #[allow(dead_code)]
+    pub fn maybe_emit_for_profile(
+        &mut self,
+        kind: MicroTipKind,
+        suppress: bool,
+        profile: &TerminalAccessibilityProfile,
+    ) -> Option<String> {
+        let raw = self.maybe_emit(kind, suppress)?;
+        Some(format_tour_lines("", raw, profile).join("\n"))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::boot::wizard::ScriptedIo;
+    use std::collections::VecDeque;
+
+    #[derive(Default)]
+    struct CapturingTourIo {
+        answers: VecDeque<String>,
+        said: Vec<String>,
+        asked: Vec<String>,
+    }
+
+    impl CapturingTourIo {
+        fn new(answers: impl IntoIterator<Item = impl Into<String>>) -> Self {
+            Self {
+                answers: answers.into_iter().map(Into::into).collect(),
+                said: Vec::new(),
+                asked: Vec::new(),
+            }
+        }
+    }
+
+    impl BootIo for CapturingTourIo {
+        fn say(&mut self, message: &str) {
+            self.said.push(message.to_string());
+        }
+
+        fn ask(&mut self, prompt: &str) -> Result<String> {
+            self.asked.push(prompt.to_string());
+            Ok(self.answers.pop_front().unwrap_or_default())
+        }
+    }
 
     #[test]
     fn walkthrough_has_six_steps_and_supports_next_try_jump_skip_over_scripted_io() {
@@ -423,6 +707,9 @@ mod tests {
         assert!(skip_out.skipped);
         assert!(!skip_out.completed);
         assert_eq!(skip_out.steps_viewed, vec![1]);
+
+        let default_preview = run_step_live_preview(3, tmp.path());
+        assert!(default_preview.contains("[Live Step 3]"));
     }
 
     #[test]
@@ -456,5 +743,228 @@ mod tests {
         assert!(reg
             .maybe_emit(MicroTipKind::JitWorkdirAssist, false)
             .is_some());
+
+        let mut narrow_reg = MicroTipRegistry::new();
+        let narrow_ascii = TerminalAccessibilityProfile::for_test(true, true, true, 40);
+        let wrapped_tip = narrow_reg
+            .maybe_emit_for_profile(MicroTipKind::OfflineFallback, false, &narrow_ascii)
+            .expect("profile-formatted tip");
+        assert!(wrapped_tip.is_ascii());
+        for line in wrapped_tip.lines() {
+            assert!(crate::ui::components::visible_width(line) <= 40);
+        }
+    }
+
+    #[test]
+    fn step_2_truthfully_describes_explicit_offline_fallback_without_silent_failover_claims() {
+        assert_eq!(WALKTHROUGH_STEPS.len(), 6);
+        let step2 = &WALKTHROUGH_STEPS[1];
+        assert_eq!(step2.number, 2);
+        assert!(step2.summary.contains("--offline"));
+        assert!(step2.summary.contains("--allow-offline-fallback"));
+        assert!(step2
+            .summary
+            .contains("never silent background failover without consent"));
+        assert!(!step2.summary.contains("auto-fails over"));
+        assert!(step2.summary.contains("273 MiB GGUF weights"));
+        assert!(step2.summary.contains("~520-624 MiB RAM"));
+        assert!(!step2.summary.contains("<= 300 MiB"));
+        assert!(!step2.summary.contains("<=300 MiB"));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let live2 = run_step_live_preview(2, tmp.path());
+        assert!(live2.contains("273 MiB GGUF weights"));
+        assert!(!live2.contains("<=300 MiB"));
+    }
+
+    #[test]
+    fn tour_ascii_and_no_color_journeys_emit_pure_7bit_ascii_and_zero_ansi_escapes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ascii_ws = tmp.path().join("ascii_workspace");
+        std::fs::create_dir_all(&ascii_ws).unwrap();
+
+        let ascii_profile = TerminalAccessibilityProfile::for_test(true, true, true, 60);
+        let full_text = format_walkthrough_text_with_profile(None, &ascii_ws, &ascii_profile);
+        assert!(
+            full_text.is_ascii(),
+            "full walkthrough chrome text must be strictly 7-bit ASCII: {full_text:?}"
+        );
+        assert!(!full_text.contains("\x1b["));
+
+        let host_cpu = probe_hardware().cpu_brand;
+        for step_num in 1..=WALKTHROUGH_STEPS.len() {
+            let single =
+                format_walkthrough_text_with_profile(Some(step_num), &ascii_ws, &ascii_profile);
+            let single_chrome = single.replace(&host_cpu, "CPU");
+            assert!(
+                single_chrome.is_ascii(),
+                "step {step_num} formatted chrome must be strictly 7-bit ASCII: {single:?}"
+            );
+            assert!(!single.contains('\x1b'));
+            let live = run_step_live_preview_with_profile(step_num, &ascii_ws, &ascii_profile);
+            let live_chrome = live.replace(&host_cpu, "CPU");
+            assert!(
+                live_chrome.is_ascii(),
+                "step {step_num} live preview chrome must be strictly 7-bit ASCII: {live:?}"
+            );
+            assert!(!live.contains('\x1b'));
+        }
+
+        let mut io = CapturingTourIo::new(["?", "t", "n", "t", "n", "t", "\x1b"]);
+        let outcome =
+            run_interactive_walkthrough_io_with_profile(&mut io, &ascii_ws, &ascii_profile)
+                .unwrap();
+        assert!(outcome.skipped);
+        for line in io.said.iter().chain(io.asked.iter()) {
+            let line_chrome = line.replace(&host_cpu, "CPU");
+            assert!(
+                line_chrome.is_ascii(),
+                "interactive chrome/prompt must be 100% 7-bit ASCII: {line:?}"
+            );
+            assert!(
+                !line.contains('\x1b'),
+                "interactive output/prompt must contain 0 ANSI escapes: {line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn tour_ascii_preserves_unicode_workspace_paths_and_filenames_byte_for_byte() {
+        let tmp = tempfile::tempdir().unwrap();
+        let unicode_ws = tmp.path().join("🦊_café_仓库").join("日本語_проект");
+        std::fs::create_dir_all(&unicode_ws).unwrap();
+        let sample_file = unicode_ws.join("café_日本語.rs");
+        std::fs::write(&sample_file, "fn check(x: i32, y: i32) -> bool { x ≤ y }\n").unwrap();
+        std::fs::write(unicode_ws.join("Cargo.toml"), "[package]\nname=\"demo\"\n").unwrap();
+
+        let ascii_wide = TerminalAccessibilityProfile::for_test(true, true, true, 220);
+        let ws_str = unicode_ws.display().to_string();
+
+        let live3 = run_step_live_preview_with_profile(3, &unicode_ws, &ascii_wide);
+        assert!(
+            live3.contains(&ws_str),
+            "Step 3 live preview under ascii_only must preserve Unicode workspace path byte-for-byte: {live3:?}"
+        );
+        assert!(
+            !live3.contains('·'),
+            "Step 3 live preview under ascii_only must convert chrome `·` separators to ASCII `*`: {live3:?}"
+        );
+        let live3_chrome = live3.replace(&ws_str, "WS");
+        assert!(
+            live3_chrome.is_ascii(),
+            "all Step 3 chrome outside workspace path must be pure 7-bit ASCII: {live3_chrome:?}"
+        );
+
+        let formatted_step3 =
+            format_walkthrough_text_with_profile(Some(3), &unicode_ws, &ascii_wide);
+        assert!(
+            formatted_step3.contains(&ws_str),
+            "format_walkthrough_text_with_profile under ascii_only must preserve Unicode workspace path byte-for-byte: {formatted_step3:?}"
+        );
+        let formatted_chrome = formatted_step3.replace(&ws_str, "WS");
+        assert!(
+            formatted_chrome.is_ascii(),
+            "walkthrough chrome outside workspace path must be pure 7-bit ASCII: {formatted_chrome:?}"
+        );
+
+        let mut io = CapturingTourIo::new(["3", "t", "q"]);
+        let outcome =
+            run_interactive_walkthrough_io_with_profile(&mut io, &unicode_ws, &ascii_wide).unwrap();
+        assert!(outcome.skipped);
+        let joined = io.said.join("\n");
+        assert!(
+            joined.contains(&ws_str),
+            "interactive walkthrough under ascii_only must preserve Unicode workspace path byte-for-byte:\n{joined}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&sample_file).unwrap(),
+            "fn check(x: i32, y: i32) -> bool { x ≤ y }\n"
+        );
+    }
+
+    #[test]
+    fn tour_narrow_terminal_journey_wraps_every_line_and_prompt_within_40_and_50_columns() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cjk_ws = tmp.path().join("窄终端验证目录_narrow_tour_workspace");
+        std::fs::create_dir_all(&cjk_ws).unwrap();
+
+        for cols in [40usize, 50usize] {
+            let profile = TerminalAccessibilityProfile::for_test(true, false, true, cols);
+
+            let rendered_all = format_walkthrough_text_with_profile(None, &cjk_ws, &profile);
+            for line in rendered_all.lines() {
+                let w = crate::ui::components::visible_width(line);
+                assert!(
+                    w <= cols,
+                    "format_walkthrough_text line width {w} exceeded {cols} cols: {line:?}"
+                );
+            }
+
+            for step_num in 1..=6 {
+                let rendered_step =
+                    format_walkthrough_text_with_profile(Some(step_num), &cjk_ws, &profile);
+                for line in rendered_step.lines() {
+                    let w = crate::ui::components::visible_width(line);
+                    assert!(
+                        w <= cols,
+                        "step {step_num} line width {w} exceeded {cols} cols: {line:?}"
+                    );
+                }
+            }
+
+            let mut io = CapturingTourIo::new(["?", "p", "t", "n", "t", "jump 6", "t", "q"]);
+            let outcome =
+                run_interactive_walkthrough_io_with_profile(&mut io, &cjk_ws, &profile).unwrap();
+            assert!(outcome.skipped);
+            for line in &io.said {
+                let w = crate::ui::components::visible_width(line);
+                assert!(
+                    w <= cols,
+                    "interactive said line width {w} exceeded {cols} cols: {line:?}"
+                );
+            }
+            for prompt in &io.asked {
+                let w = crate::ui::components::visible_width(prompt);
+                assert!(
+                    w <= cols,
+                    "interactive prompt width {w} exceeded {cols} cols: {prompt:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tour_keyboard_only_journey_supports_back_clamp_vim_keys_brackets_jump_help_and_esc() {
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = TerminalAccessibilityProfile::for_test(true, true, true, 72);
+
+        // Sequence:
+        // Step 1: "p" -> clamped ("Already at step 1/6."), "?" -> help legend, "j" -> Step 2
+        // Step 2: "]" -> Step 3
+        // Step 3: "k" -> back to Step 2
+        // Step 2: "[" -> back to Step 1
+        // Step 1: "jump 4" -> Step 4
+        // Step 4: "back" -> Step 3
+        // Step 3: "6" -> Step 6, "live" -> live check 6, "\x1b" -> exit cleanly on ESC!
+        let mut io = CapturingTourIo::new([
+            "p", "?", "j", "]", "k", "[", "jump 4", "back", "6", "live", "\x1b",
+        ]);
+        let outcome =
+            run_interactive_walkthrough_io_with_profile(&mut io, tmp.path(), &profile).unwrap();
+        assert!(outcome.skipped);
+        assert!(!outcome.completed);
+        assert_eq!(outcome.steps_viewed, vec![1, 2, 3, 4, 6]);
+        assert_eq!(outcome.live_checks_run, vec![6]);
+
+        let transcript = io.said.join("\n");
+        assert!(
+            transcript.contains("Already at step 1/6."),
+            "must report clean clamp at step 1: {transcript}"
+        );
+        assert!(
+            transcript.contains("Keyboard controls:"),
+            "must print keyboard controls legend on `?`: {transcript}"
+        );
+        assert!(transcript.contains("[Live Step 6]"));
     }
 }

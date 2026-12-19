@@ -377,11 +377,11 @@ pub fn model_path_in(dir: &Path) -> PathBuf {
     dir.join(MODEL_FILE_NAME)
 }
 
-/// sha256 hex digest of a file, streamed (the model is 639MB — never read it
-/// into memory).
+/// sha256 hex digest of a regular file, streamed without following symlinks
+/// (the model can be multi-GB — never read it into memory).
 pub fn sha256_file(path: &Path) -> Result<String> {
     let mut file =
-        std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+        open_regular_read_nofollow(path).with_context(|| format!("opening {}", path.display()))?;
     let mut hasher = Sha256::new();
     std::io::copy(&mut file, &mut hasher)?;
     Ok(format!("{:x}", hasher.finalize()))
@@ -392,27 +392,27 @@ pub fn sha256_file(path: &Path) -> Result<String> {
 pub fn verify_model_file_spec(path: &Path, spec: &BootModelSpec) -> Result<bool> {
     let meta =
         std::fs::symlink_metadata(path).with_context(|| format!("stat {}", path.display()))?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+    if metadata_is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
         return Ok(false);
     }
     if meta.len() != spec.size_bytes {
         return Ok(false);
     }
-    Ok(sha256_file(path)? == spec.sha256)
+    Ok(sha256_file(path)?.eq_ignore_ascii_case(spec.sha256))
 }
 
 /// Whether the file at `path` matches any pinned model in [`BOOT_MODELS`].
 pub fn verify_any_boot_model_file(path: &Path) -> Result<Option<&'static BootModelSpec>> {
     let meta =
         std::fs::symlink_metadata(path).with_context(|| format!("stat {}", path.display()))?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+    if metadata_is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
         return Ok(None);
     }
     let len = meta.len();
     let Some(spec) = BOOT_MODELS.iter().find(|s| s.size_bytes == len) else {
         return Ok(None);
     };
-    if sha256_file(path)? == spec.sha256 {
+    if sha256_file(path)?.eq_ignore_ascii_case(spec.sha256) {
         Ok(Some(spec))
     } else {
         Ok(None)
@@ -517,7 +517,7 @@ pub const FINETUNED_BOOT_MODEL_FILENAMES: &[&str] = &[
 pub fn validate_custom_boot_gemma3_gguf(path: &Path) -> Result<PathBuf> {
     let meta = std::fs::symlink_metadata(path)
         .with_context(|| format!("boot model override not found at `{}`", path.display()))?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+    if metadata_is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
         bail!(
             "refusing non-regular or symlinked boot model file at `{}`",
             path.display()
@@ -662,7 +662,22 @@ pub fn resolve_boot_assistant_override_or_staged(
 
 pub(crate) fn is_regular_non_symlink_file(path: &Path) -> bool {
     std::fs::symlink_metadata(path)
-        .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+        .is_ok_and(|m| !metadata_is_symlink_or_reparse(&m) && m.file_type().is_file())
+}
+
+/// Returns `true` if `meta` represents a symlink or (on Windows) any NTFS
+/// reparse point (`FILE_ATTRIBUTE_REPARSE_POINT`, such as junctions/mount points).
+#[inline]
+pub(crate) fn metadata_is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    meta.file_type().is_symlink()
 }
 
 /// Validate a host filesystem target path (directory or file) before creating
@@ -737,7 +752,7 @@ pub fn validate_safe_host_target_path_in(path: &Path, base_dir: Option<&Path>) -
         }
         match std::fs::symlink_metadata(&cur) {
             Ok(meta) => {
-                if meta.file_type().is_symlink() {
+                if metadata_is_symlink_or_reparse(&meta) {
                     let cur_str = cur.to_string_lossy();
                     let is_macos_root_firmlink = cfg!(target_os = "macos")
                         && matches!(cur_str.as_ref(), "/var" | "/tmp" | "/etc" | "/home");
@@ -1380,7 +1395,43 @@ async fn download_verified_archive(
 ) -> Result<()> {
     use futures::StreamExt;
 
+    let trimmed_url = spec.url.trim();
+    if (crate::boot::offline_fallback::is_process_offline_mode()
+        || crate::boot::offline_fallback::env_flag_truthy("SELFWARE_OFFLINE")
+        || crate::boot::hf_hub::is_hf_offline_env())
+        && !(cfg!(test) && crate::boot::offline_fallback::is_offline_loopback_url(trimmed_url))
+    {
+        return Err(crate::boot::offline_fallback::offline_egress_blocked_error(
+            "llama_server_runtime_download",
+            trimmed_url,
+            format!(
+                "Refusing outbound llama-server runtime download for `{}` while offline mode (`--offline` / `SELFWARE_OFFLINE` / `HF_HUB_OFFLINE`) is active.",
+                spec.archive_name
+            ),
+        ));
+    }
+    if !is_valid_sha256_hex(spec.sha256) {
+        bail!(
+            "refusing unverified llama-server archive download for `{}`: missing valid 64-hex SHA-256 digest pin",
+            spec.archive_name
+        );
+    }
+    if crate::boot::chat::url_has_embedded_credentials(trimmed_url) {
+        bail!(
+            "refusing llama-server download URL with embedded credentials for `{}`",
+            spec.archive_name
+        );
+    }
     validate_safe_host_target_path(dir)?;
+    validate_safe_host_target_path(dest)?;
+    if let Ok(meta) = std::fs::symlink_metadata(dest) {
+        if metadata_is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
+            bail!(
+                "refusing symlinked or non-regular runtime archive target at {}",
+                dest.display()
+            );
+        }
+    }
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     if !crate::output::is_tui_active() {
         println!(
@@ -1390,19 +1441,19 @@ async fn download_verified_archive(
         );
     }
     let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(600));
-    if spec
-        .url
-        .trim_start()
-        .to_ascii_lowercase()
-        .starts_with("https://")
-    {
+    if trimmed_url.to_ascii_lowercase().starts_with("https://") {
         builder = builder.https_only(true);
-    } else if crate::config::is_local_endpoint(spec.url) {
+    } else if crate::config::is_local_endpoint(trimmed_url) {
         builder = builder.no_proxy();
+    } else {
+        bail!(
+            "refusing insecure non-HTTPS remote llama-server download URL for `{}`",
+            spec.archive_name
+        );
     }
     let client = builder.build()?;
     let resp = client
-        .get(spec.url)
+        .get(trimmed_url)
         .send()
         .await
         .context("starting llama-server runtime download")?;
@@ -1502,7 +1553,7 @@ pub async fn ensure_model_spec(dir: &Path, spec: &BootModelSpec) -> Result<PathB
     let path = crate::boot::hf_hub::join_safe_model_dest(dir, spec.file_name)?;
     let mut existing_corrupt = false;
     if let Ok(meta) = std::fs::symlink_metadata(&path) {
-        if meta.file_type().is_symlink() {
+        if metadata_is_symlink_or_reparse(&meta) {
             bail!(
                 "refusing symlinked model target at {} — remove the symlink manually and retry",
                 path.display()
@@ -1527,10 +1578,10 @@ pub async fn ensure_model_spec(dir: &Path, spec: &BootModelSpec) -> Result<PathB
     }
     if let Err(err) = download_model_spec(dir, &path, spec).await {
         if existing_corrupt {
-            bail!(
-                "cached model at {} failed sha256 verification and replacement download failed: {err:#}",
+            return Err(err.context(format!(
+                "cached model at {} failed sha256 verification and replacement download failed",
                 path.display()
-            );
+            )));
         }
         return Err(err);
     }
@@ -1588,7 +1639,7 @@ pub async fn ensure_model(dir: &Path) -> Result<PathBuf> {
 
     let path = model_path_in(dir);
     if let Ok(meta) = std::fs::symlink_metadata(&path) {
-        if meta.file_type().is_symlink() {
+        if metadata_is_symlink_or_reparse(&meta) {
             bail!(
                 "refusing symlinked model target at {} — remove the symlink manually and retry",
                 path.display()
@@ -1600,7 +1651,7 @@ pub async fn ensure_model(dir: &Path) -> Result<PathBuf> {
     }
     let lfm3_path = crate::boot::hf_hub::join_safe_model_dest(dir, LFM3_1GB_MODEL_FILE_NAME)?;
     if let Ok(meta) = std::fs::symlink_metadata(&lfm3_path) {
-        if meta.file_type().is_symlink() {
+        if metadata_is_symlink_or_reparse(&meta) {
             bail!(
                 "refusing symlinked model target at {} — remove the symlink manually and retry",
                 lfm3_path.display()
@@ -1646,6 +1697,18 @@ pub(crate) fn check_download_complete(downloaded: u64, expected_size: u64) -> Re
 /// Render a deterministic progress bar line with percentage, MiB transferred,
 /// throughput (`MiB/s`), and estimated remaining seconds (`ETA`).
 pub fn format_download_progress_bar(downloaded: u64, total: u64, elapsed_secs: f64) -> String {
+    format_resumed_download_progress_bar(downloaded, 0, total, elapsed_secs)
+}
+
+/// Variant of [`format_download_progress_bar`] that computes session throughput
+/// strictly from bytes transferred after `resumed_from` (`AGENTS.md` Rule 4) and
+/// annotates `[resumed @ X.X MiB]` when `resumed_from > 0`.
+pub fn format_resumed_download_progress_bar(
+    downloaded: u64,
+    resumed_from: u64,
+    total: u64,
+    elapsed_secs: f64,
+) -> String {
     let pct = if total > 0 {
         ((downloaded as f64 / total as f64) * 100.0).clamp(0.0, 100.0)
     } else {
@@ -1657,8 +1720,9 @@ pub fn format_download_progress_bar(downloaded: u64, total: u64, elapsed_secs: f
     let bar = format!("{}{}", "█".repeat(filled), "░".repeat(width - filled));
     let dl_mib = downloaded as f64 / (1024.0 * 1024.0);
     let total_mib = total as f64 / (1024.0 * 1024.0);
+    let session_mib = downloaded.saturating_sub(resumed_from) as f64 / (1024.0 * 1024.0);
     let speed_mibs = if elapsed_secs > 0.05 {
-        dl_mib / elapsed_secs
+        session_mib / elapsed_secs
     } else {
         0.0
     };
@@ -1674,8 +1738,16 @@ pub fn format_download_progress_bar(downloaded: u64, total: u64, elapsed_secs: f
     } else {
         "ETA --".to_string()
     };
+    let resume_tag = if resumed_from > 0 {
+        format!(
+            " [resumed @ {:.1} MiB]",
+            resumed_from as f64 / (1024.0 * 1024.0)
+        )
+    } else {
+        String::new()
+    };
     format!(
-        "  [{bar}] {pct:>5.1}%  {dl_mib:>6.1} / {total_mib:.1} MiB  ({speed_mibs:>5.1} MiB/s, {eta_str})"
+        "  [{bar}] {pct:>5.1}%  {dl_mib:>6.1} / {total_mib:.1} MiB  ({speed_mibs:>5.1} MiB/s, {eta_str}){resume_tag}"
     )
 }
 
@@ -1797,9 +1869,401 @@ impl TempFileGuard {
 impl Drop for TempFileGuard {
     fn drop(&mut self) {
         if let Some(path) = self.0.take() {
-            let _ = std::fs::remove_file(path);
+            let _ = crate::session::checkpoint::unlink_regular_file_nofollow(&path);
         }
     }
+}
+
+struct PartialDownloadCleanupGuard {
+    paths: Vec<PathBuf>,
+    armed: bool,
+}
+
+impl PartialDownloadCleanupGuard {
+    fn new(paths: Vec<PathBuf>) -> Self {
+        Self { paths, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PartialDownloadCleanupGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            for path in &self.paths {
+                let _ = crate::session::checkpoint::unlink_regular_file_nofollow(path);
+            }
+        }
+    }
+}
+
+/// Schema version for `<dest>.part.meta.json` partial model download receipts.
+pub const PARTIAL_DOWNLOAD_META_SCHEMA_VERSION: u32 = 1;
+
+/// Cryptographically verified sidecar metadata stored at `<dest>.part.meta.json`
+/// alongside an in-progress or paused `<dest>.part` model download.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct PartialDownloadMetadata {
+    pub schema_version: u32,
+    pub url: String,
+    pub file_name: String,
+    /// Pinned full-file SHA-256 hex digest (lowercase 64-hex).
+    pub expected_sha256: String,
+    pub expected_size_bytes: Option<u64>,
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+    pub persisted_bytes: u64,
+    /// SHA-256 hex digest of bytes `0..persisted_bytes` currently synced in `<dest>.part`.
+    pub prefix_sha256: String,
+}
+
+/// Callback notified with `(downloaded_bytes, expected_total_bytes)` as chunks stream to disk.
+pub type DownloadProgressObserver =
+    std::sync::Arc<dyn Fn(u64, Option<u64>) + Send + Sync + 'static>;
+
+/// Cooperative pause/cancel control handle and live byte counters for resumable
+/// verified model downloads (`P1.2`).
+#[derive(Clone)]
+pub struct DownloadControl {
+    pub pause_requested: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub cancel_requested: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub discard_partial_on_cancel: bool,
+    pub downloaded_bytes: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    pub resumed_from_bytes: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    progress_observer: Option<DownloadProgressObserver>,
+    notify: std::sync::Arc<tokio::sync::Notify>,
+}
+
+impl std::fmt::Debug for DownloadControl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DownloadControl")
+            .field("pause_requested", &self.is_pause_requested())
+            .field("cancel_requested", &self.is_cancel_requested())
+            .field("discard_partial_on_cancel", &self.discard_partial_on_cancel)
+            .field("downloaded_bytes", &self.downloaded_bytes())
+            .field("resumed_from_bytes", &self.resumed_from_bytes())
+            .field("has_progress_observer", &self.progress_observer.is_some())
+            .finish()
+    }
+}
+
+impl Default for DownloadControl {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DownloadControl {
+    pub fn new() -> Self {
+        Self {
+            pause_requested: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            cancel_requested: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            discard_partial_on_cancel: true,
+            downloaded_bytes: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            resumed_from_bytes: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            progress_observer: None,
+            notify: std::sync::Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+
+    pub fn request_pause(&self) {
+        self.pause_requested
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    pub fn is_pause_requested(&self) -> bool {
+        self.pause_requested
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub fn clear_pause(&self) {
+        self.pause_requested
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn request_cancel(&self) {
+        self.cancel_requested
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    pub fn is_cancel_requested(&self) -> bool {
+        self.cancel_requested
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub fn clear_cancel(&self) {
+        self.cancel_requested
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn downloaded_bytes(&self) -> u64 {
+        self.downloaded_bytes
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub fn resumed_from_bytes(&self) -> u64 {
+        self.resumed_from_bytes
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub fn with_discard_partial_on_cancel(mut self, discard: bool) -> Self {
+        self.discard_partial_on_cancel = discard;
+        self
+    }
+
+    pub fn with_progress_observer<F>(mut self, observer: F) -> Self
+    where
+        F: Fn(u64, Option<u64>) + Send + Sync + 'static,
+    {
+        self.progress_observer = Some(std::sync::Arc::new(observer));
+        self
+    }
+
+    /// Deterministically request cooperative pause as soon as total persisted
+    /// bytes reach or exceed `threshold_bytes`.
+    pub fn with_pause_after_bytes(self, threshold_bytes: u64) -> Self {
+        let pause_flag = std::sync::Arc::clone(&self.pause_requested);
+        let notify = std::sync::Arc::clone(&self.notify);
+        let prev = self.progress_observer.clone();
+        self.with_progress_observer(move |downloaded, expected| {
+            if let Some(ref cb) = prev {
+                cb(downloaded, expected);
+            }
+            if downloaded >= threshold_bytes {
+                pause_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                notify.notify_waiters();
+            }
+        })
+    }
+
+    fn record_progress(&self, downloaded: u64, expected_total: Option<u64>) {
+        self.downloaded_bytes
+            .store(downloaded, std::sync::atomic::Ordering::SeqCst);
+        if let Some(ref cb) = self.progress_observer {
+            cb(downloaded, expected_total);
+        }
+    }
+}
+
+tokio::task_local! {
+    static AMBIENT_DOWNLOAD_CONTROL: DownloadControl;
+}
+
+/// Run `fut` with `control` installed as the task-local ambient [`DownloadControl`]
+/// for any production model download invoked inside `fut` (`P1.2`).
+pub async fn with_ambient_download_control<F, T>(control: DownloadControl, fut: F) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    AMBIENT_DOWNLOAD_CONTROL.scope(control, fut).await
+}
+
+static NEXT_ACTIVE_DOWNLOAD_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+static ACTIVE_PRODUCTION_DOWNLOADS: std::sync::OnceLock<
+    std::sync::Mutex<Vec<(u64, DownloadControl)>>,
+> = std::sync::OnceLock::new();
+
+fn active_production_downloads_registry() -> &'static std::sync::Mutex<Vec<(u64, DownloadControl)>>
+{
+    ACTIVE_PRODUCTION_DOWNLOADS.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+/// Return a clone of the most recently registered active production [`DownloadControl`],
+/// if any model download is currently in flight.
+pub fn active_production_download_control() -> Option<DownloadControl> {
+    let guard = active_production_downloads_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.last().map(|(_, ctrl)| ctrl.clone())
+}
+
+#[cfg(test)]
+pub(crate) fn active_production_download_count() -> usize {
+    active_production_downloads_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .len()
+}
+
+/// Cooperatively request pause on all currently active production model downloads,
+/// returning the number of active download controls signaled.
+pub fn request_pause_active_downloads() -> usize {
+    let controls: Vec<DownloadControl> = {
+        let guard = active_production_downloads_registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.iter().map(|(_, ctrl)| ctrl.clone()).collect()
+    };
+    let count = controls.len();
+    for ctrl in controls {
+        ctrl.request_pause();
+    }
+    count
+}
+
+/// RAII scope attaching an active [`DownloadControl`] (explicit, task-local ambient,
+/// or fresh signal-connected production handle) to an in-flight model download and
+/// automatically aborting the background `SIGINT`/shutdown watcher on `Drop`.
+struct ProductionDownloadControlScope {
+    registration_id: u64,
+    control: DownloadControl,
+    watcher_abort: Option<tokio::task::AbortHandle>,
+}
+
+impl ProductionDownloadControlScope {
+    fn enter(explicit: Option<&DownloadControl>) -> Self {
+        let (control, spawn_signal_watcher) = if let Some(ctrl) = explicit {
+            (ctrl.clone(), false)
+        } else if let Ok(ambient) = AMBIENT_DOWNLOAD_CONTROL.try_with(|c| c.clone()) {
+            (ambient, true)
+        } else {
+            (DownloadControl::new(), true)
+        };
+
+        let registration_id =
+            NEXT_ACTIVE_DOWNLOAD_ID.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        {
+            let mut guard = active_production_downloads_registry()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.push((registration_id, control.clone()));
+        }
+
+        let watcher_abort = if spawn_signal_watcher {
+            let preexisting_shutdown = crate::shutdown_reason().is_some();
+            tokio::runtime::Handle::try_current().ok().map(|handle| {
+                let watcher_ctrl = control.clone();
+                handle
+                    .spawn(async move {
+                        let ctrl_c_fut = async {
+                            if tokio::signal::ctrl_c().await.is_ok() {
+                                watcher_ctrl.request_pause();
+                                crate::request_shutdown_with_reason(
+                                    crate::ShutdownReason::UserInterrupt,
+                                );
+                            } else {
+                                std::future::pending::<()>().await;
+                            }
+                        };
+                        let shutdown_poll_fut = async {
+                            if preexisting_shutdown {
+                                std::future::pending::<()>().await;
+                            } else {
+                                loop {
+                                    tokio::time::sleep(Duration::from_millis(25)).await;
+                                    if crate::shutdown_reason().is_some() {
+                                        watcher_ctrl.request_pause();
+                                        break;
+                                    }
+                                }
+                            }
+                        };
+                        tokio::select! {
+                            _ = ctrl_c_fut => {}
+                            _ = shutdown_poll_fut => {}
+                        }
+                    })
+                    .abort_handle()
+            })
+        } else {
+            None
+        };
+
+        Self {
+            registration_id,
+            control,
+            watcher_abort,
+        }
+    }
+
+    fn control(&self) -> &DownloadControl {
+        &self.control
+    }
+}
+
+impl Drop for ProductionDownloadControlScope {
+    fn drop(&mut self) {
+        if let Some(ref abort) = self.watcher_abort {
+            abort.abort();
+        }
+        let mut guard = active_production_downloads_registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.retain(|(id, _)| *id != self.registration_id);
+    }
+}
+
+/// Structured outcome of [`download_verified_model_file_with_control`] (`AGENTS.md` Rule 3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelDownloadOutcome {
+    Completed {
+        path: PathBuf,
+        total_bytes: u64,
+        resumed_from_bytes: u64,
+        sha256: String,
+        from_cache: bool,
+    },
+    Paused {
+        partial_path: PathBuf,
+        meta_path: PathBuf,
+        persisted_bytes: u64,
+        expected_bytes: Option<u64>,
+    },
+}
+
+/// Typed resumable pause error returned by non-outcome wrappers such as
+/// [`download_verified_model_file`] when cooperative pause triggers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadPausedError {
+    pub partial_path: PathBuf,
+    pub meta_path: PathBuf,
+    pub persisted_bytes: u64,
+    pub expected_bytes: Option<u64>,
+}
+
+impl std::fmt::Display for DownloadPausedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.expected_bytes {
+            Some(total) => write!(
+                f,
+                "model download paused at {} / {} bytes (verified partial saved at {}, metadata at {}). Re-run the same command to resume from verified byte offset {}.",
+                self.persisted_bytes,
+                total,
+                self.partial_path.display(),
+                self.meta_path.display(),
+                self.persisted_bytes
+            ),
+            None => write!(
+                f,
+                "model download paused at {} bytes (expected_bytes=unknown; verified partial saved at {}, metadata at {}). Re-run the same command to resume from verified byte offset {}.",
+                self.persisted_bytes,
+                self.partial_path.display(),
+                self.meta_path.display(),
+                self.persisted_bytes
+            ),
+        }
+    }
+}
+
+impl std::error::Error for DownloadPausedError {}
+
+/// Derive the deterministic partial file path (`<dest>.part`) in `dest.parent()`.
+pub fn partial_download_path(dest: &Path) -> PathBuf {
+    let mut os = dest.as_os_str().to_os_string();
+    os.push(".part");
+    PathBuf::from(os)
+}
+
+/// Derive the deterministic sidecar metadata path (`<dest>.part.meta.json`) in `dest.parent()`.
+pub fn partial_download_meta_path(dest: &Path) -> PathBuf {
+    let mut os = dest.as_os_str().to_os_string();
+    os.push(".part.meta.json");
+    PathBuf::from(os)
 }
 
 /// Return `true` when `digest` is a valid 64-character hexadecimal SHA-256 string.
@@ -1844,17 +2308,33 @@ pub fn check_download_disk_reserve_with_provenance(
     disk_measured: bool,
     disk_simulated: bool,
 ) -> Result<()> {
+    check_download_custom_disk_reserve_with_provenance(
+        label,
+        size_bytes,
+        cached_on_disk,
+        GUIDE_MIN_FREE_DISK_RESERVE_MB,
+        avail_disk_mb,
+        disk_measured,
+        disk_simulated,
+    )
+}
+
+fn check_download_custom_disk_reserve_with_provenance(
+    label: &str,
+    size_bytes: u64,
+    cached_on_disk: bool,
+    reserve_mb: u64,
+    avail_disk_mb: u64,
+    disk_measured: bool,
+    disk_simulated: bool,
+) -> Result<()> {
     let model_mb = size_bytes.div_ceil(1024 * 1024);
     if !disk_measured && !disk_simulated {
         bail!(
             "Disk space guard: cannot verify disk reserve for `{}` ({} MiB) because free disk space is unmeasured (requires {} MiB free reserve).",
             label,
             model_mb,
-            if cached_on_disk {
-                64
-            } else {
-                GUIDE_MIN_FREE_DISK_RESERVE_MB
-            }
+            if cached_on_disk { 64 } else { reserve_mb }
         );
     }
     if cached_on_disk {
@@ -1867,14 +2347,14 @@ pub fn check_download_disk_reserve_with_provenance(
         }
         return Ok(());
     }
-    let required_free_mb = model_mb.saturating_add(GUIDE_MIN_FREE_DISK_RESERVE_MB);
+    let required_free_mb = model_mb.saturating_add(reserve_mb);
     if avail_disk_mb < required_free_mb {
         bail!(
             "Disk space guard: downloading `{}` ({} MiB) requires keeping at least {} MiB ({:.1} GiB) free reserve (need {} MiB total free, available {} MiB). Run `selfware guide --clean unused` first.",
             label,
             model_mb,
-            GUIDE_MIN_FREE_DISK_RESERVE_MB,
-            GUIDE_MIN_FREE_DISK_RESERVE_MB as f64 / 1024.0,
+            reserve_mb,
+            reserve_mb as f64 / 1024.0,
             required_free_mb,
             avail_disk_mb
         );
@@ -1922,7 +2402,7 @@ fn hf_auth_token_for_url(url: &str) -> Option<String> {
 
 fn open_regular_read_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
     let meta = std::fs::symlink_metadata(path)?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+    if metadata_is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!("refusing symlink or non-regular file {}", path.display()),
@@ -1935,8 +2415,14 @@ fn open_regular_read_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
     let file = opts.open(path)?;
-    if !file.metadata()?.file_type().is_file() {
+    let fmeta = file.metadata()?;
+    if metadata_is_symlink_or_reparse(&fmeta) || !fmeta.file_type().is_file() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!("opened descriptor is not a regular file {}", path.display()),
@@ -1945,16 +2431,324 @@ fn open_regular_read_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
     Ok(file)
 }
 
+fn ensure_regular_file_or_not_found_nofollow(
+    path: &Path,
+    role: &str,
+) -> Result<Option<std::fs::Metadata>> {
+    validate_safe_host_target_path(path)?;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if metadata_is_symlink_or_reparse(&meta) {
+                bail!(
+                    "refusing symlinked {role} at {} — remove the symlink manually and retry",
+                    path.display()
+                );
+            }
+            if !meta.file_type().is_file() {
+                bail!(
+                    "refusing non-regular {role} at {} — remove it manually and retry",
+                    path.display()
+                );
+            }
+            Ok(Some(meta))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("inspecting {role} at {}", path.display())),
+    }
+}
+
+fn unlink_if_exists_regular_nofollow(path: &Path, role: &str) -> Result<()> {
+    if ensure_regular_file_or_not_found_nofollow(path, role)?.is_some() {
+        match crate::session::checkpoint::unlink_regular_file_nofollow(path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(e).with_context(|| format!("unlinking {role} at {}", path.display()));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn hash_regular_file_nofollow(path: &Path) -> Result<(u64, String, Sha256)> {
+    let mut file = open_regular_read_nofollow(path)
+        .with_context(|| format!("opening {} for SHA-256 verification", path.display()))?;
+    let mut hasher = Sha256::new();
+    let bytes_hashed = std::io::copy(&mut file, &mut hasher)
+        .with_context(|| format!("reading {} for SHA-256 verification", path.display()))?;
+    let digest = format!("{:x}", hasher.clone().finalize());
+    Ok((bytes_hashed, digest, hasher))
+}
+
+fn open_partial_file_for_write_nofollow(path: &Path, offset: u64) -> Result<std::fs::File> {
+    use std::io::{Seek, SeekFrom};
+
+    ensure_regular_file_or_not_found_nofollow(path, "partial model file")?;
+    let mut opts = std::fs::OpenOptions::new();
+    if offset == 0 {
+        opts.create(true).write(true).truncate(true);
+    } else {
+        opts.read(true).write(true).create(false);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let mut file = opts
+        .open(path)
+        .with_context(|| format!("opening partial model file {}", path.display()))?;
+    let fmeta = file
+        .metadata()
+        .with_context(|| format!("inspecting opened partial file {}", path.display()))?;
+    if metadata_is_symlink_or_reparse(&fmeta) || !fmeta.file_type().is_file() {
+        bail!(
+            "refusing symlinked or non-regular partial model file at {}",
+            path.display()
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+    }
+    if offset > 0 {
+        if fmeta.len() != offset {
+            bail!(
+                "partial model file {} length changed unexpectedly (expected {} bytes, found {})",
+                path.display(),
+                offset,
+                fmeta.len()
+            );
+        }
+        file.seek(SeekFrom::Start(offset))
+            .with_context(|| format!("seeking {} to resume offset {}", path.display(), offset))?;
+    }
+    Ok(file)
+}
+
+fn read_partial_download_metadata_nofollow(meta_path: &Path) -> Result<PartialDownloadMetadata> {
+    use std::io::Read;
+
+    let file = open_regular_read_nofollow(meta_path)
+        .with_context(|| format!("opening partial metadata {}", meta_path.display()))?;
+    let mut raw = Vec::with_capacity(512);
+    file.take(64 * 1024 + 1)
+        .read_to_end(&mut raw)
+        .with_context(|| format!("reading partial metadata {}", meta_path.display()))?;
+    if raw.len() > 64 * 1024 {
+        bail!(
+            "partial download metadata {} exceeds 64 KiB safety bound",
+            meta_path.display()
+        );
+    }
+    serde_json::from_slice::<PartialDownloadMetadata>(&raw)
+        .with_context(|| format!("parsing partial metadata {}", meta_path.display()))
+}
+
+fn write_partial_download_metadata_nofollow(
+    meta_path: &Path,
+    meta: &PartialDownloadMetadata,
+) -> Result<()> {
+    ensure_regular_file_or_not_found_nofollow(meta_path, "partial download metadata")?;
+    let mut json =
+        serde_json::to_vec_pretty(meta).context("serializing PartialDownloadMetadata to JSON")?;
+    json.push(b'\n');
+    crate::session::checkpoint::write_bytes_atomically(meta_path, &json, 0o600)
+        .with_context(|| format!("persisting partial metadata {}", meta_path.display()))
+}
+
+/// Inspect `<dest>.part` + `<dest>.part.meta.json` without modifying disk and return
+/// the persisted byte count when a matching regular partial file + sidecar exist.
+/// Full cryptographic `prefix_sha256` verification still runs fail-closed inside
+/// `download_verified_model_file_core_with_disk_probe`.
+pub(crate) fn resumable_partial_bytes_hint(
+    dest: &Path,
+    expected_sha256: &str,
+    expected_size_bytes: Option<u64>,
+) -> u64 {
+    let partial_path = partial_download_path(dest);
+    let meta_path = partial_download_meta_path(dest);
+    let Ok(Some(pmeta)) =
+        ensure_regular_file_or_not_found_nofollow(&partial_path, "partial model file")
+    else {
+        return 0;
+    };
+    let Ok(Some(_)) =
+        ensure_regular_file_or_not_found_nofollow(&meta_path, "partial download metadata")
+    else {
+        return 0;
+    };
+    let plen = pmeta.len();
+    if plen == 0 {
+        return 0;
+    }
+    let Ok(meta) = read_partial_download_metadata_nofollow(&meta_path) else {
+        return 0;
+    };
+    if meta.schema_version == PARTIAL_DOWNLOAD_META_SCHEMA_VERSION
+        && meta.persisted_bytes == plen
+        && is_valid_sha256_hex(&meta.expected_sha256)
+        && meta
+            .expected_sha256
+            .eq_ignore_ascii_case(expected_sha256.trim())
+        && is_valid_sha256_hex(&meta.prefix_sha256)
+        && expected_size_bytes
+            .is_none_or(|exp| plen <= exp && meta.expected_size_bytes.is_none_or(|m| m == exp))
+    {
+        plen
+    } else {
+        0
+    }
+}
+
+fn is_valid_if_range_etag(etag: &str) -> bool {
+    let t = etag.trim();
+    t.len() >= 2
+        && !t.starts_with("W/")
+        && !t.starts_with("w/")
+        && t.starts_with('"')
+        && t.ends_with('"')
+        && !t.chars().any(|c| c.is_control())
+        && reqwest::header::HeaderValue::from_str(t).is_ok()
+}
+
+/// Strictly parse and validate an RFC 9110 `Content-Range: bytes <start>-<end>/<total|*>`
+/// header on an HTTP `206 Partial Content` response.
+pub(crate) fn parse_and_validate_http_206_content_range(
+    header_val: Option<&str>,
+    expected_offset: u64,
+    spec_expected_total: Option<u64>,
+    content_length: Option<u64>,
+) -> Result<(u64, u64, Option<u64>)> {
+    let Some(raw) = header_val.map(str::trim).filter(|s| !s.is_empty()) else {
+        bail!(
+            "refusing HTTP 206 Partial Content response missing Content-Range header (expected start offset {})",
+            expected_offset
+        );
+    };
+    let rest = if raw.len() >= 6 && raw[..5].eq_ignore_ascii_case("bytes") {
+        let after_unit = &raw[5..];
+        if !after_unit.starts_with(' ') && !after_unit.starts_with('\t') {
+            bail!("malformed HTTP 206 Content-Range unit in `{raw}`");
+        }
+        after_unit.trim()
+    } else {
+        bail!("malformed HTTP 206 Content-Range `{raw}` (expected `bytes start-end/total`)");
+    };
+
+    let Some((range_part, total_part)) = rest.split_once('/') else {
+        bail!("malformed HTTP 206 Content-Range `{raw}` (missing `/` separator)");
+    };
+    let Some((start_str, end_str)) = range_part.trim().split_once('-') else {
+        bail!("malformed HTTP 206 Content-Range `{raw}` (missing `-` range separator)");
+    };
+    if start_str.is_empty()
+        || end_str.is_empty()
+        || !start_str.bytes().all(|b| b.is_ascii_digit())
+        || !end_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        bail!("malformed HTTP 206 Content-Range byte bounds in `{raw}`");
+    }
+    let start: u64 = start_str
+        .parse()
+        .with_context(|| format!("parsing Content-Range start in `{raw}`"))?;
+    let end: u64 = end_str
+        .parse()
+        .with_context(|| format!("parsing Content-Range end in `{raw}`"))?;
+    if start != expected_offset {
+        bail!(
+            "refusing malformed HTTP 206 Content-Range `{raw}`: start offset {} does not match verified partial offset {}",
+            start,
+            expected_offset
+        );
+    }
+    if end < start {
+        bail!(
+            "refusing malformed HTTP 206 Content-Range `{raw}`: end {} < start {}",
+            end,
+            start
+        );
+    }
+    let span = end
+        .checked_sub(start)
+        .and_then(|d| d.checked_add(1))
+        .ok_or_else(|| anyhow::anyhow!("Content-Range span overflow in `{raw}`"))?;
+
+    let total_trimmed = total_part.trim();
+    let parsed_total = if total_trimmed == "*" {
+        None
+    } else {
+        if total_trimmed.is_empty() || !total_trimmed.bytes().all(|b| b.is_ascii_digit()) {
+            bail!("malformed HTTP 206 Content-Range total in `{raw}`");
+        }
+        let tot: u64 = total_trimmed
+            .parse()
+            .with_context(|| format!("parsing Content-Range total in `{raw}`"))?;
+        if end >= tot {
+            bail!(
+                "refusing malformed HTTP 206 Content-Range `{raw}`: end {} >= total {}",
+                end,
+                tot
+            );
+        }
+        if let Some(exp) = spec_expected_total {
+            if tot != exp {
+                bail!(
+                    "refusing HTTP 206 Content-Range `{raw}`: total {} mismatches expected model size {} bytes",
+                    tot,
+                    exp
+                );
+            }
+        }
+        if end + 1 != tot {
+            bail!(
+                "refusing truncated HTTP 206 Content-Range `{raw}`: range end {} stops short of total {}",
+                end,
+                tot
+            );
+        }
+        Some(tot)
+    };
+
+    if let Some(exp) = spec_expected_total {
+        if end + 1 != exp {
+            bail!(
+                "refusing HTTP 206 Content-Range `{raw}`: range end {} does not match expected size {} bytes",
+                end,
+                exp
+            );
+        }
+    }
+    if let Some(cl) = content_length {
+        if cl != span {
+            bail!(
+                "refusing HTTP 206 response: Content-Length {} mismatches Content-Range `{raw}` span ({} bytes)",
+                cl,
+                span
+            );
+        }
+    }
+
+    Ok((start, end, parsed_total))
+}
+
 fn open_nofollow_stderr_log(log_dir: &Path, stderr_log_path: &Path) -> Option<std::fs::File> {
     validate_safe_host_target_path(log_dir).ok()?;
     let _ = std::fs::create_dir_all(log_dir);
     let dir_meta = std::fs::symlink_metadata(log_dir).ok()?;
-    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+    if metadata_is_symlink_or_reparse(&dir_meta) || !dir_meta.is_dir() {
         return None;
     }
     validate_safe_host_target_path(stderr_log_path).ok()?;
     match std::fs::symlink_metadata(stderr_log_path) {
-        Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
+        Ok(meta) if metadata_is_symlink_or_reparse(&meta) || !meta.file_type().is_file() => {
             return None;
         }
         Ok(_) => {}
@@ -1982,7 +2776,7 @@ fn backup_existing_regular_file(src: &Path, backup_dest: &Path) -> Result<bool> 
     let Ok(meta) = std::fs::symlink_metadata(src) else {
         return Ok(false);
     };
-    if meta.file_type().is_symlink() {
+    if metadata_is_symlink_or_reparse(&meta) {
         bail!(
             "refusing to back up symlinked model file at {}",
             src.display()
@@ -1993,13 +2787,13 @@ fn backup_existing_regular_file(src: &Path, backup_dest: &Path) -> Result<bool> 
     }
     match std::fs::symlink_metadata(backup_dest) {
         Ok(bmeta) => {
-            if bmeta.file_type().is_symlink() || !bmeta.file_type().is_file() {
+            if metadata_is_symlink_or_reparse(&bmeta) || !bmeta.file_type().is_file() {
                 bail!(
                     "refusing to overwrite symlinked or non-regular backup target at {}",
                     backup_dest.display()
                 );
             }
-            let _ = std::fs::remove_file(backup_dest);
+            let _ = crate::session::checkpoint::unlink_regular_file_nofollow(backup_dest);
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => {
@@ -2162,9 +2956,10 @@ where
     }
 }
 
-/// Download a model file to a temporary sibling file, verify byte count and
-/// SHA-256 digest **before** `replace_atomically(&partial, dest)`, and fsync the
-/// parent directory on Unix. Never follows or unlinks symlinks at `dest`.
+/// Download a model file to `<dest>.part` with cryptographically verified
+/// prefix resume metadata (`<dest>.part.meta.json`), verify byte count and full
+/// SHA-256 digest **before** `replace_atomically(&partial_path, dest)`, and
+/// fsync the parent directory on Unix. Never follows or unlinks symlinks.
 pub async fn download_verified_model_file(
     dir: &Path,
     dest: &Path,
@@ -2172,6 +2967,59 @@ pub async fn download_verified_model_file(
 ) -> Result<()> {
     download_verified_model_file_with_backup(dir, dest, spec, None).await?;
     Ok(())
+}
+
+/// Cooperative pause/resume variant of [`download_verified_model_file`] returning
+/// structured [`ModelDownloadOutcome`] (`Completed` vs `Paused`) (`P1.2`).
+pub async fn download_verified_model_file_with_control(
+    spec: &VerifiedDownloadSpec,
+    dest: &Path,
+    disk_reserve_mb: Option<u64>,
+    control: Option<&DownloadControl>,
+) -> Result<ModelDownloadOutcome> {
+    let Some(raw_parent) = dest.parent() else {
+        bail!(
+            "refusing unsafe model destination `{}` without parent directory",
+            dest.display()
+        );
+    };
+    let (dir, normalized_dest) = if raw_parent.as_os_str().is_empty() {
+        let dot = Path::new(".");
+        (dot, dot.join(dest))
+    } else {
+        (raw_parent, dest.to_path_buf())
+    };
+    if let Some(sim_mb) = spec.simulated_free_disk_mb {
+        let reserve_for_sim = disk_reserve_mb.unwrap_or(GUIDE_MIN_FREE_DISK_RESERVE_MB);
+        if reserve_for_sim > 0 {
+            check_download_custom_disk_reserve_with_provenance(
+                &spec.id,
+                spec.expected_size_bytes.unwrap_or(0),
+                false,
+                reserve_for_sim,
+                sim_mb,
+                false,
+                true,
+            )?;
+        }
+        bail!(
+            "simulated_inputs_require_dry_run: refusing live model download for `{}` with simulated_free_disk_mb",
+            spec.id
+        );
+    }
+    let control_scope = ProductionDownloadControlScope::enter(control);
+    let (outcome, _) = download_verified_model_file_core_with_disk_probe(
+        dir,
+        &normalized_dest,
+        spec,
+        None,
+        disk_reserve_mb,
+        Some(control_scope.control()),
+        DISK_RESERVE_REPROBE_INTERVAL_BYTES,
+        detect_available_disk_bytes_measured,
+    )
+    .await?;
+    Ok(outcome)
 }
 
 /// Variant of [`download_verified_model_file`] that optionally snapshots any
@@ -2214,23 +3062,56 @@ pub(crate) async fn download_verified_model_file_with_disk_probe<F>(
     spec: &VerifiedDownloadSpec,
     backup_dest: Option<&Path>,
     reprobe_interval_bytes: u64,
-    mut disk_probe: F,
+    disk_probe: F,
 ) -> Result<bool>
+where
+    F: FnMut(&Path) -> (u64, bool),
+{
+    let control_scope = ProductionDownloadControlScope::enter(None);
+    let (outcome, backed_up) = download_verified_model_file_core_with_disk_probe(
+        dir,
+        dest,
+        spec,
+        backup_dest,
+        None,
+        Some(control_scope.control()),
+        reprobe_interval_bytes,
+        disk_probe,
+    )
+    .await?;
+    match outcome {
+        ModelDownloadOutcome::Completed { .. } => Ok(backed_up),
+        ModelDownloadOutcome::Paused {
+            partial_path,
+            meta_path,
+            persisted_bytes,
+            expected_bytes,
+        } => Err(DownloadPausedError {
+            partial_path,
+            meta_path,
+            persisted_bytes,
+            expected_bytes,
+        }
+        .into()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_verified_model_file_core_with_disk_probe<F>(
+    dir: &Path,
+    dest: &Path,
+    spec: &VerifiedDownloadSpec,
+    backup_dest: Option<&Path>,
+    disk_reserve_mb: Option<u64>,
+    control: Option<&DownloadControl>,
+    reprobe_interval_bytes: u64,
+    mut disk_probe: F,
+) -> Result<(ModelDownloadOutcome, bool)>
 where
     F: FnMut(&Path) -> (u64, bool),
 {
     use futures::StreamExt;
     use std::io::IsTerminal;
-
-    if (crate::boot::offline_fallback::env_flag_truthy("SELFWARE_OFFLINE")
-        || crate::boot::hf_hub::is_hf_offline_env())
-        && !(cfg!(test) && crate::boot::offline_fallback::is_offline_loopback_url(&spec.url))
-    {
-        bail!(
-            "Refusing outbound model download for `{}` while offline mode (`SELFWARE_OFFLINE` / `HF_HUB_OFFLINE`) is active.",
-            spec.id
-        );
-    }
 
     let clean_file_name = crate::boot::hf_hub::validate_safe_gguf_filename(&spec.file_name)?;
     if dest.parent() != Some(dir)
@@ -2250,6 +3131,7 @@ where
                 dir.display()
             );
         }
+        validate_safe_host_target_path(bak)?;
     }
     if !is_valid_sha256_hex(&spec.expected_sha256) {
         bail!(
@@ -2257,6 +3139,7 @@ where
             spec.id
         );
     }
+    let expected_sha_lower = spec.expected_sha256.trim().to_ascii_lowercase();
     let trimmed_url = spec.url.trim();
     if crate::boot::chat::url_has_embedded_credentials(trimmed_url) {
         bail!(
@@ -2264,21 +3147,253 @@ where
             spec.id
         );
     }
-    if let Ok(meta) = std::fs::symlink_metadata(dest) {
-        if meta.file_type().is_symlink() {
-            bail!(
-                "refusing symlinked model target at {} — remove the symlink manually and retry",
-                dest.display()
-            );
+    let is_https_url = trimmed_url.to_ascii_lowercase().starts_with("https://");
+    let is_local_url = crate::config::is_local_endpoint(trimmed_url);
+    if !is_https_url && !is_local_url {
+        bail!(
+            "refusing insecure non-HTTPS remote model download URL for `{}`",
+            spec.id
+        );
+    }
+
+    let partial_path = partial_download_path(dest);
+    let meta_path = partial_download_meta_path(dest);
+
+    // Fail-closed path & symlink/reparse validation on `dir`, `dest`, `<dest>.part`,
+    // and `<dest>.part.meta.json` BEFORE creating directories or touching disk.
+    validate_safe_host_target_path(dir)?;
+    ensure_regular_file_or_not_found_nofollow(dest, "model target")?;
+    ensure_regular_file_or_not_found_nofollow(&partial_path, "partial model file")?;
+    ensure_regular_file_or_not_found_nofollow(&meta_path, "partial download metadata")?;
+
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let dir_meta = std::fs::symlink_metadata(dir)
+        .with_context(|| format!("inspecting model directory {}", dir.display()))?;
+    if metadata_is_symlink_or_reparse(&dir_meta) || !dir_meta.file_type().is_dir() {
+        bail!(
+            "refusing symlinked or non-directory model parent `{}`",
+            dir.display()
+        );
+    }
+
+    let dest_meta = ensure_regular_file_or_not_found_nofollow(dest, "model target")?;
+    let partial_meta =
+        ensure_regular_file_or_not_found_nofollow(&partial_path, "partial model file")?;
+    let sidecar_meta =
+        ensure_regular_file_or_not_found_nofollow(&meta_path, "partial download metadata")?;
+
+    if let Some(ctrl) = control {
+        ctrl.downloaded_bytes
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        ctrl.resumed_from_bytes
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        if ctrl.is_cancel_requested() {
+            if ctrl.discard_partial_on_cancel {
+                let _ = unlink_if_exists_regular_nofollow(&partial_path, "partial model file");
+                let _ = unlink_if_exists_regular_nofollow(&meta_path, "partial download metadata");
+            }
+            bail!("model download cancelled for `{}`", spec.id);
         }
     }
 
-    validate_safe_host_target_path(dir)?;
-    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let spec_expected_bytes = spec.expected_size_bytes.filter(|&n| n > 0);
-    let enforce_full_reserve = spec.enforce_disk_reserve || spec.id != SHIPPED_BOOT_MODEL_ID;
-    // Run an immediate pre-flight reserve check before opening any network socket.
-    if enforce_full_reserve || spec_expected_bytes.is_none() {
+    let tui_active = stdout_progress_suppressed();
+
+    // Fast path 0: `dest` already exists (`backup_dest.is_none()`) and passes full SHA-256 & size check.
+    if backup_dest.is_none() {
+        if let Some(ref dmeta) = dest_meta {
+            let dlen = dmeta.len();
+            if dlen > 0 && spec_expected_bytes.is_none_or(|exp| dlen == exp) {
+                if let Ok(existing_sha) = sha256_file(dest) {
+                    if existing_sha.eq_ignore_ascii_case(&expected_sha_lower) {
+                        unlink_if_exists_regular_nofollow(&partial_path, "partial model file")?;
+                        unlink_if_exists_regular_nofollow(&meta_path, "partial download metadata")?;
+                        if let Some(ctrl) = control {
+                            ctrl.record_progress(dlen, Some(dlen));
+                        }
+                        return Ok((
+                            ModelDownloadOutcome::Completed {
+                                path: dest.to_path_buf(),
+                                total_bytes: dlen,
+                                resumed_from_bytes: 0,
+                                sha256: existing_sha.to_ascii_lowercase(),
+                                from_cache: true,
+                            },
+                            false,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    // Inspect any existing `<dest>.part` + `<dest>.part.meta.json` and cryptographically
+    // verify `prefix_sha256` against actual on-disk bytes `0..existing_len`.
+    let mut resume_offset: u64 = 0;
+    let mut resume_meta: Option<PartialDownloadMetadata> = None;
+    let mut seeded_hasher: Option<Sha256> = None;
+
+    if let Some(pmeta) = partial_meta {
+        let existing_len = pmeta.len();
+        let verified_state: Option<(PartialDownloadMetadata, String, Sha256)> =
+            if existing_len > 0 && sidecar_meta.is_some() {
+                match (
+                    read_partial_download_metadata_nofollow(&meta_path),
+                    hash_regular_file_nofollow(&partial_path),
+                ) {
+                    (Ok(meta), Ok((hashed_len, actual_prefix_sha, hasher_state)))
+                        if meta.schema_version == PARTIAL_DOWNLOAD_META_SCHEMA_VERSION
+                            && meta.file_name == clean_file_name
+                            && is_valid_sha256_hex(&meta.expected_sha256)
+                            && meta
+                                .expected_sha256
+                                .eq_ignore_ascii_case(&expected_sha_lower)
+                            && meta.persisted_bytes == existing_len
+                            && hashed_len == existing_len
+                            && is_valid_sha256_hex(&meta.prefix_sha256)
+                            && actual_prefix_sha.eq_ignore_ascii_case(&meta.prefix_sha256)
+                            && spec_expected_bytes.is_none_or(|exp| {
+                                existing_len <= exp
+                                    && meta.expected_size_bytes.is_none_or(|mexp| mexp == exp)
+                            }) =>
+                    {
+                        Some((meta, actual_prefix_sha, hasher_state))
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+
+        match verified_state {
+            Some((meta, actual_prefix_sha, hasher_state)) => {
+                // Fast path 1: `<dest>.part` already holds 100% of `spec.expected_size_bytes`!
+                if spec_expected_bytes == Some(existing_len) {
+                    if actual_prefix_sha.eq_ignore_ascii_case(&expected_sha_lower) {
+                        let backed_up = if let Some(bak) = backup_dest {
+                            backup_existing_regular_file(dest, bak)?
+                        } else {
+                            false
+                        };
+                        crate::session::checkpoint::replace_atomically(&partial_path, dest)
+                            .with_context(|| format!("moving {} into place", dest.display()))?;
+                        unlink_if_exists_regular_nofollow(&meta_path, "partial download metadata")?;
+                        sync_parent_dir_unix(dest);
+                        if let Some(ctrl) = control {
+                            ctrl.resumed_from_bytes
+                                .store(existing_len, std::sync::atomic::Ordering::SeqCst);
+                            ctrl.record_progress(existing_len, Some(existing_len));
+                        }
+                        if !tui_active {
+                            println!(
+                                "  [PASS] Verified SHA256 & promoted completed partial {} ({:.1} MiB)",
+                                spec.file_name,
+                                existing_len as f64 / (1024.0 * 1024.0)
+                            );
+                        }
+                        return Ok((
+                            ModelDownloadOutcome::Completed {
+                                path: dest.to_path_buf(),
+                                total_bytes: existing_len,
+                                resumed_from_bytes: existing_len,
+                                sha256: actual_prefix_sha.to_ascii_lowercase(),
+                                from_cache: true,
+                            },
+                            backed_up,
+                        ));
+                    } else {
+                        // 100% byte count reached in `.part`, but full SHA-256 mismatches pinned digest:
+                        // discard invalid `.part` + `.part.meta.json` and download fresh from byte 0.
+                        unlink_if_exists_regular_nofollow(&partial_path, "partial model file")?;
+                        unlink_if_exists_regular_nofollow(&meta_path, "partial download metadata")?;
+                    }
+                } else {
+                    resume_offset = existing_len;
+                    resume_meta = Some(meta);
+                    seeded_hasher = Some(hasher_state);
+                }
+            }
+            None => {
+                // Tampered, truncated, missing sidecar, or belongs to a different model SHA-256:
+                // discard cleanly and start fresh from byte 0.
+                unlink_if_exists_regular_nofollow(&partial_path, "partial model file")?;
+                unlink_if_exists_regular_nofollow(&meta_path, "partial download metadata")?;
+            }
+        }
+    } else if sidecar_meta.is_some() {
+        // Orphan `<dest>.part.meta.json` with no `<dest>.part`: remove orphan sidecar.
+        unlink_if_exists_regular_nofollow(&meta_path, "partial download metadata")?;
+    }
+
+    // Check pre-requested cooperative pause before opening network sockets.
+    if let Some(ctrl) = control {
+        if ctrl.is_pause_requested() {
+            if resume_offset == 0 {
+                let f = open_partial_file_for_write_nofollow(&partial_path, 0)?;
+                f.sync_all()?;
+                drop(f);
+                let empty_sha = format!("{:x}", Sha256::digest(b""));
+                let meta = PartialDownloadMetadata {
+                    schema_version: PARTIAL_DOWNLOAD_META_SCHEMA_VERSION,
+                    url: trimmed_url.to_string(),
+                    file_name: clean_file_name,
+                    expected_sha256: expected_sha_lower,
+                    expected_size_bytes: spec_expected_bytes,
+                    etag: None,
+                    last_modified: None,
+                    persisted_bytes: 0,
+                    prefix_sha256: empty_sha,
+                };
+                write_partial_download_metadata_nofollow(&meta_path, &meta)?;
+            } else {
+                ctrl.resumed_from_bytes
+                    .store(resume_offset, std::sync::atomic::Ordering::SeqCst);
+                ctrl.downloaded_bytes
+                    .store(resume_offset, std::sync::atomic::Ordering::SeqCst);
+            }
+            return Ok((
+                ModelDownloadOutcome::Paused {
+                    partial_path,
+                    meta_path,
+                    persisted_bytes: resume_offset,
+                    expected_bytes: spec_expected_bytes,
+                },
+                false,
+            ));
+        }
+    }
+
+    if (crate::boot::offline_fallback::is_process_offline_mode()
+        || crate::boot::offline_fallback::env_flag_truthy("SELFWARE_OFFLINE")
+        || crate::boot::hf_hub::is_hf_offline_env())
+        && !(cfg!(test) && crate::boot::offline_fallback::is_offline_loopback_url(trimmed_url))
+    {
+        return Err(crate::boot::offline_fallback::offline_egress_blocked_error(
+            "boot_model_download",
+            trimmed_url,
+            format!(
+                "Refusing outbound model download for `{}` while offline mode (`--offline` / `SELFWARE_OFFLINE` / `HF_HUB_OFFLINE`) is active.",
+                spec.id
+            ),
+        ));
+    }
+
+    let default_enforce_reserve = spec.enforce_disk_reserve || spec.id != SHIPPED_BOOT_MODEL_ID;
+    let preflight_reserve_mb: Option<u64> = match disk_reserve_mb {
+        Some(0) => None,
+        Some(mb) => Some(mb),
+        None => {
+            if default_enforce_reserve || spec_expected_bytes.is_none() {
+                Some(GUIDE_MIN_FREE_DISK_RESERVE_MB)
+            } else {
+                None
+            }
+        }
+    };
+    if let Some(req_reserve_mb) = preflight_reserve_mb {
+        let remaining_preflight_bytes = spec_expected_bytes
+            .map(|exp| exp.saturating_sub(resume_offset))
+            .unwrap_or(0);
         let (avail_disk_mb, disk_measured, disk_simulated) = match spec.simulated_free_disk_mb {
             Some(sim) => (sim, false, true),
             None => {
@@ -2286,10 +3401,11 @@ where
                 (avail_bytes / (1024 * 1024), measured, false)
             }
         };
-        check_download_disk_reserve_with_provenance(
+        check_download_custom_disk_reserve_with_provenance(
             &spec.id,
-            spec_expected_bytes.unwrap_or(0),
+            remaining_preflight_bytes,
             false,
+            req_reserve_mb,
             avail_disk_mb,
             disk_measured,
             disk_simulated,
@@ -2300,48 +3416,134 @@ where
         .connect_timeout(Duration::from_secs(10))
         .read_timeout(Duration::from_secs(60))
         .timeout(Duration::from_secs(3600));
-    if trimmed_url.to_ascii_lowercase().starts_with("https://") {
+    if is_https_url {
         builder = builder.https_only(true);
-    } else if crate::config::is_local_endpoint(trimmed_url) {
-        builder = builder.no_proxy();
     } else {
-        bail!(
-            "refusing insecure non-HTTPS remote model download URL for `{}`",
-            spec.id
-        );
+        builder = builder.no_proxy();
     }
     let client = builder.build()?;
-    let mut req = client.get(trimmed_url);
-    if let Some(token) = hf_auth_token_for_url(trimmed_url) {
-        req = req.bearer_auth(token);
-    }
-    let resp = req.send().await.context("starting model download")?;
-    if !resp.status().is_success() {
-        bail!("model download returned HTTP {}", resp.status());
-    }
-    let raw_content_len = resp.content_length();
-    if let (Some(expected_sz), Some(content_len)) = (spec_expected_bytes, raw_content_len) {
-        if content_len != expected_sz {
-            bail!(
-                "model download reported unexpected Content-Length {} (expected {} bytes)",
-                content_len,
-                expected_sz
+
+    // Issue HTTP GET (with `Range: bytes=<offset>-` and optional `If-Range: <etag>` when
+    // resuming a verified partial prefix, retrying once from byte 0 on HTTP 416).
+    let mut attempt_with_range = resume_offset > 0;
+    let (resp, active_resume_offset, effective_expected_bytes, resp_etag, resp_last_modified) = loop {
+        let mut req = client.get(trimmed_url);
+        if let Some(token) = hf_auth_token_for_url(trimmed_url) {
+            req = req.bearer_auth(token);
+        }
+        if attempt_with_range && resume_offset > 0 {
+            req = req.header(reqwest::header::RANGE, format!("bytes={resume_offset}-"));
+            if let Some(etag) = resume_meta
+                .as_ref()
+                .and_then(|m| m.etag.as_deref())
+                .filter(|e| is_valid_if_range_etag(e))
+            {
+                req = req.header(reqwest::header::IF_RANGE, etag);
+            }
+        }
+
+        let resp = req.send().await.context("starting model download")?;
+        let status = resp.status();
+        let resp_etag = resp
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let resp_last_modified = resp
+            .headers()
+            .get(reqwest::header::LAST_MODIFIED)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && attempt_with_range {
+            // Case C (`416 Range Not Satisfiable`): remove stale `.part` + `.part.meta.json`
+            // and retry once cleanly without `Range` from byte 0.
+            unlink_if_exists_regular_nofollow(&partial_path, "partial model file")?;
+            unlink_if_exists_regular_nofollow(&meta_path, "partial download metadata")?;
+            resume_offset = 0;
+            resume_meta = None;
+            seeded_hasher = None;
+            attempt_with_range = false;
+            continue;
+        }
+
+        if status == reqwest::StatusCode::PARTIAL_CONTENT {
+            if !attempt_with_range || resume_offset == 0 {
+                bail!(
+                        "model download returned unsolicited HTTP 206 Partial Content without Range request"
+                    );
+            }
+            // Case A (`206 Partial Content`): strictly validate `Content-Range` before opening
+            // `<dest>.part` for writing so a malformed 206 never corrupts `<dest>.part` or `dest`.
+            let content_range_hdr = resp
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok());
+            let raw_content_len = resp.content_length();
+            let (_start, end, parsed_total) = parse_and_validate_http_206_content_range(
+                content_range_hdr,
+                resume_offset,
+                spec_expected_bytes,
+                raw_content_len,
+            )?;
+            let eff_expected = spec_expected_bytes
+                .or(parsed_total)
+                .or_else(|| end.checked_add(1));
+            break (
+                resp,
+                resume_offset,
+                eff_expected,
+                resp_etag.or_else(|| resume_meta.as_ref().and_then(|m| m.etag.clone())),
+                resp_last_modified
+                    .or_else(|| resume_meta.as_ref().and_then(|m| m.last_modified.clone())),
             );
         }
-    }
-    let effective_expected_bytes =
-        spec_expected_bytes.or_else(|| raw_content_len.filter(|&n| n > 0));
-    let reserve_bytes = if enforce_full_reserve || effective_expected_bytes.is_none() {
-        GUIDE_MIN_FREE_DISK_RESERVE_MB * 1024 * 1024
-    } else {
-        0
+
+        if status == reqwest::StatusCode::OK {
+            // Case B (`200 OK` — fresh request, or server ignored `Range` / `If-Range` expired):
+            // validate full Content-Length and reset offset to 0 (truncating `.part` on open).
+            let raw_content_len = resp.content_length();
+            if let (Some(expected_sz), Some(content_len)) = (spec_expected_bytes, raw_content_len) {
+                if content_len != expected_sz {
+                    bail!(
+                        "model download reported unexpected Content-Length {} (expected {} bytes)",
+                        content_len,
+                        expected_sz
+                    );
+                }
+            }
+            if resume_offset > 0 {
+                unlink_if_exists_regular_nofollow(&meta_path, "partial download metadata")?;
+            }
+            seeded_hasher = None;
+            let eff_expected = spec_expected_bytes.or_else(|| raw_content_len.filter(|&n| n > 0));
+            break (resp, 0, eff_expected, resp_etag, resp_last_modified);
+        }
+
+        bail!("model download returned HTTP {}", status);
     };
+
+    let stream_reserve_mb: u64 = match disk_reserve_mb {
+        Some(mb) => mb,
+        None => {
+            if default_enforce_reserve || effective_expected_bytes.is_none() {
+                GUIDE_MIN_FREE_DISK_RESERVE_MB
+            } else {
+                0
+            }
+        }
+    };
+    let reserve_bytes = stream_reserve_mb.saturating_mul(1024 * 1024);
+    let remaining_expected_bytes =
+        effective_expected_bytes.map(|tot| tot.saturating_sub(active_resume_offset));
     let mut disk_guard = if reserve_bytes > 0 {
         Some(StreamingDiskReserveGuard::new(
             &spec.id,
             dir,
             reserve_bytes,
-            effective_expected_bytes,
+            remaining_expected_bytes,
             spec.simulated_free_disk_mb,
             reprobe_interval_bytes,
             disk_probe,
@@ -2350,10 +3552,21 @@ where
         None
     };
 
-    let (partial, mut file) = crate::session::checkpoint::create_atomic_temp_file(dest, 0o600)
-        .with_context(|| format!("creating a temporary model beside {}", dest.display()))?;
-    let mut temp_guard = TempFileGuard::new(partial.clone());
-    let tui_active = stdout_progress_suppressed();
+    let mut file = open_partial_file_for_write_nofollow(&partial_path, active_resume_offset)?;
+    let mut cleanup_guard =
+        PartialDownloadCleanupGuard::new(vec![partial_path.clone(), meta_path.clone()]);
+    let mut stream_hasher = match seeded_hasher {
+        Some(h) if active_resume_offset > 0 => h,
+        _ => Sha256::new(),
+    };
+
+    if let Some(ctrl) = control {
+        ctrl.resumed_from_bytes
+            .store(active_resume_offset, std::sync::atomic::Ordering::SeqCst);
+        ctrl.downloaded_bytes
+            .store(active_resume_offset, std::sync::atomic::Ordering::SeqCst);
+    }
+
     let is_tty = !tui_active && std::io::stdout().is_terminal();
     let start_instant = std::time::Instant::now();
     let total_for_progress = effective_expected_bytes.unwrap_or(0);
@@ -2364,18 +3577,199 @@ where
     };
     let max_bytes = effective_expected_bytes.unwrap_or(128 * 1024 * 1024 * 1024);
 
-    let download_result = async {
-        let mut stream = resp.bytes_stream();
-        let mut downloaded: u64 = 0;
-        let mut next_report: u64 = step_bytes;
-        let mut last_tty_update = std::time::Instant::now();
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.context("model download stream")?;
-            downloaded = check_download_progress(downloaded, chunk.len(), max_bytes)?;
+    enum StreamExit {
+        Completed(u64),
+        Paused(u64),
+    }
+
+    enum NextStreamItem<T> {
+        Chunk(T),
+        Interrupted,
+        Eof,
+    }
+
+    let mut downloaded: u64 = active_resume_offset;
+    let mut session_bytes_written: u64 = 0;
+    let mut next_report: u64 = active_resume_offset.saturating_add(step_bytes);
+    let mut last_tty_update = std::time::Instant::now();
+    let mut stream = resp.bytes_stream();
+
+    let stream_outcome: Result<StreamExit> = async {
+        loop {
+            let next_item = if let Some(ctrl) = control {
+                let notified = ctrl.notify.notified();
+                if ctrl.is_cancel_requested() || ctrl.is_pause_requested() {
+                    NextStreamItem::Interrupted
+                } else {
+                    tokio::select! {
+                        biased;
+                        _ = async {
+                            tokio::pin!(notified);
+                            loop {
+                                tokio::select! {
+                                    _ = &mut notified => break,
+                                    _ = tokio::time::sleep(Duration::from_millis(50)) => {
+                                        if ctrl.is_cancel_requested() || ctrl.is_pause_requested() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        } => NextStreamItem::Interrupted,
+                        maybe_chunk = stream.next() => match maybe_chunk {
+                            Some(res) => NextStreamItem::Chunk(res),
+                            None => NextStreamItem::Eof,
+                        },
+                    }
+                }
+            } else {
+                match stream.next().await {
+                    Some(res) => NextStreamItem::Chunk(res),
+                    None => NextStreamItem::Eof,
+                }
+            };
+
+            let chunk_res = match next_item {
+                NextStreamItem::Eof => break,
+                NextStreamItem::Interrupted => {
+                    if let Some(ctrl) = control {
+                        if ctrl.is_cancel_requested() {
+                            if !ctrl.discard_partial_on_cancel && downloaded > 0 {
+                                let _ = file.set_len(downloaded);
+                                let _ = file.sync_all();
+                                let prefix_sha = format!("{:x}", stream_hasher.clone().finalize());
+                                let meta = PartialDownloadMetadata {
+                                    schema_version: PARTIAL_DOWNLOAD_META_SCHEMA_VERSION,
+                                    url: trimmed_url.to_string(),
+                                    file_name: clean_file_name.clone(),
+                                    expected_sha256: expected_sha_lower.clone(),
+                                    expected_size_bytes: effective_expected_bytes,
+                                    etag: resp_etag.clone(),
+                                    last_modified: resp_last_modified.clone(),
+                                    persisted_bytes: downloaded,
+                                    prefix_sha256: prefix_sha,
+                                };
+                                if write_partial_download_metadata_nofollow(&meta_path, &meta)
+                                    .is_ok()
+                                {
+                                    cleanup_guard.disarm();
+                                }
+                            }
+                            bail!("model download cancelled for `{}`", spec.id);
+                        }
+                        if ctrl.is_pause_requested() {
+                            return Ok(StreamExit::Paused(downloaded));
+                        }
+                    }
+                    continue;
+                }
+                NextStreamItem::Chunk(res) => {
+                    if let Some(ctrl) = control {
+                        if ctrl.is_cancel_requested() {
+                            if !ctrl.discard_partial_on_cancel && downloaded > 0 {
+                                let _ = file.set_len(downloaded);
+                                let _ = file.sync_all();
+                                let prefix_sha = format!("{:x}", stream_hasher.clone().finalize());
+                                let meta = PartialDownloadMetadata {
+                                    schema_version: PARTIAL_DOWNLOAD_META_SCHEMA_VERSION,
+                                    url: trimmed_url.to_string(),
+                                    file_name: clean_file_name.clone(),
+                                    expected_sha256: expected_sha_lower.clone(),
+                                    expected_size_bytes: effective_expected_bytes,
+                                    etag: resp_etag.clone(),
+                                    last_modified: resp_last_modified.clone(),
+                                    persisted_bytes: downloaded,
+                                    prefix_sha256: prefix_sha,
+                                };
+                                if write_partial_download_metadata_nofollow(&meta_path, &meta)
+                                    .is_ok()
+                                {
+                                    cleanup_guard.disarm();
+                                }
+                            }
+                            bail!("model download cancelled for `{}`", spec.id);
+                        }
+                        if ctrl.is_pause_requested() {
+                            return Ok(StreamExit::Paused(downloaded));
+                        }
+                    }
+                    res
+                }
+            };
+
+            let chunk = match chunk_res {
+                Ok(bytes) => bytes,
+                Err(net_err) => {
+                    let base_err = anyhow::Error::new(net_err).context("model download stream");
+                    if downloaded > 0 {
+                        let _ = file.set_len(downloaded);
+                        let _ = file.sync_all();
+                        let prefix_sha = format!("{:x}", stream_hasher.clone().finalize());
+                        let meta = PartialDownloadMetadata {
+                            schema_version: PARTIAL_DOWNLOAD_META_SCHEMA_VERSION,
+                            url: trimmed_url.to_string(),
+                            file_name: clean_file_name.clone(),
+                            expected_sha256: expected_sha_lower.clone(),
+                            expected_size_bytes: effective_expected_bytes,
+                            etag: resp_etag.clone(),
+                            last_modified: resp_last_modified.clone(),
+                            persisted_bytes: downloaded,
+                            prefix_sha256: prefix_sha,
+                        };
+                        if write_partial_download_metadata_nofollow(&meta_path, &meta).is_ok() {
+                            cleanup_guard.disarm();
+                            return Err(base_err.context(format!(
+                                "partial download saved ({downloaded} bytes); re-run to resume"
+                            )));
+                        }
+                    }
+                    return Err(base_err);
+                }
+            };
+
+            let next_downloaded = check_download_progress(downloaded, chunk.len(), max_bytes)?;
             if let Some(ref mut dg) = disk_guard {
                 dg.before_write(chunk.len())?;
             }
             file.write_all(&chunk)?;
+            stream_hasher.update(&chunk);
+            downloaded = next_downloaded;
+            session_bytes_written = session_bytes_written.saturating_add(chunk.len() as u64);
+
+            if let Some(ctrl) = control {
+                ctrl.record_progress(downloaded, effective_expected_bytes);
+                if ctrl.is_cancel_requested() {
+                    if !ctrl.discard_partial_on_cancel && downloaded > 0 {
+                        let _ = file.sync_all();
+                        let prefix_sha = format!("{:x}", stream_hasher.clone().finalize());
+                        let meta = PartialDownloadMetadata {
+                            schema_version: PARTIAL_DOWNLOAD_META_SCHEMA_VERSION,
+                            url: trimmed_url.to_string(),
+                            file_name: clean_file_name.clone(),
+                            expected_sha256: expected_sha_lower.clone(),
+                            expected_size_bytes: effective_expected_bytes,
+                            etag: resp_etag.clone(),
+                            last_modified: resp_last_modified.clone(),
+                            persisted_bytes: downloaded,
+                            prefix_sha256: prefix_sha,
+                        };
+                        if write_partial_download_metadata_nofollow(&meta_path, &meta).is_ok() {
+                            cleanup_guard.disarm();
+                        }
+                    }
+                    bail!("model download cancelled for `{}`", spec.id);
+                }
+                if ctrl.is_pause_requested() {
+                    // If this chunk already completed the entire expected download, finish promotion
+                    // cleanly rather than leaving a 100%-complete download in Paused state.
+                    let already_finished_all =
+                        effective_expected_bytes.is_some_and(|exp| downloaded == exp);
+                    if !already_finished_all {
+                        return Ok(StreamExit::Paused(downloaded));
+                    }
+                }
+            }
+
             if total_for_progress > 0 {
                 let elapsed = start_instant.elapsed().as_secs_f64();
                 if is_tty {
@@ -2384,7 +3778,12 @@ where
                     {
                         print!(
                             "\r{}",
-                            format_download_progress_bar(downloaded, total_for_progress, elapsed)
+                            format_resumed_download_progress_bar(
+                                downloaded,
+                                active_resume_offset,
+                                total_for_progress,
+                                elapsed,
+                            )
                         );
                         let _ = std::io::stdout().flush();
                         last_tty_update = std::time::Instant::now();
@@ -2394,7 +3793,12 @@ where
                 {
                     println!(
                         "{}",
-                        format_download_progress_bar(downloaded, total_for_progress, elapsed)
+                        format_resumed_download_progress_bar(
+                            downloaded,
+                            active_resume_offset,
+                            total_for_progress,
+                            elapsed,
+                        )
                     );
                     next_report = downloaded.saturating_add(step_bytes);
                 }
@@ -2403,50 +3807,104 @@ where
         if is_tty && total_for_progress > 0 {
             println!();
         }
-        if downloaded == 0 {
+        if downloaded == 0 || session_bytes_written == 0 {
             bail!("model download produced an empty 0-byte stream; refusing partial/empty weights");
         }
         if let Some(expected_sz) = effective_expected_bytes {
             check_download_complete(downloaded, expected_sz)?;
         }
-        file.sync_all()?;
-        Ok::<u64, anyhow::Error>(downloaded)
+        Ok(StreamExit::Completed(downloaded))
     }
     .await;
-    drop(file);
-    let downloaded_bytes = download_result?;
 
-    // Rule 5: Verify SHA-256 on `&partial` BEFORE `replace_atomically(&partial, dest)`.
-    // `temp_guard` stays armed so any mismatch deletes `&partial` and leaves `dest` untouched.
-    let actual_sha = sha256_file(&partial)?;
-    if !actual_sha.eq_ignore_ascii_case(&spec.expected_sha256) {
-        bail!(
-            "downloaded model `{}` failed sha256 verification (expected {}, got {}) — preserving existing destination and removing partial temp file",
-            spec.file_name,
-            spec.expected_sha256,
-            actual_sha
-        );
+    match stream_outcome? {
+        StreamExit::Paused(persisted_bytes) => {
+            file.sync_all()
+                .with_context(|| format!("syncing paused partial {}", partial_path.display()))?;
+            drop(file);
+            let prefix_sha = format!("{:x}", stream_hasher.finalize());
+            let meta = PartialDownloadMetadata {
+                schema_version: PARTIAL_DOWNLOAD_META_SCHEMA_VERSION,
+                url: trimmed_url.to_string(),
+                file_name: clean_file_name,
+                expected_sha256: expected_sha_lower,
+                expected_size_bytes: effective_expected_bytes,
+                etag: resp_etag,
+                last_modified: resp_last_modified,
+                persisted_bytes,
+                prefix_sha256: prefix_sha,
+            };
+            write_partial_download_metadata_nofollow(&meta_path, &meta)?;
+            cleanup_guard.disarm();
+            sync_parent_dir_unix(&partial_path);
+            Ok((
+                ModelDownloadOutcome::Paused {
+                    partial_path,
+                    meta_path,
+                    persisted_bytes,
+                    expected_bytes: effective_expected_bytes,
+                },
+                false,
+            ))
+        }
+        StreamExit::Completed(downloaded_bytes) => {
+            file.sync_all()
+                .with_context(|| format!("syncing completed partial {}", partial_path.display()))?;
+            drop(file);
+
+            // Rule 5: Verify full-file SHA-256 on `&partial_path` BEFORE `replace_atomically`.
+            // `cleanup_guard` stays armed so any mismatch deletes BOTH `<dest>.part` and
+            // `<dest>.part.meta.json` and leaves `dest` untouched.
+            let actual_sha = sha256_file(&partial_path)?;
+            if !actual_sha.eq_ignore_ascii_case(&expected_sha_lower) {
+                bail!(
+                    "downloaded model `{}` failed sha256 verification (expected {}, got {}) — preserving existing destination and removing partial temp file",
+                    spec.file_name,
+                    spec.expected_sha256,
+                    actual_sha
+                );
+            }
+
+            let backed_up = if let Some(bak) = backup_dest {
+                backup_existing_regular_file(dest, bak)?
+            } else {
+                false
+            };
+
+            crate::session::checkpoint::replace_atomically(&partial_path, dest)
+                .with_context(|| format!("moving {} into place", dest.display()))?;
+            unlink_if_exists_regular_nofollow(&meta_path, "partial download metadata")?;
+            cleanup_guard.disarm();
+            sync_parent_dir_unix(dest);
+
+            if !tui_active {
+                if active_resume_offset > 0 {
+                    println!(
+                        "  [PASS] Verified SHA256 & installed {} ({:.1} MiB, resumed @ {:.1} MiB)",
+                        spec.file_name,
+                        downloaded_bytes as f64 / (1024.0 * 1024.0),
+                        active_resume_offset as f64 / (1024.0 * 1024.0),
+                    );
+                } else {
+                    println!(
+                        "  [PASS] Verified SHA256 & installed {} ({:.1} MiB)",
+                        spec.file_name,
+                        downloaded_bytes as f64 / (1024.0 * 1024.0)
+                    );
+                }
+            }
+            Ok((
+                ModelDownloadOutcome::Completed {
+                    path: dest.to_path_buf(),
+                    total_bytes: downloaded_bytes,
+                    resumed_from_bytes: active_resume_offset,
+                    sha256: actual_sha.to_ascii_lowercase(),
+                    from_cache: false,
+                },
+                backed_up,
+            ))
+        }
     }
-
-    let backed_up = if let Some(bak) = backup_dest {
-        backup_existing_regular_file(dest, bak)?
-    } else {
-        false
-    };
-
-    crate::session::checkpoint::replace_atomically(&partial, dest)
-        .with_context(|| format!("moving {} into place", dest.display()))?;
-    temp_guard.disarm();
-    sync_parent_dir_unix(dest);
-
-    if !tui_active {
-        println!(
-            "  [PASS] Verified SHA256 & installed {} ({:.1} MiB)",
-            spec.file_name,
-            downloaded_bytes as f64 / (1024.0 * 1024.0)
-        );
-    }
-    Ok(backed_up)
 }
 
 async fn download_model_spec(dir: &Path, dest: &Path, spec: &BootModelSpec) -> Result<()> {
@@ -2485,10 +3943,19 @@ pub async fn download_model_spec_with_options(
         readiness.disk_simulated = true;
         readiness.disk_ok = avail_disk_mb >= readiness.required_disk_mb;
     }
+    let remaining_preflight_bytes = if disk_simulated {
+        spec.size_bytes
+    } else {
+        spec.size_bytes.saturating_sub(resumable_partial_bytes_hint(
+            dest,
+            spec.sha256,
+            Some(spec.size_bytes),
+        ))
+    };
     if enforce_disk_reserve {
         check_download_disk_reserve_with_provenance(
             spec.id,
-            spec.size_bytes,
+            remaining_preflight_bytes,
             false,
             avail_disk_mb,
             disk_measured,
@@ -3932,7 +5399,7 @@ fn latched_degraded_boot_shutdown_slot() -> &'static std::sync::Mutex<Option<Lla
 }
 
 fn record_degraded_boot_shutdown_outcome(outcome: &LlamaShutdownOutcome) {
-    if outcome.is_clean() {
+    if !outcome.is_degraded_fault_or_leak() {
         return;
     }
     if let Ok(mut slot) = latched_degraded_boot_shutdown_slot().lock() {
@@ -5049,7 +6516,7 @@ pub(crate) fn verify_measured_gguf_budget_fits_hardware_profile(
     }
     let meta = std::fs::symlink_metadata(model_path)
         .with_context(|| format!("stat GGUF model path {}", model_path.display()))?;
-    if meta.file_type().is_symlink() {
+    if metadata_is_symlink_or_reparse(&meta) {
         bail!(
             "refusing symlinked GGUF model path at {}",
             model_path.display()
@@ -5069,10 +6536,12 @@ pub(crate) fn verify_measured_gguf_budget_fits_hardware_profile(
     }
     let pf = crate::engine::inspect_gguf_file(model_path)
         .with_context(|| format!("inspecting on-disk GGUF header {}", model_path.display()))?;
-    if pf.tensor_count == 0 {
+    if pf.tensor_count == 0 || pf.total_tensor_bytes == 0 {
         bail!(
-            "GGUF `{}` contains zero tensors and cannot be verified for live startup",
-            model_path.display()
+            "GGUF `{}` contains zero tensors (`tensor_count={}`, `total_tensor_bytes={}`) and cannot be verified for live startup",
+            model_path.display(),
+            pf.tensor_count,
+            pf.total_tensor_bytes
         );
     }
 
@@ -5117,6 +6586,12 @@ pub(crate) fn verify_measured_gguf_budget_fits_hardware_profile(
     };
     let swa_full = !pf.is_inkling2_loop();
     let budget = pf.estimate_memory_budget(effective_ctx, kv_dtype, 1, swa_full, ubatch);
+    if budget.defaults_used {
+        bail!(
+            "incomplete_gguf_kv_metadata: refusing live startup for `{alias}` ({}): GGUF header omits mandatory KV/scratch geometry (`defaults_used=true`); heuristic KV fallbacks cannot authorize live model startup",
+            model_path.display()
+        );
+    }
     if !crate::cli::engine_cmd::preflight_budget_fits_hardware(hw, &budget) {
         let kv_mib = budget.kv_cache_bytes.div_ceil(1024 * 1024);
         let weight_mib = budget.weights_bytes.div_ceil(1024 * 1024);
@@ -5735,7 +7210,7 @@ pub async fn ensure_background_boot_server_for_model_with_context_provenance(
             };
             (bin, plan.server_args, plan.extra_env, kind)
         } else {
-            let preflight = crate::engine::inspect_gguf_file(&model_path).ok();
+            let preflight = Some(crate::engine::inspect_gguf_file(&model_path)?);
             let args =
                 build_server_args_with_context(&model_path, alias, target_port, effective_ctx);
             let arg_ctx = extract_launched_context_from_args(Path::new("llama-server"), &args)?;
@@ -5861,6 +7336,20 @@ impl LlamaShutdownOutcome {
     /// post-reap via `killpg(pgid, None)` and confirmed `ESRCH` (zero survivors).
     pub const fn survivors_verified(&self) -> bool {
         matches!(self, Self::GroupVerifiedEmpty)
+    }
+
+    /// Returns `true` ONLY for genuine fault, survivor-leak, or detached-timeout
+    /// shutdown outcomes (excluding `LeaderReapedGroupUnverified` on platforms
+    /// without POSIX `killpg(pgid, 0)` so normal Windows teardowns do not poison
+    /// process-global sticky shutdown state).
+    pub const fn is_degraded_fault_or_leak(&self) -> bool {
+        matches!(
+            self,
+            Self::NativeWorkerFaulted { .. }
+                | Self::GroupSurvivorsRemain { .. }
+                | Self::NativeTimedOutDetached { .. }
+                | Self::TimedOutDetached { .. }
+        )
     }
 
     /// Machine-readable snake_case status tag naming only what was verified (`AGENTS.md` Rule 3).
@@ -6115,39 +7604,35 @@ fn terminate_and_reap_llama_child_with_counter(
     let pid = child.id();
 
     #[cfg(unix)]
-    if let Ok(raw_pgid) = i32::try_from(pid) {
-        if raw_pgid > 0 {
-            use nix::sys::signal::{killpg, Signal};
-            use nix::unistd::Pid;
-            let pg = Pid::from_raw(raw_pgid);
+    if let Some(pg) = crate::tools::process_guard::valid_child_pgid(pid) {
+        use nix::sys::signal::{killpg, Signal};
 
-            // 1. Deliver SIGTERM to `-pgid` while `child` is guaranteed unreaped
-            //    (pinning `pgid` in the OS kernel against PID recycling).
-            if let Some(counter) = killpg_counter {
-                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            }
-            let _ = killpg(pg, Signal::SIGTERM);
-
-            // 2. Poll leader exit via `waitid(WNOWAIT)` (never reaping yet!) during a
-            //    brief grace window so `llama-server` can flush/exit cleanly.
-            let grace = (timeout / 4).min(Duration::from_millis(150));
-            let grace_deadline = (std::time::Instant::now() + grace).min(deadline);
-            while std::time::Instant::now() < grace_deadline {
-                if peek_child_exited_without_reap(pid) {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-
-            // 3. Escalate SIGKILL to `-pgid` BEFORE reaping `child`, so even if
-            //    the leader already exited early (zombie) while a forked background
-            //    grandchild ignored SIGTERM, the kernel delivers uncatchable SIGKILL
-            //    to every surviving member of `pgid` while `pgid` is still pinned!
-            if let Some(counter) = killpg_counter {
-                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            }
-            let _ = killpg(pg, Signal::SIGKILL);
+        // 1. Deliver SIGTERM to `-pgid` while `child` is guaranteed unreaped
+        //    (pinning `pgid` in the OS kernel against PID recycling).
+        if let Some(counter) = killpg_counter {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
+        let _ = killpg(pg, Signal::SIGTERM);
+
+        // 2. Poll leader exit via `waitid(WNOWAIT)` (never reaping yet!) during a
+        //    brief grace window so `llama-server` can flush/exit cleanly.
+        let grace = (timeout / 4).min(Duration::from_millis(150));
+        let grace_deadline = (std::time::Instant::now() + grace).min(deadline);
+        while std::time::Instant::now() < grace_deadline {
+            if peek_child_exited_without_reap(pid) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // 3. Escalate SIGKILL to `-pgid` BEFORE reaping `child`, so even if
+        //    the leader already exited early (zombie) while a forked background
+        //    grandchild ignored SIGTERM, the kernel delivers uncatchable SIGKILL
+        //    to every surviving member of `pgid` while `pgid` is still pinned!
+        if let Some(counter) = killpg_counter {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        let _ = killpg(pg, Signal::SIGKILL);
     }
 
     #[cfg(not(unix))]
@@ -6275,18 +7760,14 @@ impl LlamaServerGuard {
             if !peek_child_exited_without_reap(pid) {
                 return Ok(None);
             }
-            if let Ok(raw_pgid) = i32::try_from(pid) {
-                if raw_pgid > 0 {
-                    use nix::sys::signal::{killpg, Signal};
-                    use nix::unistd::Pid;
-                    let pg = Pid::from_raw(raw_pgid);
-                    self.killpg_signals_sent
-                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    let _ = killpg(pg, Signal::SIGTERM);
-                    self.killpg_signals_sent
-                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    let _ = killpg(pg, Signal::SIGKILL);
-                }
+            if let Some(pg) = crate::tools::process_guard::valid_child_pgid(pid) {
+                use nix::sys::signal::{killpg, Signal};
+                self.killpg_signals_sent
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = killpg(pg, Signal::SIGTERM);
+                self.killpg_signals_sent
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = killpg(pg, Signal::SIGKILL);
             }
             let status = self.child.try_wait()?;
             if status.is_some() {
@@ -6545,6 +8026,46 @@ pub(crate) fn validate_external_llama_server_ram_fit_for_hardware(
             "insufficient RAM to launch llama-server for `{alias}` (ctx={ctx_size}): measured available host RAM is 0 MiB"
         );
     }
+    if let Some(pf) = preflight {
+        if pf.tensor_count == 0 || pf.total_tensor_bytes == 0 {
+            bail!(
+                "incomplete_gguf_kv_metadata: cannot launch llama-server for `{alias}`: GGUF header declares zero tensors (`tensor_count={}`, `total_tensor_bytes={}`)",
+                pf.tensor_count,
+                pf.total_tensor_bytes
+            );
+        }
+        let lower = alias.trim().to_ascii_lowercase();
+        let is_bonsai =
+            lower.contains("bonsai") || lower.contains("ptq1") || pf.requires_prism_runtime();
+        let is_inkling = lower.contains("inkling") || pf.is_inkling2_loop();
+        let kv_dtype = if is_bonsai {
+            if ctx_size > BONSAI_CTX_32K {
+                crate::engine::KvCacheDtype::Q4_0
+            } else if ctx_size > BONSAI_CTX_16K {
+                crate::engine::KvCacheDtype::Q8_0
+            } else {
+                crate::engine::KvCacheDtype::F16
+            }
+        } else if is_inkling {
+            if ctx_size > INKLING_CTX_64K {
+                crate::engine::KvCacheDtype::Q4_0
+            } else {
+                crate::engine::KvCacheDtype::Q8_0
+            }
+        } else if ctx_size > LFM3_CTX_128K {
+            crate::engine::KvCacheDtype::Q4_0
+        } else {
+            crate::engine::KvCacheDtype::Q8_0
+        };
+        let ubatch = if is_bonsai || is_inkling { 512 } else { 128 };
+        let budget =
+            pf.estimate_memory_budget(ctx_size, kv_dtype, 1, !pf.is_inkling2_loop(), ubatch);
+        if budget.defaults_used {
+            bail!(
+                "incomplete_gguf_kv_metadata: cannot launch llama-server for `{alias}`: GGUF header omits mandatory KV/scratch geometry (`defaults_used=true`)"
+            );
+        }
+    }
 
     let required_mb = required_external_llama_ram_mb(alias, ctx_size, preflight);
     let has_unified_gpu = hw.primary_gpu().is_some_and(|g| g.unified_memory);
@@ -6563,6 +8084,11 @@ pub(crate) fn validate_external_llama_server_ram_fit_for_hardware(
                 hw.ram_available_mb
             );
         }
+        if hw.simulated {
+            bail!(
+                "simulated_inputs_require_dry_run: cannot launch live llama-server for `{alias}` under simulated hardware profile"
+            );
+        }
         return Ok(());
     }
 
@@ -6570,6 +8096,11 @@ pub(crate) fn validate_external_llama_server_ram_fit_for_hardware(
         bail!(
             "insufficient measured available RAM to launch llama-server for `{alias}` at ctx={ctx_size}: requires {required_mb} MiB, measured {} MiB available",
             hw.ram_available_mb
+        );
+    }
+    if hw.simulated {
+        bail!(
+            "simulated_inputs_require_dry_run: cannot launch live llama-server for `{alias}` under simulated hardware profile"
         );
     }
     Ok(())
@@ -6740,51 +8271,60 @@ pub(crate) async fn spawn_server_with_args_and_provenance_with_hardware(
         None => None,
     };
     if let (Some(ref mp), Some(ref pf)) = (&arg_model_path, &preflight) {
-        if hw.ram_available_measured && !hw.simulated {
-            let kv_dtype = if pf.requires_prism_runtime() {
-                if launched_ctx > BONSAI_CTX_32K {
-                    crate::engine::KvCacheDtype::Q4_0
-                } else if launched_ctx > BONSAI_CTX_16K {
-                    crate::engine::KvCacheDtype::Q8_0
-                } else {
-                    crate::engine::KvCacheDtype::F16
-                }
-            } else if pf.is_inkling2_loop() {
-                if launched_ctx > INKLING_CTX_64K {
-                    crate::engine::KvCacheDtype::Q4_0
-                } else {
-                    crate::engine::KvCacheDtype::Q8_0
-                }
-            } else if launched_ctx > LFM3_CTX_128K {
+        if pf.tensor_count == 0 || pf.total_tensor_bytes == 0 {
+            bail!(
+                "incomplete_gguf_kv_metadata: cannot launch llama-server for `{alias}` ({}): GGUF header declares zero tensors (`tensor_count={}`, `total_tensor_bytes={}`)",
+                mp.display(),
+                pf.tensor_count,
+                pf.total_tensor_bytes
+            );
+        }
+        let kv_dtype = if pf.requires_prism_runtime() {
+            if launched_ctx > BONSAI_CTX_32K {
+                crate::engine::KvCacheDtype::Q4_0
+            } else if launched_ctx > BONSAI_CTX_16K {
+                crate::engine::KvCacheDtype::Q8_0
+            } else {
+                crate::engine::KvCacheDtype::F16
+            }
+        } else if pf.is_inkling2_loop() {
+            if launched_ctx > INKLING_CTX_64K {
                 crate::engine::KvCacheDtype::Q4_0
             } else {
                 crate::engine::KvCacheDtype::Q8_0
-            };
-            let ubatch = if pf.requires_prism_runtime() || pf.is_inkling2_loop() {
-                512
-            } else {
-                128
-            };
-            let budget = pf.estimate_memory_budget(
-                launched_ctx,
-                kv_dtype,
-                1,
-                !pf.is_inkling2_loop(),
-                ubatch,
-            );
-            if !crate::cli::engine_cmd::preflight_budget_fits_hardware(hw, &budget) {
-                bail!(
-                    "insufficient measured available RAM/VRAM to launch llama-server for `{alias}` ({}) at ctx={launched_ctx}: measured GGUF budget ({} MiB) exceeds safe hardware capacity (RAM {} MiB, discrete VRAM {} MiB)",
-                    mp.display(),
-                    budget.total_mib(),
-                    hw.ram_available_mb,
-                    hw.usable_discrete_vram_mb()
-                );
             }
+        } else if launched_ctx > LFM3_CTX_128K {
+            crate::engine::KvCacheDtype::Q4_0
+        } else {
+            crate::engine::KvCacheDtype::Q8_0
+        };
+        let ubatch = if pf.requires_prism_runtime() || pf.is_inkling2_loop() {
+            512
+        } else {
+            128
+        };
+        let budget =
+            pf.estimate_memory_budget(launched_ctx, kv_dtype, 1, !pf.is_inkling2_loop(), ubatch);
+        if budget.defaults_used {
+            bail!(
+                "incomplete_gguf_kv_metadata: cannot launch llama-server for `{alias}` ({}): GGUF header omits mandatory KV/scratch geometry (`defaults_used=true`)",
+                mp.display()
+            );
+        }
+        if hw.ram_available_measured
+            && !crate::cli::engine_cmd::preflight_budget_fits_hardware(hw, &budget)
+        {
+            bail!(
+                "insufficient measured available RAM/VRAM to launch llama-server for `{alias}` ({}) at ctx={launched_ctx}: measured GGUF budget ({} MiB) exceeds safe hardware capacity (RAM {} MiB, discrete VRAM {} MiB)",
+                mp.display(),
+                budget.total_mib(),
+                hw.ram_available_mb,
+                hw.usable_discrete_vram_mb()
+            );
         }
         if let Ok(meta) = std::fs::symlink_metadata(mp) {
             let file_mb = meta.len().div_ceil(1024 * 1024);
-            if file_mb >= 128 && hw.ram_available_measured && !hw.simulated {
+            if file_mb >= 128 && hw.ram_available_measured {
                 let discrete_vram_mb = if hw.preferred_backend().is_gpu() {
                     hw.usable_discrete_vram_mb()
                 } else {
@@ -6801,13 +8341,6 @@ pub(crate) async fn spawn_server_with_args_and_provenance_with_hardware(
             }
         }
     }
-    validate_external_llama_server_ram_fit_for_hardware(
-        hw,
-        alias,
-        preflight.as_ref(),
-        launched_ctx,
-        gpu_offload_planned,
-    )?;
     if let Some(ac) = arg_ctx {
         if ac > ctx_size {
             bail!(
@@ -6815,6 +8348,13 @@ pub(crate) async fn spawn_server_with_args_and_provenance_with_hardware(
             );
         }
     }
+    validate_external_llama_server_ram_fit_for_hardware(
+        hw,
+        alias,
+        preflight.as_ref(),
+        launched_ctx,
+        gpu_offload_planned,
+    )?;
 
     let log_dir = boot_dir();
     let stderr_log_path = log_dir.join("llama-server.stderr.log");
@@ -8046,5 +9586,134 @@ while True:
         )
         .expect_err("simulated hardware must never authorize live model startup");
         assert!(sim_err.to_string().contains("simulated hardware profile"));
+
+        // 4. `validate_external_llama_server_ram_fit_for_hardware` rejects simulated hardware
+        //    even when RAM is ample, and rejects partial-metadata GGUFs (`defaults_used == true`)
+        //    across both live startup and external launch!
+        let pf_complete = crate::engine::inspect_gguf_file(&user_path).unwrap();
+        let ext_sim_err = validate_external_llama_server_ram_fit_for_hardware(
+            &sim_hw,
+            "sim-ext-refusal",
+            Some(&pf_complete),
+            4096,
+            false,
+        )
+        .expect_err("external llama-server validation must reject simulated hardware");
+        assert!(ext_sim_err
+            .to_string()
+            .contains("simulated_inputs_require_dry_run"));
+
+        let partial_bytes =
+            crate::engine::encode_synthetic_gguf_v3(&crate::engine::SyntheticGgufSpec {
+                architecture: "llama".into(),
+                name: "partial-no-kv-headers".into(),
+                u32_kvs: vec![
+                    ("llama.context_length".into(), 4096),
+                    ("llama.block_count".into(), 4),
+                ],
+                bool_kvs: vec![],
+                u32_array_kvs: vec![],
+                string_array_kvs: vec![],
+                tensors: vec![(
+                    "output_norm.weight".into(),
+                    vec![64],
+                    crate::engine::GgmlType::F32,
+                )],
+            });
+        let partial_path = dir.path().join("partial_metadata.gguf");
+        std::fs::write(&partial_path, &partial_bytes).unwrap();
+        let pf_partial = crate::engine::inspect_gguf_file(&partial_path).unwrap();
+        let mut ample_live_hw = sim_hw.clone();
+        ample_live_hw.simulated = false;
+
+        let startup_partial_err = verify_measured_gguf_budget_fits_hardware_profile(
+            &partial_path,
+            "partial-startup",
+            4096,
+            Some(crate::engine::KvPrecision::Q8_0),
+            true,
+            &ample_live_hw,
+        )
+        .expect_err("partial GGUF metadata (defaults_used=true) must fail live startup");
+        assert!(startup_partial_err
+            .to_string()
+            .contains("incomplete_gguf_kv_metadata"));
+
+        let ext_partial_err = validate_external_llama_server_ram_fit_for_hardware(
+            &ample_live_hw,
+            "partial-external",
+            Some(&pf_partial),
+            4096,
+            false,
+        )
+        .expect_err("partial GGUF metadata (defaults_used=true) must fail external launch");
+        assert!(ext_partial_err
+            .to_string()
+            .contains("incomplete_gguf_kv_metadata"));
+
+        // 5. `record_degraded_boot_shutdown_outcome` does NOT latch normal Windows
+        //    `LeaderReapedGroupUnverified` into `LATCHED_DEGRADED_BOOT_SHUTDOWN`!
+        clear_latched_boot_shutdown_outcomes_for_tests();
+        record_degraded_boot_shutdown_outcome(&LlamaShutdownOutcome::LeaderReapedGroupUnverified);
+        assert_eq!(
+            shutdown_background_boot_server(),
+            LlamaShutdownOutcome::NoActiveServer,
+            "LeaderReapedGroupUnverified must not poison process-global LATCHED_DEGRADED_BOOT_SHUTDOWN"
+        );
+        clear_latched_boot_shutdown_outcomes_for_tests();
+    }
+
+    #[tokio::test]
+    async fn a_p2_21_process_offline_mode_refuses_llama_server_and_model_downloads() {
+        let _env = crate::test_support::EnvGuard::capture(&[
+            "SELFWARE_OFFLINE",
+            "HF_HUB_OFFLINE",
+            "TRANSFORMERS_OFFLINE",
+        ]);
+        std::env::remove_var("SELFWARE_OFFLINE");
+        std::env::remove_var("HF_HUB_OFFLINE");
+        std::env::remove_var("TRANSFORMERS_OFFLINE");
+        let _offline = crate::boot::offline_fallback::ScopedProcessOfflineMode::enter(true);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let rt_spec = &LLAMA_SERVER_RUNTIMES[0];
+        let rt_dest = tmp.path().join(rt_spec.archive_name);
+        let rt_err = download_verified_archive(tmp.path(), &rt_dest, rt_spec)
+            .await
+            .expect_err("process offline latch must refuse llama-server runtime download");
+        assert!(
+            rt_err.to_string().contains("offline_egress_blocked"),
+            "unexpected rt_err: {rt_err}"
+        );
+        assert!(!rt_dest.exists());
+
+        let bm = &BOOT_MODELS[0];
+        let dl_spec = VerifiedDownloadSpec {
+            id: bm.id.to_string(),
+            url: bm.url.to_string(),
+            file_name: bm.file_name.to_string(),
+            expected_sha256: bm.sha256.to_string(),
+            expected_size_bytes: Some(bm.size_bytes),
+            enforce_disk_reserve: false,
+            simulated_free_disk_mb: None,
+        };
+        let model_dest = tmp.path().join(bm.file_name);
+        let model_err = download_verified_model_file_core_with_disk_probe(
+            tmp.path(),
+            &model_dest,
+            &dl_spec,
+            None,
+            None,
+            None,
+            1024 * 1024,
+            |_| (100 * 1024, true),
+        )
+        .await
+        .expect_err("process offline latch must refuse boot model download");
+        assert!(
+            model_err.to_string().contains("offline_egress_blocked"),
+            "unexpected model_err: {model_err}"
+        );
+        assert!(!model_dest.exists());
     }
 }

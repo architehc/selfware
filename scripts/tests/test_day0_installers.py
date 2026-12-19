@@ -12,6 +12,7 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tarfile
 import tempfile
 import threading
@@ -125,6 +126,53 @@ def _install_mock_cosign(stub_dir: Path) -> Path:
             'echo "Verified OK" >&2\n'
         ),
     )
+    # Also install a cross-platform Python + Windows `.cmd` shim so `pwsh` on `windows-latest`
+    # resolves `Get-Command cosign` via `PATHEXT` (`cosign.cmd`) without requiring bash.exe.
+    cosign_py = stub_dir / "cosign_mock.py"
+    cosign_py.write_text(
+        (
+            "import hashlib, pathlib, re, sys\n"
+            "args = sys.argv[1:]\n"
+            "if not args or args[0] != 'verify-blob':\n"
+            "    sys.stderr.write(f'unexpected cosign subcommand: {args}\\n')\n"
+            "    sys.exit(2)\n"
+            "sig = cert = issuer = id_re = blob = ''\n"
+            "i = 1\n"
+            "while i < len(args):\n"
+            "    a = args[i]\n"
+            "    if a == '--signature': sig = args[i + 1]; i += 2\n"
+            "    elif a == '--certificate': cert = args[i + 1]; i += 2\n"
+            "    elif a == '--certificate-oidc-issuer': issuer = args[i + 1]; i += 2\n"
+            "    elif a == '--certificate-identity-regexp': id_re = args[i + 1]; i += 2\n"
+            "    elif a.startswith('--'): sys.stderr.write(f'unknown flag: {a}\\n'); sys.exit(2)\n"
+            "    else: blob = a; i += 1\n"
+            "if not (sig and cert and blob and issuer and id_re):\n"
+            "    sys.stderr.write('missing args\\n'); sys.exit(1)\n"
+            "sig_p, cert_p, blob_p = pathlib.Path(sig), pathlib.Path(cert), pathlib.Path(blob)\n"
+            "if not (sig_p.is_file() and cert_p.is_file() and blob_p.is_file()):\n"
+            "    sys.stderr.write('missing file\\n'); sys.exit(1)\n"
+            "cert_txt = cert_p.read_text(encoding='utf-8')\n"
+            "if '-----BEGIN CERTIFICATE-----' not in cert_txt:\n"
+            "    sys.stderr.write('bad pem header\\n'); sys.exit(1)\n"
+            "cert_issuer = next((l[7:] for l in cert_txt.splitlines() if l.startswith('ISSUER=')), '')\n"
+            "cert_id = next((l[9:] for l in cert_txt.splitlines() if l.startswith('IDENTITY=')), '')\n"
+            "if cert_issuer != issuer:\n"
+            "    sys.stderr.write(f'issuer mismatch: {cert_issuer} vs {issuer}\\n'); sys.exit(1)\n"
+            "if not re.search(id_re, cert_id):\n"
+            "    sys.stderr.write(f'identity {cert_id} did not match {id_re}\\n'); sys.exit(1)\n"
+            "actual = hashlib.sha256(blob_p.read_bytes()).hexdigest().lower()\n"
+            "expected_sig = f'MOCK-COSIGN-SIG:{actual}'\n"
+            "actual_sig = sig_p.read_text(encoding='utf-8').strip()\n"
+            "if actual_sig != expected_sig:\n"
+            "    sys.stderr.write(f'signature mismatch: {actual_sig} vs {expected_sig}\\n'); sys.exit(1)\n"
+            "sys.stderr.write('Verified OK\\n')\n"
+        ),
+        encoding="utf-8",
+    )
+    (stub_dir / "cosign.cmd").write_text(
+        f'@echo off\r\n"{sys.executable}" "%~dp0cosign_mock.py" %*\r\n',
+        encoding="utf-8",
+    )
     return cosign_path
 
 
@@ -195,9 +243,44 @@ def _build_mock_zip(marker: str = "macos-mock") -> bytes:
     return buf.getvalue()
 
 
+def _make_scrubbed_path(
+    tmp_dir: Path,
+    omit_names: set[str],
+    extra_dirs: list[Path],
+    scrub_package_managers: bool = True,
+) -> str:
+    """Build a hermetic PATH excluding specific tools (and optionally host package managers)."""
+    pm_names = {"brew", "apt-get", "dnf", "yum", "pacman", "apk", "zypper", "pkg"}
+    blocked = set(omit_names) | (pm_names if scrub_package_managers else set())
+    scrub_dir = tmp_dir / "scrubbed_bin"
+    scrub_dir.mkdir(parents=True, exist_ok=True)
+    for path_entry in os.environ.get("PATH", "").split(os.pathsep):
+        if not path_entry:
+            continue
+        src_dir = Path(path_entry)
+        if not src_dir.is_dir():
+            continue
+        try:
+            children = list(src_dir.iterdir())
+        except OSError:
+            continue
+        for child in children:
+            if child.name in blocked:
+                continue
+            dest = scrub_dir / child.name
+            if not dest.exists():
+                try:
+                    dest.symlink_to(child)
+                except OSError:
+                    pass
+    return os.pathsep.join([*(str(d) for d in extra_dirs), str(scrub_dir)])
+
+
 class _MockReleaseServer:
     def __init__(self, routes: dict[str, tuple[int, bytes, str]]) -> None:
         self.routes = routes
+        self.hits: dict[str, int] = {}
+        self._hits_lock = threading.Lock()
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
@@ -207,11 +290,27 @@ class _MockReleaseServer:
         host, port = self._server.server_address
         return f"http://{host}:{port}"
 
+    def hit_count(self, path: str) -> int:
+        with self._hits_lock:
+            return self.hits.get(path, 0)
+
+    def total_hits(self) -> int:
+        with self._hits_lock:
+            return sum(self.hits.values())
+
+    def reset_hits(self) -> None:
+        with self._hits_lock:
+            self.hits.clear()
+
     def __enter__(self) -> "_MockReleaseServer":
         routes = self.routes
+        hits = self.hits
+        hits_lock = self._hits_lock
 
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self) -> None:  # noqa: N802
+                with hits_lock:
+                    hits[self.path] = hits.get(self.path, 0) + 1
                 entry = routes.get(self.path)
                 if entry is None:
                     self.send_response(404)
@@ -869,6 +968,7 @@ class Day0InstallersTests(unittest.TestCase):
 
                 env = os.environ.copy()
                 env["PROCESSOR_ARCHITECTURE"] = "AMD64"
+                env["SELFWARE_COSIGN_BIN"] = "cosign-definitely-missing"
 
                 # 1. -Hotpatch preserves models (and symlink target) completely untouched
                 res_hp = subprocess.run(
@@ -882,6 +982,7 @@ class Day0InstallersTests(unittest.TestCase):
                         srv.base_url,
                         "-Sha256",
                         hotpatch_sha,
+                        "-AllowUnverifiedCosign",
                         "-InstallDir",
                         str(install_dir),
                         "-NoModifyPath",
@@ -908,6 +1009,7 @@ class Day0InstallersTests(unittest.TestCase):
                             srv.base_url,
                             "-Sha256",
                             full_sha,
+                            "-AllowUnverifiedCosign",
                             "-InstallDir",
                             str(install_dir),
                             "-NoModifyPath",
@@ -937,6 +1039,7 @@ class Day0InstallersTests(unittest.TestCase):
                             srv.base_url,
                             "-Sha256",
                             full_sha,
+                            "-AllowUnverifiedCosign",
                             "-InstallDir",
                             str(install_dir),
                             "-NoModifyPath",
@@ -1322,9 +1425,11 @@ class Day0InstallersTests(unittest.TestCase):
                     stub_dir / "mv",
                     (
                         "#!/usr/bin/env bash\n"
-                        'case "${1:-}" in\n'
-                        '  */.selfware-install-backup.*/*) exit 1 ;;\n'
-                        'esac\n'
+                        'for arg in "$@"; do\n'
+                        '  case "$arg" in\n'
+                        '    */.selfware-install-backup.*/*) exit 1 ;;\n'
+                        '  esac\n'
+                        'done\n'
                         f'exec "{real_mv}" "$@"\n'
                     ),
                 )
@@ -1379,8 +1484,15 @@ class Day0InstallersTests(unittest.TestCase):
         self.assertIn('<img src="../assets/logo/selfware-seal.png"', doc_text)
         self.assertIn("cargo install --git https://github.com/architehc/selfware", doc_text)
         self.assertIn("cargo install --path .", doc_text)
-        self.assertIn("scripts/install.sh", doc_text)
-        self.assertIn("scripts/install.ps1", doc_text)
+        self.assertIn("https://github.com/architehc/selfware/releases/latest/download/install.sh", doc_text)
+        self.assertIn("https://github.com/architehc/selfware/releases/latest/download/install.ps1", doc_text)
+        self.assertNotIn("raw.githubusercontent.com", doc_text)
+        self.assertIn("SHA-256", doc_text)
+        self.assertIn("cosign", doc_text)
+        self.assertIn("--sha256", doc_text)
+        self.assertIn("-Sha256", doc_text)
+        self.assertIn("--allow-unverified-cosign", doc_text)
+        self.assertIn("-AllowUnverifiedCosign", doc_text)
         self.assertIn("selfware boot", doc_text)
         self.assertIn("selfware guide", doc_text)
 
@@ -2154,7 +2266,7 @@ class Day0InstallersTests(unittest.TestCase):
 
     def test_release_workflow_and_ps1_cosign_verification_contract(self) -> None:
         release_yml = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
-        self.assertIn("sigstore/cosign-installer@v3", release_yml)
+        self.assertRegex(release_yml, r"sigstore/cosign-installer@[0-9a-f]{40}\b")
         self.assertIn("cosign verify-blob", release_yml)
         self.assertIn('--certificate-oidc-issuer "https://token.actions.githubusercontent.com"', release_yml)
         # Rule-2 tightening (P1/P2 #9a): pin tag prefix `refs/tags/v.+` and permit trusted
@@ -2219,8 +2331,10 @@ class Day0InstallersTests(unittest.TestCase):
                 idir = tmp_path / "win_remote_install"
                 env = os.environ.copy()
                 env["PROCESSOR_ARCHITECTURE"] = "AMD64"
-                env["PATH"] = f"{stub_dir}:{env.get('PATH', '')}"
+                env["PATH"] = f"{stub_dir}{os.pathsep}{env.get('PATH', '')}"
                 env.pop("SELFWARE_COSIGN_BIN", None)
+                env.pop("SELFWARE_SHA256", None)
+                env.pop("SELFWARE_ALLOW_UNVERIFIED_COSIGN", None)
                 proc = subprocess.run(
                     [
                         pwsh,
@@ -2242,6 +2356,64 @@ class Day0InstallersTests(unittest.TestCase):
                     self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
                     self.assertIn("Verified cosign keyless signature (architehc/selfware)", proc.stdout)
                     self.assertTrue((idir / "selfware.exe").is_file())
+
+                    # Without cosign installed and without explicit -Sha256 / -AllowUnverifiedCosign,
+                    # remote download MUST fail closed with the cryptographic verification error!
+                    no_cosign_env = os.environ.copy()
+                    no_cosign_env["PROCESSOR_ARCHITECTURE"] = "AMD64"
+                    no_cosign_env["SELFWARE_COSIGN_BIN"] = "cosign-definitely-missing"
+                    no_cosign_env.pop("SELFWARE_SHA256", None)
+                    no_cosign_env.pop("SELFWARE_ALLOW_UNVERIFIED_COSIGN", None)
+                    idir_fail = tmp_path / "win_remote_no_cosign_fail"
+                    proc_fail = subprocess.run(
+                        [
+                            pwsh,
+                            "-NoProfile",
+                            "-File",
+                            str(INSTALL_PS1),
+                            "-BaseUrl",
+                            srv.base_url,
+                            "-InstallDir",
+                            str(idir_fail),
+                            "-NoModifyPath",
+                        ],
+                        env=no_cosign_env,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertNotEqual(proc_fail.returncode, 0)
+                    self.assertIn(
+                        "Cannot cryptographically verify remote release archive",
+                        proc_fail.stdout + proc_fail.stderr,
+                    )
+                    self.assertFalse((idir_fail / "selfware.exe").exists())
+
+                    # With explicit -Sha256 <expected_sha> -AllowUnverifiedCosign when cosign is absent,
+                    # remote download + install succeeds cleanly.
+                    idir_pinned = tmp_path / "win_remote_pinned_no_cosign"
+                    proc_pinned = subprocess.run(
+                        [
+                            pwsh,
+                            "-NoProfile",
+                            "-File",
+                            str(INSTALL_PS1),
+                            "-BaseUrl",
+                            srv.base_url,
+                            "-Sha256",
+                            win_sha,
+                            "-AllowUnverifiedCosign",
+                            "-InstallDir",
+                            str(idir_pinned),
+                            "-NoModifyPath",
+                        ],
+                        env=no_cosign_env,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(proc_pinned.returncode, 0, proc_pinned.stdout + proc_pinned.stderr)
+                    self.assertTrue((idir_pinned / "selfware.exe").is_file())
 
     def test_install_sh_accepts_manual_dispatch_main_oid_and_rejects_untrusted_refs(self) -> None:
         asset_name = "selfware-linux-x86_64.tar.gz"
@@ -2556,7 +2728,7 @@ class Day0InstallersTests(unittest.TestCase):
                     env.pop("SELFWARE_CHECKSUMS_URL", None)
                     env.pop("SELFWARE_ALLOW_UNVERIFIED", None)
                     if with_cosign:
-                        env["PATH"] = f"{stub_dir}:{env.get('PATH', '')}"
+                        env["PATH"] = f"{stub_dir}{os.pathsep}{env.get('PATH', '')}"
                         env.pop("SELFWARE_COSIGN_BIN", None)
                     else:
                         env["SELFWARE_COSIGN_BIN"] = "cosign-definitely-missing"
@@ -2625,6 +2797,864 @@ class Day0InstallersTests(unittest.TestCase):
                     self.assertNotEqual(p_bad_unv.returncode, 0)
                     self.assertIn("SHA-256 checksum mismatch", p_bad_unv.stdout + p_bad_unv.stderr)
                     self.assertFalse((d_bad_unv / "selfware.exe").exists())
+
+    def test_archive_extraction_bounds_reject_bombs_and_excess_entries_in_sh_and_ps1(self) -> None:
+        sh_text = INSTALL_SH.read_text(encoding="utf-8")
+        ps1_text = INSTALL_PS1.read_text(encoding="utf-8")
+        self.assertIn("HARD_MAX_ARCHIVE_BYTES=536870912", sh_text)
+        self.assertIn("HARD_MAX_UNCOMPRESSED_BYTES=1610612736", sh_text)
+        self.assertIn("HARD_MAX_ARCHIVE_ENTRIES=256", sh_text)
+        self.assertIn("536870912L", ps1_text)
+        self.assertIn("1610612736L", ps1_text)
+        self.assertIn("256L", ps1_text)
+
+        # Build a >256-entry tar.gz (260 entries) and a >256-entry zip (260 entries)
+        many_tar_buf = io.BytesIO()
+        with tarfile.open(fileobj=many_tar_buf, mode="w:gz") as tf:
+            sw_data = b"#!/bin/sh\necho ok\n"
+            sw_info = tarfile.TarInfo(name="selfware")
+            sw_info.size = len(sw_data)
+            sw_info.mode = 0o755
+            tf.addfile(sw_info, io.BytesIO(sw_data))
+            for idx in range(260):
+                b = b"x"
+                ti = tarfile.TarInfo(name=f"extra/f_{idx}.txt")
+                ti.size = 1
+                ti.mode = 0o644
+                tf.addfile(ti, io.BytesIO(b))
+        many_tar_bytes = many_tar_buf.getvalue()
+        many_tar_sha = hashlib.sha256(many_tar_bytes).hexdigest()
+
+        # Build a compressible tar-bomb / zip-bomb (~1.2 MiB uncompressed zeros -> ~2 KiB compressed)
+        bomb_payload = b"\0" * (1200 * 1024)
+        bomb_tar_buf = io.BytesIO()
+        with tarfile.open(fileobj=bomb_tar_buf, mode="w:gz") as tf:
+            sw_data = b"#!/bin/sh\necho ok\n"
+            sw_info = tarfile.TarInfo(name="selfware")
+            sw_info.size = len(sw_data)
+            sw_info.mode = 0o755
+            tf.addfile(sw_info, io.BytesIO(sw_data))
+            bi = tarfile.TarInfo(name="models/bomb.bin")
+            bi.size = len(bomb_payload)
+            bi.mode = 0o644
+            tf.addfile(bi, io.BytesIO(bomb_payload))
+        bomb_tar_bytes = bomb_tar_buf.getvalue()
+        bomb_tar_sha = hashlib.sha256(bomb_tar_bytes).hexdigest()
+
+        many_zip_buf = io.BytesIO()
+        with zipfile.ZipFile(many_zip_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("selfware", b"#!/bin/sh\necho ok\n")
+            zf.writestr("selfware.exe", b"MZ-OK")
+            for idx in range(260):
+                zf.writestr(f"extra/f_{idx}.txt", b"x")
+        many_zip_bytes = many_zip_buf.getvalue()
+        many_zip_sha = hashlib.sha256(many_zip_bytes).hexdigest()
+
+        bomb_zip_buf = io.BytesIO()
+        with zipfile.ZipFile(bomb_zip_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("selfware", b"#!/bin/sh\necho ok\n")
+            zf.writestr("selfware.exe", b"MZ-OK")
+            zf.writestr("models/bomb.bin", bomb_payload)
+        bomb_zip_bytes = bomb_zip_buf.getvalue()
+        bomb_zip_sha = hashlib.sha256(bomb_zip_bytes).hexdigest()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+
+            for use_python in (True, False):
+                mode_tag = "py" if use_python else "nopy"
+                stub_linux = _make_uname_stub_dir(tmp_path / f"lnx_{mode_tag}", "Linux", "x86_64")
+                stub_mac = _make_uname_stub_dir(tmp_path / f"mac_{mode_tag}", "Darwin", "arm64")
+                path_linux = (
+                    f"{stub_linux}{os.pathsep}{os.environ.get('PATH', '')}"
+                    if use_python
+                    else _make_no_python_path(tmp_path / f"nopy_lnx_{mode_tag}", [stub_linux])
+                )
+                path_mac = (
+                    f"{stub_mac}{os.pathsep}{os.environ.get('PATH', '')}"
+                    if use_python
+                    else _make_no_python_path(tmp_path / f"nopy_mac_{mode_tag}", [stub_mac])
+                )
+
+                # 1. >256 entries rejected even if SELFWARE_MAX_ARCHIVE_ENTRIES=99999 is set (hard ceiling clamp!)
+                tar_many_file = tmp_path / f"many_{mode_tag}.tar.gz"
+                tar_many_file.write_bytes(many_tar_bytes)
+                idir1 = tmp_path / f"idir_many_{mode_tag}"
+                env1 = os.environ.copy()
+                env1["PATH"] = path_linux
+                env1["SELFWARE_MAX_ARCHIVE_ENTRIES"] = "99999"
+                r1 = subprocess.run(
+                    [
+                        "bash",
+                        str(INSTALL_SH),
+                        "--from-archive",
+                        str(tar_many_file),
+                        "--sha256",
+                        many_tar_sha,
+                        "--allow-unverified-cosign",
+                        "--install-dir",
+                        str(idir1),
+                        "--bin-dir",
+                        str(tmp_path / f"b1_{mode_tag}"),
+                        "--no-modify-path",
+                    ],
+                    env=env1,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(r1.returncode, 0, f"{mode_tag}: expected >256 entries to fail")
+                self.assertIn("entry count", r1.stderr)
+                self.assertFalse((idir1 / "selfware").exists())
+
+                # 2. Uncompressed tar-bomb rejected before install
+                tar_bomb_file = tmp_path / f"bomb_{mode_tag}.tar.gz"
+                tar_bomb_file.write_bytes(bomb_tar_bytes)
+                idir2 = tmp_path / f"idir_tarbomb_{mode_tag}"
+                env2 = os.environ.copy()
+                env2["PATH"] = path_linux
+                env2["SELFWARE_MAX_UNCOMPRESSED_BYTES"] = "524288"
+                r2 = subprocess.run(
+                    [
+                        "bash",
+                        str(INSTALL_SH),
+                        "--from-archive",
+                        str(tar_bomb_file),
+                        "--sha256",
+                        bomb_tar_sha,
+                        "--allow-unverified-cosign",
+                        "--install-dir",
+                        str(idir2),
+                        "--bin-dir",
+                        str(tmp_path / f"b2_{mode_tag}"),
+                        "--no-modify-path",
+                    ],
+                    env=env2,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(r2.returncode, 0, f"{mode_tag}: expected tar-bomb to fail")
+                self.assertIn("safety limit", r2.stderr)
+                self.assertFalse((idir2 / "selfware").exists())
+
+                # 3. Compressed archive size bound rejected
+                idir3 = tmp_path / f"idir_compsize_{mode_tag}"
+                env3 = os.environ.copy()
+                env3["PATH"] = path_linux
+                env3["SELFWARE_MAX_ARCHIVE_BYTES"] = "128"
+                r3 = subprocess.run(
+                    [
+                        "bash",
+                        str(INSTALL_SH),
+                        "--from-archive",
+                        str(tar_bomb_file),
+                        "--sha256",
+                        bomb_tar_sha,
+                        "--allow-unverified-cosign",
+                        "--install-dir",
+                        str(idir3),
+                        "--bin-dir",
+                        str(tmp_path / f"b3_{mode_tag}"),
+                        "--no-modify-path",
+                    ],
+                    env=env3,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(r3.returncode, 0, f"{mode_tag}: expected oversized compressed archive to fail")
+                self.assertIn("compressed archive size", r3.stderr)
+                self.assertFalse((idir3 / "selfware").exists())
+
+                # 4. Zip-bomb on macOS (.zip) rejected before install
+                zip_bomb_file = tmp_path / f"bomb_{mode_tag}.zip"
+                zip_bomb_file.write_bytes(bomb_zip_bytes)
+                idir4 = tmp_path / f"idir_zipbomb_{mode_tag}"
+                env4 = os.environ.copy()
+                env4["PATH"] = path_mac
+                env4["SELFWARE_MAX_UNCOMPRESSED_BYTES"] = "524288"
+                r4 = subprocess.run(
+                    [
+                        "bash",
+                        str(INSTALL_SH),
+                        "--from-archive",
+                        str(zip_bomb_file),
+                        "--sha256",
+                        bomb_zip_sha,
+                        "--allow-unverified-cosign",
+                        "--install-dir",
+                        str(idir4),
+                        "--bin-dir",
+                        str(tmp_path / f"b4_{mode_tag}"),
+                        "--no-modify-path",
+                    ],
+                    env=env4,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(r4.returncode, 0, f"{mode_tag}: expected zip-bomb to fail")
+                self.assertIn("safety limit", r4.stderr)
+                self.assertFalse((idir4 / "selfware").exists())
+
+            pwsh = shutil.which("pwsh")
+            if pwsh:
+                ps_many = tmp_path / "ps_many.zip"
+                ps_many.write_bytes(many_zip_bytes)
+                ps_bomb = tmp_path / "ps_bomb.zip"
+                ps_bomb.write_bytes(bomb_zip_bytes)
+                ps_env_base = os.environ.copy()
+                ps_env_base["PROCESSOR_ARCHITECTURE"] = "AMD64"
+                ps_env_base["SELFWARE_COSIGN_BIN"] = "cosign-definitely-missing"
+
+                probe_ps = subprocess.run(
+                    [
+                        pwsh,
+                        "-NoProfile",
+                        "-File",
+                        str(INSTALL_PS1),
+                        "-FromArchive",
+                        str(ps_bomb),
+                        "-Sha256",
+                        bomb_zip_sha,
+                        "-InstallDir",
+                        str(tmp_path / "ps_probe_dir"),
+                        "-NoModifyPath",
+                        "-DryRun",
+                    ],
+                    env=ps_env_base,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if "Unsupported Windows architecture" not in (probe_ps.stdout + probe_ps.stderr):
+                    env_ps_many = ps_env_base.copy()
+                    env_ps_many["SELFWARE_MAX_ARCHIVE_ENTRIES"] = "99999"
+                    res_ps_many = subprocess.run(
+                        [
+                            pwsh,
+                            "-NoProfile",
+                            "-File",
+                            str(INSTALL_PS1),
+                            "-FromArchive",
+                            str(ps_many),
+                            "-Sha256",
+                            many_zip_sha,
+                            "-InstallDir",
+                            str(tmp_path / "ps_many_dir"),
+                            "-NoModifyPath",
+                        ],
+                        env=env_ps_many,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertNotEqual(res_ps_many.returncode, 0)
+                    self.assertIn("entry count", res_ps_many.stdout + res_ps_many.stderr)
+
+                    env_ps_bomb = ps_env_base.copy()
+                    env_ps_bomb["SELFWARE_MAX_UNCOMPRESSED_BYTES"] = "524288"
+                    res_ps_bomb = subprocess.run(
+                        [
+                            pwsh,
+                            "-NoProfile",
+                            "-File",
+                            str(INSTALL_PS1),
+                            "-FromArchive",
+                            str(ps_bomb),
+                            "-Sha256",
+                            bomb_zip_sha,
+                            "-InstallDir",
+                            str(tmp_path / "ps_bomb_dir"),
+                            "-NoModifyPath",
+                        ],
+                        env=env_ps_bomb,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertNotEqual(res_ps_bomb.returncode, 0)
+                    self.assertIn("safety limit", res_ps_bomb.stdout + res_ps_bomb.stderr)
+
+                    env_ps_comp = ps_env_base.copy()
+                    env_ps_comp["SELFWARE_MAX_ARCHIVE_BYTES"] = "128"
+                    res_ps_comp = subprocess.run(
+                        [
+                            pwsh,
+                            "-NoProfile",
+                            "-File",
+                            str(INSTALL_PS1),
+                            "-FromArchive",
+                            str(ps_bomb),
+                            "-Sha256",
+                            bomb_zip_sha,
+                            "-InstallDir",
+                            str(tmp_path / "ps_comp_dir"),
+                            "-NoModifyPath",
+                        ],
+                        env=env_ps_comp,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertNotEqual(res_ps_comp.returncode, 0)
+                    self.assertIn("compressed archive size", res_ps_comp.stdout + res_ps_comp.stderr)
+
+    def test_install_sh_missing_cosign_fails_before_archive_download_with_copyable_recovery(self) -> None:
+        linux_asset = "selfware-linux-x86_64.tar.gz"
+        linux_bytes = _build_mock_tar_gz("pre-download-cosign-gate")
+        linux_sha = hashlib.sha256(linux_bytes).hexdigest()
+        linux_sig, linux_pem = _make_cosign_sig_and_pem(linux_bytes)
+
+        mac_asset = "selfware-macos-aarch64.zip"
+        mac_bytes = _build_mock_zip("pre-download-cosign-mac")
+        mac_sha = hashlib.sha256(mac_bytes).hexdigest()
+        mac_sig, mac_pem = _make_cosign_sig_and_pem(mac_bytes)
+
+        manifest = f"{linux_sha}  {linux_asset}\n{mac_sha}  {mac_asset}\n".encode("utf-8")
+        routes = {
+            f"/{linux_asset}": (200, linux_bytes, "application/gzip"),
+            f"/{linux_asset}.sig": (200, linux_sig, "text/plain"),
+            f"/{linux_asset}.pem": (200, linux_pem, "application/x-pem-file"),
+            f"/{mac_asset}": (200, mac_bytes, "application/zip"),
+            f"/{mac_asset}.sig": (200, mac_sig, "text/plain"),
+            f"/{mac_asset}.pem": (200, mac_pem, "application/x-pem-file"),
+            "/SHA256SUMS": (200, manifest, "text/plain"),
+        }
+
+        cases = [
+            ("Darwin", "arm64", mac_asset, mac_sha, None, "brew install cosign"),
+            ("Linux", "x86_64", linux_asset, linux_sha, "pacman", "pacman -Sy --needed cosign"),
+            ("Linux", "x86_64", linux_asset, linux_sha, "apk", "apk add --no-cache cosign"),
+            ("Linux", "x86_64", linux_asset, linux_sha, "go", "go install github.com/sigstore/cosign/v2/cmd/cosign@latest"),
+            ("Linux", "x86_64", linux_asset, linux_sha, "apt-get", "cosign-linux-amd64"),
+        ]
+
+        with _MockReleaseServer(routes) as srv:
+            for sysname, machine, asset, expected_sha, tool_stub, expected_install_hint in cases:
+                with self.subTest(sysname=sysname, tool_stub=tool_stub), tempfile.TemporaryDirectory() as tmp:
+                    srv.reset_hits()
+                    tmp_path = Path(tmp)
+                    stub_dir = _make_uname_stub_dir(tmp_path, sysname, machine)
+                    if tool_stub is not None:
+                        _write_exec(stub_dir / tool_stub, "#!/usr/bin/env bash\nexit 0\n")
+
+                    install_dir = tmp_path / "install"
+                    bin_dir = tmp_path / "bin"
+                    env = os.environ.copy()
+                    env["PATH"] = _make_scrubbed_path(
+                        tmp_path,
+                        omit_names={"cosign", "go"} if tool_stub != "go" else {"cosign"},
+                        extra_dirs=[stub_dir],
+                    )
+                    env["SELFWARE_COSIGN_BIN"] = "cosign-definitely-missing"
+                    env.pop("SELFWARE_SHA256", None)
+                    env.pop("SELFWARE_ALLOW_UNVERIFIED", None)
+                    env.pop("SELFWARE_ALLOW_UNVERIFIED_COSIGN", None)
+
+                    res = subprocess.run(
+                        [
+                            "bash",
+                            str(INSTALL_SH),
+                            "--version",
+                            "v0.9.23",
+                            "--base-url",
+                            srv.base_url,
+                            "--install-dir",
+                            str(install_dir),
+                            "--bin-dir",
+                            str(bin_dir),
+                            "--no-modify-path",
+                        ],
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertNotEqual(res.returncode, 0)
+                    # CRITICAL: 0 requests to the multi-MB release archive when cosign is missing!
+                    self.assertEqual(
+                        srv.hit_count(f"/{asset}"),
+                        0,
+                        f"Expected 0 archive download hits before failing on missing cosign; hits={srv.hits}",
+                    )
+                    self.assertIn("0 archive bytes transferred", res.stderr)
+                    self.assertIn(expected_install_hint, res.stderr)
+                    self.assertIn("--sha256 <64-hex> --allow-unverified-cosign", res.stderr)
+                    self.assertIn("--version v0.9.23", res.stderr)
+                    self.assertIn("unauthenticated remote digest", res.stderr)
+                    self.assertIn(expected_sha, res.stderr)
+                    self.assertFalse((install_dir / "selfware").exists())
+
+                    # Prove the printed `--sha256 <64-hex> --allow-unverified-cosign` recovery command is copy-pasteable!
+                    pinned_lines = [
+                        line.strip()
+                        for line in res.stderr.splitlines()
+                        if "--sha256 <64-hex> --allow-unverified-cosign" in line
+                    ]
+                    self.assertEqual(len(pinned_lines), 1, f"Expected 1 copyable pinned recovery line in:\n{res.stderr}")
+                    runnable_cmd = pinned_lines[0].replace("<64-hex>", expected_sha)
+                    recover_res = subprocess.run(
+                        ["bash", "-c", runnable_cmd],
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(
+                        recover_res.returncode,
+                        0,
+                        f"Copyable recovery command failed ({runnable_cmd}):\n{recover_res.stdout}\n{recover_res.stderr}",
+                    )
+                    self.assertEqual(srv.hit_count(f"/{asset}"), 1)
+                    self.assertTrue((install_dir / "selfware").is_file())
+
+    def test_install_sh_missing_required_tools_fail_before_network_with_package_manager_recovery(self) -> None:
+        asset = "selfware-linux-x86_64.tar.gz"
+        tar_bytes = _build_mock_tar_gz("tool-check-ok")
+        tar_sha = hashlib.sha256(tar_bytes).hexdigest()
+        routes = {
+            f"/{asset}": (200, tar_bytes, "application/gzip"),
+            "/SHA256SUMS": (200, f"{tar_sha}  {asset}\n".encode("utf-8"), "text/plain"),
+        }
+
+        matrix = [
+            ("Linux", "x86_64", {"curl"}, "apt-get", "apt-get update", "apt-get install -y curl"),
+            ("Linux", "x86_64", {"tar", "gzip"}, "dnf", "dnf install -y", "tar gzip"),
+            ("Darwin", "arm64", {"unzip"}, "brew", "brew install", "unzip"),
+            ("Linux", "x86_64", {"sha256sum", "shasum", "openssl"}, "apk", "apk add --no-cache", "coreutils"),
+        ]
+
+        with _MockReleaseServer(routes) as srv:
+            for sysname, machine, omitted, pm_stub, expected_pm_cmd, expected_pkgs in matrix:
+                with self.subTest(sysname=sysname, omitted=sorted(omitted), pm=pm_stub), tempfile.TemporaryDirectory() as tmp:
+                    srv.reset_hits()
+                    tmp_path = Path(tmp)
+                    stub_dir = _make_uname_stub_dir(tmp_path, sysname, machine)
+                    _write_exec(stub_dir / pm_stub, "#!/usr/bin/env bash\nexit 0\n")
+
+                    install_dir = tmp_path / "install"
+                    bin_dir = tmp_path / "bin"
+                    env = os.environ.copy()
+                    env["PATH"] = _make_scrubbed_path(
+                        tmp_path,
+                        omit_names=omitted,
+                        extra_dirs=[stub_dir],
+                    )
+
+                    res = subprocess.run(
+                        [
+                            "bash",
+                            str(INSTALL_SH),
+                            "--version",
+                            "v0.9.23",
+                            "--base-url",
+                            srv.base_url,
+                            "--install-dir",
+                            str(install_dir),
+                            "--bin-dir",
+                            str(bin_dir),
+                        ],
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertNotEqual(res.returncode, 0)
+                    # Must fail BEFORE any HTTP call (0 total hits across API, SHA256SUMS, and archive)!
+                    self.assertEqual(
+                        srv.total_hits(),
+                        0,
+                        f"Expected 0 network requests when {omitted} missing; got {srv.hits}",
+                    )
+                    self.assertIn("Missing required installer prerequisite tool(s):", res.stderr)
+                    self.assertIn(expected_pm_cmd, res.stderr)
+                    self.assertIn(expected_pkgs, res.stderr)
+                    self.assertFalse((install_dir / "selfware").exists())
+
+            # Verify openssl SHA-256 fallback succeeds end-to-end when sha256sum and shasum are absent!
+            if shutil.which("openssl"):
+                with tempfile.TemporaryDirectory() as tmp:
+                    srv.reset_hits()
+                    tmp_path = Path(tmp)
+                    stub_dir = _make_uname_stub_dir(tmp_path, "Linux", "x86_64")
+                    install_dir = tmp_path / "install_openssl"
+                    bin_dir = tmp_path / "bin_openssl"
+                    env = os.environ.copy()
+                    env["PATH"] = _make_scrubbed_path(
+                        tmp_path,
+                        omit_names={"sha256sum", "shasum"},
+                        extra_dirs=[stub_dir],
+                    )
+                    res_openssl = subprocess.run(
+                        [
+                            "bash",
+                            str(INSTALL_SH),
+                            "--base-url",
+                            srv.base_url,
+                            "--sha256",
+                            tar_sha,
+                            "--allow-unverified-cosign",
+                            "--install-dir",
+                            str(install_dir),
+                            "--bin-dir",
+                            str(bin_dir),
+                            "--no-modify-path",
+                        ],
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(res_openssl.returncode, 0, res_openssl.stdout + res_openssl.stderr)
+                    self.assertTrue((install_dir / "selfware").is_file())
+
+    def test_install_sh_non_writable_install_dir_fails_before_download_with_copyable_recovery(self) -> None:
+        asset = "selfware-linux-x86_64.tar.gz"
+        tar_bytes = _build_mock_tar_gz("writable-recovery-ok")
+        tar_sha = hashlib.sha256(tar_bytes).hexdigest()
+        tar_sig, tar_pem = _make_cosign_sig_and_pem(tar_bytes)
+        routes = {
+            f"/{asset}": (200, tar_bytes, "application/gzip"),
+            f"/{asset}.sig": (200, tar_sig, "text/plain"),
+            f"/{asset}.pem": (200, tar_pem, "application/x-pem-file"),
+            "/SHA256SUMS": (200, f"{tar_sha}  {asset}\n".encode("utf-8"), "text/plain"),
+        }
+
+        with _MockReleaseServer(routes) as srv, tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            stub_dir = _make_uname_stub_dir(tmp_path, "Linux", "x86_64")
+            _install_mock_cosign(stub_dir)
+            bin_dir = tmp_path / "user_bin"
+            env = os.environ.copy()
+            env["PATH"] = f"{stub_dir}:{env.get('PATH', '')}"
+
+            is_root = hasattr(os, "geteuid") and os.geteuid() == 0
+            ro_parent = tmp_path / "ro_parent"
+            if is_root:
+                # Root bypasses 0555 directory bits; use a regular file ancestor so pre-check fails deterministically even as root.
+                ro_parent.write_text("regular-file-blocking-mkdir\n", encoding="utf-8")
+            else:
+                ro_parent.mkdir(parents=True, exist_ok=True)
+                ro_parent.chmod(0o555)
+            unwritable_install_dir = ro_parent / "selfware"
+
+            try:
+                # 1. --dry-run MUST skip the writability failure and succeed with 0 network hits.
+                dry_res = subprocess.run(
+                    [
+                        "bash",
+                        str(INSTALL_SH),
+                        "--dry-run",
+                        "--version",
+                        "v0.9.23",
+                        "--base-url",
+                        srv.base_url,
+                        "--install-dir",
+                        str(unwritable_install_dir),
+                        "--bin-dir",
+                        str(bin_dir),
+                    ],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(dry_res.returncode, 0, dry_res.stderr)
+                self.assertEqual(srv.total_hits(), 0)
+
+                # 2. Live install MUST fail BEFORE downloading the archive (0 network hits!) and emit copyable recovery commands.
+                res = subprocess.run(
+                    [
+                        "bash",
+                        str(INSTALL_SH),
+                        "--version",
+                        "v0.9.23",
+                        "--base-url",
+                        srv.base_url,
+                        "--install-dir",
+                        str(unwritable_install_dir),
+                        "--bin-dir",
+                        str(bin_dir),
+                        "--no-modify-path",
+                    ],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(res.returncode, 0)
+                self.assertEqual(
+                    srv.hit_count(f"/{asset}"),
+                    0,
+                    f"Expected 0 archive download hits when --install-dir is unwritable; hits={srv.hits}",
+                )
+                self.assertEqual(srv.total_hits(), 0)
+                self.assertIn("is not writable", res.stderr)
+                self.assertIn('--install-dir "$HOME/.local/bin"', res.stderr)
+                self.assertIn('export PATH="$HOME/.local/bin:$PATH"', res.stderr)
+                self.assertIn("sudo ", res.stderr)
+
+                # 3. Execute the printed `--install-dir "$HOME/.local/bin"` recovery command in an isolated HOME!
+                user_local_lines = [
+                    line.strip()
+                    for line in res.stderr.splitlines()
+                    if '--install-dir "$HOME/.local/bin"' in line
+                ]
+                self.assertEqual(len(user_local_lines), 1, f"Expected 1 user-local recovery command in:\n{res.stderr}")
+                fake_home = tmp_path / "fake_home"
+                fake_home.mkdir(parents=True, exist_ok=True)
+                recover_env = env.copy()
+                recover_env["HOME"] = str(fake_home)
+                recover_res = subprocess.run(
+                    ["bash", "-c", user_local_lines[0]],
+                    env=recover_env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(
+                    recover_res.returncode,
+                    0,
+                    f"User-local recovery command failed ({user_local_lines[0]}):\n{recover_res.stdout}\n{recover_res.stderr}",
+                )
+                self.assertTrue((fake_home / ".local" / "bin" / "selfware").is_file())
+            finally:
+                if not is_root and ro_parent.is_dir():
+                    ro_parent.chmod(0o755)
+
+    def test_install_ps1_pre_download_prerequisites_writability_and_cosign_recovery(self) -> None:
+        ps1_text = INSTALL_PS1.read_text(encoding="utf-8")
+
+        # Static & ordering contract checks (always executed even when pwsh is not installed):
+        dry_run_idx = ps1_text.find("if ($DryRun)")
+        prereq_call_idx = ps1_text.find("Assert-InstallerPrerequisites ")
+        writable_call_idx = ps1_text.find("Assert-InstallDirWritable ")
+        api_lookup_call_idx = ps1_text.find("$apiInfo = Invoke-ReleaseApiLookup")
+        pre_cosign_idx = ps1_text.find("$preDownloadCosignCmd = Get-Command $cosignBin")
+        download_idx = ps1_text.find("Invoke-WebRequest -Uri $assetUrl -OutFile $archivePath")
+
+        self.assertNotEqual(dry_run_idx, -1)
+        self.assertNotEqual(prereq_call_idx, -1)
+        self.assertNotEqual(writable_call_idx, -1)
+        self.assertNotEqual(api_lookup_call_idx, -1)
+        self.assertNotEqual(pre_cosign_idx, -1)
+        self.assertNotEqual(download_idx, -1)
+
+        self.assertLess(dry_run_idx, prereq_call_idx, "Pre-flight checks must run after -DryRun early return")
+        self.assertLess(prereq_call_idx, api_lookup_call_idx, "Cmdlet/ZipFile check must run before network API lookup")
+        self.assertLess(writable_call_idx, api_lookup_call_idx, "-InstallDir writability check must run before network API lookup")
+        self.assertLess(pre_cosign_idx, download_idx, "$cosignBin check must run BEFORE downloading $assetUrl")
+
+        for required_snippet in (
+            '-InstallDir "$env:LOCALAPPDATA\\selfware\\bin"',
+            "[System.IO.FileOptions]::DeleteOnClose",
+            "Get-Command Get-FileHash",
+            "Get-Command Expand-Archive",
+            "System.IO.Compression.ZipFile",
+            "winget install --exact --id Sigstore.Cosign",
+            "scoop install cosign",
+            "-Sha256 <64-hex> -AllowUnverifiedCosign",
+            "unauthenticated remote digest",
+            "0 archive bytes transferred",
+        ):
+            self.assertIn(required_snippet, ps1_text, f"Missing {required_snippet!r} in {INSTALL_PS1}")
+
+        pwsh = shutil.which("pwsh")
+        if pwsh:
+            win_buf = io.BytesIO()
+            with zipfile.ZipFile(win_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("selfware.exe", b"MZ-SELFWARE-PRECHECK")
+                zf.writestr("vcruntime140.dll", b"MZ-VCRUNTIME")
+                zf.writestr("bin/llama-server.exe", b"MZ-LLAMA")
+                zf.writestr(f"models/{MODEL_FILENAME}", b"GGUF-WEIGHTS")
+            win_bytes = win_buf.getvalue()
+            win_sha = hashlib.sha256(win_bytes).hexdigest()
+            win_sig, win_pem = _make_cosign_sig_and_pem(win_bytes)
+            win_asset = "selfware-windows-x86_64.zip"
+            routes = {
+                f"/{win_asset}": (200, win_bytes, "application/zip"),
+                f"/{win_asset}.sig": (200, win_sig, "text/plain"),
+                f"/{win_asset}.pem": (200, win_pem, "application/x-pem-file"),
+                "/SHA256SUMS": (200, f"{win_sha}  {win_asset}\n".encode("utf-8"), "text/plain"),
+            }
+
+            with _MockReleaseServer(routes) as srv, tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                base_env = os.environ.copy()
+                base_env["PROCESSOR_ARCHITECTURE"] = "AMD64"
+                base_env["SELFWARE_COSIGN_BIN"] = "cosign-definitely-missing"
+                base_env.pop("SELFWARE_SHA256", None)
+                base_env.pop("SELFWARE_ALLOW_UNVERIFIED", None)
+                base_env.pop("SELFWARE_ALLOW_UNVERIFIED_COSIGN", None)
+
+                probe = subprocess.run(
+                    [pwsh, "-NoProfile", "-File", str(INSTALL_PS1), "-DryRun"],
+                    env=base_env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if "Unsupported Windows architecture" not in (probe.stdout + probe.stderr):
+                    # 1. Missing cosign without -Sha256 MUST fail with 0 requests to $assetUrl!
+                    srv.reset_hits()
+                    idir_nocosign = tmp_path / "ps_nocosign_precheck"
+                    res_nocosign = subprocess.run(
+                        [
+                            pwsh,
+                            "-NoProfile",
+                            "-File",
+                            str(INSTALL_PS1),
+                            "-Version",
+                            "v0.9.23",
+                            "-BaseUrl",
+                            srv.base_url,
+                            "-InstallDir",
+                            str(idir_nocosign),
+                            "-NoModifyPath",
+                        ],
+                        env=base_env,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    out_nocosign = res_nocosign.stdout + res_nocosign.stderr
+                    self.assertNotEqual(res_nocosign.returncode, 0)
+                    self.assertEqual(
+                        srv.hit_count(f"/{win_asset}"),
+                        0,
+                        f"install.ps1 downloaded {win_asset} before checking cosign! hits={srv.hits}",
+                    )
+                    self.assertIn("winget install --exact --id Sigstore.Cosign", out_nocosign)
+                    self.assertIn("scoop install cosign", out_nocosign)
+                    self.assertIn("-Sha256 <64-hex> -AllowUnverifiedCosign", out_nocosign)
+                    self.assertIn("unauthenticated remote digest", out_nocosign)
+
+                    # 2. Unwritable / file-blocked -InstallDir MUST fail before any network traffic!
+                    srv.reset_hits()
+                    blocker_file = tmp_path / "not_a_directory_file"
+                    blocker_file.write_text("file-blocking-install-dir\n", encoding="utf-8")
+                    res_unwritable = subprocess.run(
+                        [
+                            pwsh,
+                            "-NoProfile",
+                            "-File",
+                            str(INSTALL_PS1),
+                            "-BaseUrl",
+                            srv.base_url,
+                            "-InstallDir",
+                            str(blocker_file / "selfware"),
+                            "-NoModifyPath",
+                        ],
+                        env=base_env,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    out_unwritable = res_unwritable.stdout + res_unwritable.stderr
+                    self.assertNotEqual(res_unwritable.returncode, 0)
+                    self.assertEqual(srv.total_hits(), 0)
+                    self.assertIn('-InstallDir "$env:LOCALAPPDATA\\selfware\\bin"', out_unwritable)
+
+    def test_install_sh_rejects_symlink_and_hardlink_archive_members_pre_extraction(self) -> None:
+        def build_symlink_tar() -> bytes:
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+                reg = tarfile.TarInfo("selfware")
+                body = b"#!/bin/sh\necho ok\n"
+                reg.size = len(body)
+                reg.mode = 0o755
+                tf.addfile(reg, io.BytesIO(body))
+
+                sym = tarfile.TarInfo("evil_symlink")
+                sym.type = tarfile.SYMTYPE
+                sym.linkname = "/etc/passwd"
+                sym.mode = 0o777
+                tf.addfile(sym)
+            return buf.getvalue()
+
+        def build_hardlink_tar() -> bytes:
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+                reg = tarfile.TarInfo("selfware")
+                body = b"#!/bin/sh\necho ok\n"
+                reg.size = len(body)
+                reg.mode = 0o755
+                tf.addfile(reg, io.BytesIO(body))
+
+                hlnk = tarfile.TarInfo("evil_hardlink")
+                hlnk.type = tarfile.LNKTYPE
+                hlnk.linkname = "selfware"
+                hlnk.mode = 0o755
+                tf.addfile(hlnk)
+            return buf.getvalue()
+
+        def build_symlink_zip() -> bytes:
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                reg = zipfile.ZipInfo("selfware")
+                reg.create_system = 3
+                reg.external_attr = (0o100755 & 0xFFFF) << 16
+                zf.writestr(reg, b"#!/bin/sh\necho ok\n")
+
+                sym = zipfile.ZipInfo("evil_zip_symlink")
+                sym.create_system = 3
+                sym.external_attr = (0o120777 & 0xFFFF) << 16
+                zf.writestr(sym, b"/etc/passwd")
+            return buf.getvalue()
+
+        cases = [
+            ("Linux", "x86_64", "symlink.tar.gz", build_symlink_tar(), "symbolic link"),
+            ("Linux", "x86_64", "hardlink.tar.gz", build_hardlink_tar(), "hard link"),
+            ("Darwin", "arm64", "symlink.zip", build_symlink_zip(), "symbolic link"),
+        ]
+
+        for use_python in (True, False):
+            for sysname, machine, fname, archive_bytes, expected_err in cases:
+                with self.subTest(use_python=use_python, fname=fname):
+                    with tempfile.TemporaryDirectory() as tmp:
+                        tmp_path = Path(tmp)
+                        stub_dir = _make_uname_stub_dir(tmp_path, sysname, machine)
+                        archive_path = tmp_path / fname
+                        archive_path.write_bytes(archive_bytes)
+                        archive_sha = hashlib.sha256(archive_bytes).hexdigest()
+                        install_dir = tmp_path / "install"
+                        bin_dir = tmp_path / "bin"
+
+                        env = os.environ.copy()
+                        if use_python:
+                            env["PATH"] = f"{stub_dir}:{env.get('PATH', '')}"
+                        else:
+                            env["PATH"] = _make_no_python_path(tmp_path, [stub_dir])
+
+                        res = subprocess.run(
+                            [
+                                "bash",
+                                str(INSTALL_SH),
+                                "--from-archive",
+                                str(archive_path),
+                                "--sha256",
+                                archive_sha,
+                                "--install-dir",
+                                str(install_dir),
+                                "--bin-dir",
+                                str(bin_dir),
+                                "--no-modify-path",
+                            ],
+                            env=env,
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                        )
+                        self.assertNotEqual(
+                            res.returncode,
+                            0,
+                            f"expected {fname} (use_python={use_python}) to be refused: {res.stdout}\n{res.stderr}",
+                        )
+                        self.assertIn(expected_err, res.stderr.lower())
+                        self.assertFalse((install_dir / "selfware").exists())
+                        self.assertFalse((bin_dir / "selfware").exists())
 
 
 if __name__ == "__main__":

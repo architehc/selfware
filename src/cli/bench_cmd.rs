@@ -206,13 +206,18 @@ pub(crate) async fn handle_bench_command(
     // Run benchmarks
     let start_time = std::time::Instant::now();
 
-    // 1. Endpoint health check
+    // 1. Endpoint health check (re-resolve credentials per origin when `--endpoint` overrides `config.endpoint`)
     println!("{} Checking endpoint health...", "⏳".dimmed());
-    let ep = endpoint.as_deref().unwrap_or(&config.endpoint);
+    let mut effective_cfg = config.clone();
+    if let Some(ref custom_ep) = endpoint {
+        effective_cfg.endpoint = custom_ep.clone();
+        effective_cfg.resolve_credentials_for_switched_endpoint();
+    }
+    let ep = effective_cfg.endpoint.as_str();
 
     let auto_cfg = crate::config::auto_config::AutoConfigurator::new(
         ep,
-        config.api_key.as_ref().map(|k| k.expose()),
+        effective_cfg.api_key.as_ref().map(|k| k.expose()),
     );
     let endpoint_online = match auto_cfg.fetch_models().await {
         Ok(models) => {
@@ -267,10 +272,13 @@ pub(crate) async fn handle_bench_command(
                 max_concurrent: concurrent,
                 max_tokens: 256,
                 temperature: 0.7,
-                timeout_secs: config.agent.step_timeout_secs.max(300),
+                timeout_secs: effective_cfg.agent.step_timeout_secs.max(300),
                 output_dir: "bench_results/cli_bench".into(),
                 extra_body: serde_json::json!({"chat_template_kwargs": {"enable_thinking": false}}),
-                api_key: config.api_key.as_ref().map(|k| k.expose().to_string()),
+                api_key: effective_cfg
+                    .api_key
+                    .as_ref()
+                    .map(|k| k.expose().to_string()),
                 ..Default::default()
             };
 
@@ -330,18 +338,19 @@ pub(crate) async fn handle_bench_command(
             use crate::api::types::Message;
             use crate::bench_harness::*;
 
-            let ep = endpoint.as_deref().unwrap_or(&config.endpoint);
-
             let bench_config = HarnessConfig {
-                endpoint: ep.to_string(),
-                model: config.model.clone(),
+                endpoint: effective_cfg.endpoint.clone(),
+                model: effective_cfg.model.clone(),
                 max_concurrent: concurrent,
                 max_tokens: 2048,
                 temperature: 0.3,
-                timeout_secs: config.agent.step_timeout_secs.max(300),
+                timeout_secs: effective_cfg.agent.step_timeout_secs.max(300),
                 output_dir: "bench_results/cli_bench".into(),
                 extra_body: serde_json::json!({"chat_template_kwargs": {"enable_thinking": false}}),
-                api_key: config.api_key.as_ref().map(|k| k.expose().to_string()),
+                api_key: effective_cfg
+                    .api_key
+                    .as_ref()
+                    .map(|k| k.expose().to_string()),
                 ..Default::default()
             };
 

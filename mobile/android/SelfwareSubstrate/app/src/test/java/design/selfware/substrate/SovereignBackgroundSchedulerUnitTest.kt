@@ -642,4 +642,54 @@ class SovereignBackgroundSchedulerUnitTest {
         val desc = SovereignBackgroundPolicyEngine.blueprintReceiptOcrExpenseVault().toString()
         assertTrue(desc.contains("[REDACTED_VAULT_DATA]"))
     }
+
+    @Test
+    fun testAn1PairingCleartextPolicyAndAn2HonestOsSchedulerPosture() {
+        // AN-1: Plain http:// LAN pairing rejected with clear TLS instructions; https:// LAN & http:// loopback allowed
+        val pkHex = "a".repeat(64)
+        try {
+            design.selfware.substrate.bridge.DeviceMeshHubClient.parseQrPinnedPendingSessionOrThrow(
+                pairingUri = "selfware://mesh/pair?v=1&ep=http%3A%2F%2F192.168.1.42%3A8787&pk=$pkHex",
+                deviceId = "pixel-test"
+            )
+            fail("Expected plain http:// LAN pairing to fail closed under Android cleartext policy")
+        } catch (expected: IllegalStateException) {
+            val msg = expected.message.orEmpty()
+            assertTrue(msg.contains("https://"))
+            assertTrue(msg.contains("network_security_config.xml"))
+        }
+
+        val tlsLan = design.selfware.substrate.bridge.DeviceMeshHubClient.parseQrPinnedPendingSessionOrThrow(
+            pairingUri = "selfware://mesh/pair?v=1&ep=https%3A%2F%2F192.168.1.42%3A8443&pk=$pkHex",
+            deviceId = "pixel-test"
+        )
+        assertEquals("https://192.168.1.42:8443", tlsLan.endpoint)
+
+        val emuLoopback = design.selfware.substrate.bridge.DeviceMeshHubClient.parseQrPinnedPendingSessionOrThrow(
+            pairingUri = "selfware://mesh/pair?v=1&ep=http%3A%2F%2F10.0.2.2%3A8787&pk=$pkHex",
+            deviceId = "emulator-test"
+        )
+        assertEquals("http://10.0.2.2:8787", emuLoopback.endpoint)
+
+        // AN-2: In-memory scheduler driver NEVER claims OS Armed or Executed
+        val driver = InMemoryWorkManagerDriver()
+        val scheduler = SovereignBackgroundScheduler(driver = driver)
+        scheduler.reconcileAndEnqueue(
+            SovereignBackgroundPolicyEngine.canonicalStarterBlueprints(),
+            SovereignBackgroundDeviceSnapshot.nominalFlagship()
+        )
+        scheduler.executeBackgroundWake(
+            job = SovereignBackgroundPolicyEngine.blueprintMorningSovereignBriefing(),
+            snapshot = SovereignBackgroundDeviceSnapshot.nominalFlagship(),
+            nowUnixMs = 1_765_670_800_000L
+        )
+        val receipt = scheduler.currentOsRegistrationReceipt
+        assertFalse(receipt.isOsRegistered)
+        assertFalse(receipt.hasSubmittedOsJob)
+        assertFalse(receipt.hasExecutedOsWake)
+        assertEquals(
+            "Manual / Foreground Only (OS background scheduler not registered)",
+            receipt.honestStatusLabel
+        )
+    }
 }

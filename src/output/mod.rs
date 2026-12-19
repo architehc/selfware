@@ -105,6 +105,92 @@ pub(crate) fn diagnostic_sink() -> DiagnosticSink {
     diagnostic_sink_for(is_json_mode())
 }
 
+/// Build the effective output accessibility profile, folding `PLAIN_MODE` into
+/// `no_color` and `ascii_only`.
+pub fn output_accessibility_profile() -> crate::ui::theme::TerminalAccessibilityProfile {
+    let mut profile = crate::ui::theme::TerminalAccessibilityProfile::detect();
+    if is_plain_mode() {
+        profile.no_color = true;
+        profile.ascii_only = true;
+    }
+    profile
+}
+
+/// Sanitize a single UI chrome block for `profile` (`NO_COLOR` + pure 7-bit `ASCII`).
+///
+/// Use ONLY for UI chrome (headers, dividers, status badges, phase labels) — NEVER
+/// for model-authored completions, reasoning text, or workspace file diff content
+/// (use [`render_content_for_profile`] there so UTF-8 code, math, CJK, and Cyrillic
+/// are preserved verbatim even when `ascii_only` is active on UI chrome).
+pub fn render_output_for_profile(
+    text: &str,
+    profile: &crate::ui::theme::TerminalAccessibilityProfile,
+) -> String {
+    let stripped = crate::ui::theme::strip_ansi_if_no_color(text, profile.no_color);
+    if profile.ascii_only {
+        crate::ui::theme::sanitize_for_ascii(&stripped)
+    } else {
+        stripped
+    }
+}
+
+/// Format model/user/file content honoring `profile.no_color` (stripping ANSI escape
+/// sequences when `no_color` is active) while preserving all UTF-8 characters verbatim
+/// regardless of `profile.ascii_only` (`CT-1`).
+pub fn render_content_for_profile(
+    text: &str,
+    profile: &crate::ui::theme::TerminalAccessibilityProfile,
+) -> String {
+    crate::ui::theme::strip_ansi_if_no_color(text, profile.no_color)
+}
+
+/// Format a status line with explicit text contrast tags (`[OK]`, `[INFO]`,
+/// `[WARN]`, `[ERR]`) under `no_color` or `ascii_only`.
+pub fn format_output_status_for_profile(
+    kind: crate::ui::spinner::StopKind,
+    message: &str,
+    profile: &crate::ui::theme::TerminalAccessibilityProfile,
+) -> String {
+    let prefix = crate::ui::spinner::stop_icon_for_profile(kind, profile);
+    let pre_stripped = crate::ui::theme::strip_ansi_if_no_color(message, profile.no_color);
+    let body = render_output_for_profile(&live::escape_controls(&pre_stripped), profile);
+    format!("{prefix} {body}")
+}
+
+/// Format a section header respecting `no_color`, `ascii_only`, and `columns`.
+pub fn format_output_header_for_profile(
+    title: &str,
+    profile: &crate::ui::theme::TerminalAccessibilityProfile,
+) -> String {
+    let clean_title = render_output_for_profile(title, profile);
+    if profile.no_color {
+        format!("=== {clean_title} ===")
+    } else {
+        format!("=== {clean_title} ===")
+            .bright_blue()
+            .bold()
+            .to_string()
+    }
+}
+
+/// Format a horizontal divider clamped to `profile.columns.clamp(32, 72)` using
+/// `-` under `ascii_only` or `─` otherwise, and zero ANSI escapes under `no_color`.
+pub fn format_output_divider_for_profile(
+    profile: &crate::ui::theme::TerminalAccessibilityProfile,
+) -> String {
+    let width = profile.columns.clamp(32, 72).min(profile.columns.max(20));
+    let raw = if profile.ascii_only {
+        "-".repeat(width)
+    } else {
+        "─".repeat(width)
+    };
+    if profile.no_color {
+        raw
+    } else {
+        raw.dimmed().to_string()
+    }
+}
+
 /// Print one line of human chrome (status notes, "Resuming task …") to the
 /// [`diagnostic_sink`] of the current mode: stdout in text mode, stderr in
 /// structured output so stdout carries ONLY the JSON result.
@@ -112,9 +198,11 @@ pub(crate) fn chrome_line(line: &str) {
     if is_tui_active() || is_quiet() {
         return;
     }
+    let profile = output_accessibility_profile();
+    let rendered = render_output_for_profile(line, &profile);
     match diagnostic_sink() {
-        DiagnosticSink::Stdout => println!("{line}"),
-        DiagnosticSink::Stderr => eprintln!("{line}"),
+        DiagnosticSink::Stdout => println!("{rendered}"),
+        DiagnosticSink::Stderr => eprintln!("{rendered}"),
     }
 }
 
@@ -158,8 +246,11 @@ pub(crate) fn init(compact: bool, verbose: bool, show_tokens: bool) {
     // piped, captured, or redirected), disable ANSI colour codes globally so
     // that downstream parsers don't see escape sequences, and enable plain
     // mode to strip emoji glyphs from messages.
+    let profile = crate::ui::theme::TerminalAccessibilityProfile::detect();
     if !stdout_is_tty() {
         PLAIN_MODE.store(true, Ordering::SeqCst);
+        colored::control::set_override(false);
+    } else if profile.no_color {
         colored::control::set_override(false);
     }
 }
@@ -217,10 +308,11 @@ pub(crate) fn prepare_line_for_log() {
     if is_json_mode() || is_tui_active() || !io::stdout().is_terminal() {
         return;
     }
+    let profile = output_accessibility_profile();
     let mut out = io::stdout().lock();
     if take_stream_line_open(&STREAM_LINE_OPEN) {
         let _ = out.write_all(b"\r\n");
-    } else {
+    } else if !profile.no_color && !profile.reduced_motion {
         let _ = out.write_all(b"\r\x1b[2K");
     }
     let _ = out.flush();
@@ -267,6 +359,36 @@ pub(crate) fn reset_tokens() {
     TOTAL_COMPLETION_TOKENS.store(0, Ordering::SeqCst);
 }
 
+/// Format token usage line for an explicit [`crate::ui::theme::TerminalAccessibilityProfile`].
+pub fn format_token_usage_for_profile(
+    prompt: u64,
+    completion: u64,
+    compact: bool,
+    profile: &crate::ui::theme::TerminalAccessibilityProfile,
+) -> String {
+    let total = prompt + completion;
+    if compact {
+        let raw = format!("[{total} tokens]");
+        return if profile.no_color {
+            raw
+        } else {
+            raw.dimmed().to_string()
+        };
+    }
+    if profile.no_color || profile.ascii_only {
+        let line = format!("[Tokens] {prompt} prompt + {completion} completion = {total} total");
+        render_output_for_profile(&line, profile)
+    } else {
+        format!(
+            "{} {} prompt + {} completion = {} total",
+            "📊 Tokens:".bright_blue(),
+            prompt.to_string().cyan(),
+            completion.to_string().cyan(),
+            total.to_string().bright_cyan()
+        )
+    }
+}
+
 /// Print token usage summary
 pub(crate) fn print_token_usage(prompt: u64, completion: u64) {
     if should_suppress_output() {
@@ -274,18 +396,11 @@ pub(crate) fn print_token_usage(prompt: u64, completion: u64) {
     }
     if should_show_tokens() {
         let _lock = OUTPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let total = prompt + completion;
-        if is_compact() {
-            println!("{}", format!("[{} tokens]", total).dimmed());
-        } else {
-            println!(
-                "{} {} prompt + {} completion = {} total",
-                "📊 Tokens:".bright_blue(),
-                prompt.to_string().cyan(),
-                completion.to_string().cyan(),
-                total.to_string().bright_cyan()
-            );
-        }
+        let profile = output_accessibility_profile();
+        println!(
+            "{}",
+            format_token_usage_for_profile(prompt, completion, is_compact(), &profile)
+        );
     }
 }
 
@@ -888,6 +1003,23 @@ fn tool_activity_text(name: &str, args: &serde_json::Value) -> String {
     }
 }
 
+/// Format a safety-block line preserving the exact blocked command, path, or reason
+/// byte-for-byte in UTF-8 even under `--ascii` / `TERM=dumb` (transforming only the
+/// leading decorative status icon to `[ERR]`).
+pub fn format_safety_blocked_for_profile(
+    message: &str,
+    profile: &crate::ui::theme::TerminalAccessibilityProfile,
+) -> String {
+    let body = render_content_for_profile(&live::escape_controls(message), profile);
+    if profile.no_color || profile.ascii_only {
+        let prefix =
+            crate::ui::spinner::stop_icon_for_profile(crate::ui::spinner::StopKind::Error, profile);
+        format!("{prefix} {body}")
+    } else {
+        format!("{} {}", "🚫".bright_red(), body)
+    }
+}
+
 /// Print safety check failure
 pub(crate) fn safety_blocked(message: &str) {
     // Raw stdout corrupts ratatui's alternate-screen frame. The safety result
@@ -896,7 +1028,8 @@ pub(crate) fn safety_blocked(message: &str) {
         return;
     }
     let _lock = OUTPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    println!("{} {}", "🚫".bright_red(), live::escape_controls(message));
+    let profile = output_accessibility_profile();
+    println!("{}", format_safety_blocked_for_profile(message, &profile));
 }
 
 /// Print thinking/reasoning output.
@@ -914,12 +1047,16 @@ pub(crate) fn thinking(text: &str, inline: bool) {
     }
 
     let _lock = OUTPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    // Reasoning is model text: no control characters reach the terminal.
-    let text = &live::escape_controls(text);
+    let profile = output_accessibility_profile();
+    // Reasoning is model text: escape terminal controls and strip ANSI under NO_COLOR,
+    // while preserving UTF-8 content verbatim (`CT-1`).
+    let escaped = live::escape_controls(text);
+    let text = &render_content_for_profile(&escaped, &profile);
 
     if !inline && !is_verbose() {
-        let line = live::reasoning_summary_line(text);
-        if is_plain_mode() {
+        let raw_summary = live::reasoning_summary_line(text);
+        let line = render_content_for_profile(&raw_summary, &profile);
+        if is_plain_mode() || profile.no_color {
             print!("Thinking: {}\r\n", line);
         } else {
             print!("\r\x1b[2K{} {}\r\n", "Thinking:".dimmed(), line.dimmed());
@@ -934,8 +1071,8 @@ pub(crate) fn thinking(text: &str, inline: bool) {
         // Inline reasoning streams without a trailing newline.
         note_streamed_text(&safe);
     }
-    if is_plain_mode() {
-        // Plain mode: no ANSI escape codes
+    if is_plain_mode() || profile.no_color {
+        // Plain / NO_COLOR mode: zero ANSI escape codes
         if inline {
             print!("{}", safe);
         } else {
@@ -950,11 +1087,12 @@ pub(crate) fn thinking(text: &str, inline: bool) {
         }
         io::stdout().flush().ok();
     } else {
-        print!(
-            "\r\x1b[2K{} {}\r\n",
-            "💭 Thinking:".bright_magenta(),
-            safe.bright_black()
-        );
+        let prefix = if profile.ascii_only {
+            "Thinking:".bright_magenta()
+        } else {
+            "💭 Thinking:".bright_magenta()
+        };
+        print!("\r\x1b[2K{} {}\r\n", prefix, safe.bright_black());
         io::stdout().flush().ok();
     }
 }
@@ -966,7 +1104,8 @@ pub(crate) fn thinking_prefix() {
     }
     if !is_compact() {
         let _lock = OUTPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        if is_plain_mode() {
+        let profile = output_accessibility_profile();
+        if is_plain_mode() || profile.no_color {
             print!("Thinking: ");
         } else {
             print!("\r\x1b[2K{} ", "Thinking:".dimmed());
@@ -983,10 +1122,21 @@ pub(crate) fn intent_without_action() {
     }
     if !is_compact() {
         let _lock = OUTPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        print!(
-            "\r\x1b[2K{}\n",
-            "🔄 Model described intent but didn't act - prompting for action...".bright_yellow()
-        );
+        let profile = output_accessibility_profile();
+        if is_plain_mode() || profile.no_color || profile.ascii_only {
+            let line = format_output_status_for_profile(
+                crate::ui::spinner::StopKind::Warn,
+                "Model described intent but didn't act - prompting for action...",
+                &profile,
+            );
+            println!("{line}");
+        } else {
+            print!(
+                "\r\x1b[2K{}\n",
+                "🔄 Model described intent but didn't act - prompting for action..."
+                    .bright_yellow()
+            );
+        }
         io::stdout().flush().ok();
     }
 }
@@ -1005,23 +1155,34 @@ pub(crate) fn intent_without_action_detail(
         return;
     }
     let _lock = OUTPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let profile = output_accessibility_profile();
 
     // Show what the model said (capped at a word boundary; the old check
     // compared byte length against a char cut, so multi-byte text got a
     // spurious ellipsis).
     let flat_said = model_said.split_whitespace().collect::<Vec<_>>().join(" ");
-    let preview = cap_at_word(&flat_said, 120);
-    print!("\r\x1b[2K  {} {}\n", "Model:".dimmed(), preview.dimmed());
-
-    // Show what correction is being sent: its first line, never cut mid-word.
-    let corr_preview = cap_at_word(correction.lines().next().unwrap_or(""), 160);
-    print!(
-        "\r\x1b[2K  {} {} ({}/{})\n",
-        "Action:".bright_yellow(),
-        corr_preview,
-        attempt,
-        total
+    let preview = render_content_for_profile(
+        &live::escape_controls(&cap_at_word(&flat_said, 120)),
+        &profile,
     );
+    let corr_preview = render_content_for_profile(
+        &live::escape_controls(&cap_at_word(correction.lines().next().unwrap_or(""), 160)),
+        &profile,
+    );
+
+    if is_plain_mode() || profile.no_color {
+        println!("  Model: {preview}");
+        println!("  [WARN] Action: {corr_preview} ({attempt}/{total})");
+    } else {
+        print!("\r\x1b[2K  {} {}\n", "Model:".dimmed(), preview.dimmed());
+        print!(
+            "\r\x1b[2K  {} {} ({}/{})\n",
+            "Action:".bright_yellow(),
+            corr_preview,
+            attempt,
+            total
+        );
+    }
     io::stdout().flush().ok();
 }
 
@@ -1031,15 +1192,24 @@ pub(crate) fn smart_fallback_action(tool_name: &str, tool_args: &str) {
         return;
     }
     let _lock = OUTPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let args_preview: String = tool_args.chars().take(80).collect();
-    if is_plain_mode() {
-        // Plain rendering: no ANSI, no emoji glyph
-        print!("\r  Auto: {} {}\n", tool_name, args_preview);
+    let profile = output_accessibility_profile();
+    let raw_preview: String = tool_args.chars().take(80).collect();
+    let safe_tool = render_content_for_profile(&live::escape_controls(tool_name), &profile);
+    let args_preview = render_content_for_profile(&live::escape_controls(&raw_preview), &profile);
+    if is_plain_mode() || profile.no_color {
+        println!("  [INFO] Auto: {} {}", safe_tool, args_preview);
+    } else if profile.ascii_only {
+        print!(
+            "\r\x1b[2K  {} {} {}\n",
+            "-> Auto:".bright_cyan(),
+            safe_tool.bright_cyan(),
+            args_preview.dimmed()
+        );
     } else {
         print!(
             "\r\x1b[2K  {} {} {}\n",
             "↪ Auto:".bright_cyan(),
-            tool_name.bright_cyan(),
+            safe_tool.bright_cyan(),
             args_preview.dimmed()
         );
     }
@@ -1091,6 +1261,10 @@ const GATE_LINE_MAX_CHARS: usize = 200;
 /// Cap `text` at `max` chars, cutting at the last word boundary when there is
 /// one, with an ellipsis only when something was cut.
 fn cap_at_word(text: &str, max: usize) -> String {
+    cap_at_word_with_ellipsis(text, max, "…")
+}
+
+fn cap_at_word_with_ellipsis(text: &str, max: usize, ellipsis: &str) -> String {
     if text.chars().count() <= max {
         return text.to_string();
     }
@@ -1099,7 +1273,40 @@ fn cap_at_word(text: &str, max: usize) -> String {
         Some(space) if space > max / 2 => head[..space].trim_end().to_string(),
         _ => head,
     };
-    format!("{cut}…")
+    format!("{cut}{ellipsis}")
+}
+
+/// Format the completion-gate blocked line honoring `profile` (ASCII chrome `--` / `...`
+/// under `ascii_only` while preserving UTF-8 identifiers and filenames byte-for-byte).
+pub fn format_gate_blocked_for_profile(
+    reason: &str,
+    profile: &crate::ui::theme::TerminalAccessibilityProfile,
+) -> String {
+    let (headline, body) = match reason.trim_start().strip_prefix("[POLICY ") {
+        Some(rest) => {
+            let (header, body) = rest.split_once('\n').unwrap_or((rest, ""));
+            let headline = header
+                .split_once("reason=\"")
+                .and_then(|(_, r)| r.rsplit_once('"').map(|(r, _)| r.to_string()));
+            (headline, body)
+        }
+        None => (None, reason),
+    };
+    let flat = body.split_whitespace().collect::<Vec<_>>().join(" ");
+    let sentence = match flat.find(". ") {
+        Some(end) => &flat[..=end],
+        None => flat.as_str(),
+    };
+    let sep = if profile.ascii_only { " -- " } else { " — " };
+    let ellipsis = if profile.ascii_only { "..." } else { "…" };
+    let text = match (headline.as_deref(), sentence.is_empty()) {
+        (Some(h), false) => format!("{h}{sep}{sentence}"),
+        (Some(h), true) => h.to_string(),
+        (None, _) => sentence.to_string(),
+    };
+    let capped = cap_at_word_with_ellipsis(&text, GATE_LINE_MAX_CHARS, ellipsis);
+    let safe = render_content_for_profile(&live::escape_controls(&capped), profile);
+    format!("[gate] completion blocked: {safe}")
 }
 
 /// Print a single visible line when the completion gate blocks completion.
@@ -1109,7 +1316,13 @@ pub(crate) fn gate_blocked(reason: &str) {
         return;
     }
     let _lock = OUTPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    println!("{}", gate_blocked_line(reason).bright_yellow());
+    let profile = output_accessibility_profile();
+    let line = format_gate_blocked_for_profile(reason, &profile);
+    if profile.no_color {
+        println!("[WARN] {line}");
+    } else {
+        println!("{}", line.bright_yellow());
+    }
     io::stdout().flush().ok();
 }
 
@@ -1127,7 +1340,13 @@ pub(crate) fn audit_verdict(verdict: &str) {
         return;
     }
     let _lock = OUTPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    println!("{}", audit_verdict_line(verdict).bright_yellow());
+    let profile = output_accessibility_profile();
+    let line = render_output_for_profile(&audit_verdict_line(verdict), &profile);
+    if profile.no_color {
+        println!("{line}");
+    } else {
+        println!("{}", line.bright_yellow());
+    }
     io::stdout().flush().ok();
 }
 
@@ -1143,13 +1362,31 @@ pub(crate) fn done_check_verdict(verdict: &str) {
         return;
     }
     let _lock = OUTPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    println!("{}", done_check_verdict_line(verdict).bright_yellow());
+    let profile = output_accessibility_profile();
+    let line = render_output_for_profile(&done_check_verdict_line(verdict), &profile);
+    if profile.no_color {
+        println!("{line}");
+    } else {
+        println!("{}", line.bright_yellow());
+    }
     io::stdout().flush().ok();
 }
 
 /// Format the one-line marker for the deterministic citation check.
 pub(crate) fn citation_check_line(detail: &str) -> String {
     format!("[citations] {detail}")
+}
+
+/// Format the citation-check line honoring `profile` while preserving cited UTF-8
+/// file paths and line diagnostics byte-for-byte.
+pub fn format_citation_check_for_profile(
+    detail: &str,
+    profile: &crate::ui::theme::TerminalAccessibilityProfile,
+) -> String {
+    render_content_for_profile(
+        &live::escape_controls(&citation_check_line(detail)),
+        profile,
+    )
 }
 
 /// Print the citation-check outcome as a single visible line (same channel
@@ -1159,11 +1396,178 @@ pub(crate) fn citation_check(detail: &str) {
         return;
     }
     let _lock = OUTPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    println!(
-        "{}",
-        hyperlink::linkify_for_terminal(&citation_check_line(detail).bright_yellow().to_string())
-    );
+    let profile = output_accessibility_profile();
+    let line = format_citation_check_for_profile(detail, &profile);
+    if profile.no_color {
+        println!("{line}");
+    } else {
+        println!(
+            "{}",
+            hyperlink::linkify_for_terminal(&line.bright_yellow().to_string())
+        );
+    }
     io::stdout().flush().ok();
+}
+
+fn rewrite_reading_plan_separators_to_ascii(rest: &str) -> String {
+    let mut out = String::with_capacity(rest.len());
+    let mut rem = rest;
+    while let Some(pos) = rem.find(" · ") {
+        out.push_str(&rem[..pos]);
+        let after = &rem[pos + " · ".len()..];
+        let digits = after.chars().take_while(|c| c.is_ascii_digit()).count();
+        if let Some(stripped) = after.strip_prefix("… (+") {
+            out.push_str(" * ... (+");
+            rem = stripped;
+        } else if digits > 0 && after[digits..].starts_with(". ") {
+            out.push_str(" * ");
+            rem = after;
+        } else {
+            out.push_str(" · ");
+            rem = after;
+        }
+    }
+    out.push_str(rem);
+    out
+}
+
+fn rewrite_inventory_line_chrome_to_ascii(line: &str) -> String {
+    if let Some(root) = line.strip_prefix("Repository inventory — ") {
+        return format!("Repository inventory -- {root}");
+    }
+    if line.starts_with("  files: ") {
+        return line.replace(" · ", " * ");
+    }
+    if line.starts_with("  private_root_refused: ") || line.starts_with("  walk_errors: ") {
+        return line.replacen(" — ", " -- ", 1);
+    }
+    for prefix in [
+        "  invalid_utf8_paths: ",
+        "  refused_files: ",
+        "  unreadable, not counted: ",
+    ] {
+        if line.starts_with(prefix) {
+            let step = line.replacen(" — ", " -- ", 1);
+            return if let Some((head, tail)) = step.rsplit_once(", … (+") {
+                format!("{head}, ... (+{tail}")
+            } else {
+                step
+            };
+        }
+    }
+    if line.starts_with("  entry points: ") {
+        return if let Some((head, tail)) = line.rsplit_once(", … (+") {
+            format!("{head}, ... (+{tail}")
+        } else {
+            line.to_string()
+        };
+    }
+    if let Some(rest) = line.strip_prefix("    … (+") {
+        return format!("    ... (+{rest}");
+    }
+    if let Some(rest) = line.strip_prefix("  reading plan: ") {
+        return format!(
+            "  reading plan: {}",
+            rewrite_reading_plan_separators_to_ascii(rest)
+        );
+    }
+    if line.starts_with("  review scope: ") {
+        if let Some((left, right)) = line.rsplit_once(" → ") {
+            if right.contains(" relevant files") {
+                return format!("{left} -> {right}");
+            }
+        }
+    }
+    let trimmed = line.trim_start();
+    let indent = &line[..line.len() - trimmed.len()];
+    let digits = trimmed.chars().take_while(|c| c.is_ascii_digit()).count();
+    if digits > 0 && trimmed[digits..].starts_with(". ") {
+        if let Some((left, right)) = line.rsplit_once(" — ") {
+            if right.starts_with("imported by ") || right.contains(" lines") {
+                return format!("{left} -- {right}");
+            }
+        }
+    }
+    // Generic list / table chrome decorations (preserving all cell/item prose & filenames).
+    let is_pure_box_border = !trimmed.is_empty()
+        && trimmed.chars().all(|c| {
+            matches!(
+                c,
+                '─' | '━'
+                    | '═'
+                    | '│'
+                    | '┃'
+                    | '┌'
+                    | '┐'
+                    | '└'
+                    | '┘'
+                    | '├'
+                    | '┤'
+                    | '┬'
+                    | '┴'
+                    | '┼'
+                    | '╭'
+                    | '╮'
+                    | '╰'
+                    | '╯'
+                    | ' '
+            )
+        });
+    if is_pure_box_border {
+        return crate::ui::theme::sanitize_for_ascii(line);
+    }
+    if trimmed.starts_with('│') && trimmed.ends_with('│') {
+        let mut chars: Vec<char> = line.chars().collect();
+        for ch in &mut chars {
+            if *ch == '│' {
+                *ch = '|';
+            }
+        }
+        return chars.into_iter().collect();
+    }
+    for (u_bullet, a_bullet) in [
+        ("• ☐ ", "* [ ] "),
+        ("• ☑ ", "* [x] "),
+        ("• ", "* "),
+        ("✓ ", "[OK] "),
+        ("✔ ", "[OK] "),
+        ("✅ ", "[OK] "),
+        ("✗ ", "[ERR] "),
+        ("✘ ", "[ERR] "),
+        ("❌ ", "[ERR] "),
+        ("⚠ ", "[WARN] "),
+    ] {
+        if let Some(rest) = trimmed.strip_prefix(u_bullet) {
+            return format!("{indent}{a_bullet}{rest}");
+        }
+    }
+    line.to_string()
+}
+
+/// Format repository review inventory text honoring `profile`: converts only UI chrome
+/// icons/borders/delimiters to ASCII under `ascii_only` while preserving all UTF-8
+/// workspace roots, filenames, and paths byte-for-byte.
+pub fn format_review_inventory_for_profile(
+    text: &str,
+    profile: &crate::ui::theme::TerminalAccessibilityProfile,
+) -> String {
+    let safe_body = render_content_for_profile(&live::escape_controls(text), profile);
+    let body = if profile.ascii_only {
+        safe_body
+            .split('\n')
+            .map(rewrite_inventory_line_chrome_to_ascii)
+            .collect::<Vec<_>>()
+            .join("\n")
+    } else {
+        safe_body
+    };
+    if profile.no_color {
+        format!("[INFO] {body}")
+    } else if profile.ascii_only {
+        format!("[docs] {body}").bright_cyan().to_string()
+    } else {
+        hyperlink::linkify_for_terminal(&format!("📚 {body}").bright_cyan().to_string())
+    }
 }
 
 /// Print the repository inventory a review starts from (text modes only;
@@ -1173,11 +1577,26 @@ pub(crate) fn review_inventory(text: &str) {
         return;
     }
     let _lock = OUTPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    println!(
-        "{}",
-        hyperlink::linkify_for_terminal(&format!("📚 {text}").bright_cyan().to_string())
-    );
+    let profile = output_accessibility_profile();
+    println!("{}", format_review_inventory_for_profile(text, &profile));
     io::stdout().flush().ok();
+}
+
+/// Format one line of review shard-reading progress honoring `profile`: converts only
+/// the decorative prefix badge to ASCII under `ascii_only` while preserving all UTF-8
+/// shard filenames and details byte-for-byte.
+pub fn format_review_shard_progress_for_profile(
+    text: &str,
+    profile: &crate::ui::theme::TerminalAccessibilityProfile,
+) -> String {
+    let clean = render_content_for_profile(&live::escape_controls(text), profile);
+    if profile.no_color {
+        format!("[INFO] {clean}")
+    } else if profile.ascii_only {
+        format!("[docs] {clean}").bright_cyan().to_string()
+    } else {
+        format!("📚 {clean}").bright_cyan().to_string()
+    }
 }
 
 /// One line of review shard-reading progress (text mode only; stream-json
@@ -1187,15 +1606,125 @@ pub(crate) fn review_shard_progress(text: &str) {
         return;
     }
     let _lock = OUTPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    println!("{}", format!("📚 {text}").bright_cyan());
+    let profile = output_accessibility_profile();
+    println!(
+        "{}",
+        format_review_shard_progress_for_profile(text, &profile)
+    );
     io::stdout().flush().ok();
 }
 
-/// Whether prose (streamed answers, the final answer) is rendered from
-/// Markdown to terminal styling: a terminal with colour allowed. Plain mode
-/// (non-tty), `--no-color` and `NO_COLOR` keep the raw text.
+/// Whether live streamed prose uses Unicode Markdown decorations (`•`, `─`, `│`, `☐`, `☑`)
+/// and ANSI terminal styling: requires an interactive colour terminal with neither
+/// `--no-color`/`NO_COLOR` nor `--ascii`/`SELFWARE_ASCII` active.
 pub(crate) fn markdown_styled() -> bool {
-    !is_plain_mode() && colored::control::SHOULD_COLORIZE.should_colorize()
+    let profile = output_accessibility_profile();
+    !is_plain_mode()
+        && !profile.no_color
+        && !profile.ascii_only
+        && colored::control::SHOULD_COLORIZE.should_colorize()
+}
+
+fn is_markdown_fence_line(trimmed: &str) -> bool {
+    trimmed.starts_with("```") || trimmed.starts_with("~~~")
+}
+
+fn rewrite_single_styled_markdown_line_chrome_to_ascii(
+    raw_line: &str,
+    rendered_chunk: String,
+    was_in_fence: bool,
+    toggles_fence: bool,
+) -> String {
+    if rendered_chunk.is_empty() || was_in_fence || toggles_fence {
+        return rendered_chunk;
+    }
+    let escaped = live::escape_controls(raw_line);
+    let trimmed = escaped.trim_start();
+
+    // 1. Synthetic 40-char horizontal rule (`─` -> `-`).
+    let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+    if compact.len() >= 3
+        && (compact.chars().all(|c| c == '-')
+            || compact.chars().all(|c| c == '*')
+            || compact.chars().all(|c| c == '_'))
+    {
+        return rendered_chunk.replacen(&"─".repeat(40), &"-".repeat(40), 1);
+    }
+
+    // 2. Synthetic bullet & task-list checkbox markers (`•` -> `*`, `☐` -> `[ ]`, `☑` -> `[x]`).
+    for bullet in ["- ", "* ", "+ "] {
+        if let Some(rest) = trimmed.strip_prefix(bullet) {
+            if rest.starts_with("[ ] ") {
+                return rendered_chunk.replacen("• ☐ ", "* [ ] ", 1);
+            } else if rest.starts_with("[x] ") {
+                return rendered_chunk.replacen("• ☑ ", "* [x] ", 1);
+            } else {
+                return rendered_chunk.replacen("• ", "* ", 1);
+            }
+        }
+    }
+
+    // 3. Synthetic blockquote vertical bar (`│ ` -> `| `).
+    if trimmed.starts_with('>') {
+        if rendered_chunk.contains("\x1b[2m│ \x1b[0m") {
+            return rendered_chunk.replacen("\x1b[2m│ \x1b[0m", "\x1b[2m| \x1b[0m", 1);
+        }
+        return rendered_chunk.replacen("│ ", "| ", 1);
+    }
+
+    rendered_chunk
+}
+
+fn render_markdown_linked_for_profile(
+    text: &str,
+    profile: &crate::ui::theme::TerminalAccessibilityProfile,
+    allow_ansi_color: bool,
+    linker: Option<hyperlink::Linker>,
+) -> String {
+    let styled = allow_ansi_color && !profile.no_color;
+    if !styled {
+        let raw = live::render_prose_linked(text, false, None);
+        return render_content_for_profile(&raw, profile);
+    }
+    if !profile.ascii_only {
+        let rendered = live::render_prose_linked(text, true, linker);
+        return render_content_for_profile(&rendered, profile);
+    }
+
+    let mut renderer = live::ProseRenderer::new(true).with_linker(linker);
+    let mut in_fence = false;
+    let mut out = String::with_capacity(text.len() + 64);
+    for raw_line in text.split('\n') {
+        let clean_raw = raw_line.trim_end_matches('\r');
+        let escaped_trim = live::escape_controls(clean_raw);
+        let toggles_fence = is_markdown_fence_line(escaped_trim.trim_start());
+        let was_in_fence = in_fence;
+        if toggles_fence {
+            in_fence = !in_fence;
+        }
+        let chunk = renderer.push(&format!("{clean_raw}\n"));
+        out.push_str(&rewrite_single_styled_markdown_line_chrome_to_ascii(
+            clean_raw,
+            chunk,
+            was_in_fence,
+            toggles_fence,
+        ));
+    }
+    out.push_str(&renderer.finish());
+    render_content_for_profile(&out, profile)
+}
+
+/// Render Markdown text honoring `profile`:
+/// - Under `no_color`: emits zero ANSI escapes and preserves all UTF-8 text byte-for-byte.
+/// - Under `ascii_only` (with colour enabled): renders ANSI Markdown styling while converting
+///   ONLY synthetic Markdown chrome decorations (`•` -> `*`, `☐` -> `[ ]`, `☑` -> `[x]`,
+///   `─` horizontal rule -> `-`, `│` quote bar -> `|`), preserving ALL prose, inline code
+///   spans, fenced code blocks, diffs, and filenames byte-for-byte in UTF-8.
+pub fn render_markdown_for_profile(
+    text: &str,
+    profile: &crate::ui::theme::TerminalAccessibilityProfile,
+) -> String {
+    render_markdown_linked_for_profile(text, profile, !profile.no_color, None)
 }
 
 /// Print final answer — exactly once.
@@ -1219,18 +1748,30 @@ pub(crate) fn final_answer(content: &str) {
         return;
     };
     let _lock = OUTPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let profile = output_accessibility_profile();
     if is_plain_mode() || is_json_mode() {
-        // In plain/JSON mode, emit only the content with no prefix or
-        // decoration so machine-readable output is not corrupted.
-        println!("{}", part);
+        // In plain/JSON mode, emit only the content with no prefix, decoration,
+        // or ASCII transliteration so UTF-8 completions and machine-readable output
+        // remain verbatim (`CT-1`).
+        println!("{}", render_content_for_profile(&part, &profile));
+    } else if profile.no_color {
+        let body = render_content_for_profile(part.trim_end_matches('\n'), &profile);
+        if is_compact() || is_streaming_mode() {
+            println!("{body}");
+        } else if body.contains('\n') {
+            println!("Final answer:\n{body}");
+        } else {
+            println!("Final answer: {body}");
+        }
     } else {
-        let styled = markdown_styled();
-        let rendered = live::render_prose_linked(
-            &part,
-            styled,
-            styled.then(hyperlink::Linker::for_terminal).flatten(),
-        );
-        let body = rendered.trim_end_matches('\n').replace('\n', "\r\n");
+        let allow_ansi_color =
+            !is_plain_mode() && colored::control::SHOULD_COLORIZE.should_colorize();
+        let linker = (allow_ansi_color && !profile.no_color && !profile.ascii_only)
+            .then(hyperlink::Linker::for_terminal)
+            .flatten();
+        let clean_rendered =
+            render_markdown_linked_for_profile(&part, &profile, allow_ansi_color, linker);
+        let body = clean_rendered.trim_end_matches('\n').replace('\n', "\r\n");
         if is_compact() || is_streaming_mode() {
             // Streaming mode: the answer reads like the prose streamed
             // around it, without a label.
@@ -1249,49 +1790,64 @@ pub(crate) fn final_answer(content: &str) {
     live::record_shown_prose(&visible, false);
 }
 
-/// Display a color-coded diff for file edits/writes.
-/// Shows deleted lines in red and added lines in green.
-pub(crate) fn display_file_diff(path: &str, old_content: &str, new_content: &str) {
-    if is_tui_active() || is_compact() || is_quiet() || is_json_mode() {
-        return;
-    }
-    let _lock = OUTPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let safe_path = live::escape_controls(path);
-
+/// Format a file diff block honoring `profile` (`no_color` + `ascii_only` on UI chrome
+/// while preserving UTF-8 file paths and code lines verbatim).
+pub fn format_file_diff_for_profile(
+    path: &str,
+    old_content: &str,
+    new_content: &str,
+    profile: &crate::ui::theme::TerminalAccessibilityProfile,
+) -> Option<String> {
+    let safe_path = render_content_for_profile(&live::escape_controls(path), profile);
     let old_lines: Vec<&str> = old_content.lines().collect();
     let new_lines: Vec<&str> = new_content.lines().collect();
 
-    // Simple line-by-line diff — find changed regions
     let mut diff_lines: Vec<String> = Vec::new();
-    let max_diff_lines = 30; // Limit display to avoid flooding
+    let max_diff_lines = 30;
+    let fmt_added = |line: &str| -> String {
+        let safe = render_content_for_profile(&live::escape_controls(line), profile);
+        if profile.no_color {
+            format!("  + {safe}")
+        } else {
+            format!("  {} {}", "+".bright_green(), safe.bright_green())
+        }
+    };
+    let fmt_deleted = |line: &str| -> String {
+        let safe = render_content_for_profile(&live::escape_controls(line), profile);
+        if profile.no_color {
+            format!("  - {safe}")
+        } else {
+            format!("  {} {}", "-".bright_red(), safe.bright_red())
+        }
+    };
 
-    // Use a basic LCS-style diff
     let mut i = 0;
     let mut j = 0;
     while i < old_lines.len() || j < new_lines.len() {
         if diff_lines.len() >= max_diff_lines {
-            diff_lines.push(format!("  {} more changes...", "…".dimmed()));
+            let more_marker = if profile.ascii_only || profile.no_color {
+                "...".to_string()
+            } else {
+                "…".dimmed().to_string()
+            };
+            diff_lines.push(format!("  {more_marker} more changes..."));
             break;
         }
 
         if i < old_lines.len() && j < new_lines.len() && old_lines[i] == new_lines[j] {
-            // Lines match — skip (don't show unchanged lines unless near a change)
             i += 1;
             j += 1;
             continue;
         }
 
-        // Find the next sync point
         let mut found_sync = false;
         for lookahead in 1..10 {
             if j + lookahead < new_lines.len()
                 && i < old_lines.len()
                 && old_lines[i] == new_lines[j + lookahead]
             {
-                // Added lines
                 for line in new_lines.iter().skip(j).take(lookahead) {
-                    let safe = live::escape_controls(line);
-                    diff_lines.push(format!("  {} {}", "+".bright_green(), safe.bright_green()));
+                    diff_lines.push(fmt_added(line));
                 }
                 j += lookahead;
                 found_sync = true;
@@ -1301,10 +1857,8 @@ pub(crate) fn display_file_diff(path: &str, old_content: &str, new_content: &str
                 && j < new_lines.len()
                 && old_lines[i + lookahead] == new_lines[j]
             {
-                // Deleted lines
                 for line in old_lines.iter().skip(i).take(lookahead) {
-                    let safe = live::escape_controls(line);
-                    diff_lines.push(format!("  {} {}", "-".bright_red(), safe.bright_red()));
+                    diff_lines.push(fmt_deleted(line));
                 }
                 i += lookahead;
                 found_sync = true;
@@ -1313,34 +1867,53 @@ pub(crate) fn display_file_diff(path: &str, old_content: &str, new_content: &str
         }
 
         if !found_sync {
-            // Changed line (delete old + add new)
             if i < old_lines.len() {
-                let safe = live::escape_controls(old_lines[i]);
-                diff_lines.push(format!("  {} {}", "-".bright_red(), safe.bright_red()));
+                diff_lines.push(fmt_deleted(old_lines[i]));
                 i += 1;
             }
             if j < new_lines.len() {
-                let safe = live::escape_controls(new_lines[j]);
-                diff_lines.push(format!("  {} {}", "+".bright_green(), safe.bright_green()));
+                diff_lines.push(fmt_added(new_lines[j]));
                 j += 1;
             }
         }
     }
 
-    if !diff_lines.is_empty() {
-        if is_plain_mode() {
-            println!("\r  --- {}", safe_path);
-            for line in &diff_lines {
-                println!("\r{}", line);
-            }
-            println!("\r  ---");
-        } else {
-            println!("\r\x1b[2K  {} {}", "┌─".dimmed(), safe_path.dimmed());
-            for line in &diff_lines {
-                println!("\r\x1b[2K{}", line);
-            }
-            println!("\r\x1b[2K  {}", "└─".dimmed());
+    if diff_lines.is_empty() {
+        return None;
+    }
+
+    let mut out = String::new();
+    if profile.ascii_only || profile.no_color {
+        out.push_str(&format!("  --- {safe_path}\n"));
+        for line in &diff_lines {
+            out.push_str(line);
+            out.push('\n');
         }
+        out.push_str("  ---");
+    } else {
+        out.push_str(&format!(
+            "\r\x1b[2K  {} {}\n",
+            "┌─".dimmed(),
+            safe_path.dimmed()
+        ));
+        for line in &diff_lines {
+            out.push_str(&format!("\r\x1b[2K{line}\n"));
+        }
+        out.push_str(&format!("\r\x1b[2K  {}", "└─".dimmed()));
+    }
+    Some(out)
+}
+
+/// Display a color-coded diff for file edits/writes.
+/// Shows deleted lines in red and added lines in green.
+pub(crate) fn display_file_diff(path: &str, old_content: &str, new_content: &str) {
+    if is_tui_active() || is_compact() || is_quiet() || is_json_mode() {
+        return;
+    }
+    let _lock = OUTPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let profile = output_accessibility_profile();
+    if let Some(rendered) = format_file_diff_for_profile(path, old_content, new_content, &profile) {
+        println!("{rendered}");
         io::stdout().flush().ok();
     }
 }
@@ -1357,8 +1930,18 @@ pub(crate) fn task_completed() {
         return;
     }
     let _lock = OUTPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let profile = output_accessibility_profile();
     if is_plain_mode() {
         println!("Task completed successfully!");
+    } else if profile.no_color || profile.ascii_only {
+        println!(
+            "{}",
+            format_output_status_for_profile(
+                crate::ui::spinner::StopKind::Success,
+                "Task completed successfully!",
+                &profile
+            )
+        );
     } else {
         println!("{}", "✅ Task completed successfully!".bright_green());
     }
@@ -1370,8 +1953,9 @@ pub(crate) fn verification_report(report: &str, passed: bool) {
         return;
     }
     let _lock = OUTPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    // Replace \n with \r\n for proper column reset
-    let safe = report.replace('\n', "\r\n");
+    let profile = output_accessibility_profile();
+    // Replace \n with \r\n for proper column reset while preserving UTF-8 source diagnostics
+    let safe = render_content_for_profile(report, &profile).replace('\n', "\r\n");
     if is_verbose() {
         // Full report in verbose mode
         print!("{}\r\n", safe);
@@ -1381,6 +1965,13 @@ pub(crate) fn verification_report(report: &str, passed: bool) {
         if passed {
             if is_plain_mode() {
                 print!("\rVerification passed\r\n");
+            } else if profile.no_color || profile.ascii_only {
+                let line = format_output_status_for_profile(
+                    crate::ui::spinner::StopKind::Success,
+                    "Verification passed",
+                    &profile,
+                );
+                print!("{line}\r\n");
             } else {
                 print!("\r\x1b[2K{}\r\n", "✓ Verification passed".bright_green());
             }
@@ -1417,19 +2008,29 @@ pub(crate) fn debug_output(debug: &crate::config::DebugConfig, label: &str, cont
     }
     if is_verbose() || debug.should_log_turns() {
         let _lock = OUTPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let header = format!("=== DEBUG: {} ===", label);
-        // Structured output routes diagnostics to stderr; text mode keeps
-        // them on stdout.
+        let profile = output_accessibility_profile();
+        let clean_label = render_output_for_profile(label, &profile);
+        let clean_content = render_content_for_profile(content, &profile);
+        let header = format!("=== DEBUG: {} ===", clean_label);
+        let footer = "=== END DEBUG ===";
+        let (hdr, ftr) = if profile.no_color {
+            (header, footer.to_string())
+        } else {
+            (
+                header.bright_magenta().to_string(),
+                footer.bright_magenta().to_string(),
+            )
+        };
         match diagnostic_sink() {
             DiagnosticSink::Stderr => {
-                eprintln!("{}", header.bright_magenta());
-                eprintln!("{}", content);
-                eprintln!("{}", "=== END DEBUG ===".bright_magenta());
+                eprintln!("{hdr}");
+                eprintln!("{clean_content}");
+                eprintln!("{ftr}");
             }
             DiagnosticSink::Stdout => {
-                println!("{}", header.bright_magenta());
-                println!("{}", content);
-                println!("{}", "=== END DEBUG ===".bright_magenta());
+                println!("{hdr}");
+                println!("{clean_content}");
+                println!("{ftr}");
             }
         }
     }
@@ -1697,6 +2298,165 @@ impl TaskProgress {
         })
     }
 
+    /// Render progress state into a string honoring an explicit
+    /// [`crate::ui::theme::TerminalAccessibilityProfile`].
+    pub fn format_for_profile(
+        &self,
+        compact: bool,
+        verbose: bool,
+        profile: &crate::ui::theme::TerminalAccessibilityProfile,
+    ) -> Option<String> {
+        if self.open_ended {
+            let line = render_output_for_profile(&self.open_ended_line(), profile);
+            if compact || profile.no_color || profile.ascii_only {
+                return Some(format!("[{line}]\n"));
+            }
+            return Some(format!(
+                "\r\x1b[2K{} {}\n",
+                "📊".bright_blue(),
+                line.dimmed()
+            ));
+        }
+
+        if compact {
+            let progress = self.overall_progress();
+            let pct = if progress.is_finite() {
+                (progress.clamp(0.0, 1.0) * 100.0).round() as u32
+            } else {
+                0
+            };
+            let current_name =
+                render_output_for_profile(self.current_phase_name().unwrap_or("Done"), profile);
+            return Some(if let Some(eta) = self.format_eta() {
+                format!("[{pct}% {current_name} ETA:{eta}]\n")
+            } else {
+                format!("[{pct}% {current_name}]\n")
+            });
+        }
+
+        if verbose {
+            let mut out = String::from("\n");
+            for (i, phase) in self.phases.iter().enumerate() {
+                let clean_name = render_output_for_profile(&phase.name, profile);
+                let (icon, name_display): (String, String) =
+                    if profile.no_color || profile.ascii_only {
+                        let tag = match phase.status {
+                            PhaseStatus::Pending => "[ ]",
+                            PhaseStatus::Active => "[*]",
+                            PhaseStatus::Completed => "[OK]",
+                            PhaseStatus::Failed => "[ERR]",
+                        };
+                        (tag.to_string(), clean_name)
+                    } else {
+                        match phase.status {
+                            PhaseStatus::Pending => {
+                                ("○".dimmed().to_string(), clean_name.dimmed().to_string())
+                            }
+                            PhaseStatus::Active => (
+                                "●".bright_cyan().to_string(),
+                                clean_name.bright_white().to_string(),
+                            ),
+                            PhaseStatus::Completed => (
+                                "✓".bright_green().to_string(),
+                                clean_name.green().to_string(),
+                            ),
+                            PhaseStatus::Failed => {
+                                ("✗".bright_red().to_string(), clean_name.red().to_string())
+                            }
+                        }
+                    };
+                let progress_str = if phase.status == PhaseStatus::Active && phase.progress > 0.0 {
+                    let raw_pct = format!(" [{:.0}%]", phase.progress * 100.0);
+                    if profile.no_color {
+                        raw_pct
+                    } else {
+                        raw_pct.cyan().to_string()
+                    }
+                } else {
+                    String::new()
+                };
+                if profile.no_color {
+                    out.push_str(&format!(
+                        "  {} {}/{} {}{}\n",
+                        icon,
+                        i + 1,
+                        self.phase_count(),
+                        name_display,
+                        progress_str
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "  {} {}/{} {}{}\n",
+                        icon,
+                        (i + 1).to_string().dimmed(),
+                        self.phase_count().to_string().dimmed(),
+                        name_display,
+                        progress_str
+                    ));
+                }
+            }
+            if let Some(eta) = self.format_eta() {
+                if profile.no_color {
+                    out.push_str(&format!("  ETA: {eta}\n"));
+                } else {
+                    out.push_str(&format!("  {} {}\n", "ETA:".dimmed(), eta.bright_cyan()));
+                }
+            }
+            out.push('\n');
+            return Some(out);
+        }
+
+        let phase = self.phases.get(self.current_phase)?;
+        let clean_name = render_output_for_profile(&phase.name, profile);
+        let pct = {
+            let p = self.overall_progress();
+            if !p.is_finite() {
+                0
+            } else {
+                (p.clamp(0.0, 1.0) * 100.0).round() as u32
+            }
+        };
+        let bar_width = 20;
+        let filled = (pct as usize * bar_width) / 100;
+        let empty = bar_width - filled;
+        if profile.no_color || profile.ascii_only {
+            let bar = format!("{}{}", "#".repeat(filled), ".".repeat(empty));
+            let eta_str = self
+                .format_eta()
+                .map(|e| format!(" ETA: {e}"))
+                .unwrap_or_default();
+            Some(format!(
+                "[{}/{}] {} [{}] {}%{}\n",
+                self.current_phase + 1,
+                self.phases.len(),
+                clean_name,
+                bar,
+                pct,
+                eta_str
+            ))
+        } else {
+            let bar = format!(
+                "{}{}",
+                "█".repeat(filled).bright_cyan(),
+                "░".repeat(empty).dimmed()
+            );
+            let eta_str = self
+                .format_eta()
+                .map(|e| format!(" ETA: {}", e.cyan()))
+                .unwrap_or_default();
+            Some(format!(
+                "\r\x1b[2K{} [{}/{}] {} [{}] {}%{}\n",
+                "📊".bright_blue(),
+                (self.current_phase + 1).to_string().bright_white(),
+                self.phases.len().to_string().dimmed(),
+                clean_name.bright_white(),
+                bar,
+                pct.to_string().bright_cyan(),
+                eta_str
+            ))
+        }
+    }
+
     /// Print current progress state
     pub(crate) fn print_progress(&self) {
         // Suppress in quiet, TUI, and JSON modes — a progress bar on stdout
@@ -1705,141 +2465,37 @@ impl TaskProgress {
             return;
         }
         let _lock = OUTPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        if self.open_ended {
-            // No known total: step + elapsed, in every mode.
-            let line = self.open_ended_line();
-            if is_compact() || is_plain_mode() {
-                println!("[{line}]");
-            } else {
-                print!("\r\x1b[2K{} {}\n", "📊".bright_blue(), line.dimmed());
-            }
+        let profile = output_accessibility_profile();
+        if let Some(rendered) = self.format_for_profile(is_compact(), is_verbose(), &profile) {
+            print!("{rendered}");
             io::stdout().flush().ok();
-            return;
         }
-        if is_compact() {
-            // Compact: single line with overall progress
-            let progress = self.overall_progress();
-            let pct = if progress.is_finite() {
-                (progress.clamp(0.0, 1.0) * 100.0).round() as u32
-            } else {
-                0
-            };
-            // Name the phase that is actually active, whatever it is: the
-            // tracker grows with the run, so this is no longer always the
-            // second of two fixed labels.
-            let current_name = self.current_phase_name().unwrap_or("Done");
-            if let Some(eta) = self.format_eta() {
-                println!("[{}% {} ETA:{}]", pct, current_name, eta);
-            } else {
-                println!("[{}% {}]", pct, current_name);
-            }
-        } else if is_verbose() {
-            // Verbose: full multi-line progress with all phases
-            println!();
-            for (i, phase) in self.phases.iter().enumerate() {
-                let (icon, name_color): (String, String) = if is_plain_mode() {
-                    match phase.status {
-                        PhaseStatus::Pending => ("o".to_string(), phase.name.clone()),
-                        PhaseStatus::Active => ("*".to_string(), phase.name.clone()),
-                        PhaseStatus::Completed => ("+".to_string(), phase.name.clone()),
-                        PhaseStatus::Failed => ("x".to_string(), phase.name.clone()),
-                    }
-                } else {
-                    match phase.status {
-                        PhaseStatus::Pending => {
-                            ("○".dimmed().to_string(), phase.name.dimmed().to_string())
-                        }
-                        PhaseStatus::Active => (
-                            "●".bright_cyan().to_string(),
-                            phase.name.bright_white().to_string(),
-                        ),
-                        PhaseStatus::Completed => (
-                            "✓".bright_green().to_string(),
-                            phase.name.green().to_string(),
-                        ),
-                        PhaseStatus::Failed => {
-                            ("✗".bright_red().to_string(), phase.name.red().to_string())
-                        }
-                    }
-                };
+    }
+}
 
-                let progress_str = if phase.status == PhaseStatus::Active && phase.progress > 0.0 {
-                    format!(" [{:.0}%]", phase.progress * 100.0)
-                        .cyan()
-                        .to_string()
-                } else {
-                    String::new()
-                };
-
-                println!(
-                    "  {} {}/{} {}{}",
-                    icon,
-                    (i + 1).to_string().dimmed(),
-                    self.phase_count().to_string().dimmed(),
-                    name_color,
-                    progress_str
-                );
-            }
-
-            // Show ETA
-            if let Some(eta) = self.format_eta() {
-                println!("  {} {}", "ETA:".dimmed(), eta.bright_cyan());
-            }
-            println!();
+/// Format a step announcement honoring `profile`: converts only the decorative step
+/// icon to ASCII while preserving UTF-8 tool names/arguments/paths byte-for-byte.
+pub fn format_step_start_for_profile(
+    step: usize,
+    name: &str,
+    compact: bool,
+    profile: &crate::ui::theme::TerminalAccessibilityProfile,
+) -> String {
+    let clean_name = render_content_for_profile(&live::escape_controls_single_line(name), profile);
+    if profile.no_color || profile.ascii_only {
+        if compact {
+            format!("[Step {step}] ")
         } else {
-            // Normal: show current phase with progress bar
-            if let Some(phase) = self.phases.get(self.current_phase) {
-                let pct = {
-                    let p = self.overall_progress();
-                    if !p.is_finite() {
-                        0
-                    } else {
-                        (p.clamp(0.0, 1.0) * 100.0).round() as u32
-                    }
-                };
-
-                if is_plain_mode() {
-                    let eta_str = self
-                        .format_eta()
-                        .map(|e| format!(" ETA: {}", e))
-                        .unwrap_or_default();
-                    print!(
-                        "\r[{}/{}] {} {}%{}\n",
-                        self.current_phase + 1,
-                        self.phases.len(),
-                        phase.name,
-                        pct,
-                        eta_str
-                    );
-                } else {
-                    let bar_width = 20;
-                    let filled = (pct as usize * bar_width) / 100;
-                    let empty = bar_width - filled;
-                    let bar = format!(
-                        "{}{}",
-                        "█".repeat(filled).bright_cyan(),
-                        "░".repeat(empty).dimmed()
-                    );
-
-                    let eta_str = self
-                        .format_eta()
-                        .map(|e| format!(" ETA: {}", e.cyan()))
-                        .unwrap_or_default();
-
-                    print!(
-                        "\r\x1b[2K{} [{}/{}] {} [{}] {}%{}\n",
-                        "📊".bright_blue(),
-                        (self.current_phase + 1).to_string().bright_white(),
-                        self.phases.len().to_string().dimmed(),
-                        phase.name.bright_white(),
-                        bar,
-                        pct.to_string().bright_cyan(),
-                        eta_str
-                    );
-                }
-                io::stdout().flush().ok();
-            }
+            format!("[Step {step}] {clean_name}...")
         }
+    } else if compact {
+        format!("\r\x1b[2K[Step {step}] ")
+    } else {
+        format!(
+            "\r\x1b[2K{} {}...",
+            format!("📝 Step {step}").bright_blue(),
+            clean_name.bright_white()
+        )
     }
 }
 
@@ -1849,17 +2505,25 @@ pub(crate) fn step_start(step: usize, name: &str) {
     if should_suppress_output() {
         return;
     }
-    let name = &live::escape_controls_single_line(name);
+    let profile = output_accessibility_profile();
     let _lock = OUTPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if is_plain_mode() {
-        println!("[Step {}] {}...", step, name);
+        let clean_name =
+            render_content_for_profile(&live::escape_controls_single_line(name), &profile);
+        if is_compact() {
+            print!("[Step {step}] ");
+        } else {
+            println!("[Step {step}] {clean_name}...");
+        }
     } else if is_compact() {
-        print!("\r\x1b[2K[Step {}] ", step);
-    } else {
         print!(
-            "\r\x1b[2K{} {}...\n",
-            format!("📝 Step {}", step).bright_blue(),
-            name.bright_white()
+            "{}",
+            format_step_start_for_profile(step, name, true, &profile)
+        );
+    } else {
+        println!(
+            "{}",
+            format_step_start_for_profile(step, name, false, &profile)
         );
     }
     io::stdout().flush().ok();
@@ -1875,12 +2539,17 @@ pub(crate) fn phase_transition(from: &str, to: &str) {
         return;
     }
     let _lock = OUTPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    chrome_line(&format!(
-        "{} {} → {}",
-        "🔄".bright_yellow(),
-        from.dimmed(),
-        to.bright_white()
-    ));
+    let profile = output_accessibility_profile();
+    if profile.no_color || profile.ascii_only {
+        chrome_line(&format!("[INFO] {from} -> {to}"));
+    } else {
+        chrome_line(&format!(
+            "{} {} → {}",
+            "🔄".bright_yellow(),
+            from.dimmed(),
+            to.bright_white()
+        ));
+    }
 }
 
 // ── Closed-pipe handling ────────────────────────────────────────────────
@@ -1959,14 +2628,24 @@ pub fn restore_terminal_before_exit() {
     let _ = crossterm::terminal::disable_raw_mode();
     let mut stdout = std::io::stdout();
     if is_tui_active() {
-        let _ = crossterm::execute!(
-            stdout,
-            crossterm::terminal::EndSynchronizedUpdate,
-            crossterm::event::DisableBracketedPaste,
-            crossterm::terminal::LeaveAlternateScreen,
-            crossterm::event::DisableMouseCapture,
-            crossterm::cursor::Show
-        );
+        if crate::ui::theme::is_keyboard_only_mouse_disabled() {
+            let _ = crossterm::execute!(
+                stdout,
+                crossterm::terminal::EndSynchronizedUpdate,
+                crossterm::event::DisableBracketedPaste,
+                crossterm::terminal::LeaveAlternateScreen,
+                crossterm::cursor::Show
+            );
+        } else {
+            let _ = crossterm::execute!(
+                stdout,
+                crossterm::terminal::EndSynchronizedUpdate,
+                crossterm::event::DisableBracketedPaste,
+                crossterm::terminal::LeaveAlternateScreen,
+                crossterm::event::DisableMouseCapture,
+                crossterm::cursor::Show
+            );
+        }
         set_tui_active(false);
     } else if stdout.is_terminal() {
         let _ = crossterm::execute!(
@@ -1981,3 +2660,201 @@ pub fn restore_terminal_before_exit() {
 #[cfg(test)]
 #[path = "../../tests/unit/output/mod_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod p1_4_output_accessibility_tests {
+    use super::*;
+    use crate::ui::spinner::StopKind;
+    use crate::ui::theme::TerminalAccessibilityProfile;
+
+    #[test]
+    fn output_status_headers_dividers_diffs_and_progress_honor_no_color_and_ascii_only() {
+        let profile = TerminalAccessibilityProfile::for_test(true, true, true, 48);
+
+        let ok = format_output_status_for_profile(StopKind::Success, "🦊 Build ✅", &profile);
+        let warn = format_output_status_for_profile(StopKind::Warn, "⚠️ Fallback", &profile);
+        let err = format_output_status_for_profile(StopKind::Error, "❌ Blocked", &profile);
+        for (line, tag) in [(&ok, "[OK]"), (&warn, "[WARN]"), (&err, "[ERR]")] {
+            assert!(line.is_ascii(), "must be pure ASCII: {line:?}");
+            assert!(!line.contains("\x1b["), "zero ANSI CSI escapes: {line:?}");
+            assert!(line.starts_with(tag), "must start with {tag}: {line:?}");
+        }
+
+        let hdr = format_output_header_for_profile("🦊 Selfware — Audit", &profile);
+        let div = format_output_divider_for_profile(&profile);
+        assert!(hdr.is_ascii() && !hdr.contains('\x1b'));
+        assert!(div.is_ascii() && !div.contains('\x1b'));
+        assert_eq!(div.len(), 48);
+
+        let tokens = format_token_usage_for_profile(120, 80, false, &profile);
+        assert!(tokens.is_ascii() && !tokens.contains('\x1b'));
+        assert!(tokens.contains("[Tokens] 120 prompt + 80 completion = 200 total"));
+
+        let diff = format_file_diff_for_profile(
+            "src/math_utf8.rs",
+            "fn check(x: i32, y: i32) -> bool {\n    x < y // старый\n}\n",
+            "fn check(x: i32, y: i32) -> bool {\n    x ≤ y // 日本語 & Привет\n}\n",
+            &profile,
+        )
+        .expect("diff output");
+        assert!(
+            !diff.contains("\x1b["),
+            "diff must contain 0 ANSI escapes: {diff:?}"
+        );
+        assert!(
+            !diff.contains('┌') && !diff.contains('└'),
+            "diff UI chrome borders must be pure ASCII: {diff:?}"
+        );
+        assert!(diff.contains("--- src/math_utf8.rs"));
+        assert!(
+            diff.contains("-     x < y // старый")
+                && diff.contains("+     x ≤ y // 日本語 & Привет"),
+            "diff body UTF-8 (math ≤, CJK, Cyrillic) must be preserved verbatim even under ascii_only: {diff:?}"
+        );
+        assert_eq!(
+            render_content_for_profile("Answer: x ≤ y, 日本語, Привет", &profile),
+            "Answer: x ≤ y, 日本語, Привет"
+        );
+
+        let mut progress = TaskProgress::new(&["Planning — 1", "Verify"]);
+        progress.phases[0].status = PhaseStatus::Completed;
+        progress.phases[0].progress = 1.0;
+        progress.phases[1].status = PhaseStatus::Active;
+        progress.current_phase = 1;
+
+        let normal_prog = progress
+            .format_for_profile(false, false, &profile)
+            .expect("normal progress");
+        let verbose_prog = progress
+            .format_for_profile(false, true, &profile)
+            .expect("verbose progress");
+        assert!(normal_prog.is_ascii() && !normal_prog.contains('\x1b'));
+        assert!(verbose_prog.is_ascii() && !verbose_prog.contains('\x1b'));
+        assert!(verbose_prog.contains("[OK]") && verbose_prog.contains("[*]"));
+    }
+
+    #[test]
+    fn ascii_only_preserves_markdown_prose_code_review_inventory_and_safety_reasons_byte_for_byte()
+    {
+        let ascii_color = TerminalAccessibilityProfile::for_test(false, true, false, 100);
+        let ascii_dumb = TerminalAccessibilityProfile::for_test(true, true, true, 100);
+
+        // 1. Styled Markdown under `ascii_only` (colour on): converts ONLY Markdown chrome
+        //    (`•` -> `*`, `☐` -> `[ ]`, `☑` -> `[x]`, `─` rule -> `-`, `│` quote bar -> `|`)
+        //    while preserving UTF-8 prose, inline code, fenced code blocks, and literal symbols!
+        let md = "\
+# Audit: `src/café_日本語.rs`
+
+- Updated `src/café_日本語.rs` where `x ≤ y` and literal bullet • stays intact
+- [x] Verified `Привет.py`
+- [ ] Check `λ_calc.rs`
+
+---
+
+> Quote about `日本語.txt` keeping literal │ pipe in prose
+
+```rust
+// Fenced code block must survive byte-for-byte: • ─ │ ☐ ☑ café 日本語 x ≤ y
+let msg = \"• ─ │ café 日本語 x ≤ y\";
+```
+";
+        let rendered_color = render_markdown_for_profile(md, &ascii_color);
+        let plain_color = live::strip_ansi(&rendered_color);
+        assert!(
+            plain_color.contains("* Updated src/café_日本語.rs where x ≤ y and literal bullet • stays intact"),
+            "bullet chrome must become `*` while UTF-8 prose/code and literal `•` survive:\n{plain_color}"
+        );
+        assert!(
+            plain_color.contains("* [x] Verified Привет.py")
+                && plain_color.contains("* [ ] Check λ_calc.rs"),
+            "task-list checkboxes must use ASCII `* [x]` / `* [ ]` while preserving UTF-8 filenames:\n{plain_color}"
+        );
+        assert!(
+            plain_color.contains(&"-".repeat(40)) && !plain_color.contains(&"─".repeat(10)),
+            "horizontal rule chrome must use ASCII `-`:\n{plain_color}"
+        );
+        assert!(
+            plain_color.contains("| Quote about 日本語.txt keeping literal │ pipe in prose"),
+            "blockquote bar chrome must use `|` while preserving UTF-8 and literal `│` in quote prose:\n{plain_color}"
+        );
+        assert!(
+            plain_color.contains(
+                "// Fenced code block must survive byte-for-byte: • ─ │ ☐ ☑ café 日本語 x ≤ y"
+            ) && plain_color.contains("let msg = \"• ─ │ café 日本語 x ≤ y\";"),
+            "fenced code blocks must survive 100% byte-for-byte:\n{plain_color}"
+        );
+
+        let rendered_dumb = render_markdown_for_profile(md, &ascii_dumb);
+        assert!(!rendered_dumb.contains('\x1b'));
+        assert!(rendered_dumb.contains("src/café_日本語.rs"));
+        assert!(rendered_dumb.contains("let msg = \"• ─ │ café 日本語 x ≤ y\";"));
+
+        // 2. Review inventory & shard progress preserve UTF-8 workspace roots and filenames byte-for-byte
+        //    while converting inventory chrome (`📚`, `—`, `·`, `→`, `…`) to ASCII!
+        let sample_inventory = "\
+Repository inventory — /tmp/🦊_café_仓库
+  files: 3 (3 code, 0 binary) · lines: 420 · size: 12.4 KiB   [gitignore applied; build/dependency/cache dirs skipped]
+  largest code files:
+     1. src/café_日本語.rs — 240 lines, 7.1 KiB
+     2. src/Привет_λ.rs — 180 lines, 5.3 KiB
+    … (+1 more)
+  review scope: all code → 3 relevant files, 420 lines
+  reading plan: 1. src/café_日本語.rs · 2. src/Привет_λ.rs · … (+1 more)";
+
+        for profile in [&ascii_color, &ascii_dumb] {
+            let inv = format_review_inventory_for_profile(sample_inventory, profile);
+            let inv_plain = live::strip_ansi(&inv);
+            assert!(
+                inv_plain.contains("/tmp/🦊_café_仓库")
+                    && inv_plain.contains("src/café_日本語.rs")
+                    && inv_plain.contains("src/Привет_λ.rs"),
+                "review inventory must preserve UTF-8 roots and filenames byte-for-byte:\n{inv_plain}"
+            );
+            let inv_chrome = inv_plain
+                .replace("/tmp/🦊_café_仓库", "/tmp/WS")
+                .replace("src/café_日本語.rs", "src/f1.rs")
+                .replace("src/Привет_λ.rs", "src/f2.rs");
+            assert!(
+                inv_chrome.is_ascii(),
+                "all review inventory chrome outside paths must be strictly 7-bit ASCII:\n{inv_chrome}"
+            );
+
+            let shard = format_review_shard_progress_for_profile(
+                "shard 1/2 read src/café_日本語.rs (100% lines)",
+                profile,
+            );
+            let shard_plain = live::strip_ansi(&shard);
+            assert!(shard_plain.contains("src/café_日本語.rs"));
+            assert!(shard_plain
+                .replace("src/café_日本語.rs", "src/f1.rs")
+                .is_ascii());
+
+            // 3. Safety-block reasons, step start, gate blocked, and citation check preserve UTF-8 paths/commands byte-for-byte!
+            let blocked_cmd =
+                "Blocked shell_exec: `rm -rf ./café_日本語/Привет.txt` (path outside scope)";
+            let safety_line = format_safety_blocked_for_profile(blocked_cmd, profile);
+            let safety_plain = live::strip_ansi(&safety_line);
+            assert!(
+                safety_plain.starts_with("[ERR] ") && safety_plain.contains(blocked_cmd),
+                "safety-block output must use `[ERR]` chrome and preserve blocked command/path byte-for-byte: {safety_plain:?}"
+            );
+
+            let step_line =
+                format_step_start_for_profile(2, "file_edit src/café_日本語.rs", false, profile);
+            assert_eq!(step_line, "[Step 2] file_edit src/café_日本語.rs...");
+
+            let cite_line =
+                format_citation_check_for_profile("verified src/café_日本語.rs:42", profile);
+            assert_eq!(cite_line, "[citations] verified src/café_日本語.rs:42");
+
+            let gate_line = format_gate_blocked_for_profile(
+                "[POLICY kind=gate retryable=true reason=\"missing test\"]\nAdd test in src/café_日本語.rs.",
+                profile,
+            );
+            assert!(
+                gate_line.contains("src/café_日本語.rs") && !gate_line.contains('—'),
+                "gate blocked line must use ASCII `--` chrome and preserve UTF-8 filename: {gate_line:?}"
+            );
+        }
+    }
+}

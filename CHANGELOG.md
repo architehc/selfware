@@ -7,6 +7,63 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.23] - 2026-12-18
+
+### Added
+- **Informed 5-Option Provisioning, Reversible Config Resolution, & 5-Stage `ReadinessEvidenceLevel` (`src/cli/`, `src/config/`, `src/boot/`, `src/llm_doctor.rs`).**
+  Added an informed 5-option first-run provisioning flow (with post-switch endpoint-scoped API-key/keyring resolution when selecting hosted OpenRouter or alternate endpoints), unified reversible config resolution with atomic `.prev.bak` rollback and local-vs-global config shadow detection (`selfware config`), a 5-stage `ReadinessEvidenceLevel` ladder pairing real `ToolRegistry` workspace verification with explicit `UNMEASURED` background monitor states when probes have not executed (`AGENTS.md` Rule 3), and approved provider recovery integrated with `TaskCheckpoint` resume.
+- **Cooperative `DownloadControl`, HTTP `206` Verified Partial Downloads, & Content-Preserving UI Accessibility (`src/boot/hf_hub.rs`, `scripts/install.{sh,ps1}`, `src/ui/`, `src/output/`).**
+  Added cooperative `DownloadControl` cancellation and SHA-256-verified HTTP `206 Partial Content` resumable model/runtime downloads, pre-download disk/tool/signature checks and symlink archive entry rejection in Day-0 installers (`install.sh`, `install.ps1`), and content-preserving UI-chrome accessibility (`--ascii`, `--no-color` / `NO_COLOR`, reduced-motion animations, narrow-terminal layouts, and keyboard-first navigation) that adapts borders/spinners/badges without altering source code or model payload content.
+- **Expanded Lean 4 ↔ Rust Formal Verification Suite (`formal/`, `scripts/check_formal.sh`).**
+  Expanded `formal/` to `37` Lean 4 specifications (`58,530` lines, `1,977` `theorem` declarations, and `3,417` exported decision-table rows across `37` `formal/*_table.json` tables with zero `sorry`/`admit`/`axiom`/`unsafe`, verified via `./scripts/check_formal.sh`), including `458` theorems / `402` rows in `formal/PhiArenaAndTrustBounds.lean` and `40` theorems / `62` rows in `formal/WorkflowBounds.lean`.
+
+### Security
+- **Two-Layer `--offline` Loopback Harness Policy Across Agent Tools (`src/boot/offline_fallback.rs`, `src/tools/`, `PRIVACY.md`).**
+  Extended `--offline` (`SELFWARE_OFFLINE=1` / `[agent] offline_mode = true`) cooperative loopback-only zero-egress enforcement (`127.0.0.1` / `localhost` / `::1`, `offline_egress_blocked`) and cooperative offline child-environment flags (`CARGO_NET_OFFLINE=true`, `PIP_NO_INDEX=1`, `npm_config_offline=true`, `HF_HUB_OFFLINE=1`, `TRANSFORMERS_OFFLINE=1`) across built-in HTTP/LLM inference, doctor, boot/runtime-pack/model/tokenizer downloads, benchmark runners, OTLP telemetry, URL validation, and built-in network-, package-, container-, and known-launcher agent tools (`http_request`, `vision_analyze`, `browser_*`, `page_control`, `package_*`, `git_push`, `container_*` with `--network=none` + `--pull=never`/`--pull=false`, `models_*`, `shell_exec`, `pty_shell`, `process_start`, `hooks`, `MCP`), while clarifying that universal kernel-enforced zero-egress (`connect()` syscall isolation) for arbitrary native executables, unknown launchers, and third-party MCP servers requires pairing `--offline` with `--sandbox` OS network-namespace / container network isolation.
+- **Hydrated `/taint clear` Fencing, Cross-Process `DeviceMesh` Revocation & Recursive Directory TOCTOU, & `sanitized_git` (`src/agent/checkpointing.rs`, `src/supervision/run_supervisor.rs`, `src/session/chat_store.rs`, `src/evolve/server/device_mesh.rs`).**
+  Hydrated `/taint clear` across live sessions, `SavedChat.session_taint`, and checkpoints while fencing concurrently settling child runs under the declassification generation lock; added cross-process `DeviceMesh` revocation checks, `approval_id`-bound execution leases, bounded recursive directory TOCTOU snapshots (failing closed on symlink/cap drift and unwhitelisted opaque shell interpreters), and `sanitized_git` execution isolation.
+- **Redaction, Credential-Origin, & Release OIDC Supply-Chain Hardening (`src/safety/redact.rs`, `src/evolve/apply.rs`, `src/tools/pty_shell.rs`, `src/llm_doctor.rs`, `src/config/auto_config.rs`, `src/token_count.rs`, `.github/workflows/release.yml`).**
+  Closed bracket-containing quoted-secret (`[...]`), shared truncation-marker PEM-tail, PTY head/tail split-stream, URL `scheme://host:port/path`, and `llm-doctor` raw error-body redaction gaps; enforced exact endpoint-origin checks and keyring persistence on `auto-config` API keys; restricted opt-in `SELFWARE_ALLOW_HF_TOKENIZER_DOWNLOAD=1` `HF_TOKEN` forwarding strictly to `https://huggingface.co` without cross-host redirects; and removed workflow-wide `id-token: write` from `release.yml`, scoping Sigstore OIDC signing strictly to `sign-release` with SHA-pinned GitHub Actions and fail-closed `zero_egress_verified` boot-bench gates.
+
+### Fixed
+- **Live GGUF Fit Authorization, Vulkan Destructor Safety, Non-Prefix Prefill, & Workspace CI Gates (`src/boot/`, `src/engine/`, `src/phi/arena.rs`, `src/orchestration/workflows.rs`, `.github/workflows/ci.yml`).**
+  Required `!budget.defaults_used` before authorizing live GGUF startup, guarded pre-creation Vulkan handle destructors, unified non-prefix chunked prefill cancellation and `PhiArena` owned mutex-guard drop ordering, enforced workflow YAML `max_tool_calls` budgets, added dedicated CI compile/lint/test gates for `crates/selfware-web` and `vscode-selfware` alongside unified `deny.toml`/`cargo audit` and `scripts/check_ci_parity.sh` parity, narrowed Zed `process:exec` capabilities and aligned `.selfware/codegraph.json` lookup across editors, and synchronized tag-pinned `v0.9.23` documentation, `PRIVACY.md` keychain/cache disclosures, K8s digest-pinning guidance, and historical `AGENTS.md` Rule 2 removal notes (`tqec_lab`, removed in `v0.9.10` commit `b54ec04aa`).
+
+### Review notes (AGENTS.md rule 2)
+The maintainer explicitly approved the user-visible security, privacy, readiness, and contract tightenings shipped in `0.9.23`, and each corresponding test update strengthens or aligns assertions to the tightened contract without dropping coverage:
+- **Zero-cap budget validation (`CT-3`):** explicit `0` or `0.0` budget caps (`max_tokens_budget`, `max_cost_usd`, `max_wall_clock_secs`, and workflow budgets) now fail closed with `BudgetValidationError` (`exit 2`), reserving `None` / omitted fields strictly for uncapped runs instead of silently disabling caps.
+- **UI-chrome-only `--ascii` mode (`CT-1`):** removed automatic `LANG=C` ASCII downgrade and preserved user, model, and workspace UTF-8 payloads (diffs, approval previews, file paths, Markdown bodies, and tool arguments) byte-for-byte while converting only UI chrome decorations (borders, spinners, and status glyphs) to 7-bit ASCII.
+- **Signal vs timeout exit taxonomy (`CT-9`):** exit code `130` is reserved strictly for user `SIGINT` (`Interrupted`); wall-clock `Timeout` and `CancelledWithReason` return exit `1`.
+- **Unattended provider consent:** headless and unconfigured runs (including model-only overrides via `--model` or `SELFWARE_MODEL` without an explicit `--endpoint`, loaded config file, local server choice, or `--offline`) refuse implicit fallback to the compiled hosted cloud endpoint with `ConfirmationRequired` (`exit 6`), and non-neural `StubHarness` is never selected as a coding backend.
+- **Unified `FirstTaskVerified` readiness & typed setup exits:** standardized `FirstTaskVerified` coding readiness and cause-preserving exit codes (`2` setup/config/shadowing, `4` live endpoint/auth/capability failure, `6` confirmation required) across `guide`, `doctor` (unless `--report-only`), `auto-config`, and `unpack` (with explicit confirmation or `--yes` required before `unpack` starts Ollama, pulls a model, or writes `selfware.toml`); preserved `guide --use 1..5` catalog slots and placed `lfm3-looped` at slot `6`.
+- **`--offline` package, container, `process_start` env-path, & remote-approval boundaries:** `--offline` refuses remote package URLs, package lifecycle scripts, and non-offline container pulls/networks (`--network=none` + `--pull=never` / `--pull=false`); `process_start` rejects relative, empty, shared/downloads, and world-writable `PATH`/`LD_LIBRARY_PATH`/`PYTHONPATH` segments (`S-4`, tightening two `checker_agreement_regression` red-team controls to `"refuse"`); opaque mutators (`patch`, `cargo`, `make`, `npm`, and interactive `pty_shell`) require local confirmation rather than remote mobile approval (`#5`); and active taint airlock refuses shell-invoked build/test runners (`cargo test|build|run|bench`, `make`, `pytest`, `go test`) alongside the dedicated `cargo_*` tools.
+- **Verification, auth-token, & tool-envelope honesty (`AG-5`, `OR-4`, `T-11`):** `RunSummary.verification.passed` reports `false` (with `pre_existing_only: true`) whenever pre-existing checks fail; `/panel` and `/api/workspace` omit session tokens when unauthenticated; and strict fenced-JSON tool envelopes reject extraneous top-level keys while defaulting omitted `arguments` cleanly to `{}`.
+- **Mobile honest defaults & enrolled-key biometric receipts:** mobile diagnostics, background schedulers, and onboarding surfaces default to `"UNMEASURED"` / `"UNCHECKED"` / `"Manual / Foreground Only"` until a live probe or OS receipt exists, and sensitive FFI operations (export, recovery, Shamir split, seal, wipe/shred) require enrolled-key cryptographic biometric receipts bound to core-issued intent state.
+
+## [0.9.22] - 2026-12-18
+
+### Security
+- **Canonical Generation-Aware Checkpoint Crash Recovery & Pending-Subagent Taint Fencing (`src/session/checkpoint.rs`, `src/safety/taint_airlock.rs`, `src/tools/subagent.rs`, `src/supervision/run_supervisor.rs`).**
+  Enforced exact canonical deduplication across `.delta.jsonl.bak` and `.delta.jsonl` records sharing a `target_version` and fail-closed `CheckpointLoad::RecoveryRequired` on divergent forks, generation gaps, or truncated delta lines while preserving forensic files on disk; stamped `SubagentStartSpec` with `captured_taint_generation` at creation so `RunSupervisor` rejects stale pre-declassification child specs before `RunId` allocation; and hardened forced-cancel `EventLog` and evolution `run_end` writes with `file.sync_data()`.
+- **Streaming URL/Secret Carry Redactor, Single-Source `patch_apply` Targets, DeviceMesh Certificate-Chain Revocation, & Editor Lockdown (`src/evolve/apply.rs`, `src/tools/patch_apply.rs`, `src/evolve/server/device_mesh.rs`, `zed-extension/`, `vscode-selfware/`, `editors/jetbrains/`).**
+  Held unfinished `scheme://...` authorities in `StreamingOutputRedactor` carry until authority termination (failing closed with `scheme://[REDACTED_URL_USERINFO]` at carry-cap, EOF, or `MAX_OUTPUT`); unified `patch_apply` staging, TOCTOU revalidation, and execution behind `extract_authoritative_patch_targets`; added shell execution-time TOCTOU leases, explicit `"toctou_mode"` (`"workspace_files" | "closure" | "none"`), idempotent `/decide` replay, and full certificate-chain serial persistence for immediate `remove-root` / `revoke-serial` device and approval invalidation; enforced offline installer trust pins; and refused worktree-supplied binaries, symlink escapes, and unconstrained MCP arguments across Zed, VS Code, and JetBrains integrations.
+
+### Fixed
+- **Authorized vs Projected GGUF Fit, Vulkan/Engine Safety, Exact Pricing Catalog, & CLI Schema Guard (`src/engine/`, `src/boot/`, `src/api/usage.rs`, `src/cli/`).**
+  Separated `projected_fit` (`[PROJ]`) from `authorized_fit` (`[FIT]`, requiring `fit_verified == true` on inspected GGUF v3 headers and non-simulated host measurements), added trait-level cancellable prefill across `NativeGemma4Engine` and `NativeInkling2Engine`, replaced panicking worker spawns with fallible `MatvecPool::try_new`, hardened Vulkan initialization/workgroup/flush safety, added post-reap `ESRCH`-verified `LlamaShutdownOutcome::GroupVerifiedEmpty` and sticky `NativeServerShutdownOutcome`, replaced substring model pricing with exact versioned `PINNED_PRICING_CATALOG` (`2026-10-17.v1`) lookup, added `<50ms` non-Unix cancellable ESC input and `--offline --dry-run` catalog planning (`metadata_fetched_online` disclosure), and locked `Cli::command()` + `probe --json` schema introspection behind `build_cli_command_checked`.
+
+## [0.9.21] - 2026-12-17
+
+### Added
+- **Unified Mobile Substrate iOS/Android FFI, Hardware Attestation, Wave 1–11 Studios, & `selfware-web` (`crates/selfware-mobile/`, `crates/selfware-web/`, `mobile/`, `src/cli/mobile_cmd.rs`).**
+  Unified `PR #139` into `main`, shipping `selfware-mobile` (`146` `sw_mobile_*` C99 exports and `110` JNI exports), pure-Rust X.509 / Android KeyAttestation / Apple DCAppAttest hardware attestation (`selfware mobile roots`), QR-pinned Sovereign LAN Mesh, Wave 1–11 mobile studios and 23-pack LoRA Soup, `NativeGemma4Engine` + OpenCL/Vulkan/Metal AWQ/RCO/MXFP4 kernels, the `crates/selfware-web` WASM workspace member, and cross-OS Ubuntu/Windows/macOS/iOS/Android CI parity.
+
+### Fixed
+- **`>1.20 MiB` Debug Async Future Stack Frame Reduction (`src/cli/mod.rs`, `src/agent/{task_runner,execution}.rs`, `src/tools/workspace_root.rs`).**
+  Shrank unoptimized debug `poll()` stack frames from `1,235.8 KiB` to `~32.1 KiB` (`-97.4%`) across `run_live_agent_tui_input_loop_with_outcome_inner`, `workspace_root::scope`, `Agent::run_execution_loop_inner`, and `Agent::execute_step_internal_inner` via `#[inline(never)]` boxed helpers and pre-scope `Box::pin` wrappers, eliminating TUI debug stack overflows under 512 KiB thread stacks (`RUST_MIN_STACK=524288`).
+- **Post-`v0.9.20` Full-Tree Security, Durability, Containment, & CLI UX Audit Remediation (`src/`, `deploy/contained/`, `scripts/install.{sh,ps1}`).**
+  Added transactional checkpoint `save_final` rollback propagation, `.delta.jsonl.bak` crash replay, active-child `/taint clear` refusal (`active_running_count() > 0`), 32/64/128 KiB `StreamingOutputRedactor`, end-to-end `DeviceMeshHub::originate_agent_tool_approval` (`server_commit_timestamp_ms`, constant-time attestation-root SPKI pinning, `file_multi_edit`/`patch_apply` `O_NOFOLLOW` baselines, bounded pending/terminal approval sweeps), recursive IPv4/IPv6 `DOCKER-USER` custom-chain lockdown verification, `--from-archive` installer trust pins, non-`--dry-run` simulation rejection, `waitid(WNOWAIT)` PGID-safe `LlamaServerGuard`, explicit `CostProvenance::ProviderReported`, non-chat embedding/reranker auto-discovery filtering, and 4-pillar CLI UX (`Why:`/`Fix:` diagnostics, `--no-input`, `--dry-run`, `selfware config path|validate`).
+
 ## [0.9.20] - 2026-12-16
 
 ### Added
@@ -272,6 +329,10 @@ specs), and end-to-end honesty, safety, Windows, and interactive TUI improvement
   paste, switched `DigitalGarden` line counting to streaming 64 KiB `O_NOFOLLOW`
   reads, and serialized `ask_user` on a readiness-polled `stdin` reader so
   cancellations or timeouts never leave a background thread holding `StdinLock`.
+
+### Removed
+- **Standalone `tqec_lab` & legacy `codegraph` binaries (`v0.9.10`, commit `b54ec04aa` — `AGENTS.md` Rule 2 human sign-off disclosure).**
+  Removed the standalone quantum error-correction course binary (`src/bin/tqec_lab.rs`, `lab/`, and `scripts/tqec_lab_visual_qa.py`) and the superseded standalone `src/bin/codegraph.rs` viewer during the `v0.9.10` repository decluttering pass.
 
 ## [0.9.9] - 2026-10-23
 
@@ -2352,7 +2413,15 @@ notes are folded in below.
 - Protected paths system
 - Git force push prevention
 
-[Unreleased]: https://github.com/architehc/selfware/compare/v0.9.9...HEAD
+[Unreleased]: https://github.com/architehc/selfware/compare/v0.9.23...HEAD
+[0.9.23]: https://github.com/architehc/selfware/compare/v0.9.22...v0.9.23
+[0.9.22]: https://github.com/architehc/selfware/compare/v0.9.21...v0.9.22
+[0.9.21]: https://github.com/architehc/selfware/compare/v0.9.20...v0.9.21
+[0.9.20]: https://github.com/architehc/selfware/compare/v0.9.18...v0.9.20
+[0.9.18]: https://github.com/architehc/selfware/compare/v0.9.17...v0.9.18
+[0.9.17]: https://github.com/architehc/selfware/compare/v0.9.16...v0.9.17
+[0.9.16]: https://github.com/architehc/selfware/compare/v0.9.15...v0.9.16
+[0.9.15]: https://github.com/architehc/selfware/compare/v0.9.9...v0.9.15
 [0.9.9]: https://github.com/architehc/selfware/compare/v0.9.8...v0.9.9
 [0.9.8]: https://github.com/architehc/selfware/compare/v0.9.7...v0.9.8
 [0.9.7]: https://github.com/architehc/selfware/compare/v0.9.6...v0.9.7

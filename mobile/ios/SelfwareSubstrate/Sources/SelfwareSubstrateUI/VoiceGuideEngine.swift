@@ -9,6 +9,122 @@ public enum VoiceCaptureMode: String, Sendable, Equatable {
     case handsFree = "Hands-Free"
 }
 
+/// Explicit active listening intent latch (`§2.5`) cleared immediately on `cancel()`, `stopListening()`,
+/// scene backgrounding, or permission/audio failure so delayed permission grants never restart capture.
+public enum VoiceListeningIntent: String, Sendable, Equatable {
+    case idle
+    case listeningRequested
+}
+
+/// Controllable async permission provider enabling deterministic XCTests of delayed permission grants (`§2.5`).
+public struct VoicePermissionProvider: Sendable {
+    public var requestSpeechAndMic: @Sendable () async -> Bool
+    public var requestMicOnly: @Sendable () async -> Bool
+    public var supportsOnDeviceOverride: Bool?
+
+    public init(
+        requestSpeechAndMic: @escaping @Sendable () async -> Bool,
+        requestMicOnly: @escaping @Sendable () async -> Bool,
+        supportsOnDeviceOverride: Bool? = nil
+    ) {
+        self.requestSpeechAndMic = requestSpeechAndMic
+        self.requestMicOnly = requestMicOnly
+        self.supportsOnDeviceOverride = supportsOnDeviceOverride
+    }
+
+    public static let system = VoicePermissionProvider(
+        requestSpeechAndMic: {
+            let speechStatus = await withCheckedContinuation { continuation in
+                SFSpeechRecognizer.requestAuthorization { status in
+                    continuation.resume(returning: status)
+                }
+            }
+            guard speechStatus == .authorized else { return false }
+            #if os(iOS)
+            return await withCheckedContinuation { continuation in
+                if #available(iOS 17.0, *) {
+                    AVAudioApplication.requestRecordPermission { granted in
+                        continuation.resume(returning: granted)
+                    }
+                } else {
+                    AVAudioSession.sharedInstance().requestRecordPermission { granted in
+                        continuation.resume(returning: granted)
+                    }
+                }
+            }
+            #else
+            return true
+            #endif
+        },
+        requestMicOnly: {
+            #if os(iOS)
+            return await withCheckedContinuation { continuation in
+                if #available(iOS 17.0, *) {
+                    AVAudioApplication.requestRecordPermission { granted in
+                        continuation.resume(returning: granted)
+                    }
+                } else {
+                    AVAudioSession.sharedInstance().requestRecordPermission { granted in
+                        continuation.resume(returning: granted)
+                    }
+                }
+            }
+            #else
+            return true
+            #endif
+        },
+        supportsOnDeviceOverride: nil
+    )
+}
+
+/// Lock-guarded task cancellation box allowing `deinit` to cancel in-flight async tasks safely off `@MainActor`.
+private final class LockedLifecycleCancelBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var permissionTask: Task<Void, Never>?
+    private var silenceTask: Task<Void, Never>?
+    private var visemeTask: Task<Void, Never>?
+
+    func setPermissionTask(_ task: Task<Void, Never>?) {
+        lock.lock()
+        permissionTask = task
+        lock.unlock()
+    }
+
+    func cancelAndClearPermissionTask() {
+        lock.lock()
+        let task = permissionTask
+        permissionTask = nil
+        lock.unlock()
+        task?.cancel()
+    }
+
+    func setSilenceTask(_ task: Task<Void, Never>?) {
+        lock.lock()
+        silenceTask = task
+        lock.unlock()
+    }
+
+    func setVisemeTask(_ task: Task<Void, Never>?) {
+        lock.lock()
+        visemeTask = task
+        lock.unlock()
+    }
+
+    func cancelAll() {
+        lock.lock()
+        let p = permissionTask
+        let s = silenceTask
+        let v = visemeTask
+        permissionTask = nil
+        silenceTask = nil
+        visemeTask = nil
+        lock.unlock()
+        p?.cancel()
+        s?.cancel()
+        v?.cancel()
+    }
+}
+
 /// 1-tap voice-morph quick suggestion surfaced inside the listening panel (especially useful
 /// in iOS Simulator or offline devices without OS dictation packs installed).
 public struct QuickVoiceMorphChip: Identifiable, Equatable, Sendable {
@@ -339,7 +455,26 @@ public final class VoiceGuideEngine: NSObject, ObservableObject {
     /// so `didFinish` / `didCancel` from a superseded utterance can never reset `.speaking` of a newer utterance.
     @Published public private(set) var speechGeneration: UInt64 = 0
 
+    /// Monotonic microphone capture generation (`§2.5`) incremented on every `startListening`,
+    /// `stopListening`, `cancel()`, and background/inactive scene transition.
+    @Published public private(set) var captureGeneration: UInt64 = 0
+    /// Explicit active listening intent latch (`§2.5`) cleared on every stop/cancel/background/error exit.
+    @Published public private(set) var currentIntent: VoiceListeningIntent = .idle
+    /// Foreground scene gate (`§2.5`): delayed permission grants while `false` are rejected fail-closed.
+    @Published public private(set) var isSceneActiveForeground: Bool = true
+    /// Tracks whether the audio session is currently active for microphone capture (`§2.5`).
+    @Published public private(set) var isAudioSessionActive: Bool = false
+    /// Count of explicit audio-session deactivations across exit paths (deterministic XCTest witness).
+    @Published public private(set) var audioSessionDeactivationCount: UInt64 = 0
+    /// Count of `AVAudioEngine.start()` invocations (deterministic XCTest witness proving 0 starts on late grants).
+    @Published public private(set) var audioEngineStartCount: UInt64 = 0
+
     private let locale: Locale
+    private let permissionProvider: VoicePermissionProvider
+    private let lifecycleCancelBox = LockedLifecycleCancelBox()
+    private var pendingPermissionTask: Task<Void, Never>? {
+        didSet { lifecycleCancelBox.setPermissionTask(pendingPermissionTask) }
+    }
     private var speechRecognizer: SFSpeechRecognizer?
     private var audioEngine: AVAudioEngine?
     private var hasInstalledAudioTap: Bool = false
@@ -350,18 +485,43 @@ public final class VoiceGuideEngine: NSObject, ObservableObject {
     private var activeSpeechBatchIds: Set<ObjectIdentifier> = []
     private var utteranceGenerationById: [ObjectIdentifier: UInt64] = [:]
     private var finalUtteranceId: ObjectIdentifier?
-    private var silenceCommitTask: Task<Void, Never>?
-    private var visemeStepTask: Task<Void, Never>?
+    private var silenceCommitTask: Task<Void, Never>? {
+        didSet { lifecycleCancelBox.setSilenceTask(silenceCommitTask) }
+    }
+    private var visemeStepTask: Task<Void, Never>? {
+        didSet { lifecycleCancelBox.setVisemeTask(visemeStepTask) }
+    }
+
+    /// True when an async microphone/speech permission request task is currently in flight.
+    public var hasPendingPermissionTask: Bool {
+        pendingPermissionTask != nil
+    }
+
+    /// True strictly when `AVAudioEngine` is actively running.
+    public var isAudioEngineRunning: Bool {
+        audioEngine?.isRunning == true
+    }
 
     /// Callback invoked when a finalized local transcript is ready to route through FunctionGemma / LFM3.
     public var onTranscriptFinalized: ((String) -> Void)?
 
-    public init(locale: Locale = .current) {
+    public init(
+        locale: Locale = .current,
+        permissionProvider: VoicePermissionProvider = .system
+    ) {
         self.locale = locale
+        self.permissionProvider = permissionProvider
         self.capabilityDiagnostics = Self.initialDiagnostics(locale: locale)
         super.init()
         self.speechSynthesizer.delegate = self
         refreshOnDeviceCapability()
+    }
+
+    deinit {
+        lifecycleCancelBox.cancelAll()
+        #if os(iOS)
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        #endif
     }
 
     public func refreshOnDeviceCapability() {
@@ -413,64 +573,150 @@ public final class VoiceGuideEngine: NSObject, ObservableObject {
         return speechGeneration
     }
 
+    @discardableResult
+    private func advanceCaptureGeneration() -> UInt64 {
+        captureGeneration &+= 1
+        return captureGeneration
+    }
+
+    private func cancelAndClearPendingPermissionTask() {
+        pendingPermissionTask?.cancel()
+        pendingPermissionTask = nil
+        lifecycleCancelBox.cancelAndClearPermissionTask()
+    }
+
+    /// Updates foreground scene eligibility (`§2.5`), fencing and immediately tearing down any pending
+    /// permission task or live microphone capture whenever the app transitions to `.inactive` or `.background`.
+    public func handleScenePhaseTransition(isActiveForeground: Bool) {
+        if isActiveForeground {
+            isSceneActiveForeground = true
+            return
+        }
+        isSceneActiveForeground = false
+        currentIntent = .idle
+        _ = advanceCaptureGeneration()
+        cancelAndClearPendingPermissionTask()
+        cancel()
+    }
+
     /// Requests permissions and begins strictly on-device speech recognition, or honest local 16 kHz PCM
     /// preview capture when OS on-device STT is unavailable (e.g. iOS Simulator). Never calls cloud STT.
     public func startListening(mode: VoiceCaptureMode? = nil, seedPrompt: String? = nil) {
+        cancelAndClearPendingPermissionTask()
+        silenceCommitTask?.cancel()
+        silenceCommitTask = nil
+        let requestedGeneration = advanceCaptureGeneration()
         _ = advanceSpeechGeneration()
         if speechSynthesizer.isSpeaking {
             speechSynthesizer.stopSpeaking(at: .immediate)
         }
+        guard isSceneActiveForeground else {
+            currentIntent = .idle
+            tearDownAudioCapture()
+            state = .idle
+            return
+        }
+
         let activeMode = mode ?? captureMode
         captureMode = activeMode
         shouldFocusComposer = false
         capturedPcm16kHz.removeAll(keepingCapacity: true)
+        currentIntent = .listeningRequested
 
         let recognizer = SFSpeechRecognizer(locale: locale)
         self.speechRecognizer = recognizer
-        let supported = recognizer?.supportsOnDeviceRecognition ?? false
+        let supported = permissionProvider.supportsOnDeviceOverride
+            ?? (recognizer?.supportsOnDeviceRecognition ?? false)
         self.onDeviceRecognitionSupported = supported
 
         if let recognizer, supported {
             isLocalPcmOnly = false
             localPcmStatusHint = nil
             state = .requestingPermission
+            SelfwareVoiceOverAnnouncer.announce("Requesting on-device microphone and speech permission.")
 
-            Task { [weak self] in
+            let task = Task { @MainActor [weak self] in
                 guard let self else { return }
                 let authorized = await self.requestSpeechAndMicrophonePermissions()
+                if self.captureGeneration == requestedGeneration {
+                    self.pendingPermissionTask = nil
+                }
+                guard !Task.isCancelled,
+                      self.captureGeneration == requestedGeneration,
+                      self.currentIntent == .listeningRequested,
+                      self.isSceneActiveForeground == true
+                else {
+                    self.deactivateAudioSession()
+                    return
+                }
                 guard authorized else {
+                    self.currentIntent = .idle
+                    self.tearDownAudioCapture()
                     self.state = .error(
                         message: "Microphone or Speech Recognition permission denied. "
                             + "Grant access in Settings to use on-device voice guidance."
                     )
+                    SelfwareVoiceOverAnnouncer.announce("Microphone or speech recognition permission denied.")
                     return
                 }
-                self.beginOnDeviceAudioCapture(recognizer: recognizer, mode: activeMode, seedPrompt: seedPrompt)
+                self.beginOnDeviceAudioCapture(
+                    recognizer: recognizer,
+                    mode: activeMode,
+                    seedPrompt: seedPrompt,
+                    expectedGeneration: requestedGeneration
+                )
             }
+            pendingPermissionTask = task
         } else {
             // Strict privacy invariant: NEVER construct cloud SFSpeechRecognitionTask.
             // Open honest live 16 kHz PCM mic capture + 1-tap quick voice-morph chips instead of a dead error.
             isLocalPcmOnly = true
             state = .requestingPermission
+            SelfwareVoiceOverAnnouncer.announce("Requesting on-device microphone permission.")
 
-            Task { [weak self] in
+            let task = Task { @MainActor [weak self] in
                 guard let self else { return }
                 let micGranted = await self.requestMicrophonePermissionOnly()
+                if self.captureGeneration == requestedGeneration {
+                    self.pendingPermissionTask = nil
+                }
+                guard !Task.isCancelled,
+                      self.captureGeneration == requestedGeneration,
+                      self.currentIntent == .listeningRequested,
+                      self.isSceneActiveForeground == true
+                else {
+                    self.deactivateAudioSession()
+                    return
+                }
                 guard micGranted else {
+                    self.currentIntent = .idle
                     self.openComposerFallback(
                         mode: activeMode,
                         hint: "Microphone permission not granted · Pick a quick voice morph below or type your command."
                     )
+                    SelfwareVoiceOverAnnouncer.announce("Microphone permission denied. Text composer ready.")
                     return
                 }
-                self.beginLocalPcmPreviewCapture(mode: activeMode)
+                self.beginLocalPcmPreviewCapture(
+                    mode: activeMode,
+                    expectedGeneration: requestedGeneration
+                )
             }
+            pendingPermissionTask = task
         }
+    }
+
+    /// Convenience stop alias forwarding to `stopListeningAndCommit()` with full generation & session teardown.
+    public func stopListening() {
+        stopListeningAndCommit()
     }
 
     /// Stops microphone capture and commits any real OS-transcribed transcript for local intent routing.
     /// In local PCM-only preview mode (no OS STT), returns cleanly to `.idle` without fabricating text.
     public func stopListeningAndCommit() {
+        _ = advanceCaptureGeneration()
+        currentIntent = .idle
+        cancelAndClearPendingPermissionTask()
         silenceCommitTask?.cancel()
         silenceCommitTask = nil
 
@@ -480,25 +726,34 @@ public final class VoiceGuideEngine: NSObject, ObservableObject {
 
         if !wasLocalPcmOnly && !transcriptToCommit.isEmpty {
             state = .routingIntent(transcript: transcriptToCommit)
+            SelfwareVoiceOverAnnouncer.announce("Microphone stopped. Routing spoken instruction locally.")
             onTranscriptFinalized?(transcriptToCommit)
         } else {
             state = .idle
+            SelfwareVoiceOverAnnouncer.announce("Microphone capture stopped.")
         }
     }
 
     /// Selects a 1-tap quick voice-morph chip, cleanly closes listening, and dispatches the instruction locally.
     public func selectQuickVoiceChip(_ chip: QuickVoiceMorphChip) {
+        _ = advanceCaptureGeneration()
+        currentIntent = .idle
+        cancelAndClearPendingPermissionTask()
         silenceCommitTask?.cancel()
         silenceCommitTask = nil
         tearDownAudioCapture()
         capturedPcm16kHz.removeAll(keepingCapacity: false)
         latestTranscript = chip.instruction
         state = .routingIntent(transcript: chip.instruction)
+        SelfwareVoiceOverAnnouncer.announce("Selected \(chip.label).")
         onTranscriptFinalized?(chip.instruction)
     }
 
     /// Cancels active listening or speech synthesis immediately and zeroes live spectrum state.
     public func cancel() {
+        _ = advanceCaptureGeneration()
+        currentIntent = .idle
+        cancelAndClearPendingPermissionTask()
         _ = advanceSpeechGeneration()
         silenceCommitTask?.cancel()
         silenceCommitTask = nil
@@ -509,6 +764,7 @@ public final class VoiceGuideEngine: NSObject, ObservableObject {
             speechSynthesizer.stopSpeaking(at: .immediate)
         }
         state = .idle
+        SelfwareVoiceOverAnnouncer.announce("Voice capture cancelled.")
     }
 
     /// Deterministic testing hook: ingests raw float PCM samples, resamples to 16 kHz into
@@ -2233,6 +2489,7 @@ public final class VoiceGuideEngine: NSObject, ObservableObject {
     }
 
     private func openComposerFallback(mode: VoiceCaptureMode, hint: String) {
+        currentIntent = .idle
         tearDownAudioCapture()
         isLocalPcmOnly = true
         localPcmStatusHint = hint
@@ -2462,34 +2719,34 @@ public final class VoiceGuideEngine: NSObject, ObservableObject {
     }
 
     private func requestMicrophonePermissionOnly() async -> Bool {
-        #if os(iOS)
-        return await withCheckedContinuation { continuation in
-            if #available(iOS 17.0, *) {
-                AVAudioApplication.requestRecordPermission { granted in
-                    continuation.resume(returning: granted)
-                }
-            } else {
-                AVAudioSession.sharedInstance().requestRecordPermission { granted in
-                    continuation.resume(returning: granted)
-                }
-            }
-        }
-        #else
-        return true
-        #endif
+        await permissionProvider.requestMicOnly()
     }
 
     private func requestSpeechAndMicrophonePermissions() async -> Bool {
-        let speechStatus = await withCheckedContinuation { continuation in
-            SFSpeechRecognizer.requestAuthorization { status in
-                continuation.resume(returning: status)
-            }
-        }
-        guard speechStatus == .authorized else { return false }
-        return await requestMicrophonePermissionOnly()
+        await permissionProvider.requestSpeechAndMic()
     }
 
-    private func beginLocalPcmPreviewCapture(mode: VoiceCaptureMode) {
+    private func deactivateAudioSession() {
+        #if os(iOS)
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        #endif
+        isAudioSessionActive = false
+        audioSessionDeactivationCount &+= 1
+    }
+
+    private func beginLocalPcmPreviewCapture(
+        mode: VoiceCaptureMode,
+        expectedGeneration: UInt64
+    ) {
+        guard !Task.isCancelled,
+              captureGeneration == expectedGeneration,
+              currentIntent == .listeningRequested,
+              isSceneActiveForeground
+        else {
+            deactivateAudioSession()
+            return
+        }
+
         tearDownAudioCapture()
 
         #if os(iOS)
@@ -2497,10 +2754,13 @@ public final class VoiceGuideEngine: NSObject, ObservableObject {
             let session = AVAudioSession.sharedInstance()
             try session.setCategory(.playAndRecord, mode: .measurement, options: [.duckOthers, .defaultToSpeaker])
             try session.setActive(true, options: .notifyOthersOnDeactivation)
+            isAudioSessionActive = true
         } catch {
             openComposerFallback(mode: mode, hint: Self.missingAudioInputHint)
             return
         }
+        #else
+        isAudioSessionActive = true
         #endif
 
         let engine = self.audioEngine ?? AVAudioEngine()
@@ -2527,7 +2787,14 @@ public final class VoiceGuideEngine: NSObject, ObservableObject {
                 sampleRate: PcmSpectrumAnalyzer.targetSampleRate
             )
             Task { @MainActor [weak self] in
-                guard let self, case .listening = self.state else { return }
+                guard let self,
+                      self.captureGeneration == expectedGeneration,
+                      self.currentIntent == .listeningRequested,
+                      self.isSceneActiveForeground,
+                      case .listening = self.state
+                else {
+                    return
+                }
                 self.appendCapturedPcm16kHz(pcm16k)
                 self.audioLevel = spectrum.rms
                 self.audioBands = spectrum.bands
@@ -2538,6 +2805,8 @@ public final class VoiceGuideEngine: NSObject, ObservableObject {
         engine.prepare()
         do {
             try engine.start()
+            audioEngineStartCount &+= 1
+            SelfwareVoiceOverAnnouncer.announce("Microphone listening on device.")
         } catch {
             openComposerFallback(mode: mode, hint: Self.missingAudioInputHint)
         }
@@ -2546,8 +2815,18 @@ public final class VoiceGuideEngine: NSObject, ObservableObject {
     private func beginOnDeviceAudioCapture(
         recognizer: SFSpeechRecognizer,
         mode: VoiceCaptureMode,
-        seedPrompt: String?
+        seedPrompt: String?,
+        expectedGeneration: UInt64
     ) {
+        guard !Task.isCancelled,
+              captureGeneration == expectedGeneration,
+              currentIntent == .listeningRequested,
+              isSceneActiveForeground
+        else {
+            deactivateAudioSession()
+            return
+        }
+
         tearDownAudioCapture()
 
         #if os(iOS)
@@ -2555,10 +2834,13 @@ public final class VoiceGuideEngine: NSObject, ObservableObject {
             let session = AVAudioSession.sharedInstance()
             try session.setCategory(.playAndRecord, mode: .measurement, options: [.duckOthers, .defaultToSpeaker])
             try session.setActive(true, options: .notifyOthersOnDeactivation)
+            isAudioSessionActive = true
         } catch {
             openComposerFallback(mode: mode, hint: Self.missingAudioInputHint)
             return
         }
+        #else
+        isAudioSessionActive = true
         #endif
 
         let request = SFSpeechAudioBufferRecognitionRequest()
@@ -2594,7 +2876,14 @@ public final class VoiceGuideEngine: NSObject, ObservableObject {
                 sampleRate: PcmSpectrumAnalyzer.targetSampleRate
             )
             Task { @MainActor [weak self] in
-                guard let self, case .listening = self.state else { return }
+                guard let self,
+                      self.captureGeneration == expectedGeneration,
+                      self.currentIntent == .listeningRequested,
+                      self.isSceneActiveForeground,
+                      case .listening = self.state
+                else {
+                    return
+                }
                 self.appendCapturedPcm16kHz(pcm16k)
                 self.audioLevel = spectrum.rms
                 self.audioBands = spectrum.bands
@@ -2605,6 +2894,8 @@ public final class VoiceGuideEngine: NSObject, ObservableObject {
         engine.prepare()
         do {
             try engine.start()
+            audioEngineStartCount &+= 1
+            SelfwareVoiceOverAnnouncer.announce("Microphone listening on device.")
         } catch {
             openComposerFallback(mode: mode, hint: Self.missingAudioInputHint)
             return
@@ -2612,7 +2903,13 @@ public final class VoiceGuideEngine: NSObject, ObservableObject {
 
         recognitionTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self,
+                      self.captureGeneration == expectedGeneration,
+                      self.currentIntent == .listeningRequested,
+                      self.isSceneActiveForeground
+                else {
+                    return
+                }
                 if let result {
                     let transcript = result.bestTranscription.formattedString
                     self.latestTranscript = transcript
@@ -2626,13 +2923,14 @@ public final class VoiceGuideEngine: NSObject, ObservableObject {
                     }
                 } else if let error {
                     // Preserve fail-closed privacy: if OS rejects on-device STT at runtime, switch to
-                    // honest 16 kHz local PCM preview instead of ever using cloud servers.
+                    // honest 16 kHz local PCM preview instead of ever using cloud servers — ONLY if generation & intent still match!
                     let nsError = error as NSError
                     self.tearDownAudioCapture()
                     if nsError.localizedDescription.lowercased().contains("on-device") {
                         self.onDeviceRecognitionSupported = false
-                        self.beginLocalPcmPreviewCapture(mode: mode)
+                        self.beginLocalPcmPreviewCapture(mode: mode, expectedGeneration: expectedGeneration)
                     } else if case .listening = self.state {
+                        self.currentIntent = .idle
                         self.state = .error(message: "On-device speech recognition stopped: \(error.localizedDescription)")
                     }
                 }
@@ -2642,11 +2940,20 @@ public final class VoiceGuideEngine: NSObject, ObservableObject {
 
     private func scheduleHandsFreeAutoCommit() {
         silenceCommitTask?.cancel()
+        let scheduledGen = captureGeneration
         silenceCommitTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(1400))
             guard !Task.isCancelled else { return }
             await MainActor.run {
-                guard let self, case .listening(.handsFree, _) = self.state, !self.isLocalPcmOnly else { return }
+                guard let self,
+                      self.captureGeneration == scheduledGen,
+                      self.currentIntent == .listeningRequested,
+                      self.isSceneActiveForeground,
+                      case .listening(.handsFree, _) = self.state,
+                      !self.isLocalPcmOnly
+                else {
+                    return
+                }
                 self.stopListeningAndCommit()
             }
         }
@@ -2672,6 +2979,7 @@ public final class VoiceGuideEngine: NSObject, ObservableObject {
         audioBands = Array(repeating: 0.0, count: PcmSpectrumAnalyzer.bandCount)
         isLocalPcmOnly = false
         localPcmStatusHint = nil
+        deactivateAudioSession()
     }
 
     /// Extracts mono float samples from an `AVAudioPCMBuffer` safely across channel layouts.

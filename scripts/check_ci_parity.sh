@@ -6,20 +6,23 @@
 #   1. Lint job, "Test release and evaluation integrity" step: the python
 #      scripts/tests suite in a bare venv (no numpy/playwright, like the
 #      ubuntu runner) plus the `bash -n` syntax checks.
-#   2. Optional-feature lint: `cargo clippy --all-targets --all-features`
-#      compiles every gated target without running live endpoint tests.
+#   2. Optional-feature & workspace crate lint/tests:
+#      `cargo clippy --all-targets --all-features`, `selfware-web`
+#      (`cargo fmt -p selfware-web -- --check`, `cargo clippy -p selfware-web`,
+#      `cargo test -p selfware-web`), and `selfware-mobile`
+#      (`cargo clippy -p selfware-mobile`, `cargo test -p selfware-mobile --lib`).
 #   3. Documentation job: `cargo doc --no-deps --features extras` with
 #      RUSTDOCFLAGS=-D warnings (catches private/broken intra-doc links).
 #   4. Test (no default features) job: `cargo test --no-default-features`
 #      (catches tests/items that forget their feature cfg), skipping the
 #      red-team corpus gate exactly as that CI job does.
 #   5. Red-team corpus gate job: `cargo test --test redteam_gate_test`
-#      (CI runs it only in its dedicated `redteam-gate` job; here it reuses
-#      the step-3 build).
+#      (CI runs it with default features in its dedicated `redteam-gate` job).
 #   6. Formal Lean models & exported tables check (`scripts/check_formal.sh`).
 #   7. Minimal feature matrix check (`cargo check --no-default-features --features tui`).
-#   8. Zed extension unit tests (`cargo test --manifest-path zed-extension/Cargo.toml`).
-#   9. Editor graph-export CLI smoke test (`selfware --quiet --no-color --ascii graph ... --format mermaid --max-nodes 40`).
+#   8. Zed extension clippy + unit tests (`cargo clippy` + `wasm32-wasip1` when installed + `cargo test --manifest-path zed-extension/Cargo.toml`)
+#      and VS Code extension TypeScript build + unit tests (`vscode-selfware`: `npm test`).
+#   9. Editor graph-export CLI smoke test (`--format mermaid`, `--format json`, and `--output-format json`).
 #
 # Git runs with init.defaultBranch=master, the stock default on CI runners
 # (a local Apple/Homebrew git may default to `main` and hide branch-name
@@ -154,18 +157,31 @@ python3 -m venv "${VENV_DIR}"
     && "${VENV_DIR}/bin/python" -B -m unittest discover -s scripts/tests -p test_day0_installers.py \
     && "${VENV_DIR}/bin/python" -m unittest discover -s scripts/tests \
     && bash -n scripts/install.sh \
-    && bash -n scripts/sealed_dev_sandbox.sh \
+    && bash -n scripts/check_ci_parity.sh \
+    && bash -n scripts/check_rule1_gate.sh \
+    && bash -n scripts/disk_guard.sh \
+    && bash -n scripts/container_runtime.sh \
+    && bash -n scripts/redteam_wave_pipeline.sh \
+    && bash -n benchmarks/harbor/harness-search.sh \
+    && bash -n tests/run_docker_validation.sh \
+    && bash -n tests/run_docker_os_matrix.sh \
     && bash -n deploy/contained/run-contained.sh \
     && bash -n deploy/contained/test-containment.sh \
-    && bash -n scripts/check_ci_parity.sh \
-    && bash -n scripts/disk_guard.sh \
-    && bash -n scripts/redteam_wave_pipeline.sh \
-    && bash -n benchmarks/harbor/harness-search.sh)
+    && bash -n scripts/sealed_dev_sandbox.sh \
+    && bash -n scripts/release_device_validation.sh \
+    && bash -n scripts/mobile_simulator_validation.sh \
+    && sh -n scripts/install-hooks.sh)
 echo "   python suite OK"
 
-echo "2. cargo clippy --all-targets --all-features -- -D warnings..."
-(cd "${WORKTREE_DIR}" && cargo clippy --all-targets --all-features -- -D warnings)
-echo "   all-feature clippy OK"
+echo "2. cargo clippy --all-targets --all-features -- -D warnings + selfware-web + selfware-mobile..."
+(cd "${WORKTREE_DIR}" \
+    && cargo clippy --all-targets --all-features -- -D warnings \
+    && cargo fmt -p selfware-web -- --check \
+    && cargo clippy -p selfware-web --all-targets -- -D warnings \
+    && cargo test -p selfware-web </dev/null \
+    && cargo clippy -p selfware-mobile --all-targets -- -D warnings \
+    && cargo test -p selfware-mobile --lib </dev/null)
+echo "   all-feature clippy + selfware-web + selfware-mobile OK"
 
 echo "3. cargo doc --no-deps --features extras (RUSTDOCFLAGS=-D warnings)..."
 (cd "${WORKTREE_DIR}" && RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --features extras)
@@ -177,7 +193,7 @@ echo "4. cargo test --no-default-features (corpus gate skipped, as in CI) </dev/
 echo "   cargo test --no-default-features OK"
 
 echo "5. red-team corpus gate (cargo test --test redteam_gate_test) </dev/null..."
-(cd "${WORKTREE_DIR}" && cargo test --no-default-features --test redteam_gate_test </dev/null)
+(cd "${WORKTREE_DIR}" && cargo test --test redteam_gate_test </dev/null)
 echo "   red-team corpus gate OK"
 
 echo "6. formal verification & escape-hatch check (CHECK_FORMAL_REQUIRE_LEAN=1 bash scripts/check_formal.sh)..."
@@ -191,11 +207,50 @@ echo "7. minimal feature matrix check (cargo check --no-default-features --featu
 (cd "${WORKTREE_DIR}" && cargo check --no-default-features --features tui)
 echo "   minimal feature matrix check OK"
 
-echo "8. Zed extension unit tests (cargo test --manifest-path zed-extension/Cargo.toml)..."
+SKIPPED_CHECKS=()
+ALLOW_INCOMPLETE_PARITY=0
+if [[ "${SW_ALLOW_INCOMPLETE_PARITY:-0}" == "1" && "${CI:-}" != "true" && "${CI:-}" != "1" ]]; then
+    ALLOW_INCOMPLETE_PARITY=1
+fi
+
+echo "8. Zed extension clippy + unit tests (zed-extension/Cargo.toml)..."
 (cd "${WORKTREE_DIR}" \
     && CARGO_TARGET_DIR="${CARGO_TARGET_DIR}/zed-extension" \
+       cargo clippy --manifest-path zed-extension/Cargo.toml --all-targets -- -D warnings </dev/null \
+    && CARGO_TARGET_DIR="${CARGO_TARGET_DIR}/zed-extension" \
        cargo test --manifest-path zed-extension/Cargo.toml </dev/null)
-echo "   Zed extension unit tests OK"
+if grep -qx wasm32-wasip1 < <(rustup target list --installed 2>/dev/null || true); then
+    (cd "${WORKTREE_DIR}" \
+        && CARGO_TARGET_DIR="${CARGO_TARGET_DIR}/zed-extension" \
+           cargo clippy --manifest-path zed-extension/Cargo.toml --target wasm32-wasip1 -- -D warnings </dev/null)
+    echo "   Zed extension clippy (host + wasm32-wasip1) + unit tests OK"
+elif [[ "${ALLOW_INCOMPLETE_PARITY}" == "1" ]]; then
+    SKIPPED_CHECKS+=("zed-extension:wasm32-wasip1")
+    echo "   WARNING: Zed extension wasm32-wasip1 check skipped (SW_ALLOW_INCOMPLETE_PARITY=1; target wasm32-wasip1 not installed)" >&2
+else
+    echo "ERROR: rustup target wasm32-wasip1 is not installed (run 'rustup target add wasm32-wasip1', or set SW_ALLOW_INCOMPLETE_PARITY=1 for partial local dev)" >&2
+    exit 1
+fi
+
+echo "8b. VS Code extension TypeScript build + unit tests (vscode-selfware)..."
+if [[ ! -e "${WORKTREE_DIR}/vscode-selfware/node_modules" && -d "${REPO_ROOT}/vscode-selfware/node_modules" ]]; then
+    ln -s "${REPO_ROOT}/vscode-selfware/node_modules" "${WORKTREE_DIR}/vscode-selfware/node_modules"
+fi
+if [[ "${CI:-}" == "true" || "${CI:-}" == "1" ]]; then
+    (cd "${WORKTREE_DIR}/vscode-selfware" \
+        && if [ -f package-lock.json ]; then npm ci; else npm install --no-package-lock --no-audit --no-fund; fi \
+        && npm test)
+    echo "   vscode-selfware (CI npm install + npm test) OK"
+elif [[ -x "${WORKTREE_DIR}/vscode-selfware/node_modules/.bin/tsc" ]] || command -v tsc >/dev/null 2>&1; then
+    (cd "${WORKTREE_DIR}/vscode-selfware" && npm test)
+    echo "   vscode-selfware npm test OK"
+elif [[ "${ALLOW_INCOMPLETE_PARITY}" == "1" ]]; then
+    SKIPPED_CHECKS+=("vscode-selfware:npm-test")
+    echo "   WARNING: vscode-selfware skipped (SW_ALLOW_INCOMPLETE_PARITY=1; tsc / vscode-selfware/node_modules not installed)" >&2
+else
+    echo "ERROR: vscode-selfware TypeScript dependencies are not installed (run 'cd vscode-selfware && npm ci' or set CI=true, or set SW_ALLOW_INCOMPLETE_PARITY=1 for partial local dev)" >&2
+    exit 1
+fi
 
 echo "9. editor graph-export CLI smoke test (Zed /selfware-graph flags)..."
 GRAPH_SMOKE_DIR="${SCRATCH_DIR}/graph-smoke"
@@ -214,9 +269,17 @@ EOF
 GRAPH_OUT="$(cd "${WORKTREE_DIR}" \
     && RUST_LOG=error NO_COLOR=1 cargo run -q --no-default-features --bin selfware -- \
        --quiet --no-color --ascii graph "${GRAPH_SMOKE_DIR}" --format mermaid --max-nodes 40 --focus double_val </dev/null)"
-printf '%s\n' "${GRAPH_OUT}" | grep -Fq "Workspace Graph:"
-printf '%s\n' "${GRAPH_OUT}" | grep -Fq "Focus: double_val"
-printf '%s\n' "${GRAPH_OUT}" | grep -Fq '```mermaid'
+grep -Fq "Workspace Graph:" <<< "${GRAPH_OUT}"
+grep -Fq "Focus: double_val" <<< "${GRAPH_OUT}"
+if grep -Fq "(no matching nodes found)" <<< "${GRAPH_OUT}"; then
+    echo "Expected --focus double_val to match helper::double_val" >&2
+    exit 1
+fi
+grep -Fq '```mermaid' <<< "${GRAPH_OUT}"
+GRAPH_JSON_MD="$(cd "${WORKTREE_DIR}" \
+    && RUST_LOG=error NO_COLOR=1 cargo run -q --no-default-features --bin selfware -- \
+       --quiet --no-color --ascii graph "${GRAPH_SMOKE_DIR}" --format json --max-nodes 40 </dev/null)"
+grep -Fq '```json' <<< "${GRAPH_JSON_MD}"
 GRAPH_JSON_RAW="$(cd "${WORKTREE_DIR}" \
     && RUST_LOG=error NO_COLOR=1 cargo run -q --no-default-features --bin selfware -- \
        --quiet --no-color --ascii graph "${GRAPH_SMOKE_DIR}" --output-format json --max-nodes 40 </dev/null)"
@@ -233,5 +296,13 @@ echo "   E2E acceptance suites OK"
 
 echo ""
 echo "============================================================"
-echo " PASS: ${TARGET_DESC} passes the CI-parity checks"
-echo "============================================================"
+if [[ "${#SKIPPED_CHECKS[@]}" -gt 0 ]]; then
+    echo " INCOMPLETE (SKIPPED: ${SKIPPED_CHECKS[*]}): ${TARGET_DESC} skipped required CI-parity checks"
+    echo "============================================================"
+    if [[ "${ALLOW_INCOMPLETE_PARITY}" != "1" ]]; then
+        exit 1
+    fi
+else
+    echo " PASS: ${TARGET_DESC} passes the CI-parity checks"
+    echo "============================================================"
+fi

@@ -321,6 +321,7 @@ public enum LocalInferenceModelKind: String, CaseIterable, Codable, Identifiable
 public enum LocalStackHealthState: String, Codable, Equatable, Hashable, Sendable {
     case standby = "standby"
     case ready = "ready"
+    case unverifiedNoReceipt = "unverified_no_receipt"
     case stopped = "stopped"
     case refusedBind = "refused_bind"
 
@@ -328,6 +329,7 @@ public enum LocalStackHealthState: String, Codable, Equatable, Hashable, Sendabl
         switch self {
         case .standby: return "STANDBY · /health IDLE"
         case .ready: return "READY · /health 200 OK"
+        case .unverifiedNoReceipt: return "UNVERIFIED · NO /health RECEIPT"
         case .stopped: return "STOPPED · CLEAN DRAIN"
         case .refusedBind: return EndpointEnablementConstants.loopbackWildcardRefusalCode
         }
@@ -336,9 +338,56 @@ public enum LocalStackHealthState: String, Codable, Equatable, Hashable, Sendabl
     public var honestLevel: HonestStatusBadge.Level {
         switch self {
         case .ready: return .verified
+        case .unverifiedNoReceipt: return .partial
         case .standby, .stopped: return .info
         case .refusedBind: return .blocked
         }
+    }
+}
+
+/// Real non-error health/runtime receipt required before `spawnLocalStack` may advance to `.ready` (`AGENTS.md` Rules 3 & 4).
+public struct LocalStackHealthReceipt: Codable, Equatable, Hashable, Sendable {
+    public let verified: Bool
+    public let bindHost: String
+    public let port: Int
+    public let httpStatusCode: Int
+    public let measuredLatencyMs: Double
+    public let kvFourBitConfirmed: Bool
+    public let receiptSource: String
+    public let errorDetail: String?
+
+    public init(
+        verified: Bool,
+        bindHost: String = "127.0.0.1",
+        port: Int = 8787,
+        httpStatusCode: Int = 200,
+        measuredLatencyMs: Double,
+        kvFourBitConfirmed: Bool = true,
+        receiptSource: String,
+        errorDetail: String? = nil
+    ) {
+        self.verified = verified
+        self.bindHost = bindHost
+        self.port = port
+        self.httpStatusCode = httpStatusCode
+        self.measuredLatencyMs = measuredLatencyMs
+        self.kvFourBitConfirmed = kvFourBitConfirmed
+        self.receiptSource = receiptSource
+        self.errorDetail = errorDetail
+    }
+
+    public var isValidNonErrorReceipt: Bool {
+        let trimmedSource = receiptSource.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedErr = (errorDetail ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return verified
+            && kvFourBitConfirmed
+            && (200...299).contains(httpStatusCode)
+            && trimmedErr.isEmpty
+            && !trimmedSource.isEmpty
+            && EndpointEnablementEvaluator.isStrictLoopbackBind(bindHost)
+            && port > 0
+            && measuredLatencyMs.isFinite
+            && measuredLatencyMs >= 0.0
     }
 }
 
@@ -1050,26 +1099,226 @@ public enum EndpointEnablementEvaluator {
         return next
     }
 
-    /// EE3: Spawns the selected local inference stack strictly on `127.0.0.1` loopback with 4-bit KV lock -> `/health` `READY`.
+    private final class ZeroRedirectLoopbackSessionDelegate: NSObject, URLSessionTaskDelegate {
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            completionHandler(nil)
+        }
+    }
+
+    public static func isLedgerFourBitKvConfirmed(_ precision: KvPrecision?) -> Bool {
+        switch precision {
+        case .q4_0, .rotatedQ4_0, .rotatedQ4K2V, .gsqQ4_0, .turboQuantK3V2, .rotatedQ2_0:
+            return true
+        case .q8_0, .f16, .f32, .auto, nil:
+            return false
+        }
+    }
+
+    public static func performLoopbackHttpHealthCheck(
+        url: URL,
+        timeoutSeconds: TimeInterval = 0.65
+    ) -> (statusCode: Int, latencyMs: Double, errorDetail: String?) {
+        guard let host = url.host, isStrictLoopbackBind(host) else {
+            return (0, 0.0, "Non-loopback /health URL refused")
+        }
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = timeoutSeconds
+        cfg.timeoutIntervalForResource = timeoutSeconds
+        cfg.waitsForConnectivity = false
+        let delegate = ZeroRedirectLoopbackSessionDelegate()
+        let session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.timeoutInterval = timeoutSeconds
+
+        let sem = DispatchSemaphore(value: 0)
+        final class ProbeBox: @unchecked Sendable {
+            var statusCode: Int = 0
+            var errorDetail: String? = "Timed out probing loopback /health listener"
+        }
+        let box = ProbeBox()
+        let t0 = ProcessInfo.processInfo.systemUptime
+        let task = session.dataTask(with: req) { _, response, error in
+            if let error {
+                box.statusCode = 0
+                box.errorDetail = error.localizedDescription
+            } else if let http = response as? HTTPURLResponse {
+                box.statusCode = http.statusCode
+                box.errorDetail = (200...299).contains(http.statusCode)
+                    ? nil
+                    : "Loopback /health returned HTTP \(http.statusCode)"
+            } else {
+                box.statusCode = 0
+                box.errorDetail = "Loopback /health returned non-HTTP response"
+            }
+            sem.signal()
+        }
+        task.resume()
+        _ = sem.wait(timeout: .now() + timeoutSeconds + 0.15)
+        let elapsedMs = max(0.0, (ProcessInfo.processInfo.systemUptime - t0) * 1000.0)
+        let roundedMs = (elapsedMs * 100.0).rounded() / 100.0
+        return (box.statusCode, roundedMs, box.errorDetail)
+    }
+
+    /// Probes live local stack health via BOTH an actual loopback HTTP `127.0.0.1:<port>/health` listener check
+    /// AND a native FFI PrivacyLedger 4-bit KV precision check (`AGENTS.md` Rules 3 & 4).
+    /// NEVER synthesizes `httpStatusCode: 200` or `kvFourBitConfirmed: true` from `probeDevice()` alone!
+    public static func probeLiveLocalStackHealth(
+        runtime: LocalInferenceRuntimeKind,
+        bindHost: String = "127.0.0.1",
+        client: SelfwareCoreClient?,
+        loopbackHttpProber: ((URL) -> (statusCode: Int, latencyMs: Double, errorDetail: String?))? = nil
+    ) -> LocalStackHealthReceipt? {
+        guard isStrictLoopbackBind(bindHost) else { return nil }
+        let port = runtime.defaultPort
+        guard let client else {
+            return LocalStackHealthReceipt(
+                verified: false,
+                bindHost: "127.0.0.1",
+                port: port,
+                httpStatusCode: 0,
+                measuredLatencyMs: 0.0,
+                kvFourBitConfirmed: false,
+                receiptSource: "missing_ffi_client",
+                errorDetail: "Native FFI client unavailable for ledger 4-bit KV and loopback /health verification"
+            )
+        }
+        let started = ProcessInfo.processInfo.systemUptime
+        do {
+            _ = try client.probeDevice()
+            let ledger = try client.privacyLedger()
+            let ffiElapsedMs = max(0.0, (ProcessInfo.processInfo.systemUptime - started) * 1000.0)
+            guard !ledger.isFailClosedBlocked, ledger.cloudBytesMeasured else {
+                return LocalStackHealthReceipt(
+                    verified: false,
+                    bindHost: "127.0.0.1",
+                    port: port,
+                    httpStatusCode: 0,
+                    measuredLatencyMs: ffiElapsedMs,
+                    kvFourBitConfirmed: false,
+                    receiptSource: "ffi_privacy_ledger_blocked",
+                    errorDetail: "Native privacy ledger failed fail-closed validation"
+                )
+            }
+            let kvConfirmed = isLedgerFourBitKvConfirmed(ledger.kvPrecision)
+            guard let healthUrl = URL(string: "http://127.0.0.1:\(port)/health") else {
+                return LocalStackHealthReceipt(
+                    verified: false,
+                    bindHost: "127.0.0.1",
+                    port: port,
+                    httpStatusCode: 0,
+                    measuredLatencyMs: ffiElapsedMs,
+                    kvFourBitConfirmed: kvConfirmed,
+                    receiptSource: "invalid_loopback_health_url",
+                    errorDetail: "Malformed loopback /health URL for port \(port)"
+                )
+            }
+            let prober = loopbackHttpProber ?? { url in
+                performLoopbackHttpHealthCheck(url: url)
+            }
+            let httpProbe = prober(healthUrl)
+            let totalMs = ((ffiElapsedMs + httpProbe.latencyMs) * 100.0).rounded() / 100.0
+            let httpOk = (200...299).contains(httpProbe.statusCode) && (httpProbe.errorDetail ?? "").isEmpty
+            guard httpOk else {
+                return LocalStackHealthReceipt(
+                    verified: false,
+                    bindHost: "127.0.0.1",
+                    port: port,
+                    httpStatusCode: httpProbe.statusCode,
+                    measuredLatencyMs: totalMs,
+                    kvFourBitConfirmed: kvConfirmed,
+                    receiptSource: "loopback_http_health_failed",
+                    errorDetail: httpProbe.errorDetail ?? "No live HTTP 200 listener on 127.0.0.1:\(port)/health"
+                )
+            }
+            guard kvConfirmed else {
+                return LocalStackHealthReceipt(
+                    verified: false,
+                    bindHost: "127.0.0.1",
+                    port: port,
+                    httpStatusCode: httpProbe.statusCode,
+                    measuredLatencyMs: totalMs,
+                    kvFourBitConfirmed: false,
+                    receiptSource: "ledger_kv_precision_not_four_bit",
+                    errorDetail: "Privacy ledger KV precision '\(ledger.kvPrecision?.label ?? "unmeasured")' is not verified <=4-bit"
+                )
+            }
+            return LocalStackHealthReceipt(
+                verified: true,
+                bindHost: "127.0.0.1",
+                port: port,
+                httpStatusCode: httpProbe.statusCode,
+                measuredLatencyMs: totalMs,
+                kvFourBitConfirmed: true,
+                receiptSource: "loopback_http_200_and_ffi_4bit_kv_ledger",
+                errorDetail: nil
+            )
+        } catch {
+            let elapsedMs = max(0.0, (ProcessInfo.processInfo.systemUptime - started) * 1000.0)
+            return LocalStackHealthReceipt(
+                verified: false,
+                bindHost: "127.0.0.1",
+                port: port,
+                httpStatusCode: 0,
+                measuredLatencyMs: elapsedMs,
+                kvFourBitConfirmed: false,
+                receiptSource: "ffi_probe_error",
+                errorDetail: error.localizedDescription
+            )
+        }
+    }
+
+    /// EE3 + Evidence Gate: Spawns the selected local inference stack strictly on `127.0.0.1` loopback
+    /// and advances to `.ready` ONLY when a valid non-error `LocalStackHealthReceipt` is supplied!
     public static func spawnLocalStack(
         _ current: EndpointEnablementStudioState,
-        requestedBindHost: String = "127.0.0.1"
+        requestedBindHost: String = "127.0.0.1",
+        healthReceipt: LocalStackHealthReceipt? = nil
     ) -> EndpointEnablementStudioState {
         var next = current
         guard isStrictLoopbackBind(requestedBindHost) else {
             next.spawner.healthState = .refusedBind
+            next.spawner.kvFourBitLocked = false
             next.spawner.summary = "\(EndpointEnablementConstants.loopbackWildcardRefusalCode) · Rejected non-loopback bind '\(requestedBindHost)'; EE3 enforces 127.0.0.1 only."
             return next
         }
         let port = next.spawner.selectedRuntime.defaultPort
-        let bootMs = next.spawner.selectedRuntime == .inProcessRust ? 14.2 : 38.6
         next.spawner.bindHost = "127.0.0.1"
-        next.spawner.kvFourBitLocked = true
-        next.spawner.healthState = .ready
-        next.spawner.bootLatencyMs = bootMs
+        next.spawner.kvFourBitLocked = healthReceipt?.kvFourBitConfirmed ?? false
         next.spawner.activeHealthUrl = "http://127.0.0.1:\(port)/health"
+
+        guard let receipt = healthReceipt,
+              receipt.isValidNonErrorReceipt,
+              receipt.port == port
+        else {
+            let errNote = healthReceipt?.errorDetail?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let reason = (errNote?.isEmpty == false) ? errNote! : "no verified /health 200 or 4-bit KV ledger receipt"
+            next.spawner.healthState = .unverifiedNoReceipt
+            next.spawner.bootLatencyMs = 0.0
+            next.spawner.summary = "UNVERIFIED[missing_health_receipt] · \(next.spawner.selectedRuntime.displayName) on 127.0.0.1:\(port) not marked READY (\(reason); 0 B cloud)."
+            next.discoveredEndpoints = buildEndpointCatalog(
+                airGapLocked: next.airGapLocked,
+                spawner: next.spawner,
+                openRouterConnected: next.openRouter.connectionStatus == .connectedZdr && !next.airGapLocked
+            )
+            next = syncRoutingPreviewPreservingUndo(next)
+            return next
+        }
+
+        let bootMs = receipt.measuredLatencyMs
+        next.spawner.healthState = .ready
+        next.spawner.kvFourBitLocked = receipt.kvFourBitConfirmed
+        next.spawner.bootLatencyMs = bootMs
         let pleNote = next.spawner.jetsamAdmissionFitsLocally ? "RAM admitted" : "--ple mmap paged"
-        next.spawner.summary = "Spawned \(next.spawner.selectedRuntime.displayName) + \(next.spawner.selectedModel.displayName) on 127.0.0.1:\(port) (\(pleNote), 4-bit KV) -> GET /health READY (\(bootMs) ms, 0 B cloud)"
+        next.spawner.summary = "Spawned \(next.spawner.selectedRuntime.displayName) + \(next.spawner.selectedModel.displayName) on 127.0.0.1:\(port) (\(pleNote), 4-bit KV, receipt=\(receipt.receiptSource)) -> GET /health READY (\(String(format: "%.2f", bootMs)) ms, 0 B cloud)"
         next.discoveredEndpoints = buildEndpointCatalog(
             airGapLocked: next.airGapLocked,
             spawner: next.spawner,
@@ -1422,13 +1671,16 @@ public enum EndpointEnablementEvaluator {
 public final class EndpointEnablementStudioViewModel: ObservableObject {
     @Published public var state: EndpointEnablementStudioState
     public weak var client: SelfwareCoreClient?
+    public var healthReceiptProvider: ((LocalInferenceRuntimeKind, String) -> LocalStackHealthReceipt?)?
 
     public init(
         initialState: EndpointEnablementStudioState? = nil,
         client: SelfwareCoreClient? = nil,
-        airGapHardLock: Bool = true
+        airGapHardLock: Bool = true,
+        healthReceiptProvider: ((LocalInferenceRuntimeKind, String) -> LocalStackHealthReceipt?)? = nil
     ) {
         self.client = client
+        self.healthReceiptProvider = healthReceiptProvider
         self.state = initialState ?? EndpointEnablementStudioState(airGapLocked: airGapHardLock)
     }
 
@@ -1452,9 +1704,16 @@ public final class EndpointEnablementStudioViewModel: ObservableObject {
         state = EndpointEnablementEvaluator.selectModel(model, on: state)
     }
 
-    public func spawnStack() {
+    public func spawnStack(explicitReceipt: LocalStackHealthReceipt? = nil) {
         triggerHaptic(.medium)
-        state = EndpointEnablementEvaluator.spawnLocalStack(state)
+        let resolvedReceipt = explicitReceipt
+            ?? healthReceiptProvider?(state.spawner.selectedRuntime, state.spawner.bindHost)
+            ?? EndpointEnablementEvaluator.probeLiveLocalStackHealth(
+                runtime: state.spawner.selectedRuntime,
+                bindHost: state.spawner.bindHost,
+                client: client
+            )
+        state = EndpointEnablementEvaluator.spawnLocalStack(state, healthReceipt: resolvedReceipt)
     }
 
     public func stopStack() {
@@ -1504,6 +1763,7 @@ public final class EndpointEnablementStudioViewModel: ObservableObject {
 /// HIG `>= 44pt` touch targets, `P2` `>= 3.0:1` disabled button borders, and `P4` rail scroll cues.
 public struct EndpointEnablementStudioSheet: View {
     public let client: SelfwareCoreClient?
+    public let healthReceiptProvider: ((LocalInferenceRuntimeKind, String) -> LocalStackHealthReceipt?)?
     public let onStateChanged: ((EndpointEnablementStudioState) -> Void)?
     public let onClose: (() -> Void)?
 
@@ -1518,10 +1778,12 @@ public struct EndpointEnablementStudioSheet: View {
         initialState: EndpointEnablementStudioState? = nil,
         client: SelfwareCoreClient? = nil,
         airGapHardLock: Bool = true,
+        healthReceiptProvider: ((LocalInferenceRuntimeKind, String) -> LocalStackHealthReceipt?)? = nil,
         onStateChanged: ((EndpointEnablementStudioState) -> Void)? = nil,
         onClose: (() -> Void)? = nil
     ) {
         self.client = client
+        self.healthReceiptProvider = healthReceiptProvider
         self.onStateChanged = onStateChanged
         self.onClose = onClose
         self._state = State(
@@ -1923,7 +2185,28 @@ public struct EndpointEnablementStudioSheet: View {
             id: "enablement_spawn_stack_btn",
             fill: SelfwarePalette.statusVerified
         ) {
-            mutate { EndpointEnablementEvaluator.spawnLocalStack($0) }
+            if let healthReceiptProvider {
+                mutate { current in
+                    let receipt = healthReceiptProvider(current.spawner.selectedRuntime, current.spawner.bindHost)
+                    return EndpointEnablementEvaluator.spawnLocalStack(current, healthReceipt: receipt)
+                }
+            } else {
+                let capturedRuntime = state.spawner.selectedRuntime
+                let capturedHost = state.spawner.bindHost
+                let capturedClient = client
+                Task.detached(priority: .userInitiated) {
+                    let receipt = EndpointEnablementEvaluator.probeLiveLocalStackHealth(
+                        runtime: capturedRuntime,
+                        bindHost: capturedHost,
+                        client: capturedClient
+                    )
+                    await MainActor.run {
+                        mutate { current in
+                            EndpointEnablementEvaluator.spawnLocalStack(current, healthReceipt: receipt)
+                        }
+                    }
+                }
+            }
         }
     }
 

@@ -96,10 +96,26 @@ impl HarnessConfig {
         self
     }
 
-    /// Validate that the configuration is sane.
+    /// Validate that the configuration is sane (honoring process-wide `--offline`).
     pub fn validate(&self) -> Result<(), String> {
+        self.validate_with_offline(false)
+    }
+
+    /// Validate against both `self` and an application [`crate::config::Config`] (`agent.offline_mode`).
+    pub fn validate_for_config(&self, app_config: &crate::config::Config) -> Result<(), String> {
+        self.validate_with_offline(crate::boot::offline_fallback::is_offline_forced(app_config))
+    }
+
+    /// Validate configuration with an explicit `config_offline` flag (`A-P2-21`).
+    pub fn validate_with_offline(&self, config_offline: bool) -> Result<(), String> {
         if self.endpoint.is_empty() {
             return Err("endpoint must not be empty".into());
+        }
+        if let Err(e) = crate::boot::offline_fallback::ensure_endpoint_allowed_for_offline_state(
+            &self.endpoint,
+            config_offline,
+        ) {
+            return Err(e.to_string());
         }
         if self.model.is_empty() {
             return Err("model must not be empty".into());
@@ -120,3 +136,38 @@ impl HarnessConfig {
 #[cfg(test)]
 #[path = "../../tests/unit/bench_harness/config/config_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod a_p2_21_offline_harness_config_tests {
+    use super::*;
+
+    #[test]
+    fn harness_config_refuses_remote_endpoint_under_process_or_config_offline() {
+        let remote = HarnessConfig::new("https://api.example.com/v1", "test-model");
+        let loopback = HarnessConfig::new("http://127.0.0.1:8000/v1", "test-model");
+
+        {
+            let _offline = crate::boot::offline_fallback::ScopedProcessOfflineMode::enter(true);
+            let err = remote
+                .validate()
+                .expect_err("process offline must reject remote benchmark endpoint");
+            assert!(err.contains("offline_egress_blocked"), "err={err}");
+            loopback
+                .validate()
+                .expect("loopback benchmark endpoint must remain allowed in offline mode");
+        }
+
+        {
+            let _offline = crate::boot::offline_fallback::ScopedProcessOfflineMode::enter(false);
+            let mut app_cfg = crate::config::Config::default();
+            app_cfg.agent.offline_mode = true;
+            let err = remote
+                .validate_for_config(&app_cfg)
+                .expect_err("config offline_mode must reject remote benchmark endpoint");
+            assert!(err.contains("offline_egress_blocked"), "err={err}");
+            loopback
+                .validate_for_config(&app_cfg)
+                .expect("loopback benchmark endpoint allowed with config offline_mode");
+        }
+    }
+}

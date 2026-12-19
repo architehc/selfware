@@ -64,10 +64,11 @@ impl StatePlane {
     }
 }
 
-/// Garden health classification for a state-machine node.
+/// Garden health classification for a state-machine node or runtime monitor sample.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum GardenStatus {
+    Unmeasured,
     Grow,
     Bloom,
     Wilt,
@@ -77,12 +78,91 @@ pub enum GardenStatus {
 impl GardenStatus {
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Unmeasured => "UNMEASURED",
             Self::Grow => "GROW",
             Self::Bloom => "BLOOM",
             Self::Wilt => "WILT",
             Self::Frost => "FROST",
         }
     }
+}
+
+/// 5-stage measured coding-readiness evidence ladder (`P0.3`, `AGENTS.md` Rules 3 & 4),
+/// plus [`Self::Unmeasured`] when neither endpoint nor engine has been probed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadinessEvidenceLevel {
+    /// Unknown / unprobed evidence — renders `"unmeasured"` / `"UNMEASURED"`, never `Bloom` or green.
+    #[default]
+    Unmeasured,
+    /// No backend/model configuration has been written or discovered.
+    Unconfigured,
+    /// Config TOML exists on disk (or was just written), or is shadowed, without live endpoint verification.
+    ConfigWrittenUnverified,
+    /// `/v1/models` and a live non-stub completion probe succeeded.
+    EndpointVerified,
+    /// A live tool-call invocation round-trip succeeded against the served model.
+    ToolUseVerified,
+    /// A deterministic read-only workspace task round-trip succeeded with grounded output.
+    FirstTaskVerified,
+}
+
+impl ReadinessEvidenceLevel {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Unmeasured => "unmeasured",
+            Self::Unconfigured => "unconfigured",
+            Self::ConfigWrittenUnverified => "config_written_unverified",
+            Self::EndpointVerified => "endpoint_verified",
+            Self::ToolUseVerified => "tool_use_verified",
+            Self::FirstTaskVerified => "first_task_verified",
+        }
+    }
+
+    pub const fn badge_str(&self) -> &'static str {
+        match self {
+            Self::Unmeasured => "UNMEASURED",
+            Self::Unconfigured => "UNCONFIGURED",
+            Self::ConfigWrittenUnverified => "CONFIG_WRITTEN_UNVERIFIED",
+            Self::EndpointVerified => "ENDPOINT_VERIFIED",
+            Self::ToolUseVerified => "TOOL_USE_VERIFIED",
+            Self::FirstTaskVerified => "FIRST_TASK_VERIFIED",
+        }
+    }
+
+    /// Returns `true` ONLY when full 5-stage coding readiness (`FirstTaskVerified`) is proven.
+    pub const fn is_coding_ready(&self) -> bool {
+        matches!(self, Self::FirstTaskVerified)
+    }
+
+    /// Monotonic rank across the 5 measured configuration stages (`0..=4`), or `None` when [`Self::Unmeasured`].
+    pub const fn rank(&self) -> Option<u8> {
+        match self {
+            Self::Unmeasured => None,
+            Self::Unconfigured => Some(0),
+            Self::ConfigWrittenUnverified => Some(1),
+            Self::EndpointVerified => Some(2),
+            Self::ToolUseVerified => Some(3),
+            Self::FirstTaskVerified => Some(4),
+        }
+    }
+}
+
+impl std::fmt::Display for ReadinessEvidenceLevel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Precedence shadowing diagnosis when a config file is written while a higher-precedence
+/// checkout-local `selfware.toml` or `SELFWARE_*` environment override is active (`P0.2`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigShadowReport {
+    pub written_path: std::path::PathBuf,
+    pub effective_config_path: Option<std::path::PathBuf>,
+    pub shadowed: bool,
+    pub shadowed_by: Vec<String>,
+    pub remediation_commands: Vec<String>,
 }
 
 /// Actor triggering a state transition.
@@ -2524,5 +2604,53 @@ mod tests {
         assert_eq!(rec_vram.measurement_source, "caller_supplied_profile");
         assert!(!rec_vram.disk_measured);
         assert_eq!(rec_vram.compute_tier, CascadeTier::Deep);
+    }
+
+    #[test]
+    fn readiness_evidence_level_enforces_five_stage_rank_and_coding_ready_gate() {
+        assert_eq!(ReadinessEvidenceLevel::Unmeasured.as_str(), "unmeasured");
+        assert_eq!(ReadinessEvidenceLevel::Unmeasured.badge_str(), "UNMEASURED");
+        assert_eq!(ReadinessEvidenceLevel::Unmeasured.rank(), None);
+        assert!(!ReadinessEvidenceLevel::Unmeasured.is_coding_ready());
+        assert_eq!(GardenStatus::Unmeasured.as_str(), "UNMEASURED");
+
+        let ladder = [
+            (ReadinessEvidenceLevel::Unconfigured, "unconfigured", 0u8),
+            (
+                ReadinessEvidenceLevel::ConfigWrittenUnverified,
+                "config_written_unverified",
+                1u8,
+            ),
+            (
+                ReadinessEvidenceLevel::EndpointVerified,
+                "endpoint_verified",
+                2u8,
+            ),
+            (
+                ReadinessEvidenceLevel::ToolUseVerified,
+                "tool_use_verified",
+                3u8,
+            ),
+            (
+                ReadinessEvidenceLevel::FirstTaskVerified,
+                "first_task_verified",
+                4u8,
+            ),
+        ];
+
+        let mut prev_rank: Option<u8> = None;
+        for (level, expected_str, expected_rank) in ladder {
+            assert_eq!(level.as_str(), expected_str);
+            assert_eq!(level.rank(), Some(expected_rank));
+            if let Some(prev) = prev_rank {
+                assert!(level.rank().unwrap() > prev);
+            }
+            prev_rank = level.rank();
+            assert_eq!(
+                level.is_coding_ready(),
+                level == ReadinessEvidenceLevel::FirstTaskVerified,
+                "only FirstTaskVerified may report is_coding_ready() == true"
+            );
+        }
     }
 }

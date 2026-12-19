@@ -506,6 +506,8 @@ MEASURED_XCFW_JSON=""
 MEASURED_IPA_JSON=""
 MEASURED_APK_JSON=""
 MEASURED_TEST_APK_JSON=""
+RUST_IGNORED_ACCOUNTING_JSON=""
+TESTED_DEVICE_APK_JSON=""
 
 cleanup() {
     local exit_rc=$?
@@ -751,38 +753,43 @@ run_stage_rust() {
     fi
 
     set +e
+    # MC-7: Never pass `--skip` name filters that hide `#[ignore]` tests from strict accounting.
     (
-        cd "${REPO_ROOT}" && cargo test -p selfware-mobile -- \
-            --skip bench_matvec_batch_q8_0_b8_vs_b1_speedup \
-            --skip bench_kv_compression_and_flash_attention_matrix
+        cd "${REPO_ROOT}" && cargo test -p selfware-mobile
     ) >"${log_file}" 2>&1
     rc=$?
     set -e
     t1="$(now_ms)"
     dur="$((t1 - t0))"
 
-    local rust_parsed rust_ok
-    rust_parsed="$(python3 - "${log_file}" <<'PY'
-import re, sys
-text = open(sys.argv[1], encoding="utf-8", errors="replace").read()
-passed = failed = ignored = suites = 0
-for m in re.finditer(r"test result:\s+\w+\.\s+(\d+)\s+passed;\s+(\d+)\s+failed;\s+(\d+)\s+ignored", text):
-    suites += 1
-    passed += int(m.group(1))
-    failed += int(m.group(2))
-    ignored += int(m.group(3))
-ok = 1 if (suites > 0 and passed > 0 and failed == 0 and ignored == 0) else 0
-print(f"{ok}|{suites} suite(s): {passed} passed, {failed} failed, {ignored} ignored")
+    local rust_parsed rust_ok rust_acc_json
+    rust_parsed="$(python3 - "${SCRIPT_DIR}" "${log_file}" <<'PY'
+import json, pathlib, sys
+sys.path.insert(0, sys.argv[1])
+import verify_mobile_artifact_bound_evidence as vma
+
+text = pathlib.Path(sys.argv[2]).read_text(encoding="utf-8", errors="replace")
+acc = vma.parse_cargo_test_log_accounting(text)
+ok = 1 if acc["ok"] else 0
+benches = ", ".join(acc["explicit_ignored_benchmarks"]) if acc["explicit_ignored_benchmarks"] else "none"
+unexp = ", ".join(acc["unexpected_ignored_tests"]) if acc["unexpected_ignored_tests"] else "none"
+summary = (
+    f"{acc['suites']} suite(s): {acc['executed_tests']} passed, {acc['failed_tests']} failed, "
+    f"{acc['ignored_tests']} ignored (explicit_ignored_benchmarks=[{benches}], "
+    f"unexpected_ignored=[{unexp}], filtered_out={acc['filtered_out_tests']})"
+)
+print(f"{ok}|{summary}|{json.dumps(acc, separators=(',', ':'))}")
 PY
 )"
-    IFS='|' read -r rust_ok summary <<< "${rust_parsed}"
+    IFS='|' read -r rust_ok summary rust_acc_json <<< "${rust_parsed}"
+    RUST_IGNORED_ACCOUNTING_JSON="${rust_acc_json}"
 
     if [[ "${rc}" -eq 0 ]] && [[ "${rust_ok}" == "1" ]]; then
         record_result "rust.core" "rust" "Rust Core (cargo test -p selfware-mobile)" \
             "PASS" "${dur}" "${summary}" "" "${log_file}"
     elif [[ "${rc}" -eq 0 ]]; then
         record_result "rust.core" "rust" "Rust Core (cargo test -p selfware-mobile)" \
-            "FAIL" "${dur}" "Rust unit test count gate failed (${summary}; require suites > 0, passed > 0, failed == 0, ignored == 0)" "" "${log_file}"
+            "FAIL" "${dur}" "Rust unit/ignored test accounting gate failed (${summary}; unexpected #[ignore] or filtered-out tests forbidden)" "" "${log_file}"
     else
         record_result "rust.core" "rust" "Rust Core (cargo test -p selfware-mobile)" \
             "FAIL" "${dur}" "cargo test exited ${rc} (${summary})" "" "${log_file}"
@@ -2444,6 +2451,103 @@ else:
 PY
     }
 
+    verify_installed_device_apk_matches_staged() {
+        local serial="$1"
+        local pkg_name="$2"
+        local staged_apk="$3"
+        local log_out="$4"
+        local phase_label="$5"
+        local pm_line remote_apk pulled_apk py_verify_out
+
+        pm_line="$(adb -s "${serial}" shell pm path "${pkg_name}" 2>>"${log_out}" | tr -d '\r' | awk -F'package:' 'NF>1 && $2 ~ /base\.apk$/ {print $2; exit} NF>1 {if (first=="") first=$2} END {if (first!="" && NR>0) print first}' | awk 'NR==1')"
+        if [[ -z "${pm_line}" ]]; then
+            echo "[android.s3][MC-2] Failed to resolve installed pm path for ${pkg_name} (${phase_label})" >> "${log_out}"
+            return 1
+        fi
+
+        pulled_apk="${WORK_DIR}/pulled_${phase_label}_base.apk"
+        rm -f "${pulled_apk}"
+        if ! adb -s "${serial}" pull "${pm_line}" "${pulled_apk}" >>"${log_out}" 2>&1; then
+            echo "[android.s3][MC-2] Failed to pull installed ${pm_line} from ${serial} (${phase_label})" >> "${log_out}"
+            return 1
+        fi
+
+        py_verify_out="$(python3 - "${SCRIPT_DIR}" "${staged_apk}" "${pulled_apk}" "${phase_label}" <<'PY'
+import json, pathlib, sys
+sys.path.insert(0, sys.argv[1])
+import verify_mobile_artifact_bound_evidence as vma
+
+staged_p = pathlib.Path(sys.argv[2])
+tested_p = pathlib.Path(sys.argv[3])
+phase = sys.argv[4]
+
+staged_sha = vma.compute_artifact_sha256(staged_p)
+tested_sha = vma.compute_artifact_sha256(tested_p)
+staged_cert = vma.extract_apk_signing_cert_sha256(staged_p)
+tested_cert = vma.extract_apk_signing_cert_sha256(tested_p)
+
+errors = []
+if staged_sha != tested_sha:
+    errors.append(f"apk_sha256_mismatch:staged={staged_sha},tested={tested_sha}")
+if staged_cert is None or tested_cert is None:
+    errors.append(f"missing_apk_signing_cert:staged={staged_cert},tested={tested_cert}")
+elif staged_cert != tested_cert:
+    errors.append(f"signing_cert_sha256_mismatch:staged={staged_cert},tested={tested_cert}")
+
+payload = {
+    "phase": phase,
+    "ok": len(errors) == 0,
+    "staged_apk_sha256": staged_sha,
+    "tested_apk_sha256": tested_sha,
+    "staged_signing_cert_sha256": staged_cert,
+    "tested_signing_cert_sha256": tested_cert,
+    "errors": errors,
+}
+print(json.dumps(payload, separators=(",", ":")))
+sys.exit(0 if len(errors) == 0 else 3)
+PY
+)" || {
+            echo "[android.s3][MC-2] Installed APK provenance mismatch (${phase_label}): ${py_verify_out}" >> "${log_out}"
+            rm -f "${pulled_apk}"
+            return 3
+        }
+        rm -f "${pulled_apk}"
+        TESTED_DEVICE_APK_JSON="${py_verify_out}"
+        echo "[android.s3][MC-2] Verified 1:1 installed/staged APK SHA-256 & signing certificate (${phase_label}): ${py_verify_out}" >> "${log_out}"
+        return 0
+    }
+
+    # MC-2: Verify installed device APK matches staged `resolved_apk` 1:1 BEFORE any instrumentation runs!
+    set +e
+    verify_installed_device_apk_matches_staged "${android_serial}" "design.selfware.substrate" "${resolved_apk}" "${s3_log}" "pre_instrumentation"
+    rc=$?
+    set -e
+    if [[ "${rc}" -ne 0 ]]; then
+        t1="$(now_ms)"
+        record_result "android.s3" "android" "Android S3: Install, Launch, Crash/Vault Audit & Screenshot" \
+            "FAIL" "$((t1 - t0))" "Installed device APK SHA-256 or signing certificate mismatched staged APK before instrumentation (rc=${rc})" "" "${s3_log}"
+        return 0
+    fi
+
+    # MC-2: When `--apk` (`EXPLICIT_APK=1`) is passed without `--test-apk`, assemble ONLY the androidTest APK
+    # (`assembleDebugAndroidTest -x :app:assembleDebug`) rather than `connectedDebugAndroidTest` so Gradle
+    # NEVER overwrites the pinned staged `--apk` on the device before tests execute!
+    if [[ "${EXPLICIT_APK}" -eq 1 ]] && [[ "${EXPLICIT_TEST_APK}" -eq 0 ]] && [[ ! -f "${test_apk}" ]] \
+        && [[ "${has_android_35}" -eq 1 ]] && [[ "${has_gradle}" -eq 1 ]] \
+        && [[ -d "${android_proj}/app/src/androidTest" ]]; then
+        echo "[android.s3][MC-2] Building androidTest APK without overwriting pinned --apk (:app:assembleDebugAndroidTest -x :app:assembleDebug)..." >> "${s3_log}"
+        set +e
+        (cd "${android_proj}" && gradle :app:assembleDebugAndroidTest -x :app:assembleDebug --no-daemon --stacktrace) >>"${s3_log}" 2>&1
+        rc=$?
+        set -e
+        if [[ "${rc}" -ne 0 ]] || [[ ! -f "${test_apk}" ]]; then
+            t1="$(now_ms)"
+            record_result "android.s3" "android" "Android S3: Install, Launch, Crash/Vault Audit & Screenshot" \
+                "FAIL" "$((t1 - t0))" "Failed assembling androidTest APK for pinned --apk validation (pass --test-apk explicitly; rc=${rc})" "" "${s3_log}"
+            return 0
+        fi
+    fi
+
     if [[ "${EXPLICIT_TEST_APK}" -eq 1 ]] || { [[ "${EXPLICIT_APK}" -eq 1 ]] && [[ -f "${test_apk}" ]]; }; then
         if [[ "${EXPLICIT_TEST_APK}" -eq 1 ]]; then
             set +e
@@ -2458,7 +2562,7 @@ PY
                 return 0
             fi
         fi
-        echo "[android.s3] Installing & running prebuilt androidTest APK against pinned APK (no Gradle rebuild)..." >> "${s3_log}"
+        echo "[android.s3] Installing & running prebuilt androidTest APK against pinned installed APK (no Gradle app overwrite)..." >> "${s3_log}"
         : > "${instr_run_log}"
         set +e
         adb -s "${android_serial}" install -r "${test_apk}" >>"${s3_log}" 2>&1
@@ -2488,6 +2592,11 @@ PY
         instr_ran=1
         executed_instr_tests="${instr_count}"
         instr_note="prebuilt androidTest PASS (${instr_summary}) + MainActivity launch"
+    elif [[ "${EXPLICIT_APK}" -eq 1 ]]; then
+        t1="$(now_ms)"
+        record_result "android.s3" "android" "Android S3: Install, Launch, Crash/Vault Audit & Screenshot" \
+            "FAIL" "$((t1 - t0))" "Explicit --apk provided without --test-apk and androidTest APK could not be assembled locally (refusing connectedDebugAndroidTest app substitution)" "" "${s3_log}"
+        return 0
     elif [[ "${has_android_35}" -eq 1 ]] && [[ "${has_gradle}" -eq 1 ]] \
         && [[ -d "${android_proj}/app/src/androidTest" ]] \
         && [[ -n "$(find "${android_proj}/app/src/androidTest" -type f \( -name '*.kt' -o -name '*.java' \) 2>/dev/null | awk 'NR==1')" ]]; then
@@ -2504,29 +2613,6 @@ PY
             record_result "android.s3" "android" "Android S3: Install, Launch, Crash/Vault Audit & Screenshot" \
                 "FAIL" "$((t1 - t0))" "gradle :app:connectedDebugAndroidTest failed on ${android_serial} (rc=${rc})" "" "${s3_log}"
             return 0
-        fi
-        if [[ "${EXPLICIT_APK}" -eq 1 ]]; then
-            set +e
-            validate_and_hash_explicit_apk "${APK_RAW_ARG}" "${EXPLICIT_APK_SHA256}" "--apk" >/dev/null 2>>"${s3_log}"
-            rc=$?
-            set -e
-            if [[ "${rc}" -ne 0 ]]; then
-                MEASURED_APK_JSON=""
-                t1="$(now_ms)"
-                record_result "android.s3" "android" "Android S3: Install, Launch, Crash/Vault Audit & Screenshot" \
-                    "FAIL" "$((t1 - t0))" "Explicit --apk SHA-256 was modified/substituted during instrumentation (pinned=${EXPLICIT_APK_SHA256}, rc=${rc})" "" "${s3_log}"
-                return 0
-            fi
-            set +e
-            adb -s "${android_serial}" install -r "${resolved_apk}" >>"${s3_log}" 2>&1
-            rc=$?
-            set -e
-            if [[ "${rc}" -ne 0 ]]; then
-                t1="$(now_ms)"
-                record_result "android.s3" "android" "Android S3: Install, Launch, Crash/Vault Audit & Screenshot" \
-                    "FAIL" "$((t1 - t0))" "Re-binding explicit --apk via adb install -r failed on ${android_serial} (rc=${rc})" "" "${s3_log}"
-                return 0
-            fi
         fi
         local instr_parsed instr_ok instr_count instr_summary
         instr_parsed="$(parse_android_instrumentation_results "${xml_results_dir}" "${instr_run_log}")"
@@ -2572,6 +2658,32 @@ PY
         instr_ran=1
         executed_instr_tests="${instr_count}"
         instr_note="prebuilt androidTest PASS (${instr_summary}) + MainActivity launch"
+    fi
+
+    # MC-2: Re-verify AFTER instrumentation (with zero post-test reinstall!) that the device's tested APK
+    # matches the staged `resolved_apk` SHA-256 and signing certificate 1:1!
+    if [[ "${EXPLICIT_APK}" -eq 1 ]]; then
+        set +e
+        validate_and_hash_explicit_apk "${APK_RAW_ARG}" "${EXPLICIT_APK_SHA256}" "--apk" >/dev/null 2>>"${s3_log}"
+        rc=$?
+        set -e
+        if [[ "${rc}" -ne 0 ]]; then
+            MEASURED_APK_JSON=""
+            t1="$(now_ms)"
+            record_result "android.s3" "android" "Android S3: Install, Launch, Crash/Vault Audit & Screenshot" \
+                "FAIL" "$((t1 - t0))" "Explicit --apk SHA-256 on host drifted during instrumentation (pinned=${EXPLICIT_APK_SHA256}, rc=${rc})" "" "${s3_log}"
+            return 0
+        fi
+    fi
+    set +e
+    verify_installed_device_apk_matches_staged "${android_serial}" "design.selfware.substrate" "${resolved_apk}" "${s3_log}" "post_instrumentation"
+    rc=$?
+    set -e
+    if [[ "${rc}" -ne 0 ]]; then
+        t1="$(now_ms)"
+        record_result "android.s3" "android" "Android S3: Install, Launch, Crash/Vault Audit & Screenshot" \
+            "FAIL" "$((t1 - t0))" "Tested device APK SHA-256 or signing certificate drifted from staged APK during instrumentation (rc=${rc})" "" "${s3_log}"
+        return 0
     fi
 
     # Launch MainActivity, wait 5s, inspect PID, logcat, screenshot, and vault encryption.
@@ -2764,7 +2876,12 @@ emit_reports() {
         fi
     fi
 
-    git_sha="$(git -C "${REPO_ROOT}" rev-parse --short=12 HEAD 2>/dev/null || echo "unknown")"
+    # MC-1: Require exact 40-lowercase-hex git_sha (never short hash or silent placeholder).
+    git_sha="$(git -C "${REPO_ROOT}" rev-parse HEAD 2>/dev/null | tr -d '[:space:]' || echo "unknown")"
+    if [[ ! "${git_sha}" =~ ^[0-9a-f]{40}$ ]] || [[ "${git_sha}" == "0000000000000000000000000000000000000000" ]]; then
+        record_result "repo.git_sha" "repo" "Exact 40-Hex Git Commit Provenance" \
+            "FAIL" "0" "Resolved git_sha='${git_sha}' is not an exact non-zero 40-lowercase-hex commit digest" "" ""
+    fi
     host_os="$(uname -s)"
     host_arch="$(uname -m)"
     if command -v xcodebuild >/dev/null 2>&1 && xcodebuild -version >/dev/null 2>&1; then
@@ -2780,7 +2897,8 @@ emit_reports() {
 
     python3 - "${RESULTS_JSONL}" "${report_json}" "${report_md}" "${git_sha}" "${host_os}" "${host_arch}" \
         "${xcode_ver}" "${adb_ver}" "${ARTIFACTS_DIR}" "${DEVELOPER_DIR:-}" "${ANDROID_HOME:-}" "${STRICT_MODE}" \
-        "${MEASURED_XCFW_JSON}" "${MEASURED_IPA_JSON}" "${MEASURED_APK_JSON}" "${MEASURED_TEST_APK_JSON}" <<'PY'
+        "${MEASURED_XCFW_JSON}" "${MEASURED_IPA_JSON}" "${MEASURED_APK_JSON}" "${MEASURED_TEST_APK_JSON}" \
+        "${RUST_IGNORED_ACCOUNTING_JSON}" "${TESTED_DEVICE_APK_JSON}" <<'PY'
 import datetime, hashlib, json, os, re, sys
 
 (
@@ -2800,6 +2918,8 @@ import datetime, hashlib, json, os, re, sys
     ipa_json_raw,
     apk_json_raw,
     test_apk_json_raw,
+    rust_ignored_json_raw,
+    tested_device_apk_json_raw,
 ) = sys.argv[1:]
 strict_mode = strict_mode_raw == "1"
 
@@ -2818,13 +2938,26 @@ artifacts_evidence = {
     "apk": parse_optional_art(apk_json_raw),
     "android_test_apk": parse_optional_art(test_apk_json_raw),
 }
+rust_ignored_accounting = json.loads(rust_ignored_json_raw) if rust_ignored_json_raw.strip() else None
+tested_device_apk_binding = json.loads(tested_device_apk_json_raw) if tested_device_apk_json_raw.strip() else None
+if artifacts_evidence["apk"] is not None and tested_device_apk_binding is not None:
+    artifacts_evidence["apk"]["signing_cert_sha256"] = tested_device_apk_binding.get("staged_signing_cert_sha256")
+    artifacts_evidence["apk"]["tested_apk_sha256"] = tested_device_apk_binding.get("tested_apk_sha256")
+    artifacts_evidence["apk"]["tested_signing_cert_sha256"] = tested_device_apk_binding.get("tested_signing_cert_sha256")
 
 stages = []
 with open(jsonl_path, encoding="utf-8") as f:
     for line in f:
         line = line.strip()
         if line:
-            stages.append(json.loads(line))
+            st_obj = json.loads(line)
+            lp = st_obj.get("log")
+            if lp and os.path.isfile(lp) and not os.path.islink(lp) and os.path.getsize(lp) > 0:
+                with open(lp, "rb") as lf:
+                    st_obj["executed_log_sha256"] = hashlib.sha256(lf.read()).hexdigest()
+            else:
+                st_obj["executed_log_sha256"] = None
+            stages.append(st_obj)
 
 passed = sum(1 for s in stages if s["status"] == "PASS")
 failed = sum(1 for s in stages if s["status"] == "FAIL")
@@ -2840,7 +2973,8 @@ if ios_passed and artifacts_evidence["xcframework"] is None:
 if android_passed and artifacts_evidence["apk"] is None:
     missing_bound_hashes.append("app-debug.apk")
 
-if failed > 0 or missing_bound_hashes:
+valid_git_sha = bool(re.match(r"^[0-9a-f]{40}$", git_sha)) and git_sha != ("0" * 40)
+if failed > 0 or missing_bound_hashes or not valid_git_sha:
     overall = "FAIL"
 elif skipped > 0 or passed == 0:
     overall = "FAIL_STRICT_SKIP" if strict_mode else "INCOMPLETE_SKIP"
@@ -2859,8 +2993,9 @@ now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:
 verified = overall == "PASS"
 
 payload = {
-    "schema_version": 2,
+    "schema_version": 3,
     "generated_at_utc": now_utc,
+    "git_sha": git_sha,
     "git_commit": git_sha,
     "strict_mode": strict_mode,
     "verified": verified,
@@ -2874,6 +3009,8 @@ payload = {
     },
     "overall_status": overall,
     "missing_artifact_hashes": missing_bound_hashes,
+    "rust_ignored_test_accounting": rust_ignored_accounting,
+    "tested_device_apk_binding": tested_device_apk_binding,
     "summary": {
         "total": len(stages),
         "passed": passed,

@@ -12,6 +12,7 @@ struct SelfwareSubstrateIOSAppEntry: App {
     private let initialSheet: SubstrateModalSheet?
 
     init() {
+        SovereignBackgroundScheduler.registerStartupTasksIfNeeded()
         let coord = SubstrateAppCoordinator()
         let orb = FloatingPhiOrbController()
         var sheet: SubstrateModalSheet? = nil

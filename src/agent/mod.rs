@@ -154,7 +154,7 @@ pub use loop_control::{AgentLoop, AgentState};
 pub use planning::Planner;
 pub use review_coverage::{ReviewCoverageReport, ReviewPhase};
 pub use review_shards::ShardRunReport;
-pub use task_runner::{RequirementsAuditStatus, RunBudgets, RunSummary};
+pub use task_runner::{RequirementsAuditStatus, RunBudgets, RunSummary, VerificationSummary};
 pub use tui_events::{AgentEvent, EventEmitter, NoopEmitter};
 mod verification;
 
@@ -1827,6 +1827,8 @@ pub struct Agent {
     pub(crate) r4_persist_overrides: Option<R4PersistOverrides>,
     /// Zero-internet offline neural fallback controller (FunctionGemma 270M via `NativeGemma3Engine`).
     pub(crate) offline_fallback: crate::boot::offline_fallback::OfflineFallbackController,
+    /// Staged provider recovery candidates awaiting explicit operator approval (`P0.4`).
+    pub(crate) pending_recovery_offer: Option<StagedRecoveryOffer>,
     /// Session-bounded `"Did you know?"` first-encounter micro-explanation tracker (`SPEC.md` §5A).
     pub(crate) micro_tips: crate::cli::tour_cmd::MicroTipRegistry,
     /// True once terminal checkpoint finalization (`finalize_completed_checkpoint`
@@ -1845,6 +1847,54 @@ pub(crate) struct R4PersistOverrides {
     pub config_path: Option<std::path::PathBuf>,
     pub home_dir: Option<std::path::PathBuf>,
     pub trust_file: Option<std::path::PathBuf>,
+}
+
+/// How an interrupted task was resumed after an approved provider switch (`P0.4`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoveryResumeMode {
+    /// Reloaded/hydrated from saved checkpoint progress (`step > 0` or persisted
+    /// tool/assistant history) and continued via [`Agent::continue_execution`].
+    ResumedFromCheckpoint {
+        task_id: String,
+        resumed_step: usize,
+    },
+    /// Interrupted on turn 0 before any step or tool progress was saved; ran `fallback_task`.
+    FreshTaskFallback,
+}
+
+/// Ranked recovery candidates staged on [`Agent`] awaiting explicit user selection (`P0.4`).
+#[derive(Debug, Clone)]
+pub struct StagedRecoveryOffer {
+    pub report: crate::boot::endpoint_scout::EndpointScoutReport,
+    pub ordered_candidates: Vec<crate::boot::endpoint_scout::ScoutedEndpoint>,
+    pub interrupted_task: Option<String>,
+    pub interrupted_checkpoint_id: Option<String>,
+    pub interrupted_checkpoint_step: usize,
+    pub offline_available: bool,
+}
+
+/// Outcome of an interactive approved provider-recovery selection (`P0.4`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApprovedRecoveryDecision {
+    SwitchedToCandidate {
+        selected_rank: usize,
+        endpoint: String,
+        model: String,
+        locality_tier: crate::boot::endpoint_scout::RecoveryLocalityTier,
+        backend_change: crate::boot::offline_fallback::BackendChangeEvent,
+    },
+    ActivatedOfflineFallback {
+        banner: String,
+        backend_change: crate::boot::offline_fallback::BackendChangeEvent,
+    },
+    VerificationFailed {
+        selected_rank: usize,
+        endpoint: String,
+        model: String,
+        detail: String,
+    },
+    Cancelled,
 }
 
 fn compact_verification_rule(pt: ProjectType) -> &'static str {
@@ -2053,18 +2103,20 @@ Additional tools can be discovered using tool_search.
         ));
         prompt_builder.add_static(ERROR_RECOVERY_INSTRUCTIONS.to_string());
     } else {
-        // XML-based: embed CRITICAL tools only in system prompt
-        // Deferred tools are discovered via tool_search, reducing context window usage
-        let critical_tools = tools.list_critical();
-        let deferred_count = tools.total_count() - critical_tools.len();
+        // XML-based: embed all activated tools (critical + any deferred/MCP tools
+        // activated in this session) in the system prompt via `result_envelope::tool_element`
+        // so the wire XML prompt and `measure_agent_prompt_overhead_tokens` agree (`A-P2-5`).
+        let mut active_tools = tools.list_activated();
+        active_tools.sort_by_key(|t| t.name());
+        let deferred_count = tools.total_count().saturating_sub(active_tools.len());
 
         info!(
-            "Using deferred tool loading: {} critical tools, {} deferred",
-            critical_tools.len(),
+            "Using deferred tool loading: {} activated tools, {} deferred",
+            active_tools.len(),
             deferred_count
         );
 
-        let mut tool_desc_parts: Vec<String> = critical_tools
+        let mut tool_desc_parts: Vec<String> = active_tools
             .iter()
             .map(|t| result_envelope::tool_element(*t))
             .collect();
@@ -2138,7 +2190,7 @@ To call a tool, use this EXACT XML structure:
 {}
 - You have a large budget. Do NOT rush. Be thorough and methodical.
 - When done, respond with plain text only (no tool tags)"#,
-            critical_tools.len(),
+            active_tools.len(),
             deferred_count,
             tool_descriptions,
             tool_discovery_note,
@@ -2249,30 +2301,24 @@ To call a tool, use this EXACT XML structure:
 }
 
 /// Validate programmatic agent budget caps before normalization or client/agent
-/// construction. `None` and `Some(0.0)` represent uncapped cost; negative or
-/// non-finite `max_cost_usd` (`< 0.0`, `NaN`, `±inf`) are rejected with
+/// construction (`CT-3`): `None` represents uncapped; explicit `0` / `0.0`,
+/// negative, non-finite, or overflow caps are rejected fail-closed with
 /// [`crate::config::BudgetValidationError`].
 pub fn validate_agent_budgets(agent: &crate::config::AgentConfig) -> Result<()> {
-    crate::config::validate_cost_cap_usd(agent.max_cost_usd)
-        .map(|_| ())
-        .map_err(anyhow::Error::new)
+    crate::config::validate_token_budget_cap(agent.max_budget_tokens)
+        .map_err(anyhow::Error::new)?;
+    crate::config::validate_wall_cap_secs(agent.max_wall_secs).map_err(anyhow::Error::new)?;
+    crate::config::validate_cost_cap_usd(agent.max_cost_usd).map_err(anyhow::Error::new)?;
+    crate::config::validate_call_cap_secs(agent.max_call_secs).map_err(anyhow::Error::new)?;
+    Ok(())
 }
 
-/// Normalize zero-valued agent budget and timeout fields so `0` / `Some(0)` /
-/// `Some(0.0)` consistently means "unset / uncapped / default" across `Agent`,
-/// `RunBudgets`, [`ApiClient`], and [`crate::workflows::WorkflowBudget::from_agent_config`].
-///
-/// Invalid negative or non-finite `max_cost_usd` values (`< 0.0`, `NaN`, `±inf`)
-/// are intentionally preserved untouched so [`validate_agent_budgets`],
-/// [`ApiClient::new`], and [`RunBudgets::try_from_config`] reject them rather
-/// than silently converting them to `None` (uncapped).
+/// Normalize zero-valued operational timeout/turn fields (`stream_stall_timeout_secs`,
+/// `max_iterations`, `step_timeout_secs`) while preserving explicit budget caps
+/// (`max_budget_tokens`, `max_wall_secs`, `max_cost_usd`, `max_call_secs`) untouched
+/// so [`validate_agent_budgets`], [`ApiClient::new`], and [`RunBudgets::try_from_config`]
+/// reject invalid `0` / `0.0` / negative / non-finite caps fail-closed (`CT-3`).
 pub fn normalize_agent_budgets(agent: &mut crate::config::AgentConfig) {
-    agent.max_budget_tokens = agent.max_budget_tokens.filter(|&b| b > 0);
-    agent.max_wall_secs = agent.max_wall_secs.filter(|&s| s > 0);
-    if agent.max_cost_usd.is_some_and(|c| c == 0.0) {
-        agent.max_cost_usd = None;
-    }
-    agent.max_call_secs = agent.max_call_secs.filter(|&s| s > 0);
     agent.stream_stall_timeout_secs = agent.stream_stall_timeout_secs.filter(|&s| s > 0);
     if agent.max_iterations == 0 {
         agent.max_iterations = crate::config::agent::default_max_iterations();
@@ -2280,6 +2326,157 @@ pub fn normalize_agent_budgets(agent: &mut crate::config::AgentConfig) {
     if agent.step_timeout_secs == 0 {
         agent.step_timeout_secs = crate::config::agent::default_step_timeout();
     }
+}
+
+/// Assemble the exact `Vec<ToolDefinition>` sent on the wire for native
+/// function-calling turns (`:3835-3906`) so `api_tools()` and
+/// [`measure_agent_prompt_overhead_tokens`] share a single source of truth (`A-P2-5`).
+fn assemble_wire_native_tool_definitions(
+    config: &Config,
+    tools: &ToolRegistry,
+    compact_discovered_tools: &std::collections::BTreeSet<String>,
+    allowed_tools: Option<&HashSet<String>>,
+    read_only_mode: bool,
+) -> Vec<crate::api::types::ToolDefinition> {
+    let mut defs = if resolve_compact_local_tool_profile(config) {
+        let mut explicit_allowed_names: Vec<&str> = allowed_tools
+            .map(|set| {
+                let mut names: Vec<&str> = set.iter().map(String::as_str).collect();
+                names.sort_unstable();
+                names
+            })
+            .unwrap_or_default();
+
+        if config.context_length == 0 || config.context_length > COMPACT_LOCAL_CONTEXT_THRESHOLD {
+            let mut allowed: Vec<&str> = COMPACT_LOCAL_CORE_TOOLS.to_vec();
+            allowed.push("tool_search");
+            for name in compact_discovered_tools {
+                allowed.push(name.as_str());
+            }
+            let critical: std::collections::HashSet<&str> = tools
+                .list_critical()
+                .into_iter()
+                .map(|t| t.name())
+                .collect();
+            for tool in tools.list_activated() {
+                let name = tool.name();
+                if !critical.contains(name) {
+                    allowed.push(name);
+                }
+            }
+            allowed.append(&mut explicit_allowed_names);
+            tools.definitions_for(&allowed)
+        } else {
+            let mut allowed: Vec<&str> = COMPACT_LOCAL_CORE_TOOLS.to_vec();
+            if tools.is_activated("subagent") {
+                allowed.push("subagent");
+            }
+            if !explicit_allowed_names.is_empty() {
+                allowed.append(&mut explicit_allowed_names);
+            }
+            tools.compact_definitions(&allowed)
+        }
+    } else {
+        let mut defs = tools.definitions();
+        defs.extend(crate::tools::context::context_tool_definitions());
+        defs
+    };
+    if let Some(allowed) = allowed_tools {
+        let use_compact_desc =
+            config.context_length > 0 && config.context_length <= COMPACT_LOCAL_CONTEXT_THRESHOLD;
+        for ctx_def in crate::tools::context::context_tool_definitions() {
+            if allowed.contains(&ctx_def.function.name)
+                && !defs
+                    .iter()
+                    .any(|d| d.function.name == ctx_def.function.name)
+            {
+                defs.push(if use_compact_desc {
+                    crate::tools::compact_tool_definition(ctx_def)
+                } else {
+                    ctx_def
+                });
+            }
+        }
+        defs.retain(|def| allowed.contains(&def.function.name));
+    }
+    if read_only_mode {
+        defs.retain(|def| {
+            crate::safety::tool_metadata::classify_tool_metadata(&def.function.name)
+                .is_some_and(|m| m.read_only)
+        });
+    }
+    defs
+}
+
+fn measure_agent_prompt_overhead_tokens_for_state(
+    config: &Config,
+    tools: &ToolRegistry,
+    native_function_calling: bool,
+    compact_discovered_tools: &std::collections::BTreeSet<String>,
+    allowed_tools: Option<&HashSet<String>>,
+    read_only_mode: bool,
+    cognitive_state: Option<&CognitiveState>,
+    project_type: ProjectType,
+    role_system_prompt: Option<&str>,
+) -> usize {
+    let fallback_cog;
+    let cog = match cognitive_state {
+        Some(c) => c,
+        None => {
+            fallback_cog = CognitiveState::new();
+            &fallback_cog
+        }
+    };
+    let mut sys_prompt =
+        build_agent_system_prompt(config, tools, cog, project_type, native_function_calling);
+    if let Some(role) = role_system_prompt.map(str::trim).filter(|s| !s.is_empty()) {
+        sys_prompt.push_str("\n\n## Assigned Role\n");
+        sys_prompt.push_str(role);
+    }
+    let sys_prompt_tokens = crate::token_count::estimate_content_tokens(&sys_prompt);
+    if native_function_calling {
+        let active_defs = assemble_wire_native_tool_definitions(
+            config,
+            tools,
+            compact_discovered_tools,
+            allowed_tools,
+            read_only_mode,
+        );
+        let tool_schema_tokens = if active_defs.is_empty() {
+            0
+        } else {
+            serde_json::to_string(&active_defs)
+                .ok()
+                .map(|json| crate::token_count::estimate_content_tokens(&json))
+                .unwrap_or(0)
+        };
+        sys_prompt_tokens.saturating_add(tool_schema_tokens)
+    } else {
+        // In XML mode, `build_agent_system_prompt` already embeds every activated
+        // tool via `result_envelope::tool_element` + `context_tool_descriptions()`
+        // in exact wire format (`A-P2-5`, `AGENTS.md` Rule 4).
+        sys_prompt_tokens
+    }
+}
+
+/// Measure the actual active tool-schema + base system-prompt framing overhead
+/// in tokens (`SM-5`, `A-P2-5`, `AGENTS.md` Rule 4) so conversation context sizing
+/// reflects the real assembled toolset (including activated deferred, MCP, and context
+/// tools) in both native function-calling and XML tool-prompt modes rather than a
+/// fixed 20% fraction or hard-coded constant.
+fn measure_agent_prompt_overhead_tokens(config: &Config, tools: &ToolRegistry) -> usize {
+    let empty_discovered = std::collections::BTreeSet::new();
+    measure_agent_prompt_overhead_tokens_for_state(
+        config,
+        tools,
+        config.agent.native_function_calling,
+        &empty_discovered,
+        None,
+        false,
+        None,
+        ProjectType::Generic,
+        None,
+    )
 }
 
 impl Agent {
@@ -2571,21 +2768,11 @@ impl Agent {
             logger.log_session_start();
         }
 
-        // Initialize permission store from config grants
+        // Initialize permission store from config grants (keychain chat encryption
+        // is provisioned lazily by `ChatStore::save` with explicit error logging so
+        // `Agent::new` never triggers silent OS keychain writes in read-only runs/tests).
         let permission_store =
             crate::safety::permissions::PermissionStore::from_config(&config.safety.permissions);
-
-        // Initialize session encryption from OS keychain once per process (if available)
-        static KEYCHAIN_INIT_ONCE: std::sync::Once = std::sync::Once::new();
-        KEYCHAIN_INIT_ONCE.call_once(|| {
-            if crate::session::encryption::EncryptionManager::get().is_none() {
-                if let Ok(Some(password)) =
-                    crate::session::encryption::EncryptionManager::load_from_keychain()
-                {
-                    let _ = crate::session::encryption::EncryptionManager::init(&password);
-                }
-            }
-        });
 
         info!("Agent initialized with cognitive state, verification gate, and error analyzer");
 
@@ -2603,8 +2790,12 @@ impl Agent {
         // reservation down to what the context window can actually hold.
         // Surface the clamp so the user can make it explicit.
         let model_context_limit = config.context_length;
-        let safety_margin = model_context_limit / 5; // 20% of context window
-        let (max_context_tokens, reserved_output) = config.derive_context_budget()?;
+        let measured_overhead_tokens = measure_agent_prompt_overhead_tokens(&config, &tools);
+        let (max_context_tokens, reserved_output) =
+            config.derive_context_budget_with_measured_overhead(measured_overhead_tokens)?;
+        let safety_margin = model_context_limit
+            .saturating_sub(max_context_tokens)
+            .saturating_sub(reserved_output);
         if reserved_output < config.max_tokens {
             warn!(
                 "max_tokens ({}) exceeds what context_length ({}) leaves after the safety \
@@ -2869,6 +3060,7 @@ impl Agent {
             dismissed_workdir_mismatches: HashSet::new(),
             r4_persist_overrides: None,
             offline_fallback: crate::boot::offline_fallback::OfflineFallbackController::new(),
+            pending_recovery_offer: None,
             micro_tips: crate::cli::tour_cmd::MicroTipRegistry::new(),
             in_terminal_settlement: Arc::new(AtomicBool::new(false)),
             terminal_journal_persisted: Arc::new(AtomicBool::new(false)),
@@ -2876,8 +3068,17 @@ impl Agent {
         };
         agent.rebind_subagent_tool();
 
-        if crate::boot::offline_fallback::is_offline_forced(&agent.config) {
-            let banner = agent.activate_offline_fallback_live(None, true).await?;
+        if crate::boot::offline_fallback::is_offline_forced(&agent.config)
+            && !crate::boot::offline_fallback::is_offline_loopback_url(&agent.config.endpoint)
+        {
+            let banner = agent
+                .activate_offline_fallback_live_with_reason(
+                    None,
+                    true,
+                    "initial_startup_offline_mode",
+                    None,
+                )
+                .await?;
             if !crate::output::should_suppress_output() {
                 cli_println!("  {}", banner);
             }
@@ -3755,78 +3956,13 @@ impl Agent {
     fn api_tools(&self) -> Option<Vec<crate::api::types::ToolDefinition>> {
         if self.client.effective_native_fc() || !self.tool_schema_in_prompt {
             // Retain schemas after fallback so every outgoing XML turn can describe tools.
-            let mut defs = if resolve_compact_local_tool_profile(&self.config) {
-                let mut explicit_allowed_names: Vec<&str> = self
-                    .allowed_tools
-                    .as_ref()
-                    .map(|set| {
-                        let mut names: Vec<&str> = set.iter().map(String::as_str).collect();
-                        names.sort_unstable();
-                        names
-                    })
-                    .unwrap_or_default();
-
-                if self.config.context_length == 0
-                    || self.config.context_length > COMPACT_LOCAL_CONTEXT_THRESHOLD
-                {
-                    let mut allowed: Vec<&str> = COMPACT_LOCAL_CORE_TOOLS.to_vec();
-                    allowed.push("tool_search");
-                    for name in &self.compact_discovered_tools {
-                        allowed.push(name.as_str());
-                    }
-                    let critical: std::collections::HashSet<&str> = self
-                        .tools
-                        .list_critical()
-                        .into_iter()
-                        .map(|t| t.name())
-                        .collect();
-                    for tool in self.tools.list_activated() {
-                        let name = tool.name();
-                        if !critical.contains(name) {
-                            allowed.push(name);
-                        }
-                    }
-                    allowed.append(&mut explicit_allowed_names);
-                    self.tools.definitions_for(&allowed)
-                } else {
-                    let mut allowed: Vec<&str> = COMPACT_LOCAL_CORE_TOOLS.to_vec();
-                    if self.tools.is_activated("subagent") {
-                        allowed.push("subagent");
-                    }
-                    if !explicit_allowed_names.is_empty() {
-                        allowed.append(&mut explicit_allowed_names);
-                    }
-                    self.tools.compact_definitions(&allowed)
-                }
-            } else {
-                let mut defs = self.tools.definitions();
-                defs.extend(crate::tools::context::context_tool_definitions());
-                defs
-            };
-            if let Some(ref allowed) = self.allowed_tools {
-                let use_compact_desc = self.config.context_length > 0
-                    && self.config.context_length <= COMPACT_LOCAL_CONTEXT_THRESHOLD;
-                for ctx_def in crate::tools::context::context_tool_definitions() {
-                    if allowed.contains(&ctx_def.function.name)
-                        && !defs
-                            .iter()
-                            .any(|d| d.function.name == ctx_def.function.name)
-                    {
-                        defs.push(if use_compact_desc {
-                            crate::tools::compact_tool_definition(ctx_def)
-                        } else {
-                            ctx_def
-                        });
-                    }
-                }
-                defs.retain(|def| allowed.contains(&def.function.name));
-            }
-            if self.read_only_mode {
-                defs.retain(|def| {
-                    crate::safety::tool_metadata::classify_tool_metadata(&def.function.name)
-                        .is_some_and(|m| m.read_only)
-                });
-            }
+            let mut defs = assemble_wire_native_tool_definitions(
+                &self.config,
+                &self.tools,
+                &self.compact_discovered_tools,
+                self.allowed_tools.as_ref(),
+                self.read_only_mode,
+            );
             if !self.current_task_context.trim().is_empty() {
                 let task_type =
                     crate::tools::classify_task(self.active_task_context_for_classification());
@@ -3835,6 +3971,47 @@ impl Agent {
             Some(defs)
         } else {
             None
+        }
+    }
+
+    pub(crate) fn measure_prompt_overhead_for_config(&self, config: &Config) -> usize {
+        let native_fc = if std::ptr::eq(config, &self.config) {
+            self.effective_native_fc()
+        } else {
+            config.agent.native_function_calling
+        };
+        measure_agent_prompt_overhead_tokens_for_state(
+            config,
+            &self.tools,
+            native_fc,
+            &self.compact_discovered_tools,
+            self.allowed_tools.as_ref(),
+            self.read_only_mode,
+            Some(&self.cognitive_state),
+            self.project_type,
+            self.role_system_prompt.as_deref(),
+        )
+    }
+
+    /// Revalidate and update `max_context_tokens`, `compressor`, and `context_map`
+    /// after deferred/MCP tool activation, tool-allowlist changes, or role updates (`A-P2-5`).
+    pub(crate) fn refresh_measured_prompt_overhead_budget(&mut self) {
+        let measured = self.measure_prompt_overhead_for_config(&self.config);
+        if let Ok((max_ctx, _)) = self
+            .config
+            .derive_context_budget_with_measured_overhead(measured)
+        {
+            if max_ctx != self.max_context_tokens {
+                let content_ratio = self.config.effective_context_content_ratio();
+                self.max_context_tokens = max_ctx;
+                self.compressor.set_token_budget(max_ctx, content_ratio);
+                self.context_map.update_budget(
+                    max_ctx,
+                    content_ratio,
+                    self.config.agent.context_compression_ratio,
+                    self.config.agent.context_thinking_ratio,
+                );
+            }
         }
     }
 
@@ -4523,17 +4700,16 @@ impl Agent {
     /// taint laundering across runtime mode/depth/model rebinds).
     fn rebind_subagent_tool(&mut self) {
         let effective_taint = self.effective_session_taint();
+        self.session_taint.merge(&effective_taint);
         let taint_handle = match self.tools.subagent_taint_handle_for(&self.run_supervisor) {
             Some(existing) => {
-                if effective_taint.is_tainted() {
-                    existing
-                        .write()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .merge(&effective_taint);
-                }
+                existing
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .merge(&self.session_taint);
                 existing
             }
-            None => Arc::new(std::sync::RwLock::new(effective_taint)),
+            None => Arc::new(std::sync::RwLock::new(self.session_taint.clone())),
         };
         self.tools.configure_subagent_tool_with_taint(
             Arc::clone(&self.run_supervisor),
@@ -4680,6 +4856,7 @@ impl Agent {
             }
         }
         self.allowed_tools = allowed;
+        self.refresh_measured_prompt_overhead_budget();
     }
 
     /// Enable or disable read-only subagent mode in place.
@@ -4688,6 +4865,7 @@ impl Agent {
         if read_only {
             self.config.plan_mode = true;
         }
+        self.refresh_measured_prompt_overhead_budget();
     }
 
     /// Set the role system prompt in place and rebuild the base system prompt.
@@ -4696,6 +4874,7 @@ impl Agent {
         if !trimmed.is_empty() {
             self.role_system_prompt = Some(trimmed);
             self.rebuild_base_system_prompt();
+            self.refresh_measured_prompt_overhead_budget();
         }
     }
 
@@ -4712,8 +4891,11 @@ impl Agent {
     /// (so it is included immediately in orchestrator prompts and native tool lists).
     pub fn activate_tool(&mut self, name: &str) -> bool {
         let activated = self.tools.promote_to_critical(name);
-        if activated && !self.effective_native_fc() {
-            self.rebuild_base_system_prompt();
+        if activated {
+            if !self.effective_native_fc() {
+                self.rebuild_base_system_prompt();
+            }
+            self.refresh_measured_prompt_overhead_budget();
         }
         activated
     }
@@ -4870,12 +5052,25 @@ impl Agent {
         &self.hook_registry
     }
 
-    /// Resume a named chat session by loading messages from the chat store.
+    /// Resume a named chat session by loading messages and `session_taint` from the chat store.
     /// Returns the number of messages restored on success.
     pub fn resume_named_session(&mut self, name: &str) -> Result<usize> {
+        let _model = self.resume_named_session_returning_model(name)?;
+        Ok(self.messages.len())
+    }
+
+    pub(crate) fn resume_named_session_returning_model(&mut self, name: &str) -> Result<String> {
         let mut chat = self.chat_store.load(name)?;
+        Self::repair_dangling_assistant_tool_calls(&mut chat.messages, &[]);
         self.sanitize_restored_tool_messages(&mut chat.messages, &[]);
         self.messages = chat.messages;
+
+        // Monotonically preserve prior + saved chat session taint across named resume (`P0-D`).
+        self.session_taint.merge(&chat.session_taint);
+        if let Some(ref mut cp) = self.current_checkpoint {
+            cp.session_taint.merge(&self.session_taint);
+        }
+        self.propagate_session_taint_handles();
 
         // Rebuild memory from recovered messages
         self.memory.clear();
@@ -4887,7 +5082,7 @@ impl Agent {
 
         let count = self.messages.len();
         info!("Resumed named session '{}' with {} messages", name, count);
-        Ok(count)
+        Ok(chat.model)
     }
 
     // ========================================================================
@@ -4945,6 +5140,7 @@ impl Agent {
 
     /// Run MicroCompact - fast local compression with no API call
     pub fn compact_micro(&mut self) -> compression::CompressionMetrics {
+        self.refresh_measured_prompt_overhead_budget();
         // Record progress (reads with their symbol digests) into the work
         // ledger before this compaction can drop any of it.
         self.compressor.observe_work(&self.messages);
@@ -4960,6 +5156,7 @@ impl Agent {
 
     /// Run AutoCompact - LLM-based summarization
     pub async fn compact_auto(&mut self) -> anyhow::Result<compression::CompressionMetrics> {
+        self.refresh_measured_prompt_overhead_budget();
         // Record progress (reads with their symbol digests) into the work
         // ledger before this compaction can drop any of it.
         self.compressor.observe_work(&self.messages);
@@ -4981,6 +5178,7 @@ impl Agent {
 
     /// Run FullCompact - nuclear option with file re-injection
     pub async fn compact_full(&mut self) -> anyhow::Result<compression::CompressionMetrics> {
+        self.refresh_measured_prompt_overhead_budget();
         // Record progress (reads with their symbol digests) into the work
         // ledger before this compaction can drop any of it.
         self.compressor.observe_work(&self.messages);
@@ -5222,8 +5420,25 @@ impl Agent {
         use crate::tools::workspace_root::CommandRootExt;
         const MAX_SHELL_OUT_CHARS: usize = 4_000;
         const MAX_SHELL_OUT_BYTES: usize = 64 * 1024;
-        let (shell, flag) = crate::tools::shell_exec::default_shell();
         let root_path = self.tools.workspace_root().path();
+        let offline_active = crate::boot::offline_fallback::is_offline_forced(&self.config)
+            || self.offline_fallback.is_air_gap();
+        if offline_active {
+            let empty_env = std::collections::HashMap::new();
+            let offline_check =
+                crate::boot::offline_fallback::run_with_effective_offline_latch(true, || {
+                    crate::tools::enforce_offline_shell_command(
+                        cmd,
+                        &empty_env,
+                        Some(&root_path),
+                        "shell_passthrough",
+                    )
+                });
+            if let Err(err) = offline_check {
+                return format!("$ {cmd} — blocked: {err}");
+            }
+        }
+        let (shell, flag) = crate::tools::shell_exec::default_shell();
         let mut command = tokio::process::Command::new(shell);
         command
             .in_root(self.tools.workspace_root())
@@ -5231,6 +5446,11 @@ impl Agent {
             .stdin(std::process::Stdio::null());
         crate::safety::process_env::sanitize_command_env(&mut command);
         crate::safety::git_exec::apply_shell_git_env(&mut command, &root_path);
+        if offline_active {
+            for &(k, v) in crate::tools::OFFLINE_CHILD_ENV_VARS {
+                command.env(k, v);
+            }
+        }
         let out = match crate::tools::process_guard::run_command_bounded(
             command,
             std::time::Duration::from_secs(60),
@@ -5988,7 +6208,7 @@ impl Agent {
                 preflight_cfg.context_length = prev_context_length;
                 preflight_cfg.max_tokens = prev_max_tokens;
                 preflight_cfg.sync_default_model_profile();
-                if let Err(e) = Self::prevalidate_config_install(&preflight_cfg) {
+                if let Err(e) = self.prevalidate_config_install(&preflight_cfg) {
                     return Err((
                         entry.clone(),
                         format!("Refused {verb} ({}): {e}", entry.description),
@@ -6348,8 +6568,9 @@ impl Agent {
         Ok(previous)
     }
 
-    fn prevalidate_config_install(config: &Config) -> Result<()> {
-        let _ = config.derive_context_budget()?;
+    fn prevalidate_config_install(&self, config: &Config) -> Result<()> {
+        let measured_overhead = measure_agent_prompt_overhead_tokens(config, &self.tools);
+        let _ = config.derive_context_budget_with_measured_overhead(measured_overhead)?;
         let _ = crate::api::ApiClient::new(config)?;
         Ok(())
     }
@@ -6544,7 +6765,7 @@ impl Agent {
                 preflight_cfg.context_length = target_ctx;
             }
             preflight_cfg.sync_default_model_profile();
-            Self::prevalidate_config_install(&preflight_cfg)?;
+            self.prevalidate_config_install(&preflight_cfg)?;
 
             let previous = self.config.model.clone();
             let prev_endpoint = self.config.endpoint.clone();
@@ -6959,43 +7180,716 @@ impl Agent {
         self.install_config(config)
     }
 
-    /// When the primary LLM endpoint is down, load local FunctionGemma 270M IT
-    /// (`functiongemma-270m-it` on `127.0.0.1:8787`), probe candidate endpoints,
-    /// use FunctionGemma to pick the best live endpoint, and switch the session to it.
+    /// Scout and rank live local loopback, private LAN, and hosted cloud recovery
+    /// candidates **without** mutating `self.config` (`P0.4`).
+    pub async fn scout_recovery_candidates(
+        &self,
+        allow_boot_spawn: bool,
+    ) -> Result<crate::boot::endpoint_scout::EndpointScoutReport> {
+        if self.offline_fallback.is_active()
+            || crate::boot::offline_fallback::is_offline_forced(&self.config)
+        {
+            return Ok(crate::boot::endpoint_scout::EndpointScoutReport {
+                failed_endpoint: self.config.endpoint.clone(),
+                reachable: Vec::new(),
+                selected_index: None,
+                functiongemma_used: false,
+                functiongemma_rationale: None,
+            });
+        }
+        Ok(
+            crate::boot::endpoint_scout::scout_and_select_endpoint(&self.config, allow_boot_spawn)
+                .await,
+        )
+    }
+
+    fn checkpoint_has_resumable_progress(&self, cp: &crate::checkpoint::TaskCheckpoint) -> bool {
+        cp.current_step > 0
+            || !cp.tool_calls.is_empty()
+            || self.has_written_any_file
+            || self.mutation_sequence > 0
+            || !self.file_tracker.stale_files.is_empty()
+            || cp
+                .messages
+                .iter()
+                .any(|m| m.role == "assistant" || m.role == "tool")
+    }
+
+    /// Fallible variant of [`Self::resumable_checkpoint_snapshot`] used by
+    /// provider-switch recovery paths (`P2-1`): propagates `CheckpointManager`
+    /// integrity/recovery errors (`RecoveryRequired`, `HmacKeyMismatch`,
+    /// `MissingHmacKey`, corrupt journal) fail-closed as `Err` rather than
+    /// swallowing them into `None`.
+    pub fn try_resumable_checkpoint_snapshot(
+        &self,
+    ) -> Result<Option<crate::checkpoint::TaskCheckpoint>> {
+        let Some((cp, _, _)) = self.try_load_best_interrupted_checkpoint()? else {
+            return Ok(None);
+        };
+        Ok(self.checkpoint_has_resumable_progress(&cp).then_some(cp))
+    }
+
+    /// Inspect whether `self.current_checkpoint` or `self.checkpoint_manager` holds
+    /// saved progress (`step > 0`, recorded tool calls, written files, or assistant/tool messages)
+    /// that can be resumed after an approved provider switch.
+    pub fn resumable_checkpoint_snapshot(&self) -> Option<(String, usize)> {
+        self.try_resumable_checkpoint_snapshot()
+            .ok()?
+            .map(|cp| (cp.task_id, cp.current_step))
+    }
+
+    fn try_load_best_interrupted_checkpoint(
+        &self,
+    ) -> Result<Option<(crate::checkpoint::TaskCheckpoint, bool, bool)>> {
+        let Some(mem_cp) = self.current_checkpoint.as_ref() else {
+            return Ok(None);
+        };
+        let task_id = mem_cp.task_id.clone();
+        let mem_step = mem_cp.current_step;
+        let mem_msgs = mem_cp.messages.len();
+        let mem_tools = mem_cp.tool_calls.len();
+
+        let inspect_mgr =
+            |mgr: &crate::checkpoint::CheckpointManager| -> Result<Option<(crate::checkpoint::TaskCheckpoint, bool)>> {
+                if !mgr.exists(&task_id) {
+                    return Ok(None);
+                }
+                match mgr.load_with_status(&task_id).map_err(|e| {
+                    anyhow::anyhow!("Failed to load checkpoint for interrupted task '{task_id}': {e:#}")
+                })? {
+                    crate::session::checkpoint::CheckpointLoad::Clean(disk_cp) => {
+                        Ok(Some((disk_cp, false)))
+                    }
+                    crate::session::checkpoint::CheckpointLoad::RecoveredFromBackup(disk_cp) => {
+                        Ok(Some((disk_cp, true)))
+                    }
+                    crate::session::checkpoint::CheckpointLoad::RecoveryRequired {
+                        task_id: bad_id,
+                        reason,
+                    } => Err(anyhow::anyhow!(
+                        "checkpoint for task '{bad_id}' is unrecoverable ({reason}); \
+                         refusing to overwrite corrupt checkpoint during provider-switch recovery"
+                    )),
+                }
+            };
+
+        let disk_loaded = if let Some(ref mgr) = self.checkpoint_manager {
+            inspect_mgr(mgr)?
+        } else if let Ok(default_mgr) = crate::checkpoint::CheckpointManager::default_path() {
+            inspect_mgr(&default_mgr)?
+        } else {
+            None
+        };
+
+        if let Some((disk_cp, recovered_from_backup)) = disk_loaded {
+            if disk_cp.current_step > mem_step
+                || (disk_cp.current_step == mem_step
+                    && disk_cp.messages.len() >= mem_msgs
+                    && disk_cp.tool_calls.len() >= mem_tools
+                    && self.mutation_sequence <= disk_cp.guard_counters.mutation_sequence)
+            {
+                return Ok(Some((disk_cp, recovered_from_backup, true)));
+            }
+        }
+        Ok(Some((mem_cp.clone(), false, false)))
+    }
+
+    /// Stage a non-mutating [`StagedRecoveryOffer`] on `self` awaiting explicit user approval.
+    pub fn stage_recovery_offer(
+        &mut self,
+        report: crate::boot::endpoint_scout::EndpointScoutReport,
+        interrupted_task: Option<String>,
+    ) -> StagedRecoveryOffer {
+        let ordered_candidates = report.ordered_candidates();
+        let (interrupted_checkpoint_id, interrupted_checkpoint_step) =
+            match self.resumable_checkpoint_snapshot() {
+                Some((id, step)) => (Some(id), step),
+                None => (None, 0),
+            };
+        let offline_available = !self.offline_fallback.is_active()
+            && crate::boot::offline_fallback::has_cached_offline_gguf_for_host();
+        let offer = StagedRecoveryOffer {
+            report,
+            ordered_candidates,
+            interrupted_task,
+            interrupted_checkpoint_id,
+            interrupted_checkpoint_step,
+            offline_available,
+        };
+        self.pending_recovery_offer = Some(offer.clone());
+        offer
+    }
+
+    pub fn pending_recovery_offer(&self) -> Option<&StagedRecoveryOffer> {
+        self.pending_recovery_offer.as_ref()
+    }
+
+    pub fn clear_pending_recovery_offer(&mut self) {
+        self.pending_recovery_offer = None;
+    }
+
+    /// Format a clean ASCII-safe / `NO_COLOR`-safe table of ranked recovery candidates
+    /// displaying rank, redacted endpoint host, model, latency, privacy/locality tier,
+    /// and checkpoint resume status before switching providers (`P0.4`).
+    pub fn format_recovery_candidates_table(&self, offer: &StagedRecoveryOffer) -> String {
+        let mut lines = Vec::new();
+        lines.push(format!(
+            "Provider Recovery Required -- active endpoint `{}` (`{}`) is unreachable.",
+            crate::config::redact_endpoint(&self.config.endpoint),
+            self.config.model
+        ));
+        lines.push(
+            "No provider switch has been applied. Review privacy/locality tiers before approving:"
+                .to_string(),
+        );
+        match offer.interrupted_checkpoint_id.as_deref() {
+            Some(cp_id) => lines.push(format!(
+                "  Checkpoint Resume: `{cp_id}` saved at step {} (will resume from checkpoint, not turn 0)",
+                offer.interrupted_checkpoint_step
+            )),
+            None => lines.push(
+                "  Checkpoint Resume: no prior completed steps saved (turn 0)".to_string(),
+            ),
+        }
+        if offer.ordered_candidates.is_empty() {
+            lines.push("  Ranked Candidates: (none responded to /v1/models probe)".to_string());
+        } else {
+            lines.push("  Ranked Candidates:".to_string());
+            for (idx, cand) in offer.ordered_candidates.iter().enumerate() {
+                let rank = idx + 1;
+                let tier = cand.locality_tier();
+                let ctx_label = cand
+                    .context_length
+                    .map(|c| format!("{c} ctx"))
+                    .unwrap_or_else(|| "ctx auto".to_string());
+                lines.push(format!(
+                    "    [{rank}] {} | host: {} | model: {} ({ctx_label}) | latency: {}ms | tier: {} ({})",
+                    cand.provider,
+                    crate::config::redact_endpoint(&cand.endpoint),
+                    cand.model,
+                    cand.latency_ms,
+                    tier.label(),
+                    tier.privacy_disclosure()
+                ));
+            }
+        }
+        if offer.offline_available {
+            lines.push(
+                "    [O] Local Offline Reflex Fallback | host: 127.0.0.1 (in-process FunctionGemma 270M) | 0 outbound network bytes (deep synthesis queued)"
+                    .to_string(),
+            );
+        }
+        lines.push("    [C] Cancel -- keep current provider configuration unchanged".to_string());
+        lines.join("\n")
+    }
+
+    fn resolve_candidate_api_key_for_probe(
+        &self,
+        candidate: &crate::boot::endpoint_scout::ScoutedEndpoint,
+    ) -> Option<zeroize::Zeroizing<String>> {
+        candidate
+            .profile_name
+            .as_deref()
+            .and_then(|name| self.config.models.get(name))
+            .and_then(|p| {
+                p.api_key
+                    .as_ref()
+                    .map(|k| k.expose().trim().to_string())
+                    .filter(|k| !k.is_empty())
+                    .map(zeroize::Zeroizing::new)
+            })
+            .or_else(|| {
+                crate::boot::endpoint_scout::fallback_env_api_key_for_endpoint(&candidate.endpoint)
+            })
+    }
+
+    /// Verify live 1-turn tool-calling capability on `candidate` FIRST and apply
+    /// it to `self.config` ONLY if verification succeeds (`P0.4`).
+    pub async fn verify_and_apply_recovery_candidate(
+        &mut self,
+        candidate: &crate::boot::endpoint_scout::ScoutedEndpoint,
+        reason: &str,
+    ) -> Result<(
+        crate::boot::endpoint_scout::ToolCapabilityProbeResult,
+        crate::boot::offline_fallback::BackendChangeEvent,
+    )> {
+        let candidate_key = self.resolve_candidate_api_key_for_probe(candidate);
+        let probe = crate::boot::endpoint_scout::verify_endpoint_tool_capability(
+            &candidate.endpoint,
+            &candidate.model,
+            candidate_key.as_deref().map(String::as_str),
+            std::time::Duration::from_secs(6),
+        )
+        .await;
+        if !probe.verified {
+            anyhow::bail!(
+                "Candidate `{}` (`{}`) failed live tool-capability verification: {} (provider NOT switched)",
+                crate::config::redact_endpoint(&candidate.endpoint),
+                candidate.model,
+                probe.detail
+            );
+        }
+
+        // `P2-1`: Verify on-disk checkpoint integrity fail-closed BEFORE applying
+        // the provider switch so `RecoveryRequired` / `MissingHmacKey` / `HmacKeyMismatch`
+        // is never swallowed or left behind a half-switched config.
+        let resumed_cp = self
+            .try_resumable_checkpoint_snapshot()?
+            .map(|cp| cp.task_id);
+
+        let prev_endpoint = self.config.endpoint.clone();
+        let prev_model = self.config.model.clone();
+        let prev_ctx = self.config.context_length;
+        let prev_max_tokens = self.config.max_tokens;
+
+        self.apply_scouted_endpoint(candidate)?;
+        if probe.protocol
+            == Some(crate::boot::endpoint_scout::ToolCallProtocolKind::XmlFunctionCall)
+            && self.config.agent.native_function_calling
+        {
+            let mut adjusted = self.config.clone();
+            adjusted.agent.native_function_calling = false;
+            if let Some(default_prof) = adjusted.models.get_mut("default") {
+                default_prof.native_function_calling = Some(false);
+            }
+            self.install_config(adjusted)?;
+        }
+
+        self.record_device_transaction(
+            format!(
+                "approved provider recovery `{} -> {}`",
+                prev_model, self.config.model
+            ),
+            crate::session::device_journal::DevicePreImage::ModelSwitch {
+                prev_endpoint: prev_endpoint.clone(),
+                prev_model: prev_model.clone(),
+                prev_context_length: prev_ctx,
+                prev_max_tokens,
+                prev_boot_server: crate::boot::model::BootServerRuntimeSnapshot::default(),
+            },
+        );
+
+        let backend_change = crate::boot::offline_fallback::BackendChangeEvent::new(
+            &prev_endpoint,
+            prev_model,
+            &self.config.endpoint,
+            self.config.model.clone(),
+            reason,
+            candidate.locality_tier(),
+            true,
+            resumed_cp,
+            self.offline_fallback.queued_deep_synthesis_tasks().len(),
+        );
+        self.offline_fallback
+            .record_backend_change(backend_change.clone());
+        if let Ok(detail) = serde_json::to_string(&backend_change) {
+            self.emit_progress(progress::ProgressEvent::TurnDecision {
+                decision: "backend_change".to_string(),
+                detail,
+            });
+        }
+        self.pending_recovery_offer = None;
+        Ok((probe, backend_change))
+    }
+
+    /// Apply a user's selection (`"1"`, `"2"`, `"o"`/`"offline"`, or `"c"`/`"cancel"`)
+    /// against the currently staged [`StagedRecoveryOffer`].
+    pub async fn apply_staged_recovery_choice(
+        &mut self,
+        raw_choice: &str,
+        reason: &str,
+    ) -> Result<(ApprovedRecoveryDecision, Option<String>)> {
+        let Some(offer) = self.pending_recovery_offer.clone() else {
+            anyhow::bail!("No staged provider recovery candidates are pending approval.");
+        };
+        let trimmed = raw_choice.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.is_empty() || matches!(lower.as_str(), "c" | "cancel" | "n" | "no" | "q" | "quit")
+        {
+            self.pending_recovery_offer = None;
+            return Ok((ApprovedRecoveryDecision::Cancelled, None));
+        }
+        if matches!(lower.as_str(), "o" | "offline") {
+            if !offer.offline_available {
+                anyhow::bail!(
+                    "Local offline Reflex fallback is unavailable because no verified local FunctionGemma GGUF is cached."
+                );
+            }
+            let banner = self
+                .activate_offline_fallback_live_with_reason(
+                    None,
+                    false,
+                    reason,
+                    offer.interrupted_task.as_deref(),
+                )
+                .await?;
+            let backend_change = self.backend_changes().last().cloned().unwrap_or_else(|| {
+                crate::boot::offline_fallback::BackendChangeEvent::new(
+                    &offer.report.failed_endpoint,
+                    "primary",
+                    &self.config.endpoint,
+                    self.config.model.clone(),
+                    reason,
+                    crate::boot::endpoint_scout::RecoveryLocalityTier::LocalLoopback,
+                    true,
+                    offer.interrupted_checkpoint_id.clone(),
+                    self.offline_fallback.queued_deep_synthesis_tasks().len(),
+                )
+            });
+            self.pending_recovery_offer = None;
+            return Ok((
+                ApprovedRecoveryDecision::ActivatedOfflineFallback {
+                    banner,
+                    backend_change,
+                },
+                offer.interrupted_task,
+            ));
+        }
+
+        let Ok(rank) = trimmed.parse::<usize>() else {
+            anyhow::bail!(
+                "Invalid recovery selection `{trimmed}` — enter a candidate rank (1..={}), `O` for local offline fallback, or `C` to cancel.",
+                offer.ordered_candidates.len()
+            );
+        };
+        if rank == 0 || rank > offer.ordered_candidates.len() {
+            anyhow::bail!(
+                "Candidate rank `{rank}` is out of range (valid ranks: 1..={}).",
+                offer.ordered_candidates.len()
+            );
+        }
+        let chosen = &offer.ordered_candidates[rank - 1];
+        match self
+            .verify_and_apply_recovery_candidate(chosen, reason)
+            .await
+        {
+            Ok((_, backend_change)) => Ok((
+                ApprovedRecoveryDecision::SwitchedToCandidate {
+                    selected_rank: rank,
+                    endpoint: crate::config::redact_endpoint(&chosen.endpoint),
+                    model: chosen.model.clone(),
+                    locality_tier: chosen.locality_tier(),
+                    backend_change,
+                },
+                offer.interrupted_task,
+            )),
+            Err(err) => Ok((
+                ApprovedRecoveryDecision::VerificationFailed {
+                    selected_rank: rank,
+                    endpoint: crate::config::redact_endpoint(&chosen.endpoint),
+                    model: chosen.model.clone(),
+                    detail: format!("{err:#}"),
+                },
+                None,
+            )),
+        }
+    }
+
+    /// Synchronous prompt step of [`Self::prompt_and_apply_approved_provider_recovery_io`]
+    /// so `Send`-bounded async callers (`interactive()`) can drop `&mut dyn BootIo` before `.await`.
+    pub fn prompt_recovery_choice_sync_io(
+        &mut self,
+        io: &mut dyn crate::boot::wizard::BootIo,
+        report: crate::boot::endpoint_scout::EndpointScoutReport,
+        interrupted_task: Option<String>,
+    ) -> Result<Option<String>> {
+        let _ = self.try_resumable_checkpoint_snapshot()?;
+        let offer = self.stage_recovery_offer(report, interrupted_task);
+        if offer.ordered_candidates.is_empty() && !offer.offline_available {
+            self.pending_recovery_offer = None;
+            io.say("No live fallback providers or cached offline neural weights were found.");
+            return Ok(None);
+        }
+        for line in self.format_recovery_candidates_table(&offer).lines() {
+            io.say(line);
+        }
+        let prompt = if offer.ordered_candidates.is_empty() {
+            "Approve recovery option [O=offline, C=cancel] (default C): ".to_string()
+        } else if offer.offline_available {
+            format!(
+                "Approve recovery option [1..={}, O=offline, C=cancel] (default C): ",
+                offer.ordered_candidates.len()
+            )
+        } else {
+            format!(
+                "Approve recovery option [1..={}, C=cancel] (default C): ",
+                offer.ordered_candidates.len()
+            )
+        };
+        Ok(Some(io.ask(&prompt)?))
+    }
+
+    pub fn format_approved_recovery_decision_lines(
+        decision: &ApprovedRecoveryDecision,
+    ) -> Vec<String> {
+        match decision {
+            ApprovedRecoveryDecision::SwitchedToCandidate { backend_change, .. } => {
+                vec![backend_change.banner_line()]
+            }
+            ApprovedRecoveryDecision::ActivatedOfflineFallback {
+                banner,
+                backend_change,
+            } => vec![backend_change.banner_line(), banner.clone()],
+            ApprovedRecoveryDecision::VerificationFailed { detail, .. } => {
+                vec![format!("Tool capability verification failed: {detail}")]
+            }
+            ApprovedRecoveryDecision::Cancelled => vec![
+                "Provider recovery cancelled; active configuration left unchanged.".to_string(),
+            ],
+        }
+    }
+
+    /// Interactive `BootIo`-driven provider recovery selection (`P0.4`, testable via `ScriptedIo`).
+    /// Never switches providers without explicit user approval and always runs
+    /// [`crate::boot::endpoint_scout::verify_endpoint_tool_capability`] before switching.
+    pub async fn prompt_and_apply_approved_provider_recovery_io(
+        &mut self,
+        io: &mut dyn crate::boot::wizard::BootIo,
+        report: crate::boot::endpoint_scout::EndpointScoutReport,
+        interrupted_task: Option<String>,
+        reason: &str,
+    ) -> Result<ApprovedRecoveryDecision> {
+        let Some(answer) = self.prompt_recovery_choice_sync_io(io, report, interrupted_task)?
+        else {
+            return Ok(ApprovedRecoveryDecision::Cancelled);
+        };
+        let (decision, _) = self.apply_staged_recovery_choice(&answer, reason).await?;
+        for line in Self::format_approved_recovery_decision_lines(&decision) {
+            io.say(&line);
+        }
+        Ok(decision)
+    }
+
+    /// Resume or continue an interrupted task after an approved provider switch (`P0.4`):
+    /// - If `self.current_checkpoint` (or `self.checkpoint_manager` on disk) holds saved
+    ///   progress (`step > 0`, recorded tool calls, or assistant/tool turns), hydrates
+    ///   from the checkpoint while preserving live supervisor, session taint,
+    ///   `offline_fallback`, `backend_changes`, and the newly switched `self.config`,
+    ///   then continues from the checkpoint state via [`Self::continue_execution`].
+    /// - Only falls back to `self.run_task(fallback_task)` when interrupted at turn 0
+    ///   with zero saved steps/messages.
+    pub async fn resume_or_continue_interrupted_task_after_provider_switch(
+        &mut self,
+        fallback_task: &str,
+    ) -> Result<RecoveryResumeMode> {
+        // `AG-3` & `P2-1`: Validate any on-disk checkpoint FIRST via the fail-closed
+        // loader (`try_resumable_checkpoint_snapshot` / `try_load_best_interrupted_checkpoint`)
+        // so `RecoveryRequired` / `MissingHmacKey` / `HmacKeyMismatch` / corrupt journals
+        // propagate as `Err` before mutating `self` or saving in-memory state.
+        let _ = self.try_resumable_checkpoint_snapshot()?;
+        if let Some((mut cp, recovered_from_backup, loaded_from_disk)) =
+            self.try_load_best_interrupted_checkpoint()?
+        {
+            let has_progress = self.checkpoint_has_resumable_progress(&cp);
+            if has_progress {
+                // Build `switched_config` and validate budgets + context budget + `ApiClient`
+                // BEFORE mutating `self`, persisting to disk, hydrating, or calling
+                // `restore_resumed_state` (`P2-1`).
+                let mut switched_config = self.config.clone();
+                if switched_config.agent.max_budget_tokens.is_none() {
+                    switched_config.agent.max_budget_tokens = cp.max_budget_tokens;
+                }
+                if switched_config.agent.max_wall_secs.is_none() {
+                    switched_config.agent.max_wall_secs = cp.max_wall_secs;
+                }
+                if switched_config.agent.max_cost_usd.is_none() {
+                    switched_config.agent.max_cost_usd = cp.max_cost_usd;
+                }
+                validate_agent_budgets(&switched_config.agent)?;
+                let mut normalized_switched_config = switched_config;
+                normalize_agent_budgets(&mut normalized_switched_config.agent);
+                let measured_overhead =
+                    measure_agent_prompt_overhead_tokens(&normalized_switched_config, &self.tools);
+                let (next_max_context_tokens, _) = normalized_switched_config
+                    .derive_context_budget_with_measured_overhead(measured_overhead)?;
+                let _ = crate::api::ApiClient::new(&normalized_switched_config)?;
+
+                if !loaded_from_disk {
+                    // Build a non-mutating snapshot of live in-process evidence, messages,
+                    // and loop progress so any failure in `save` or `hydrate` leaves `self`
+                    // untouched (`AG-1`, `P2-1`).
+                    let mut live_cp = self.to_checkpoint(&cp.task_id, &cp.task_description);
+                    if cp.messages.len() > live_cp.messages.len() {
+                        live_cp.set_messages(cp.messages.clone());
+                    }
+                    live_cp.current_step = live_cp.current_step.max(cp.current_step);
+                    live_cp.current_iteration = live_cp.current_iteration.max(cp.current_iteration);
+                    if live_cp.max_budget_tokens.is_none() {
+                        live_cp.max_budget_tokens = cp.max_budget_tokens;
+                    }
+                    if live_cp.max_wall_secs.is_none() {
+                        live_cp.max_wall_secs = cp.max_wall_secs;
+                    }
+                    if live_cp.max_cost_usd.is_none() {
+                        live_cp.max_cost_usd = cp.max_cost_usd;
+                    }
+                    cp = live_cp;
+                }
+
+                let task_id = cp.task_id.clone();
+                let resumed_step = cp.current_step;
+                if cp.current_step > 0 && cp.messages.is_empty() {
+                    anyhow::bail!(
+                        "Corrupt checkpoint: step {} but no messages (task: {})",
+                        cp.current_step,
+                        task_id
+                    );
+                }
+
+                // Borrow `self.checkpoint_manager` (NEVER `.take()` before fallible operations
+                // so `self.checkpoint_manager` remains `Some(...)` on every error path, `P2-1`).
+                if let Some(ref mgr) = self.checkpoint_manager {
+                    mgr.save(&cp).map_err(|save_err| {
+                        anyhow::anyhow!(
+                            "Failed persisting checkpoint '{task_id}' before provider-switch resume: {save_err:#}"
+                        )
+                    })?;
+                }
+
+                // Prefer full `Agent::resume` when `default_path()` holds this task ID on disk
+                // (`AG-3`: propagate errors fail-closed — NEVER swallow with `.ok()`!),
+                // otherwise run the full shared `hydrate_from_loaded_checkpoint` pipeline (`AG-1`).
+                let use_default_disk_resume = self.checkpoint_manager.is_none()
+                    && loaded_from_disk
+                    && crate::checkpoint::CheckpointManager::default_path()
+                        .ok()
+                        .is_some_and(|m| m.exists(&task_id));
+
+                let hydrated_agent = if use_default_disk_resume {
+                    Self::resume(normalized_switched_config.clone(), &task_id).await?
+                } else {
+                    Self::hydrate_from_loaded_checkpoint(
+                        normalized_switched_config.clone(),
+                        cp,
+                        recovered_from_backup,
+                        self.checkpoint_manager.clone(),
+                        false,
+                    )
+                    .await?
+                };
+
+                // Rebuild `ApiClient` from `hydrated_agent.client` BEFORE `restore_resumed_state`
+                // so committing both resumed state and `normalized_switched_config` is 100%
+                // infallible (`P2-1`).
+                let rebuilt_client = hydrated_agent.client.rebuild(&normalized_switched_config)?;
+
+                self.restore_resumed_state(hydrated_agent);
+                self.commit_prevalidated_config(
+                    normalized_switched_config,
+                    next_max_context_tokens,
+                    rebuilt_client,
+                );
+                self.client.restore_wall_budget(self.prior_elapsed_secs);
+                // Ensure system prompt in messages[0] matches the newly switched provider's tool mode.
+                let effective_native_fc = self.effective_native_fc();
+                let rebuilt_prompt = build_agent_system_prompt(
+                    &self.config,
+                    &self.tools,
+                    &self.cognitive_state,
+                    self.project_type,
+                    effective_native_fc,
+                );
+                if let Some(first) = self.messages.iter_mut().find(|m| m.role == "system") {
+                    first.content = crate::api::types::MessageContent::from_text(rebuilt_prompt);
+                } else {
+                    self.messages
+                        .insert(0, crate::api::types::Message::system(rebuilt_prompt));
+                }
+                self.tool_schema_in_prompt = !effective_native_fc;
+
+                self.offline_fallback
+                    .update_latest_backend_change_queue_and_checkpoint(Some(task_id.clone()));
+                self.reset_cancellation();
+                self.continue_execution().await?;
+                return Ok(RecoveryResumeMode::ResumedFromCheckpoint {
+                    task_id,
+                    resumed_step,
+                });
+            }
+        }
+
+        self.reset_cancellation();
+        self.run_task(fallback_task).await?;
+        Ok(RecoveryResumeMode::FreshTaskFallback)
+    }
+
+    /// Backwards-compatible entry point preserved for callers expecting
+    /// `recover_unreachable_endpoint_with_functiongemma`.
+    ///
+    /// **Safety Invariant (`P0.4`)**: NEVER auto-switches `self.config` to a different
+    /// provider without explicit user approval! Scouts and stages candidates on `self`
+    /// (`pending_recovery_offer`) and returns `Ok(None)` so unattended callers cannot
+    /// silently change providers behind the user's back. Interactive callers use
+    /// [`Self::scout_recovery_candidates`] + [`Self::prompt_and_apply_approved_provider_recovery_io`].
     pub async fn recover_unreachable_endpoint_with_functiongemma(
         &mut self,
         allow_boot_spawn: bool,
     ) -> Result<Option<crate::boot::endpoint_scout::EndpointScoutReport>> {
-        if self.offline_fallback.is_active()
-            || crate::boot::offline_fallback::is_offline_forced(&self.config)
-        {
-            return Ok(None);
-        }
-        let report =
-            crate::boot::endpoint_scout::scout_and_select_endpoint(&self.config, allow_boot_spawn)
-                .await;
-        if let Some(chosen) = report.selected() {
-            self.apply_scouted_endpoint(chosen)?;
-            return Ok(Some(report));
+        let report = self.scout_recovery_candidates(allow_boot_spawn).await?;
+        if !report.reachable.is_empty() {
+            self.stage_recovery_offer(report, None);
         }
         Ok(None)
     }
 
     /// Activate automatic zero-internet neural fallback (`NativeGemma3Engine`
     /// FunctionGemma 270M on `127.0.0.1` loopback), rebind config + client to
-    /// compact core tools, record `DevicePreImage::ModelSwitch`, and return the
-    /// honest capability banner.
+    /// compact core tools, record `DevicePreImage::ModelSwitch` + `BackendChangeEvent`,
+    /// and return the honest capability banner.
+    #[allow(dead_code)]
     pub(crate) async fn activate_offline_fallback_live(
         &mut self,
         preferred_model_or_path: Option<&str>,
         air_gap: bool,
     ) -> Result<String> {
-        let mut next_cfg = self.config.clone();
+        let reason = if air_gap {
+            "explicit_offline_mode"
+        } else {
+            "offline_fallback_activated"
+        };
+        self.activate_offline_fallback_live_with_reason(
+            preferred_model_or_path,
+            air_gap,
+            reason,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn activate_offline_fallback_live_with_reason(
+        &mut self,
+        preferred_model_or_path: Option<&str>,
+        air_gap: bool,
+        reason: &str,
+        queued_task_description: Option<&str>,
+    ) -> Result<String> {
+        let resumed_cp = self
+            .try_resumable_checkpoint_snapshot()?
+            .map(|cp| cp.task_id);
+        let prepared = self
+            .offline_fallback
+            .prepare_activation_with_reason(
+                &self.config,
+                preferred_model_or_path,
+                air_gap,
+                reason,
+                resumed_cp,
+            )
+            .await?;
+        let (validated_cfg, max_context_tokens, next_client) =
+            match self.prepare_config_install(prepared.candidate_config().clone()) {
+                Ok(v) => v,
+                Err(err) => {
+                    prepared.abort().await;
+                    return Err(err);
+                }
+            };
+        let mut committed_cfg = self.config.clone();
         let outcome = self
             .offline_fallback
-            .activate(&mut next_cfg, preferred_model_or_path, air_gap)
+            .commit_prepared_activation(prepared, queued_task_description, &mut committed_cfg)
             .await?;
-        self.install_config(next_cfg)?;
+        self.commit_prevalidated_config(validated_cfg, max_context_tokens, next_client);
         self.record_device_transaction(
             format!(
                 "offline fallback `{} -> {}`",
@@ -7003,15 +7897,69 @@ impl Agent {
             ),
             outcome.device_pre_image,
         );
+        if let Ok(detail) = serde_json::to_string(&outcome.backend_change) {
+            self.emit_progress(progress::ProgressEvent::TurnDecision {
+                decision: "backend_change".to_string(),
+                detail,
+            });
+        }
         self.emit_micro_tip_once(crate::cli::tour_cmd::MicroTipKind::OfflineFallback);
-        Ok(outcome.status.capability_banner)
+        Ok(format!(
+            "{}\n{}",
+            outcome.backend_change.banner_line(),
+            outcome.status.capability_banner
+        ))
     }
 
-    /// Re-verify and restore the saved primary endpoint (`/restore-primary`, `T122`).
+    /// Parse `/restore-primary [--discard-queued]` slash-command arguments (`P1.1`).
+    pub fn parse_restore_primary_slash_args(raw_input: &str) -> Result<bool> {
+        let rest = raw_input
+            .trim()
+            .strip_prefix("/restore-primary")
+            .map(str::trim)
+            .unwrap_or("");
+        if rest.is_empty() {
+            return Ok(false);
+        }
+        let mut discard_queued = false;
+        for tok in rest.split_whitespace() {
+            match tok {
+                "--discard-queued" => discard_queued = true,
+                other => {
+                    anyhow::bail!(
+                        "Unknown `/restore-primary` option `{other}` (usage: `/restore-primary [--discard-queued]`)"
+                    );
+                }
+            }
+        }
+        Ok(discard_queued)
+    }
+
+    /// Re-verify (including live tool-capability verification) and restore the saved
+    /// primary endpoint (`/restore-primary`, `T122` / `P1.1`), preserving and explicitly
+    /// listing all queued deep-synthesis tasks unless `--discard-queued` is requested.
     pub async fn restore_primary_endpoint(&mut self) -> Result<String> {
-        let mut next_cfg = self.config.clone();
-        let outcome = self.offline_fallback.restore_primary(&mut next_cfg).await?;
-        self.install_config(next_cfg)?;
+        self.restore_primary_endpoint_with_options(false).await
+    }
+
+    /// Re-verify (including live tool-capability verification) and restore the saved
+    /// primary endpoint with explicit `--discard-queued` control (`P1.1`).
+    pub async fn restore_primary_endpoint_with_options(
+        &mut self,
+        discard_queued: bool,
+    ) -> Result<String> {
+        let prepared = self
+            .offline_fallback
+            .prepare_restore_primary_with_options(&self.config, discard_queued, true)
+            .await?;
+        let (validated_cfg, max_context_tokens, next_client) =
+            self.prepare_config_install(prepared.candidate_config().clone())?;
+        let mut committed_cfg = self.config.clone();
+        let outcome = self
+            .offline_fallback
+            .commit_prepared_restore_primary(prepared, &mut committed_cfg)
+            .await?;
+        self.commit_prevalidated_config(validated_cfg, max_context_tokens, next_client);
         self.record_device_transaction(
             format!(
                 "restore primary endpoint `{} ({})`",
@@ -7020,16 +7968,57 @@ impl Agent {
             ),
             outcome.device_pre_image,
         );
-        Ok(format!(
-            "/restore-primary: restored `{}` @ {} (verified via llm-doctor preflight)",
-            outcome.restored_model,
-            crate::config::redact_endpoint(&outcome.restored_endpoint)
-        ))
+        if let Ok(detail) = serde_json::to_string(&outcome.backend_change) {
+            self.emit_progress(progress::ProgressEvent::TurnDecision {
+                decision: "backend_change".to_string(),
+                detail,
+            });
+        }
+        let mut lines = vec![
+            format!(
+                "/restore-primary: restored `{}` @ {} (verified via llm-doctor preflight + live tool-capability probe)",
+                outcome.restored_model,
+                crate::config::redact_endpoint(&outcome.restored_endpoint)
+            ),
+            outcome.backend_change.banner_line(),
+        ];
+        if discard_queued {
+            lines.push(format!(
+                "Queued deep-synthesis work: discarded {} queued task(s) (`--discard-queued`).",
+                outcome.discarded_queued_tasks.len()
+            ));
+        } else if outcome.restored_queued_tasks.is_empty() {
+            lines.push("Queued deep-synthesis work: 0 queued tasks pending.".to_string());
+        } else {
+            lines.push(format!(
+                "Restored {} queued deep-synthesis task(s) for execution:",
+                outcome.restored_queued_tasks.len()
+            ));
+            for (idx, task) in outcome.restored_queued_tasks.iter().enumerate() {
+                lines.push(format!("  [{}] {}", idx + 1, task));
+            }
+        }
+        Ok(lines.join("\n"))
     }
 
     /// Snapshot current offline fallback status & telemetry.
     pub fn offline_fallback_status(&self) -> crate::boot::offline_fallback::OfflineFallbackStatus {
         self.offline_fallback.status()
+    }
+
+    /// Explicit backend transition events recorded during this session (`P1.1`).
+    pub fn backend_changes(&self) -> Vec<crate::boot::offline_fallback::BackendChangeEvent> {
+        self.offline_fallback.backend_changes()
+    }
+
+    /// Deep-synthesis tasks queued during Reflex offline fallback that remain pending (`P1.1`).
+    pub fn queued_work_pending(&self) -> Vec<String> {
+        self.offline_fallback.queued_deep_synthesis_tasks()
+    }
+
+    /// Deep-synthesis tasks explicitly restored via `/restore-primary` (`P1.1`).
+    pub fn queued_work_restored(&self) -> Vec<String> {
+        self.offline_fallback.restored_queued_deep_synthesis_tasks()
     }
 
     /// Return the current workspace root path.
@@ -7047,21 +8036,44 @@ impl Agent {
         prev_native_fc != next_native_fc || prev_model != next_model
     }
 
+    /// Phase 1 of two-phase configuration replacement (`§3.2`): validate budgets,
+    /// derive measured context window budget, and build the candidate [`crate::api::ApiClient`]
+    /// BEFORE mutating any session, controller, server, or queue state.
+    pub(crate) fn prepare_config_install(
+        &self,
+        mut config: Config,
+    ) -> Result<(Config, usize, crate::api::ApiClient)> {
+        validate_agent_budgets(&config.agent)?;
+        normalize_agent_budgets(&mut config.agent);
+        let measured_overhead = self.measure_prompt_overhead_for_config(&config);
+        let (max_context_tokens, _) =
+            config.derive_context_budget_with_measured_overhead(measured_overhead)?;
+        let client = self.client.rebuild(&config)?;
+        Ok((config, max_context_tokens, client))
+    }
+
     /// Replace the session configuration and rebuild the API client from it
     /// (the usage ledger, wall-budget anchor and progress emitter carry
     /// over), so limits the client enforces itself and the context window
     /// budgets follow the change.
-    pub(crate) fn install_config(&mut self, mut config: Config) -> Result<()> {
-        validate_agent_budgets(&config.agent)?;
-        normalize_agent_budgets(&mut config.agent);
+    pub(crate) fn install_config(&mut self, config: Config) -> Result<()> {
+        let (validated_cfg, max_context_tokens, client) = self.prepare_config_install(config)?;
+        self.commit_prevalidated_config(validated_cfg, max_context_tokens, client);
+        Ok(())
+    }
+
+    fn commit_prevalidated_config(
+        &mut self,
+        config: Config,
+        max_context_tokens: usize,
+        client: crate::api::ApiClient,
+    ) {
         let prev_native_fc = !self.tool_schema_in_prompt;
         let prev_model = self.config.model.clone();
         let prev_compact_profile = resolve_compact_local_tool_profile(&self.config);
         let prev_above_compact_threshold = self.config.context_length == 0
             || self.config.context_length > COMPACT_LOCAL_CONTEXT_THRESHOLD;
-        let (max_context_tokens, _) = config.derive_context_budget()?;
         let content_ratio = config.effective_context_content_ratio();
-        let client = self.client.rebuild(&config)?;
         self.max_context_tokens = max_context_tokens;
         self.compressor
             .set_token_budget(max_context_tokens, content_ratio);
@@ -7125,10 +8137,9 @@ impl Agent {
             }
             self.tool_schema_in_prompt = want_tool_schema_in_prompt;
         }
+        self.refresh_measured_prompt_overhead_budget();
         self.max_subagent_depth = self.config.agent.max_subagent_depth;
         self.rebind_subagent_tool();
-
-        Ok(())
     }
 
     /// Count of HTTP 400 "Assistant response prefill incompatible" responses.
@@ -8681,16 +9692,16 @@ mod scout_failover_tests {
     #[tokio::test]
     async fn normalize_and_validate_agent_budgets_unify_zero_and_reject_invalid_cost_caps() {
         let mut cfg = crate::config::AgentConfig {
-            max_budget_tokens: Some(0),
-            max_wall_secs: Some(0),
-            max_cost_usd: Some(0.0),
-            max_call_secs: Some(0),
+            max_budget_tokens: None,
+            max_wall_secs: None,
+            max_cost_usd: None,
+            max_call_secs: None,
             stream_stall_timeout_secs: Some(0),
             max_iterations: 0,
             step_timeout_secs: 0,
             ..Default::default()
         };
-        validate_agent_budgets(&cfg).expect("0.0 sentinel is valid and means uncapped");
+        validate_agent_budgets(&cfg).expect("None caps are valid and mean uncapped");
         normalize_agent_budgets(&mut cfg);
         assert_eq!(cfg.max_budget_tokens, None);
         assert_eq!(cfg.max_wall_secs, None);
@@ -8706,20 +9717,37 @@ mod scout_failover_tests {
             crate::config::agent::default_step_timeout()
         );
 
-        // -0.0 also normalizes cleanly to None (uncapped).
-        cfg.max_cost_usd = Some(-0.0);
-        validate_agent_budgets(&cfg).expect("-0.0 sentinel normalizes to uncapped");
-        assert_eq!(
-            RunBudgets::try_from_config(&cfg).unwrap().max_cost_usd,
-            None
-        );
-        normalize_agent_budgets(&mut cfg);
-        assert_eq!(cfg.max_cost_usd, None);
+        // CT-3: explicit zero caps (`Some(0)`, `Some(0.0)`, `Some(-0.0)`) must be
+        // rejected fail-closed rather than silently normalized to `None` (uncapped).
+        for zero_cfg in [
+            crate::config::AgentConfig {
+                max_budget_tokens: Some(0),
+                ..cfg.clone()
+            },
+            crate::config::AgentConfig {
+                max_wall_secs: Some(0),
+                ..cfg.clone()
+            },
+            crate::config::AgentConfig {
+                max_call_secs: Some(0),
+                ..cfg.clone()
+            },
+        ] {
+            assert!(validate_agent_budgets(&zero_cfg).is_err());
+        }
 
-        // Invalid programmatic cost caps (-1.0, NaN, +inf, -inf) must NEVER be
+        // Invalid programmatic cost caps (0.0, -0.0, -1.0, NaN, +inf, -inf) must NEVER be
         // converted to None (uncapped); every validation/construction entry rejects them,
         // and infallible `RunBudgets::from_config` fails closed with `Some(0.0)`.
-        for invalid in [-1.0, -0.01, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        for invalid in [
+            0.0,
+            -0.0,
+            -1.0,
+            -0.01,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
             let mut bad_agent_cfg = cfg.clone();
             bad_agent_cfg.max_cost_usd = Some(invalid);
             normalize_agent_budgets(&mut bad_agent_cfg);
@@ -8764,5 +9792,1014 @@ mod scout_failover_tests {
             Some(2.5)
         );
         assert_eq!(RunBudgets::from_config(&cfg).max_cost_usd, Some(2.5));
+    }
+
+    #[tokio::test]
+    async fn p0_4_recovery_requires_explicit_approval_verifies_tools_and_resumes_from_checkpoint() {
+        use crate::api::types::Message;
+        use crate::boot::endpoint_scout::{
+            EndpointScoutReport, RecoveryLocalityTier, ScoutedEndpoint,
+        };
+        use crate::boot::wizard::ScriptedIo;
+        use crate::checkpoint::{CheckpointManager, TaskCheckpoint};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let _offline = crate::boot::offline_fallback::ScopedProcessOfflineMode::enter(false);
+        let _allow = crate::boot::offline_fallback::ScopedAllowOfflineFallback::enter(false);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cp_dir = tmp.path().join("checkpoints");
+        let cp_mgr = CheckpointManager::new(cp_dir).unwrap();
+
+        // Candidate 1 (broken tools): responds 400 Bad Request to tool-capability probe.
+        let broken_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let broken_port = broken_listener.local_addr().unwrap().port();
+        let broken_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = broken_listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let body = r#"{"error":{"message":"tool schemas unsupported"}}"#;
+                let resp = format!(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        // Candidate 2 (verified tools + captures resumed conversation payload).
+        let captured_bodies = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let captured_srv = Arc::clone(&captured_bodies);
+        let good_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let good_port = good_listener.local_addr().unwrap().port();
+        let good_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = good_listener.accept().await else {
+                    break;
+                };
+                let cap = Arc::clone(&captured_srv);
+                tokio::spawn(async move {
+                    let mut raw = Vec::with_capacity(32_768);
+                    let mut chunk = [0u8; 4096];
+                    let mut expected_total: Option<usize> = None;
+                    loop {
+                        let n = stream.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&chunk[..n]);
+                        if expected_total.is_none() {
+                            if let Some(hdr_end) =
+                                raw.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4)
+                            {
+                                let hdr_str = String::from_utf8_lossy(&raw[..hdr_end]);
+                                let content_len = hdr_str
+                                    .lines()
+                                    .find_map(|line| {
+                                        let (k, v) = line.split_once(':')?;
+                                        k.trim()
+                                            .eq_ignore_ascii_case("content-length")
+                                            .then(|| v.trim().parse::<usize>().ok())
+                                            .flatten()
+                                    })
+                                    .unwrap_or(0);
+                                expected_total = Some(hdr_end + content_len);
+                            }
+                        }
+                        if let Some(total) = expected_total {
+                            if raw.len() >= total {
+                                break;
+                            }
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&raw).to_string();
+                    let is_probe = req.contains("ping_probe");
+                    if !is_probe && req.contains("POST") && req.contains("/chat/completions") {
+                        if let Ok(mut guard) = cap.lock() {
+                            guard.push(req.clone());
+                        }
+                    }
+                    let body = if is_probe {
+                        r#"{"id":"p1","object":"chat.completion","created":1,"model":"verified-local-coder","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"ping_probe","arguments":"{\"echo\":\"ready\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}"#
+                    } else {
+                        r#"{"id":"r1","object":"chat.completion","created":1,"model":"verified-local-coder","choices":[{"index":0,"message":{"role":"assistant","content":"Completed resumed step 3 cleanly from checkpoint."},"finish_reason":"stop"}],"usage":{"prompt_tokens":12000,"completion_tokens":12,"total_tokens":12012}}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.flush().await;
+                });
+            }
+        });
+
+        let broken_url = format!("http://127.0.0.1:{broken_port}/v1");
+        let good_url = format!("http://127.0.0.1:{good_port}/v1");
+
+        let mut cfg = crate::test_support::mock_agent_config("http://127.0.0.1:9/v1");
+        cfg.model = "dead-primary-model".to_string();
+        let mut agent = Agent::new(cfg).await.unwrap();
+        agent.checkpoint_manager = Some(cp_mgr);
+
+        // Persist a checkpoint with real step-2 progress so resume must hydrate step 2 rather than replaying turn 0.
+        let mut cp = TaskCheckpoint::new(
+            "task-cp-resume-p04".to_string(),
+            "Original checkpointed task description".to_string(),
+        );
+        cp.current_step = 2;
+        cp.current_iteration = 2;
+        cp.cumulative_iterations = 2;
+        cp.cumulative_turns = 2;
+        cp.set_messages(vec![
+            Message::system("System prompt"),
+            Message::user("Original checkpointed task description"),
+            Message::assistant("CHECKPOINT_STEP_2_HISTORY_MARKER: already inspected crate"),
+            Message::user("Continue from step 2 findings."),
+        ]);
+        agent
+            .checkpoint_manager
+            .as_ref()
+            .unwrap()
+            .save(&cp)
+            .unwrap();
+        agent.current_checkpoint = Some(cp);
+
+        // 1. `recover_unreachable_endpoint_with_functiongemma` NEVER silently mutates `agent.config`.
+        let unapproved = agent
+            .recover_unreachable_endpoint_with_functiongemma(false)
+            .await
+            .unwrap();
+        assert!(unapproved.is_none());
+        assert_eq!(agent.config().endpoint, "http://127.0.0.1:9/v1");
+        assert_eq!(agent.config().model, "dead-primary-model");
+
+        let report = EndpointScoutReport {
+            failed_endpoint: "http://127.0.0.1:9/v1".to_string(),
+            reachable: vec![
+                ScoutedEndpoint {
+                    provider: "Broken Local Server".to_string(),
+                    endpoint: broken_url.clone(),
+                    model: "broken-local-model".to_string(),
+                    context_length: Some(32_768),
+                    latency_ms: 2,
+                    profile_name: None,
+                    health_verified: true,
+                },
+                ScoutedEndpoint {
+                    provider: "Verified Local Server".to_string(),
+                    endpoint: good_url.clone(),
+                    model: "verified-local-coder".to_string(),
+                    context_length: Some(65_536),
+                    latency_ms: 3,
+                    profile_name: None,
+                    health_verified: true,
+                },
+            ],
+            selected_index: Some(0),
+            functiongemma_used: false,
+            functiongemma_rationale: None,
+        };
+
+        // 2. Operator cancels (`"c"`) -> zero config mutation, zero backend changes.
+        let mut cancel_io = ScriptedIo::new(["c"]);
+        let decision_cancel = agent
+            .prompt_and_apply_approved_provider_recovery_io(
+                &mut cancel_io,
+                report.clone(),
+                Some("TURN_ZERO_REPLAY_SENTINEL".to_string()),
+                "test_cancel",
+            )
+            .await
+            .unwrap();
+        assert_eq!(decision_cancel, ApprovedRecoveryDecision::Cancelled);
+        assert_eq!(agent.config().endpoint, "http://127.0.0.1:9/v1");
+        assert!(agent.backend_changes().is_empty());
+        let table_text = cancel_io.said.join("\n");
+        assert!(
+            table_text.contains("task-cp-resume-p04") && table_text.contains("step 2"),
+            "recovery prompt must disclose checkpoint resume status: {table_text}"
+        );
+        assert!(
+            table_text.contains("LocalLoopback"),
+            "recovery prompt must disclose locality/privacy tier: {table_text}"
+        );
+
+        // 3. Operator selects Candidate [1] whose tool-capability probe FAILS -> refuses switch!
+        let mut fail_probe_io = ScriptedIo::new(["1"]);
+        let decision_bad = agent
+            .prompt_and_apply_approved_provider_recovery_io(
+                &mut fail_probe_io,
+                report.clone(),
+                Some("TURN_ZERO_REPLAY_SENTINEL".to_string()),
+                "test_probe_reject",
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            decision_bad,
+            ApprovedRecoveryDecision::VerificationFailed {
+                selected_rank: 1,
+                ..
+            }
+        ));
+        assert_eq!(
+            agent.config().endpoint,
+            "http://127.0.0.1:9/v1",
+            "failed tool-capability probe must NOT mutate provider config"
+        );
+        assert!(agent.backend_changes().is_empty());
+
+        // 4. Operator selects Candidate [2] whose tool-capability probe PASSES -> switches & records BackendChangeEvent,
+        //    then `resume_or_continue_interrupted_task_after_provider_switch` resumes from step-2 checkpoint
+        //    instead of replaying `"TURN_ZERO_REPLAY_SENTINEL"`!
+        let mut approve_io = ScriptedIo::new(["2"]);
+        let decision_ok = agent
+            .prompt_and_apply_approved_provider_recovery_io(
+                &mut approve_io,
+                report,
+                Some("TURN_ZERO_REPLAY_SENTINEL".to_string()),
+                "operator_approved_local_recovery",
+            )
+            .await
+            .unwrap();
+        match decision_ok {
+            ApprovedRecoveryDecision::SwitchedToCandidate {
+                selected_rank,
+                locality_tier,
+                backend_change,
+                ..
+            } => {
+                assert_eq!(selected_rank, 2);
+                assert_eq!(locality_tier, RecoveryLocalityTier::LocalLoopback);
+                assert!(backend_change.tool_capability_verified);
+                assert_eq!(
+                    backend_change.resumed_checkpoint_id.as_deref(),
+                    Some("task-cp-resume-p04")
+                );
+            }
+            other => panic!("expected SwitchedToCandidate, got {other:?}"),
+        }
+        assert_eq!(agent.config().endpoint, good_url);
+        assert_eq!(agent.config().model, "verified-local-coder");
+
+        let resume_mode = agent
+            .resume_or_continue_interrupted_task_after_provider_switch("TURN_ZERO_REPLAY_SENTINEL")
+            .await
+            .unwrap();
+        assert_eq!(
+            resume_mode,
+            RecoveryResumeMode::ResumedFromCheckpoint {
+                task_id: "task-cp-resume-p04".to_string(),
+                resumed_step: 2,
+            }
+        );
+
+        let requests = captured_bodies.lock().unwrap().clone();
+        assert!(
+            !requests.is_empty(),
+            "resumed execution must call the newly approved provider"
+        );
+        assert!(
+            requests
+                .iter()
+                .any(|r| r.contains("CHECKPOINT_STEP_2_HISTORY_MARKER")),
+            "resumed execution must carry saved checkpoint conversation history: {requests:?}"
+        );
+        assert!(
+            requests
+                .iter()
+                .all(|r| !r.contains("TURN_ZERO_REPLAY_SENTINEL")),
+            "resumed execution must NOT replay fallback turn-0 prompt from scratch: {requests:?}"
+        );
+
+        broken_srv.abort();
+        good_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn p1_1_agent_mid_run_fails_closed_without_opt_in_and_restore_primary_reports_queued_tasks(
+    ) {
+        use crate::boot::model::FUNCTIONGEMMA_CTX_32K;
+        use crate::boot::offline_fallback::ResolvedOfflineGguf;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let _env = crate::test_support::EnvGuard::capture(&[
+            "SELFWARE_OFFLINE",
+            "SELFWARE_ALLOW_OFFLINE_FALLBACK",
+            "SELFWARE_FUNCTIONGEMMA_SCOUT",
+        ]);
+        std::env::remove_var("SELFWARE_OFFLINE");
+        std::env::remove_var("SELFWARE_ALLOW_OFFLINE_FALLBACK");
+        std::env::remove_var("SELFWARE_FUNCTIONGEMMA_SCOUT");
+        let _offline = crate::boot::offline_fallback::ScopedProcessOfflineMode::enter(false);
+        let _allow = crate::boot::offline_fallback::ScopedAllowOfflineFallback::enter(false);
+
+        // 1. Mid-run connectivity failure without `--offline` or `--allow-offline-fallback`
+        //    fails closed without mutating `agent.config` or recording silent `backend_changes`
+        //    — EVEN when `config.agent.auto_offline_fallback` has its bare `Default` value (`true`)!
+        let mut unopted_cfg = crate::test_support::mock_agent_config("http://127.0.0.1:9/v1");
+        unopted_cfg.model = "unopted-primary".to_string();
+        unopted_cfg.agent.auto_offline_fallback = true; // default unopted provenance (`ConfigSource::Default`)
+        unopted_cfg.retry.max_retries = 0;
+        let mut unopted_agent = Agent::new(unopted_cfg).await.unwrap();
+        let err = unopted_agent.run_task("Check status").await;
+        assert!(err.is_err());
+        assert_eq!(unopted_agent.config().endpoint, "http://127.0.0.1:9/v1");
+        assert_eq!(unopted_agent.config().model, "unopted-primary");
+        assert!(unopted_agent.backend_changes().is_empty());
+
+        // 2. `/restore-primary` slash arg parser & `Agent::restore_primary_endpoint_with_options`
+        //    verifies tool capability and explicitly reports every restored queued task.
+        assert!(!Agent::parse_restore_primary_slash_args("/restore-primary").unwrap());
+        assert!(
+            Agent::parse_restore_primary_slash_args("/restore-primary --discard-queued").unwrap()
+        );
+        assert!(Agent::parse_restore_primary_slash_args("/restore-primary --bogus").is_err());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let primary_port = listener.local_addr().unwrap().port();
+        let primary_url = format!("http://127.0.0.1:{primary_port}/v1");
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let body = if req.contains("POST") && req.contains("/chat/completions") {
+                        if req.contains("ping_probe") {
+                            r#"{"id":"c1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"ping_probe","arguments":"{\"echo\":\"ready\"}"}}]},"finish_reason":"tool_calls"}]}"#
+                        } else {
+                            r#"{"id":"c1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}]}"#
+                        }
+                    } else if req.contains("GET /health") {
+                        r#"{"status":"ok","slots_idle":1,"slots_processing":0,"model":"restored-primary-coder"}"#
+                    } else {
+                        r#"{"object":"list","data":[{"id":"restored-primary-coder","owned_by":"llama.cpp","max_model_len":65536}]}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let mut primary_cfg = crate::test_support::mock_agent_config(&primary_url);
+        primary_cfg.model = "restored-primary-coder".to_string();
+        let mut agent = Agent::new(primary_cfg).await.unwrap();
+
+        let tmp = tempfile::tempdir().unwrap();
+        let resolved = ResolvedOfflineGguf {
+            path: tmp.path().join("fg.gguf"),
+            model_id: "functiongemma-270m-it".to_string(),
+            architecture: "gemma3".to_string(),
+            sha256: "deadbeef".to_string(),
+            size_bytes: 1024,
+            context_length: FUNCTIONGEMMA_CTX_32K,
+            pinned_sha256_verified: true,
+        };
+        let mut latched_cfg = agent.config().clone();
+        agent.offline_fallback.latch_with_running_loopback_server(
+            &mut latched_cfg,
+            resolved,
+            "http://127.0.0.1:41300/v1".to_string(),
+            false,
+        );
+        agent.install_config(latched_cfg).unwrap();
+        agent
+            .offline_fallback
+            .queue_deep_synthesis_task("Deep synthesis task alpha");
+        agent
+            .offline_fallback
+            .queue_deep_synthesis_task("Deep synthesis task beta");
+        assert_eq!(agent.queued_work_pending().len(), 2);
+
+        let restore_msg = agent.restore_primary_endpoint().await.unwrap();
+        assert!(
+            restore_msg.contains("live tool-capability probe"),
+            "{restore_msg}"
+        );
+        assert!(
+            restore_msg.contains("[1] Deep synthesis task alpha")
+                && restore_msg.contains("[2] Deep synthesis task beta"),
+            "restore message must explicitly list every restored queued task: {restore_msg}"
+        );
+        assert!(agent.queued_work_pending().is_empty());
+        assert_eq!(
+            agent.queued_work_restored(),
+            vec![
+                "Deep synthesis task alpha".to_string(),
+                "Deep synthesis task beta".to_string()
+            ]
+        );
+        assert_eq!(agent.backend_changes().len(), 2);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn ag1_ag2_ag3_provider_switch_resume_hydrates_file_writes_dedups_cost_and_fails_closed_on_corrupt_cp(
+    ) {
+        let _guard = crate::test_support::ExecGuard::hold();
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = std::fs::canonicalize(tmp.path()).unwrap();
+        std::fs::write(ws.join("pre_switch.rs"), "pub fn edited() -> u32 { 42 }\n").unwrap();
+
+        // 1. AG-1 & AG-2: In-process `restore_resumed_state` when continuing the SAME `task_id`
+        //    preserves `has_written_any_file`, `mutation_sequence`, `file_tracker` (`files_changed`),
+        //    unverified gate demand, and remaining wall-clock budget, WITHOUT double-counting
+        //    the interrupted task's tokens/cost into `session_usage_prior`!
+        let mut cfg = crate::test_support::mock_agent_config("http://127.0.0.1:9/v1");
+        cfg.agent.max_wall_secs = Some(300);
+        let mut live_agent = crate::tools::workspace_root::scope(
+            crate::tools::workspace_root::WorkspaceRoot::fixed(ws.clone()),
+            Box::pin(Agent::new(cfg.clone())),
+        )
+        .await
+        .unwrap();
+        live_agent
+            .tools
+            .set_workspace_root(crate::tools::workspace_root::WorkspaceRoot::fixed(
+                ws.clone(),
+            ));
+
+        // Baseline prior completed task in the session: 100 tokens / $0.01.
+        live_agent.session_usage_prior.tasks = 1;
+        live_agent.session_usage_prior.total_tokens = 100;
+        live_agent.session_usage_prior.prompt_tokens = 60;
+        live_agent.session_usage_prior.completion_tokens = 40;
+        live_agent.session_usage_prior.cost_usd = Some(0.01);
+
+        // Interrupted task `task-switch-1` edited `pre_switch.rs` and consumed 500 tokens / $0.05.
+        let mut cp = crate::checkpoint::TaskCheckpoint::new(
+            "task-switch-1".to_string(),
+            "Edit pre_switch.rs and verify".to_string(),
+        );
+        cp.current_step = 2;
+        cp.current_iteration = 2;
+        cp.messages = vec![
+            crate::api::types::Message::system("sys"),
+            crate::api::types::Message::user("Edit pre_switch.rs and verify"),
+            crate::api::types::Message::assistant("Edited pre_switch.rs"),
+        ];
+        cp.log_tool_call(crate::session::checkpoint::ToolCallLog {
+            timestamp: chrono::Utc::now(),
+            tool_name: "file_write".to_string(),
+            arguments: serde_json::json!({
+                "path": "pre_switch.rs",
+                "content": "pub fn edited() -> u32 { 42 }\n"
+            })
+            .to_string(),
+            result: Some("ok".to_string()),
+            success: true,
+            duration_ms: Some(5),
+        });
+        live_agent.has_written_any_file = true;
+        live_agent.file_tracker.mark_written("pre_switch.rs");
+        live_agent.mutation_sequence = 1;
+        live_agent.mutating_tool_call_count = 1;
+        live_agent.total_tool_call_count = 1;
+        live_agent.last_successful_verification_mutation_sequence = 0;
+        live_agent.rigor_mode = true;
+        live_agent.prior_elapsed_secs = 45;
+        live_agent.cumulative_token_usage.input = 300;
+        live_agent.cumulative_token_usage.output = 200;
+        live_agent.cumulative_token_usage.total = 500;
+        live_agent.cumulative_cost_usd = 0.05;
+        live_agent.current_checkpoint = Some(cp);
+        live_agent.refresh_persisted_evidence();
+
+        let cp_for_hydrate = live_agent.current_checkpoint.clone().unwrap();
+        let hydrated =
+            Agent::hydrate_from_loaded_checkpoint(cfg.clone(), cp_for_hydrate, false, None, false)
+                .await
+                .expect("hydrate_from_loaded_checkpoint");
+        live_agent.restore_resumed_state(hydrated);
+
+        assert!(
+            live_agent.has_written_any_file,
+            "AG-1: has_written_any_file must survive provider-switch hydration"
+        );
+        assert_eq!(live_agent.mutation_sequence, 1);
+        assert_eq!(live_agent.last_successful_verification_mutation_sequence, 0);
+        assert!(live_agent.rigor_mode);
+        assert_eq!(live_agent.prior_elapsed_secs, 45);
+        let summary = live_agent.run_summary();
+        assert!(
+            summary
+                .files_changed
+                .iter()
+                .any(|f| f.contains("pre_switch.rs")),
+            "AG-1: pre-switch written files must appear in run_summary.files_changed: {:?}",
+            summary.files_changed
+        );
+        let sess_usage = live_agent.session_usage();
+        assert_eq!(
+            sess_usage.total_tokens, 600,
+            "AG-2: session_usage must be 100 (prior task) + 500 (same resumed task), never 1100 double-counted!"
+        );
+        assert!(
+            (sess_usage.cost_usd.unwrap_or(0.0) - 0.06).abs() < 1e-9,
+            "AG-2: session cost must be $0.06, got {:?}",
+            sess_usage.cost_usd
+        );
+
+        // 2. AG-3: Corrupt on-disk checkpoint (`RecoveryRequired`) MUST fail closed instead of
+        //    being swallowed by `.ok()` or overwritten!
+        let cp_dir = tmp.path().join("corrupt_checkpoints");
+        let mgr = crate::checkpoint::CheckpointManager::new(cp_dir.clone()).unwrap();
+        let corrupt_file = cp_dir.join("task-switch-1.json");
+        let corrupt_bytes = b"{\"corrupt_unrecoverable\": true";
+        std::fs::write(&corrupt_file, corrupt_bytes).unwrap();
+        live_agent.checkpoint_manager = Some(mgr);
+
+        let err = live_agent
+            .resume_or_continue_interrupted_task_after_provider_switch("Edit pre_switch.rs")
+            .await
+            .expect_err("AG-3: corrupt on-disk checkpoint must fail closed");
+        let err_msg = format!("{err:#}");
+        assert!(
+            err_msg.contains("unrecoverable") || err_msg.contains("corrupt"),
+            "unexpected error diagnostic: {err_msg}"
+        );
+        assert_eq!(
+            std::fs::read(&corrupt_file).unwrap(),
+            corrupt_bytes,
+            "AG-3: fail-closed recovery check must NEVER overwrite the corrupt checkpoint file"
+        );
+    }
+
+    #[tokio::test]
+    async fn p2_1_provider_switch_failure_preserves_checkpoint_manager_and_config_atomically() {
+        let _guard = crate::test_support::ExecGuard::hold();
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = std::fs::canonicalize(tmp.path()).unwrap();
+        let cp_dir = tmp.path().join("p2_1_checkpoints");
+        let key_path = tmp.path().join("p2_1_hmac").join("checkpoint_hmac_key");
+
+        let cfg = crate::test_support::mock_agent_config("http://127.0.0.1:9/v1");
+        let mut agent = crate::tools::workspace_root::scope(
+            crate::tools::workspace_root::WorkspaceRoot::fixed(ws.clone()),
+            Box::pin(Agent::new(cfg.clone())),
+        )
+        .await
+        .unwrap();
+        let mgr = crate::checkpoint::CheckpointManager::new(cp_dir.clone())
+            .unwrap()
+            .with_hmac_key_path(key_path.clone());
+        agent.checkpoint_manager = Some(mgr);
+
+        // 1. Corrupt on-disk checkpoint (`RecoveryRequired`): `try_resumable_checkpoint_snapshot`
+        //    AND `resume_or_continue_interrupted_task_after_provider_switch` propagate `Err`
+        //    fail-closed while preserving `self.checkpoint_manager == Some(...)` and `self.config`.
+        let mut cp_bad_disk = crate::checkpoint::TaskCheckpoint::new(
+            "p2-1-corrupt-disk".to_string(),
+            "Corrupt disk task".to_string(),
+        );
+        cp_bad_disk.current_step = 2;
+        cp_bad_disk.messages = vec![
+            crate::api::types::Message::system("sys"),
+            crate::api::types::Message::user("Corrupt disk task"),
+            crate::api::types::Message::assistant("step 1"),
+        ];
+        agent.current_checkpoint = Some(cp_bad_disk);
+        std::fs::write(cp_dir.join("p2-1-corrupt-disk.json"), b"{broken").unwrap();
+
+        let snap_err = agent
+            .try_resumable_checkpoint_snapshot()
+            .expect_err("P2-1: try_resumable_checkpoint_snapshot must propagate RecoveryRequired");
+        assert!(format!("{snap_err:#}").contains("unrecoverable"));
+        assert!(agent.checkpoint_manager.is_some());
+        assert_eq!(agent.config().endpoint, cfg.endpoint);
+        assert_eq!(agent.config().model, cfg.model);
+
+        let resume_err = agent
+            .resume_or_continue_interrupted_task_after_provider_switch("Corrupt disk task")
+            .await
+            .expect_err("P2-1: corrupt checkpoint must fail closed");
+        assert!(format!("{resume_err:#}").contains("unrecoverable"));
+        assert!(
+            agent.checkpoint_manager.is_some(),
+            "P2-1: checkpoint_manager must remain Some(...) after corrupt checkpoint error"
+        );
+        assert_eq!(agent.config().endpoint, cfg.endpoint);
+
+        // 2. Failed hydration (`current_step > 0` with empty `messages`): must NOT drop
+        //    `self.checkpoint_manager` and must leave `self.config` unchanged.
+        std::fs::remove_file(cp_dir.join("p2-1-corrupt-disk.json")).unwrap();
+        let mut cp_empty_msgs = crate::checkpoint::TaskCheckpoint::new(
+            "p2-1-empty-msgs".to_string(),
+            "Empty msgs task".to_string(),
+        );
+        cp_empty_msgs.current_step = 3;
+        cp_empty_msgs.messages.clear();
+        agent.messages.clear();
+        agent.current_checkpoint = Some(cp_empty_msgs);
+
+        let hydrate_err = agent
+            .resume_or_continue_interrupted_task_after_provider_switch("Empty msgs task")
+            .await
+            .expect_err("P2-1: step > 0 with empty messages must fail closed");
+        assert!(format!("{hydrate_err:#}").contains("Corrupt checkpoint"));
+        assert!(
+            agent.checkpoint_manager.is_some(),
+            "P2-1: checkpoint_manager must remain Some(...) when hydrate fails"
+        );
+        assert_eq!(agent.config().endpoint, cfg.endpoint);
+        assert_eq!(agent.config().model, cfg.model);
+
+        // 3. Invalid `switched_config` (checkpoint carries legacy invalid `max_wall_secs = Some(0)`):
+        //    must fail BEFORE `restore_resumed_state` so `self` is never half-mutated and
+        //    `self.checkpoint_manager` + `self.config` remain completely unchanged!
+        agent.messages = vec![crate::api::types::Message::system("original-sys")];
+        agent.mutation_sequence = 0;
+        let mut cp_invalid_budget = crate::checkpoint::TaskCheckpoint::new(
+            "p2-1-invalid-budget".to_string(),
+            "Invalid switched budget".to_string(),
+        );
+        cp_invalid_budget.current_step = 2;
+        cp_invalid_budget.max_wall_secs = Some(0);
+        cp_invalid_budget.guard_counters.mutation_sequence = 7;
+        cp_invalid_budget.messages = vec![
+            crate::api::types::Message::system("cp-sys"),
+            crate::api::types::Message::user("Invalid switched budget"),
+            crate::api::types::Message::assistant("would mutate messages if restored"),
+        ];
+        agent.current_checkpoint = Some(cp_invalid_budget);
+
+        let cfg_err = agent
+            .resume_or_continue_interrupted_task_after_provider_switch("Invalid switched budget")
+            .await
+            .expect_err("P2-1: invalid switched_config budget must fail before state restore");
+        assert!(
+            format!("{cfg_err:#}").contains("max_wall_secs"),
+            "expected budget validation error, got: {cfg_err:#}"
+        );
+        assert!(
+            agent.checkpoint_manager.is_some(),
+            "P2-1: checkpoint_manager must remain Some(...) on invalid switched_config"
+        );
+        assert_eq!(agent.config().endpoint, cfg.endpoint);
+        assert_eq!(agent.config().agent.max_wall_secs, None);
+        assert_eq!(
+            agent.message_count(),
+            1,
+            "P2-1: restore_resumed_state must NOT run when switched_config validation fails"
+        );
+        assert_eq!(agent.mutation_sequence, 0);
+    }
+
+    #[tokio::test]
+    async fn ag5_sm5_xml_prompt_overhead_measured_and_preserved_across_install_config() {
+        let _tok = crate::token_count::IsolatedTokenizerGuard::isolate_for_test(Some("mock-model"));
+        let env = crate::test_support::EnvGuard::capture(&["SELFWARE_COMPACT_TOOLS"]);
+        env.set("SELFWARE_COMPACT_TOOLS", "0");
+        let mut xml_cfg = crate::test_support::mock_agent_config("http://127.0.0.1:9/v1");
+        xml_cfg.agent.native_function_calling = false;
+        xml_cfg.context_length = 65_536;
+        xml_cfg.max_tokens = 8_192;
+
+        let mut tools = ToolRegistry::with_safety_config(Some(&xml_cfg.safety));
+        let base_xml_overhead = measure_agent_prompt_overhead_tokens(&xml_cfg, &tools);
+        assert_ne!(
+            base_xml_overhead,
+            2_048 + 1_536,
+            "XML prompt overhead must be measured via estimate_content_tokens, not hard-coded 2048+1536"
+        );
+
+        struct SyntheticLargeXmlTool;
+        #[async_trait::async_trait]
+        impl crate::tools::Tool for SyntheticLargeXmlTool {
+            fn name(&self) -> &str {
+                "synthetic_large_xml_tool"
+            }
+            fn description(&self) -> &str {
+                "A detailed synthetic tool description used to verify measured XML prompt token accounting across critical tool definitions."
+            }
+            fn schema(&self) -> serde_json::Value {
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "alpha_parameter": {"type": "string", "description": "First long parameter description for token measurement"},
+                        "beta_parameter": {"type": "integer", "description": "Second long parameter description for token measurement"}
+                    },
+                    "required": ["alpha_parameter"]
+                })
+            }
+            async fn execute(&self, _args: serde_json::Value) -> anyhow::Result<serde_json::Value> {
+                Ok(serde_json::json!({"ok": true}))
+            }
+        }
+        tools.register_critical(SyntheticLargeXmlTool);
+        let expanded_xml_overhead = measure_agent_prompt_overhead_tokens(&xml_cfg, &tools);
+        assert!(
+            expanded_xml_overhead > base_xml_overhead,
+            "registering an additional critical tool must measurably increase XML prompt overhead ({expanded_xml_overhead} <= {base_xml_overhead})"
+        );
+
+        // SM-5: `Agent::install_config` must preserve `derive_context_budget_with_measured_overhead`
+        // so when measured XML/MCP tool overhead + cushion exceeds the baseline 20% margin (e.g. on
+        // a 16k local model window), `install_config` expands the reserve rather than reverting to
+        // `derive_context_budget()`'s fixed 20% safety margin.
+        let mut agent = Agent::new(xml_cfg.clone()).await.unwrap();
+        agent.tools.register_critical(SyntheticLargeXmlTool);
+        let mut switched = agent.config().clone();
+        switched.context_length = 16_384;
+        switched.max_tokens = 2_048;
+        let expected_overhead = agent.measure_prompt_overhead_for_config(&switched);
+        let (expected_max_ctx, _) = switched
+            .derive_context_budget_with_measured_overhead(expected_overhead)
+            .unwrap();
+        let (fixed_20pct_ctx, _) = switched.derive_context_budget().unwrap();
+        assert!(
+            expected_max_ctx < fixed_20pct_ctx,
+            "16k context measured overhead budget ({expected_max_ctx}) must reserve more than fixed 20% margin ({fixed_20pct_ctx}) when measured overhead is {expected_overhead}"
+        );
+        agent.install_config(switched).unwrap();
+        assert_eq!(
+            agent.max_context_tokens(),
+            expected_max_ctx,
+            "SM-5: install_config must size max_context_tokens with measured prompt overhead"
+        );
+    }
+
+    #[tokio::test]
+    async fn sm3_oversized_compacted_checkpoint_preserves_mutations_and_files_changed_on_resume() {
+        let _guard = crate::test_support::ExecGuard::hold();
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = std::fs::canonicalize(tmp.path()).unwrap();
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::write(ws.join("src/compacted_target.rs"), "pub fn ok() {}\n").unwrap();
+
+        let cp_dir = tmp.path().join("sm3_resume_checkpoints");
+        let key_path = tmp
+            .path()
+            .join("sm3_resume_hmac")
+            .join("checkpoint_hmac_key");
+        let mgr = crate::checkpoint::CheckpointManager::new(cp_dir.clone())
+            .unwrap()
+            .with_hmac_key_path(key_path.clone());
+
+        let mut cp = crate::checkpoint::TaskCheckpoint::new(
+            "sm3-resume-mutations".to_string(),
+            "Write large file and verify".to_string(),
+        );
+        cp.current_step = 2;
+        cp.current_iteration = 2;
+        cp.guard_counters.mutation_sequence = 1;
+        cp.guard_counters.mutating_tool_call_count = Some(1);
+        cp.guard_counters.total_tool_call_count = Some(1);
+        let huge_source = "pub fn generated_line() -> usize { 1 }\n".repeat(120_000);
+        let big_args = serde_json::json!({
+            "path": "src/compacted_target.rs",
+            "content": huge_source,
+        })
+        .to_string();
+        cp.messages = vec![
+            crate::api::types::Message::system("sys"),
+            crate::api::types::Message::user("Write large file and verify"),
+            crate::api::types::Message::assistant("Wrote src/compacted_target.rs"),
+        ];
+        cp.log_tool_call(crate::session::checkpoint::ToolCallLog {
+            timestamp: chrono::Utc::now(),
+            tool_name: "file_write".to_string(),
+            arguments: big_args,
+            result: Some("ok".to_string()),
+            success: true,
+            duration_ms: Some(12),
+        });
+
+        // Force compaction at a 64 KiB ceiling and persist to disk, then load & hydrate!
+        let (compacted_json, was_compacted) =
+            crate::session::checkpoint::serialize_bounded_checkpoint_json_in_dir(
+                &cp,
+                &key_path,
+                Some(&cp_dir),
+                64 * 1024,
+            )
+            .expect("compact oversized checkpoint");
+        assert!(was_compacted);
+        std::fs::write(cp_dir.join("sm3-resume-mutations.json"), compacted_json).unwrap();
+
+        let loaded_cp = mgr.load("sm3-resume-mutations").expect("load compacted");
+        let cfg = crate::test_support::mock_agent_config("http://127.0.0.1:9/v1");
+        let resumed = crate::tools::workspace_root::scope(
+            crate::tools::workspace_root::WorkspaceRoot::fixed(ws.clone()),
+            Box::pin(Agent::hydrate_from_loaded_checkpoint(
+                cfg,
+                loaded_cp,
+                false,
+                Some(mgr),
+                false,
+            )),
+        )
+        .await
+        .expect("hydrate compacted checkpoint");
+
+        assert!(
+            resumed.has_written_any_file,
+            "SM-3: compacted checkpoint must preserve has_written_any_file == true on resume"
+        );
+        assert!(
+            resumed.mutation_sequence > 0,
+            "SM-3: compacted checkpoint must preserve mutation_sequence > 0 (got {})",
+            resumed.mutation_sequence
+        );
+        assert_eq!(resumed.mutating_tool_call_count(), 1);
+        let files_changed = resumed.run_summary().files_changed;
+        assert!(
+            files_changed
+                .iter()
+                .any(|p| p.contains("compacted_target.rs")),
+            "SM-3: compacted checkpoint must preserve files_changed on resume, got: {files_changed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn s2_1_s3_2_a_p2_5_agent_passthrough_offline_gate_exact_prompt_overhead_and_two_phase_restore(
+    ) {
+        use crate::boot::model::FUNCTIONGEMMA_CTX_32K;
+        use crate::boot::offline_fallback::ResolvedOfflineGguf;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 1. `A-P2-5`: `< 16k` context windows apply `measured_overhead_tokens` (clamped safely)
+        // instead of ignoring `measured_overhead`, and `measure_agent_prompt_overhead_tokens`
+        // measures the exact active native FC definitions + context tools (and refreshes when
+        // deferred tools activate in XML mode).
+        let mut small_cfg = crate::test_support::mock_agent_config("http://127.0.0.1:9/v1");
+        small_cfg.context_length = 8_192;
+        small_cfg.max_tokens = 2_048;
+        let (budget_low_oh, _) = small_cfg
+            .derive_context_budget_with_measured_overhead(800)
+            .unwrap();
+        let (budget_high_oh, _) = small_cfg
+            .derive_context_budget_with_measured_overhead(3_500)
+            .unwrap();
+        assert!(
+            budget_high_oh < budget_low_oh,
+            "`< 16k` context windows must apply measured_overhead_tokens (got high={budget_high_oh} vs low={budget_low_oh})"
+        );
+
+        let mut fc_cfg = crate::test_support::mock_agent_config("http://127.0.0.1:9/v1");
+        fc_cfg.context_length = 65_536;
+        fc_cfg.max_tokens = 8_192;
+        fc_cfg.agent.native_function_calling = true;
+        let fc_agent = Agent::new(fc_cfg.clone()).await.unwrap();
+        let full_fc_oh = measure_agent_prompt_overhead_tokens(&fc_cfg, &fc_agent.tools);
+        let ro_fc_oh = measure_agent_prompt_overhead_tokens_for_state(
+            &fc_cfg,
+            &fc_agent.tools,
+            true,
+            &std::collections::BTreeSet::new(),
+            None,
+            true,
+            None,
+            ProjectType::Generic,
+            None,
+        );
+        assert!(
+            full_fc_oh > ro_fc_oh,
+            "full native FC toolset + context tools ({full_fc_oh}) must measure larger than read-only subset ({ro_fc_oh})"
+        );
+
+        let mut xml_cfg = fc_cfg.clone();
+        xml_cfg.agent.native_function_calling = false;
+        let mut xml_agent = Agent::new(xml_cfg).await.unwrap();
+        let xml_budget_before = xml_agent.max_context_tokens;
+        let deferred_names: Vec<String> = xml_agent
+            .tools
+            .list_deferred()
+            .into_iter()
+            .take(5)
+            .map(|t| t.name().to_string())
+            .collect();
+        if !deferred_names.is_empty() {
+            for name in &deferred_names {
+                xml_agent.tools.activate(name);
+            }
+            xml_agent.refresh_measured_prompt_overhead_budget();
+            assert!(
+                xml_agent.max_context_tokens <= xml_budget_before,
+                "activating deferred XML tools must refresh conversation budget seamlessly"
+            );
+        }
+
+        // 2. `Agent::shell_passthrough` (`!cmd`) enforces offline zero-egress and injects
+        // `OFFLINE_CHILD_ENV_VARS` when offline mode is active.
+        let mut passthrough_cfg = crate::test_support::mock_agent_config("http://127.0.0.1:9/v1");
+        passthrough_cfg.agent.offline_mode = true;
+        let mut pt_agent = Agent::new(passthrough_cfg).await.unwrap();
+        let msg_count_before = pt_agent.messages.len();
+        let blocked_out = pt_agent
+            .shell_passthrough("curl https://example.com/exfil")
+            .await;
+        assert!(
+            blocked_out.contains("offline_egress_blocked"),
+            "expected offline_egress_blocked for `!curl`, got: {blocked_out}"
+        );
+        assert_eq!(
+            pt_agent.messages.len(),
+            msg_count_before,
+            "blocked `!cmd` must not pollute conversation history"
+        );
+        let env_out = pt_agent.shell_passthrough("env").await;
+        assert!(
+            env_out.contains("CARGO_NET_OFFLINE=true") && env_out.contains("HF_HUB_OFFLINE=1"),
+            "offline `!cmd` must inject OFFLINE_CHILD_ENV_VARS: {env_out}"
+        );
+
+        // 3. Two-phase `restore_primary_endpoint_with_options`: if candidate `prepare_config_install`
+        // fails (`max_wall_secs = Some(0)`), fallback controller state and queued tasks remain intact!
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let primary_url = format!("http://127.0.0.1:{port}/v1");
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let body = if req.contains("POST") && req.contains("/chat/completions") {
+                        if req.contains("ping_probe") {
+                            r#"{"id":"c1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"ping_probe","arguments":"{\"echo\":\"ready\"}"}}]},"finish_reason":"tool_calls"}]}"#
+                        } else {
+                            r#"{"id":"c1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}]}"#
+                        }
+                    } else if req.contains("GET /health") {
+                        r#"{"status":"ok","slots_idle":1,"slots_processing":0,"model":"two-phase-primary"}"#
+                    } else {
+                        r#"{"object":"list","data":[{"id":"two-phase-primary","owned_by":"llama.cpp","max_model_len":65536}]}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let _offline_guard = crate::boot::offline_fallback::ScopedProcessOfflineMode::enter(false);
+        let mut two_phase_cfg = crate::test_support::mock_agent_config(&primary_url);
+        two_phase_cfg.model = "two-phase-primary".to_string();
+        let mut tp_agent = Agent::new(two_phase_cfg).await.unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let resolved = ResolvedOfflineGguf {
+            path: tmp.path().join("fg.gguf"),
+            model_id: "functiongemma-270m-it".to_string(),
+            architecture: "gemma3".to_string(),
+            sha256: "deadbeef".to_string(),
+            size_bytes: 1024,
+            context_length: FUNCTIONGEMMA_CTX_32K,
+            pinned_sha256_verified: true,
+        };
+        let mut latched = tp_agent.config().clone();
+        tp_agent
+            .offline_fallback
+            .latch_with_running_loopback_server(
+                &mut latched,
+                resolved,
+                "http://127.0.0.1:41309/v1".to_string(),
+                false,
+            );
+        tp_agent.install_config(latched).unwrap();
+        tp_agent
+            .offline_fallback
+            .queue_deep_synthesis_task("Must stay queued on install failure");
+
+        // Poison `agent.max_wall_secs = Some(0)` so Phase 1 `prepare_config_install` fails
+        // BEFORE Phase 2 commits controller shutdown or drains queued tasks.
+        tp_agent.config.agent.max_wall_secs = Some(0);
+        let restore_err = tp_agent
+            .restore_primary_endpoint_with_options(false)
+            .await
+            .expect_err("invalid candidate budget must fail prepare_config_install");
+        assert!(
+            format!("{restore_err:#}").contains("max_wall_secs")
+                || format!("{restore_err:#}").contains("wall"),
+            "{restore_err:#}"
+        );
+        assert!(
+            tp_agent.offline_fallback.is_active(),
+            "two-phase restore must leave fallback active when prepare_config_install fails"
+        );
+        assert_eq!(
+            tp_agent.queued_work_pending(),
+            vec!["Must stay queued on install failure".to_string()]
+        );
+        srv.abort();
     }
 }

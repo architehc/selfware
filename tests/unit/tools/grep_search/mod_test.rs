@@ -1047,3 +1047,246 @@ async fn hardlinked_env_and_hardlinked_nonmatching_files_mark_grep_incomplete_un
         "{single_resp}"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_ripgrep_timeout_and_cancel_kill_and_reap_entire_child_process_group() {
+    use std::os::unix::fs::PermissionsExt;
+
+    fn pid_is_dead(pid: i32) -> bool {
+        if pid <= 1 {
+            return false;
+        }
+        // SAFETY: `kill(pid, 0)` performs a kernel existence check without sending a signal.
+        let rc = unsafe { libc::kill(pid, 0) };
+        rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    }
+
+    let dir = TempDir::new().unwrap();
+    let search_dir = dir.path().join("corpus");
+    fs::create_dir_all(&search_dir).unwrap();
+    fs::write(search_dir.join("a.txt"), "needle\n").unwrap();
+
+    // 1. Timeout path: helper spawns a background child in the same process group and blocks.
+    let pids_file = dir.path().join("timeout_pids.txt");
+    let pids_tmp = dir.path().join("timeout_pids.tmp");
+    let script_path = dir.path().join("slow_rg_pg.sh");
+    fs::write(
+        &script_path,
+        format!(
+            "#!/bin/sh\nsleep 60 </dev/null >/dev/null 2>&1 &\nchild=$!\nprintf '%s\\n%s\\n' \"$$\" \"$child\" > '{}'\nmv '{}' '{}'\nwait\n",
+            pids_tmp.display(),
+            pids_tmp.display(),
+            pids_file.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut tool = GrepSearch::with_safety_config(permissive_safety_config());
+    tool.rg_program_override = Some(script_path.clone());
+    tool.timeout_override = Some(Duration::from_millis(250));
+
+    let err = tool
+        .execute(serde_json::json!({
+            "pattern": "needle",
+            "path": search_dir.to_str().unwrap()
+        }))
+        .await
+        .expect_err("slow ripgrep process group must time out");
+    assert!(
+        err.to_string().contains("timed out"),
+        "expected timeout error without falling back to builtin grep, got: {err}"
+    );
+
+    let pids_raw = fs::read_to_string(&pids_file).expect("helper must record leader & child PIDs");
+    let pids: Vec<i32> = pids_raw
+        .lines()
+        .filter_map(|l| l.trim().parse::<i32>().ok())
+        .collect();
+    assert_eq!(
+        pids.len(),
+        2,
+        "expected leader + grandchild PIDs, got {pids_raw:?}"
+    );
+    let (leader_pid, grandchild_pid) = (pids[0], pids[1]);
+
+    assert!(
+        crate::tools::process_guard::verify_process_group_empty_bounded(
+            leader_pid as u32,
+            Duration::from_millis(300),
+        )
+        .is_verified_empty(),
+        "process group {leader_pid} still had survivors after timeout return"
+    );
+    assert!(
+        pid_is_dead(leader_pid),
+        "leader PID {leader_pid} remained alive/unreaped after grep_search timeout"
+    );
+    assert!(
+        pid_is_dead(grandchild_pid),
+        "grandchild PID {grandchild_pid} remained alive after grep_search timeout"
+    );
+
+    // 2. Outer future cancellation/drop path: dropping `tool.execute(...)` kills & reaps the group.
+    let drop_pids_file = dir.path().join("drop_pids.txt");
+    let drop_pids_tmp = dir.path().join("drop_pids.tmp");
+    let drop_script = dir.path().join("drop_rg_pg.sh");
+    fs::write(
+        &drop_script,
+        format!(
+            "#!/bin/sh\nsleep 60 </dev/null >/dev/null 2>&1 &\nchild=$!\nprintf '%s\\n%s\\n' \"$$\" \"$child\" > '{}'\nmv '{}' '{}'\nwait\n",
+            drop_pids_tmp.display(),
+            drop_pids_tmp.display(),
+            drop_pids_file.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&drop_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut drop_tool = GrepSearch::with_safety_config(permissive_safety_config());
+    drop_tool.rg_program_override = Some(drop_script);
+    drop_tool.timeout_override = Some(Duration::from_secs(15));
+
+    let outer = tokio::time::timeout(
+        Duration::from_millis(250),
+        drop_tool.execute(serde_json::json!({
+            "pattern": "needle",
+            "path": search_dir.to_str().unwrap()
+        })),
+    )
+    .await;
+    assert!(outer.is_err(), "outer timeout should drop execute() future");
+
+    let drop_raw = fs::read_to_string(&drop_pids_file).expect("drop helper recorded PIDs");
+    let drop_pids: Vec<i32> = drop_raw
+        .lines()
+        .filter_map(|l| l.trim().parse::<i32>().ok())
+        .collect();
+    assert_eq!(drop_pids.len(), 2);
+    assert!(
+        crate::tools::process_guard::verify_process_group_empty_bounded(
+            drop_pids[0] as u32,
+            Duration::from_millis(500),
+        )
+        .is_verified_empty(),
+        "process group {} survived future drop cancellation",
+        drop_pids[0]
+    );
+    assert!(pid_is_dead(drop_pids[0]));
+    assert!(pid_is_dead(drop_pids[1]));
+}
+
+#[tokio::test]
+async fn test_ripgrep_large_output_byte_cap_kills_process_group_and_sets_truncated_metadata() {
+    let dir = TempDir::new().unwrap();
+    let target_file = dir.path().join("dense.txt");
+    let mut content = String::with_capacity(20_000 * 110);
+    let line_str = format!("cap_stream_needle_{}\n", "x".repeat(80));
+    for _ in 0..20_000 {
+        content.push_str(&line_str);
+    }
+    fs::write(&target_file, &content).unwrap();
+
+    // 1. Real `rg` (when available) exceeding the 4 MiB default cap across 2 files (~8 MiB JSON).
+    if rg_available() {
+        let second_file = dir.path().join("dense2.txt");
+        fs::write(&second_file, &content).unwrap();
+
+        let tool = GrepSearch::with_safety_config(permissive_safety_config());
+        let res = tool
+            .execute(serde_json::json!({
+                "pattern": "cap_stream_needle_",
+                "path": dir.path().to_str().unwrap(),
+                "max_matches": 100_000,
+                "context_lines": 0
+            }))
+            .await
+            .expect("capped ripgrep search must return truncated prefix cleanly");
+
+        assert!(
+            res["count"].as_u64().unwrap_or(0) > 0,
+            "expected verified matches from captured prefix: {res}"
+        );
+        assert_eq!(res["output_capped"], true, "{res}");
+        assert_eq!(res["incomplete_corpus"], true, "{res}");
+        assert_eq!(res["truncated"], true, "{res}");
+        assert_eq!(res["pagination"]["incomplete_corpus"], true, "{res}");
+        assert!(res["walk_errors"].as_u64().unwrap_or(0) >= 1, "{res}");
+        assert!(
+            res["first_walk_error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("stream cap"),
+            "{res}"
+        );
+    }
+
+    // 2. Unix process-group liveness on output-cap overflow: helper spawns a background child
+    // and floods valid `rg --json` match lines past `max_output_bytes_override`; verify child dies.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let cap_dir = TempDir::new().unwrap();
+        let corpus_file = cap_dir.path().join("hit.txt");
+        let mut small_corpus = String::new();
+        for _ in 0..500 {
+            small_corpus.push_str("flood_match_line\n");
+        }
+        fs::write(&corpus_file, &small_corpus).unwrap();
+
+        let pid_marker = cap_dir.path().join("cap_child_pid.txt");
+        let flood_script = cap_dir.path().join("flood_rg.sh");
+        let escaped_file = corpus_file.to_str().unwrap();
+        fs::write(
+            &flood_script,
+            format!(
+                "#!/bin/sh\nsleep 60 </dev/null >/dev/null 2>&1 &\nprintf '%s\\n' \"$!\" > '{}'\ni=1\nwhile [ \"$i\" -le 500 ]; do\n  printf '{{\"type\":\"match\",\"data\":{{\"path\":{{\"text\":\"{}\"}},\"lines\":{{\"text\":\"flood_match_line\\\\n\"}},\"line_number\":%d,\"submatches\":[{{\"start\":0,\"end\":16}}]}}}}\\n' \"$i\"\n  i=$((i + 1))\ndone\nwait\n",
+                pid_marker.display(),
+                escaped_file
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&flood_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut cap_tool = GrepSearch::with_safety_config(permissive_safety_config());
+        cap_tool.rg_program_override = Some(flood_script);
+        cap_tool.max_output_bytes_override = Some(8 * 1024);
+
+        let cap_res = cap_tool
+            .execute(serde_json::json!({
+                "pattern": "flood_match_line",
+                "path": cap_dir.path().to_str().unwrap(),
+                "max_matches": 10_000,
+                "context_lines": 0
+            }))
+            .await
+            .expect("flood_rg output cap must succeed with truncated metadata");
+
+        assert_eq!(cap_res["output_capped"], true, "{cap_res}");
+        assert_eq!(cap_res["incomplete_corpus"], true, "{cap_res}");
+        assert_eq!(cap_res["truncated"], true, "{cap_res}");
+        assert!(cap_res["count"].as_u64().unwrap_or(0) > 0, "{cap_res}");
+
+        let bg_pid: i32 = fs::read_to_string(&pid_marker)
+            .expect("cap child pid recorded")
+            .trim()
+            .parse()
+            .expect("valid pid");
+        let deadline = std::time::Instant::now() + Duration::from_millis(300);
+        let mut dead = false;
+        while std::time::Instant::now() < deadline {
+            let rc = unsafe { libc::kill(bg_pid, 0) };
+            if rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                dead = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            dead,
+            "background child PID {bg_pid} survived ripgrep output-cap termination"
+        );
+    }
+}

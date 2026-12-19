@@ -1,8 +1,19 @@
 import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as path from 'path';
-import { ContextManager, type CodeGraph } from './contextManager';
+import {
+    ContextManager,
+    parseAndValidateCodeGraph,
+    type ActionType,
+    type CodeGraph,
+} from './contextManager';
 import { buildCsp, makeNonce, serializeForHtmlScript } from './htmlSafe';
+import {
+    buildSelfwareActionPrompt,
+    buildSelfwareGraphArgs,
+    buildSelfwareRunArgs,
+    executeValidatedSelfwareBinary,
+} from './selfwareRunner';
 import { getWebviewContent } from './webview';
 
 const MAX_CODEGRAPH_BYTES = 32 * 1024 * 1024;
@@ -11,9 +22,12 @@ const MAX_BINARY_SYMLINK_HOPS = 40;
 let contextManager: ContextManager;
 let codeMapPanel: vscode.WebviewPanel | undefined;
 let codeMapProvider: CodeMapViewProvider | undefined;
+let outputChannel: vscode.OutputChannel | undefined;
 
 export function activate(context: vscode.ExtensionContext) {
     contextManager = new ContextManager(1_000_000);
+    outputChannel = vscode.window.createOutputChannel('Selfware');
+    context.subscriptions.push(outputChannel);
 
     // Register sidebar webview view provider for `selfware.codeMap`
     codeMapProvider = new CodeMapViewProvider(context.subscriptions);
@@ -34,6 +48,9 @@ export function activate(context: vscode.ExtensionContext) {
             if (event.affectsConfiguration('selfware')) {
                 validateConfiguredBinarySettings();
             }
+        }),
+        vscode.workspace.onDidChangeWorkspaceFolders(() => {
+            validateConfiguredBinarySettings();
         })
     );
 
@@ -161,11 +178,37 @@ function isStrictPlatformAbsolute(rawPath: string): boolean {
     return rawPath.startsWith('/');
 }
 
+function isAllowedSelfwareBinaryLeaf(candidatePath: string): boolean {
+    const leaf = path.basename(candidatePath);
+    return leaf === 'selfware' || leaf.toLowerCase() === 'selfware.exe';
+}
+
+function hasWorkspaceScopedOverride<T>(
+    inspected:
+        | {
+              workspaceValue?: T;
+              workspaceFolderValue?: T;
+              workspaceLanguageValue?: T;
+              workspaceFolderLanguageValue?: T;
+          }
+        | undefined
+): boolean {
+    if (!inspected) {
+        return false;
+    }
+    return (
+        inspected.workspaceValue !== undefined ||
+        inspected.workspaceFolderValue !== undefined ||
+        inspected.workspaceLanguageValue !== undefined ||
+        inspected.workspaceFolderLanguageValue !== undefined
+    );
+}
+
 /**
  * Validate and canonicalize an external `selfware` binary path against one or more opened
  * workspace roots. Rejects bare names, relative paths, `.` / `..` segments, missing or
- * non-file targets, broken symlinks, and any path (or intermediate symlink hop) that
- * resolves inside or equal to an opened workspace root.
+ * non-file targets, non-`selfware` executable leaves, broken symlinks, and any path (or
+ * intermediate symlink hop) that resolves inside or equal to an opened workspace root.
  */
 export function resolveTrustedExternalBinary(
     workspaceRootOrRoots: string | readonly string[],
@@ -181,7 +224,11 @@ export function resolveTrustedExternalBinary(
         ) {
             return null;
         }
-        if (!isStrictPlatformAbsolute(candidateBinaryPath) || hasRawDotSegments(candidateBinaryPath)) {
+        if (
+            !isStrictPlatformAbsolute(candidateBinaryPath) ||
+            hasRawDotSegments(candidateBinaryPath) ||
+            !isAllowedSelfwareBinaryLeaf(candidateBinaryPath)
+        ) {
             return null;
         }
 
@@ -258,7 +305,7 @@ export function resolveTrustedExternalBinary(
 
         const candidateReal = fs.realpathSync(rawCandidate);
         const targetStat = fs.statSync(candidateReal);
-        if (!targetStat.isFile()) {
+        if (!targetStat.isFile() || !isAllowedSelfwareBinaryLeaf(candidateReal)) {
             return null;
         }
         if (forbiddenRoots.some(root => isPathInsideOrEqual(candidateReal, root))) {
@@ -273,32 +320,45 @@ export function resolveTrustedExternalBinary(
 
 /**
  * Resolve a user-configured `selfware.binaryPath` while refusing `.vscode/settings.json`
- * workspace/folder overrides, workspace self-authorization (`allowWorktreeBinary`),
- * relative binary paths, or symlinks resolving inside any opened workspace folder.
+ * workspace/folder overrides (including multi-root per-folder settings), workspace
+ * self-authorization (`allowWorktreeBinary`), relative binary paths, or symlinks resolving
+ * inside any opened workspace folder.
  */
 export function resolveConfiguredSelfwareBinary(): string | null {
     const config = vscode.workspace.getConfiguration('selfware');
-    const allowInspect = config.inspect<boolean>('allowWorktreeBinary');
-    if (
-        allowInspect &&
-        (allowInspect.workspaceValue !== undefined ||
-            allowInspect.workspaceFolderValue !== undefined ||
-            allowInspect.globalValue === true)
-    ) {
-        vscode.window.showErrorMessage(
-            'Refusing selfware.allowWorktreeBinary: workspace settings cannot self-authorize worktree binaries.'
-        );
-        return null;
+    const workspaceFolders = vscode.workspace.workspaceFolders;
+    const scopedConfigs: vscode.WorkspaceConfiguration[] = [config];
+    if (workspaceFolders) {
+        for (const folder of workspaceFolders) {
+            scopedConfigs.push(vscode.workspace.getConfiguration('selfware', folder.uri));
+        }
+    }
+
+    for (const cfg of scopedConfigs) {
+        const allowInspect = cfg.inspect<boolean>('allowWorktreeBinary');
+        if (
+            allowInspect &&
+            (hasWorkspaceScopedOverride(allowInspect) || allowInspect.globalValue === true)
+        ) {
+            vscode.window.showErrorMessage(
+                'Refusing selfware.allowWorktreeBinary: workspace settings cannot self-authorize worktree binaries.'
+            );
+            return null;
+        }
+    }
+
+    for (const cfg of scopedConfigs) {
+        const binInspect = cfg.inspect<string>('binaryPath');
+        if (hasWorkspaceScopedOverride(binInspect)) {
+            vscode.window.showErrorMessage(
+                'Refusing workspace-configured selfware.binaryPath: configure an absolute binaryPath outside the workspace in User settings only.'
+            );
+            return null;
+        }
     }
 
     const binInspect = config.inspect<string>('binaryPath');
     if (!binInspect) {
-        return null;
-    }
-    if (binInspect.workspaceValue !== undefined || binInspect.workspaceFolderValue !== undefined) {
-        vscode.window.showErrorMessage(
-            'Refusing workspace-configured selfware.binaryPath: configure an absolute binaryPath outside the workspace in User settings only.'
-        );
         return null;
     }
 
@@ -307,17 +367,20 @@ export function resolveConfiguredSelfwareBinary(): string | null {
         return null;
     }
 
-    const workspaceFolders = vscode.workspace.workspaceFolders;
     if (!workspaceFolders || workspaceFolders.length === 0) {
-        if (!isStrictPlatformAbsolute(globalBinary) || hasRawDotSegments(globalBinary)) {
+        if (
+            !isStrictPlatformAbsolute(globalBinary) ||
+            hasRawDotSegments(globalBinary) ||
+            !isAllowedSelfwareBinaryLeaf(globalBinary)
+        ) {
             vscode.window.showErrorMessage(
-                `Refusing untrusted selfware.binaryPath "${globalBinary}": expected a canonical absolute path.`
+                `Refusing untrusted selfware.binaryPath "${globalBinary}": expected a canonical absolute selfware binary path.`
             );
             return null;
         }
         try {
             const real = fs.realpathSync(globalBinary);
-            return fs.statSync(real).isFile() ? real : null;
+            return fs.statSync(real).isFile() && isAllowedSelfwareBinaryLeaf(real) ? real : null;
         } catch {
             vscode.window.showErrorMessage(
                 `Refusing selfware.binaryPath "${globalBinary}": binary could not be verified.`
@@ -330,14 +393,118 @@ export function resolveConfiguredSelfwareBinary(): string | null {
     const verified = resolveTrustedExternalBinary(roots, globalBinary);
     if (!verified) {
         vscode.window.showErrorMessage(
-            `Refusing untrusted selfware.binaryPath "${globalBinary}": binary must be an absolute file outside all opened workspace folders.`
+            `Refusing untrusted selfware.binaryPath "${globalBinary}": binary must be an absolute selfware executable outside all opened workspace folders.`
         );
     }
     return verified;
 }
 
-function validateConfiguredBinarySettings(): void {
-    resolveConfiguredSelfwareBinary();
+function validateConfiguredBinarySettings(): string | null {
+    return resolveConfiguredSelfwareBinary();
+}
+
+function getPrimaryWorkspaceRoot(): string | null {
+    const workspaceFolders = vscode.workspace.workspaceFolders;
+    if (!workspaceFolders || workspaceFolders.length === 0) {
+        return null;
+    }
+    return workspaceFolders[0].uri.fsPath;
+}
+
+function getSelfwareOutputChannel(): vscode.OutputChannel {
+    if (!outputChannel) {
+        outputChannel = vscode.window.createOutputChannel('Selfware');
+    }
+    return outputChannel;
+}
+
+async function refreshWorkspaceGraph(): Promise<void> {
+    const rootPath = getPrimaryWorkspaceRoot();
+    if (!rootPath) {
+        return;
+    }
+    const binaryPath = resolveConfiguredSelfwareBinary();
+    if (binaryPath) {
+        const channel = getSelfwareOutputChannel();
+        try {
+            const args = buildSelfwareGraphArgs(rootPath);
+            channel.appendLine(`$ ${binaryPath} ${args.join(' ')}`);
+            const { stdout, stderr } = await executeValidatedSelfwareBinary(binaryPath, args, {
+                cwd: rootPath,
+            });
+            if (stderr.trim().length > 0) {
+                channel.appendLine(stderr.trim());
+            }
+            if (stdout.trim().length > 0) {
+                const graph = parseAndValidateCodeGraph(JSON.parse(stdout));
+                contextManager.setGraph(graph);
+                updateWebview();
+                vscode.window.showInformationMessage(
+                    `Code map refreshed via selfware: ${graph.nodes.length} nodes, ${graph.edges.length} edges`
+                );
+                return;
+            }
+        } catch (err) {
+            channel.appendLine(`Graph refresh via selfware binary failed: ${err}`);
+        }
+    }
+    loadWorkspaceGraph();
+    updateWebview();
+}
+
+async function invokeSelfwareAction(
+    action: ActionType | 'build_new_named',
+    target: { label: string; id?: string; kind?: string; path?: string }
+): Promise<void> {
+    const rootPath = getPrimaryWorkspaceRoot();
+    if (!rootPath) {
+        vscode.window.showWarningMessage('Open a workspace folder before running Selfware actions.');
+        return;
+    }
+    const binaryPath = resolveConfiguredSelfwareBinary();
+    if (!binaryPath) {
+        vscode.window.showWarningMessage(
+            'Configure an absolute trusted external "selfware.binaryPath" in VS Code User Settings to run Selfware commands.'
+        );
+        return;
+    }
+
+    const prompt = buildSelfwareActionPrompt(action, target, contextManager.getContextNodes());
+    const args = buildSelfwareRunArgs(rootPath, prompt);
+    const channel = getSelfwareOutputChannel();
+    channel.appendLine(`$ ${binaryPath} ${args.join(' ')}`);
+    channel.show(true);
+
+    try {
+        const result = await vscode.window.withProgress(
+            {
+                location: vscode.ProgressLocation.Notification,
+                title: `Selfware: ${action} on ${target.label}`,
+                cancellable: false,
+            },
+            () =>
+                executeValidatedSelfwareBinary(binaryPath, args, {
+                    cwd: rootPath,
+                })
+        );
+        if (result.stdout.trim().length > 0) {
+            channel.appendLine(result.stdout.trim());
+        }
+        if (result.stderr.trim().length > 0) {
+            channel.appendLine(result.stderr.trim());
+        }
+        if (
+            action === 'alter' ||
+            action === 'build_new' ||
+            action === 'build_new_named' ||
+            action === 'ship'
+        ) {
+            await refreshWorkspaceGraph();
+        }
+    } catch (err) {
+        channel.appendLine(`Selfware command failed: ${err}`);
+        vscode.window.showErrorMessage(`Selfware "${action}" failed: ${err}`);
+    }
 }
 
 function loadWorkspaceGraph(): void {
@@ -365,11 +532,8 @@ function loadGraphFromWorkspace(workspaceRoot: string, candidatePath: string): v
             return;
         }
         const raw = fs.readFileSync(safePath, 'utf-8');
-        const parsed = JSON.parse(raw);
-        if (!parsed || !Array.isArray(parsed.nodes) || !Array.isArray(parsed.edges)) {
-            throw new Error('codegraph.json must contain "nodes" and "edges" arrays');
-        }
-        const graph: CodeGraph = parsed;
+        const parsed: unknown = JSON.parse(raw);
+        const graph: CodeGraph = parseAndValidateCodeGraph(parsed);
         contextManager.setGraph(graph);
         vscode.window.showInformationMessage(
             `Code map loaded: ${graph.nodes.length} nodes, ${graph.edges.length} edges`
@@ -428,8 +592,7 @@ function handleIncomingWebviewMessage(message: { type?: string; action?: string;
     if (message.type === 'action' && typeof message.action === 'string' && typeof message.nodeId === 'string') {
         handleWebviewAction(message.action, message.nodeId);
     } else if (message.type === 'refresh') {
-        loadWorkspaceGraph();
-        updateWebview();
+        void refreshWorkspaceGraph();
     }
 }
 
@@ -492,9 +655,7 @@ function handleWebviewAction(action: string, nodeId: string): void {
         case 'git_diff': {
             const node = contextManager.findNode(nodeId);
             if (node) {
-                vscode.window.showInformationMessage(
-                    `Action "${action}" on ${node.label} (${node.tokens} tokens) -- integrate with agent loop.`
-                );
+                void invokeSelfwareAction(action, node);
             }
             break;
         }
@@ -649,10 +810,11 @@ async function buildNewPrompt(): Promise<void> {
         prompt: 'Name for the new component',
         placeHolder: 'my_new_module',
     });
-    if (name) {
-        vscode.window.showInformationMessage(
-            `Build new component "${name}" -- integrate with agent loop.`
-        );
+    if (name && name.trim().length > 0) {
+        await invokeSelfwareAction('build_new_named', {
+            label: name.trim(),
+            kind: 'module',
+        });
     }
 }
 

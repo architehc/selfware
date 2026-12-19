@@ -291,7 +291,12 @@ impl DifficultPqKeypair {
         let sk = MlDsaSigningKey::<MlDsa65>::from_seed(&dsa_seed);
         let vk_encoded = sk.verifying_key().encode();
         let verifying_key_bytes = vk_encoded.as_slice().to_vec();
-        debug_assert_eq!(verifying_key_bytes.len(), ML_DSA_65_VK_BYTES);
+        if verifying_key_bytes.len() != ML_DSA_65_VK_BYTES {
+            return Err(PqProofError::InvalidKeyLength {
+                actual: verifying_key_bytes.len(),
+                expected: ML_DSA_65_VK_BYTES,
+            });
+        }
         let verifying_key_sha256 = sha256_bytes(&verifying_key_bytes);
         let verifying_key_fingerprint_bech32m =
             encode_verifying_key_fingerprint_bech32m(&verifying_key_sha256);
@@ -1112,7 +1117,7 @@ pub fn build_canonical_swpq_proof_statement(
 ) -> [u8; 142] {
     let mut stmt = [0u8; 142];
     let domain = SWPQ_PROOF_V1_DOMAIN.as_bytes();
-    debug_assert_eq!(domain.len(), 22);
+    assert_eq!(domain.len(), 22, "SWPQ_PROOF_V1_DOMAIN must be 22 bytes");
     stmt[0..22].copy_from_slice(domain);
     stmt[22..54].copy_from_slice(merkle_root);
     stmt[54..86].copy_from_slice(challenge_nonce);
@@ -1344,7 +1349,12 @@ pub fn issue_public_pq_proof(
         .map_err(|_| PqProofError::SignatureVerificationFailed)?;
     let sig_encoded = sig.encode();
     let signature_bytes = sig_encoded.as_slice().to_vec();
-    debug_assert_eq!(signature_bytes.len(), ML_DSA_65_SIG_BYTES);
+    if signature_bytes.len() != ML_DSA_65_SIG_BYTES {
+        return Err(PqProofError::InvalidSignatureLength {
+            actual: signature_bytes.len(),
+            expected: ML_DSA_65_SIG_BYTES,
+        });
+    }
 
     let mut disclosed_leaves = Vec::with_capacity(disclose_indices.len());
     for &idx in disclose_indices {

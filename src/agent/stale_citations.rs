@@ -187,10 +187,20 @@ impl super::Agent {
             return;
         }
         let root = self.tools.workspace_root();
-        let mut paths: Vec<PathBuf> = written_paths_for_tool_call(name, args)
-            .into_iter()
-            .map(|p| root.anchor_path(&p))
-            .collect();
+        let mut paths: Vec<PathBuf> = if name == "patch_apply" {
+            crate::tools::patch_apply::extract_authoritative_patch_rel_targets(args)
+                .map(|rels| {
+                    rels.into_iter()
+                        .map(|rel| root.anchor_path(std::path::Path::new(&rel)))
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            written_paths_for_tool_call(name, args)
+                .into_iter()
+                .map(|p| root.anchor_path(&p))
+                .collect()
+        };
         if paths.is_empty() || tool_call_is_opaque_mutation(name, args) {
             paths.extend(self.deliverable_cited_files());
         }
@@ -270,3 +280,41 @@ impl super::Agent {
 #[cfg(test)]
 #[path = "../../tests/unit/agent/stale_citations/stale_citations_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod p0_f_stale_citations_patch_apply_tests {
+    #[tokio::test]
+    async fn stale_citations_before_mutation_uses_authoritative_patch_apply_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = std::fs::canonicalize(dir.path()).unwrap();
+        let target_a = ws.join("renamed_src.rs");
+        let target_b = ws.join("stamped_src.rs");
+        std::fs::write(&target_a, "fn one() {}\nfn two() {}\n").unwrap();
+        std::fs::write(&target_b, "fn three() {}\n").unwrap();
+
+        let mut cfg = crate::test_support::mock_agent_config("http://127.0.0.1:9/v1");
+        cfg.safety.allowed_paths = vec![format!("{}/**", ws.display())];
+        let ws_root = crate::tools::workspace_root::WorkspaceRoot::fixed(ws.clone());
+        let mut agent =
+            crate::tools::workspace_root::scope(ws_root.clone(), super::super::Agent::new(cfg))
+                .await
+                .unwrap();
+
+        let diff = concat!(
+            "diff --git a/renamed_src.rs b/moved_dst.rs\n",
+            "similarity index 100%\n",
+            "rename from renamed_src.rs\n",
+            "rename to moved_dst.rs\n",
+            "--- a/stamped_src.rs 2026-01-01 00:00:00 +0000\n",
+            "+++ b/stamped_src.rs 2026-01-01 00:00:01 +0000\n",
+            "@@ -1 +1 @@\n",
+            "-fn three() {}\n",
+            "+fn three_updated() {}\n",
+        );
+        agent.stale_citations_before_mutation("patch_apply", &serde_json::json!({ "diff": diff }));
+        assert!(
+            agent.stale_citations.is_tracking(),
+            "stale_citations_before_mutation must record authoritative patch_apply targets"
+        );
+    }
+}

@@ -8,6 +8,7 @@ fn task(prompt: usize, completion: usize) -> TaskUsage {
         cost_usd: None,
         cost_complete: true,
         unmetered_attempts: 1,
+        token_accounting_complete: true,
     }
 }
 
@@ -566,6 +567,7 @@ fn missing_provider_total_tokens_marks_session_usage_incomplete_and_never_fabric
         cost_usd: None,
         cost_complete: false,
         unmetered_attempts: 1,
+        token_accounting_complete: false,
     };
     let partial_session = SessionUsage::default().with_task(&partial_task);
     assert_eq!(partial_session.tasks, 1);
@@ -604,6 +606,7 @@ fn missing_provider_total_tokens_marks_session_usage_incomplete_and_never_fabric
         cost_usd: None,
         cost_complete: false,
         unmetered_attempts: 1,
+        token_accounting_complete: true,
     };
     let mut missing_total_attempt =
         completed_attempt_with_cache("deepseek-v4.1-flash", 1_200, None, 300);
@@ -626,6 +629,215 @@ fn missing_provider_total_tokens_marks_session_usage_incomplete_and_never_fabric
         !from_attempt.usage_complete,
         "derived budget total without provider-reported total_tokens must keep usage_complete=false"
     );
+    assert!(
+        !from_attempt.has_estimated_fallback,
+        "unreported wire total_tokens must remain distinct from tokenizer fallback estimates"
+    );
     let attempt_lines = from_attempt.render_cost_lines(1_500).join("\n");
     assert!(!attempt_lines.contains("all model calls, measured"));
+    assert!(
+        attempt_lines.contains("partial provider token accounting"),
+        "{attempt_lines}"
+    );
+    let attempt_quit = from_attempt.render_quit_line(1_500).unwrap();
+    assert!(
+        attempt_quit.contains("partial provider token accounting — total_tokens unreported"),
+        "{attempt_quit}"
+    );
+
+    // 3. Prior task's `usage_complete == false` persists across subsequent complete tasks.
+    let complete_task = TaskUsage {
+        prompt_tokens: 1_000,
+        completion_tokens: 200,
+        total_tokens: 1_200,
+        cost_usd: Some(0.0),
+        cost_complete: true,
+        unmetered_attempts: 0,
+        token_accounting_complete: true,
+    };
+    let complete_attempt =
+        completed_attempt_with_cache("deepseek/deepseek-v4.1-flash", 1_000, Some(400), 200);
+    let multi_task_session = from_attempt.with_task_and_attempts(
+        &complete_task,
+        &[complete_attempt],
+        false,
+        "https://openrouter.ai/api/v1",
+    );
+    assert_eq!(multi_task_session.tasks, 2);
+    assert!(
+        !multi_task_session.usage_complete,
+        "prior task's unreported wire total_tokens must keep cumulative session usage_complete=false"
+    );
+}
+
+#[test]
+fn multi_task_model_switch_never_retroactively_reprices_earlier_tokens_at_opus_rates() {
+    // 1. Task 1 on an Unpriced local model (even with explicit $0.00 provider cost!)
+    //    followed by `/model anthropic/claude-opus-4` on Task 2 MUST downgrade cumulative
+    //    session OpenRouter savings to `None` and session `PricingProvenance` to `Unpriced`.
+    let local_task = TaskUsage {
+        prompt_tokens: 200_000,
+        completion_tokens: 10_000,
+        total_tokens: 210_000,
+        cost_usd: Some(0.0),
+        cost_complete: true,
+        unmetered_attempts: 0,
+        token_accounting_complete: true,
+    };
+    let local_attempt =
+        completed_attempt_with_cache("local-qwen-gguf-7b", 200_000, Some(100_000), 10_000);
+    let opus_task = TaskUsage {
+        prompt_tokens: 10_000,
+        completion_tokens: 1_000,
+        total_tokens: 11_000,
+        cost_usd: Some(0.0),
+        cost_complete: true,
+        unmetered_attempts: 0,
+        token_accounting_complete: true,
+    };
+    let opus_attempt =
+        completed_attempt_with_cache("anthropic/claude-opus-4", 10_000, Some(5_000), 1_000);
+
+    let after_local_then_opus = SessionUsage::default()
+        .with_task_attempts_and_shapes(
+            &local_task,
+            &[local_attempt],
+            &[],
+            false,
+            "http://127.0.0.1:8000/v1",
+        )
+        .with_task_attempts_and_shapes(
+            &opus_task,
+            std::slice::from_ref(&opus_attempt),
+            &[],
+            false,
+            "https://openrouter.ai/api/v1",
+        );
+    assert_eq!(
+        after_local_then_opus.openrouter_savings(),
+        None,
+        "Unpriced earlier task must downgrade cumulative session OpenRouter savings to None"
+    );
+    assert_eq!(
+        after_local_then_opus.pricing_provenance,
+        PricingProvenance::Unpriced
+    );
+    assert_eq!(
+        after_local_then_opus
+            .pricing_provenance_for("https://openrouter.ai/api/v1", "anthropic/claude-opus-4"),
+        PricingProvenance::Unpriced,
+        "switching to Opus must never retroactively claim Opus PinnedCatalog provenance for the session"
+    );
+
+    // 2. Task 1 on a priced model with `CostProvenance::Unreported` followed by Task 2
+    //    with `CostProvenance::ProviderReported(0.0)` on Opus ALSO downgrades to `None` / `Unpriced`.
+    let unreported_cost_task = TaskUsage {
+        prompt_tokens: 100_000,
+        completion_tokens: 2_000,
+        total_tokens: 102_000,
+        cost_usd: None,
+        cost_complete: false,
+        unmetered_attempts: 1,
+        token_accounting_complete: true,
+    };
+    let flash_attempt =
+        completed_attempt_with_cache("deepseek/deepseek-v4.1-flash", 100_000, Some(40_000), 2_000);
+    let unreported_then_opus = SessionUsage::default()
+        .with_task_attempts_and_shapes(
+            &unreported_cost_task,
+            std::slice::from_ref(&flash_attempt),
+            &[],
+            false,
+            "https://openrouter.ai/api/v1",
+        )
+        .with_task_attempts_and_shapes(
+            &opus_task,
+            std::slice::from_ref(&opus_attempt),
+            &[],
+            false,
+            "https://openrouter.ai/api/v1",
+        );
+    assert_eq!(unreported_then_opus.openrouter_savings(), None);
+    assert_eq!(
+        unreported_then_opus.pricing_provenance,
+        PricingProvenance::Unpriced
+    );
+
+    // 3. Task 1 on `deepseek/deepseek-v4.1-flash` ($0.27/$0.07/$1.10 per 1M -> $0.0212 saved)
+    //    followed by `/model anthropic/claude-opus-4` ($15.00/$1.50/$75.00 per 1M -> $0.1575 saved),
+    //    both with explicit `ProviderReported(0.0)`:
+    //    each task's tokens are priced STRICTLY at its own attempt catalog rate subtracting its
+    //    own `cached_tokens` ($0.0212 + $0.1575 = $0.1787, NEVER $1.50+ at Opus rates!).
+    let flash_priced_task = TaskUsage {
+        prompt_tokens: 100_000,
+        completion_tokens: 2_000,
+        total_tokens: 102_000,
+        cost_usd: Some(0.0),
+        cost_complete: true,
+        unmetered_attempts: 0,
+        token_accounting_complete: true,
+    };
+    let flash_shape = crate::api::usage::CallShape {
+        prompt_tokens: 100_000,
+        completion_tokens: 2_000,
+        elapsed_ms: 40_000,
+    };
+    let opus_shape = crate::api::usage::CallShape {
+        prompt_tokens: 10_000,
+        completion_tokens: 1_000,
+        elapsed_ms: 20_000,
+    };
+    let flash_only = compute_task_openrouter_savings_from_attempts(
+        &flash_priced_task,
+        std::slice::from_ref(&flash_attempt),
+        &[flash_shape],
+        false,
+    )
+    .expect("flash task savings");
+    assert!((flash_only.total_saved_usd - 0.0212).abs() < 1e-6);
+
+    let opus_only = compute_task_openrouter_savings_from_attempts(
+        &opus_task,
+        std::slice::from_ref(&opus_attempt),
+        &[opus_shape],
+        false,
+    )
+    .expect("opus task savings");
+    // 5,000 uncached @ $15/1M = $0.0750; 5,000 cached @ $1.50/1M = $0.0075; 1,000 output @ $75/1M = $0.0750 -> $0.1575
+    assert!((opus_only.total_saved_usd - 0.1575).abs() < 1e-6);
+
+    let folded_flash_then_opus = SessionUsage::default()
+        .with_task_attempts_and_shapes(
+            &flash_priced_task,
+            &[flash_attempt],
+            &[flash_shape],
+            false,
+            "http://127.0.0.1:8000/v1",
+        )
+        .with_task_attempts_and_shapes(
+            &opus_task,
+            &[opus_attempt],
+            &[opus_shape],
+            false,
+            "http://127.0.0.1:8000/v1",
+        );
+    let combined = folded_flash_then_opus
+        .openrouter_savings()
+        .expect("both tasks verified in pinned catalog with ProviderReported(0.0)");
+    assert_eq!(combined.uncached_input_tokens, 65_000);
+    assert_eq!(combined.cached_input_tokens, 45_000);
+    assert_eq!(combined.output_tokens, 3_000);
+    assert!(
+        (combined.total_saved_usd - (0.0212 + 0.1575)).abs() < 1e-6,
+        "expected exact per-task sum $0.1787, got {}",
+        combined.total_saved_usd
+    );
+    assert!(combined.multi_model_rates);
+    assert!(
+        combined
+            .summary_line()
+            .contains("@ per-task pinned catalog rates"),
+        "{}",
+        combined.summary_line()
+    );
 }

@@ -63,7 +63,7 @@ public struct PrivacyLedgerView: View {
         rawLedgerJsonOverride: String? = nil,
         vaultKeyProvenance: VaultKeyProvenance? = nil,
         deviceConditions: DeviceConditionMonitor? = nil,
-        isNativeLedgerBacked: Bool = true,
+        isNativeLedgerBacked: Bool = false,
         vaultKeyBackedByKeychain: Bool? = nil,
         measuredKeychainAccessibleClass: String? = nil,
         measuredBackupExcluded: Bool? = nil,
@@ -224,8 +224,40 @@ public struct PrivacyLedgerView: View {
     // MARK: - Phi Privacy Guardian Header
 
     private var phiPrivacyGuardianHeader: some View {
-        let statusAccent = airGapHardLock ? SelfwarePalette.statusVerified : SelfwarePalette.chromeAccent
-        let statusTextInk = airGapHardLock ? SelfwarePalette.statusVerifiedInk : SelfwarePalette.chromeAccentInk
+        let coreMeasuredZero = isNativeLedgerBacked
+            && !ledger.isFailClosedBlocked
+            && ledger.cloudBytesMeasured
+            && ledger.cloudBytesSent == 0
+        let statusAccent: Color = {
+            if ledger.isFailClosedBlocked || ledger.cloudBytesSent > 0 {
+                return SelfwarePalette.statusBlocked
+            }
+            if airGapHardLock {
+                return coreMeasuredZero ? SelfwarePalette.statusVerified : SelfwarePalette.statusPartial
+            }
+            return SelfwarePalette.chromeAccent
+        }()
+        let statusTextInk: Color = {
+            if ledger.isFailClosedBlocked || ledger.cloudBytesSent > 0 {
+                return SelfwarePalette.statusBlockedInk
+            }
+            if airGapHardLock {
+                return coreMeasuredZero ? SelfwarePalette.statusVerifiedInk : SelfwarePalette.statusPartialInk
+            }
+            return SelfwarePalette.chromeAccentInk
+        }()
+        let headerPillText: String = {
+            if ledger.isFailClosedBlocked {
+                return "AIR-GAP · TELEMETRY BLOCKED"
+            }
+            if ledger.cloudBytesSent > 0 {
+                return "EGRESS DETECTED · \(Self.formatByteCount(ledger.cloudBytesSent))"
+            }
+            if airGapHardLock {
+                return coreMeasuredZero ? "AIR-GAP · MEASURED 0 B" : "AIR-GAP · UNMEASURED"
+            }
+            return coreMeasuredZero ? "LOCAL LAN · MEASURED 0 B CLOUD" : "LOCAL LAN · UNMEASURED"
+        }()
         return HStack(spacing: 14) {
             PhiMascotView(
                 mood: .guard,
@@ -243,7 +275,7 @@ public struct PrivacyLedgerView: View {
                     Circle()
                         .fill(statusAccent)
                         .frame(width: 8, height: 8)
-                    Text(airGapHardLock ? "AIR-GAP GUARD ACTIVE" : "LOCAL LAN GUARD")
+                    Text(headerPillText)
                         .font(SelfwareTypography.monoBadge)
                         .foregroundStyle(statusTextInk)
                 }
@@ -298,12 +330,16 @@ public struct PrivacyLedgerView: View {
     public static func formatMeasuredLedgerBytes(
         _ bytes: UInt64,
         measured: Bool,
-        securityStatus: LedgerSecurityStatus
+        securityStatus: LedgerSecurityStatus,
+        isNativeLedgerBacked: Bool = false
     ) -> String {
         guard measured, securityStatus == .measured else {
             return "UNKNOWN / BLOCKED"
         }
-        return formatByteCount(bytes)
+        guard isNativeLedgerBacked else {
+            return "Unmeasured"
+        }
+        return "Measured: \(formatByteCount(bytes))"
     }
 
     public static func resolvePreflightSecurityBadge(
@@ -362,6 +398,7 @@ public struct PrivacyLedgerView: View {
         let prevHardLock = airGapHardLock
         let prevLanPairing = sovereignLanPairingEnabled
         let prevNetLocked = networkController?.isHardLocked
+        let prevNetLanAllowed = networkController?.isLanControlAllowed
         let prevPolicySnapshot = transferPolicy.capturePolicyWindowSnapshot()
 
         let effectiveLanPairing = newHardLock ? false : newLanPairingEnabled
@@ -374,12 +411,15 @@ public struct PrivacyLedgerView: View {
 
         if newHardLock {
             _ = transferPolicy.engageAirGapHardLockImmediate()
+            networkController?.setLanControlAllowed(false)
             networkController?.setHardLocked(true)
         } else {
             networkController?.setHardLocked(false)
             if effectiveLanPairing {
+                networkController?.setLanControlAllowed(true)
                 transferPolicy.unlockLanControlWindow(alsoAllowPinnedDownloads: true)
             } else {
+                networkController?.setLanControlAllowed(false)
                 transferPolicy.unlockDownloadWindow()
             }
         }
@@ -389,6 +429,9 @@ public struct PrivacyLedgerView: View {
             sovereignLanPairingEnabled = prevLanPairing
             if let prevNetLocked {
                 networkController?.setHardLocked(prevNetLocked)
+            }
+            if let prevNetLanAllowed {
+                networkController?.setLanControlAllowed(prevNetLanAllowed)
             }
             transferPolicy.restorePolicyWindowSnapshot(prevPolicySnapshot)
             return false
@@ -437,13 +480,15 @@ public struct PrivacyLedgerView: View {
             return Self.formatMeasuredLedgerBytes(
                 ledger.cloudBytesSent,
                 measured: ledger.cloudBytesMeasured,
-                securityStatus: ledger.securityStatus
+                securityStatus: ledger.securityStatus,
+                isNativeLedgerBacked: isNativeLedgerBacked
             )
         }()
         let lanDisplay = Self.formatMeasuredLedgerBytes(
             ledger.lanBytesSent,
             measured: ledger.lanBytesMeasured,
-            securityStatus: ledger.securityStatus
+            securityStatus: ledger.securityStatus,
+            isNativeLedgerBacked: isNativeLedgerBacked
         )
         let isZeroCloud = !failClosed && ledger.cloudBytesSent == 0
 
@@ -727,7 +772,13 @@ public struct PrivacyLedgerView: View {
                     .font(.caption.monospaced().weight(.semibold))
                     .foregroundStyle(SelfwarePalette.textMuted)
                 Spacer()
-                HonestStatusBadge("0 B EGRESS", level: .verified)
+                if ledger.isFailClosedBlocked || ledger.cloudBytesSent > 0 {
+                    HonestStatusBadge("EGRESS / BLOCKED", level: .blocked)
+                } else if isNativeLedgerBacked && ledger.cloudBytesMeasured {
+                    HonestStatusBadge("MEASURED 0 B", level: .verified)
+                } else {
+                    HonestStatusBadge("UNMEASURED", level: .partial)
+                }
             }
 
             Text("Select Global (*) or an individual Micro-App to grant or immediately take back device interfaces.")
@@ -1310,7 +1361,7 @@ public struct PrivacyLedgerView: View {
         Self.formatByteCount(bytes)
     }
 
-    private static func formatByteCount(_ bytes: UInt64) -> String {
+    nonisolated public static func formatByteCount(_ bytes: UInt64) -> String {
         if bytes == 0 { return "0 B" }
         let formatter = ByteCountFormatter()
         formatter.allowedUnits = [.useBytes, .useKB, .useMB, .useGB]

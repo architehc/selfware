@@ -71,6 +71,249 @@ pub(super) fn shell_exit_ran_nothing(code: i64) -> bool {
     code == 126 || code == 127
 }
 
+fn discard_remote_execution_lease_by_id(
+    mesh_hub: &Option<std::sync::Arc<crate::evolve::server::device_mesh::DeviceMeshHub>>,
+    web_broker: &Option<std::sync::Arc<crate::safety::jit_access::PendingApprovalBroker>>,
+    aid: &str,
+) {
+    if aid.starts_with(crate::safety::jit_access::WEB_EXECUTION_LEASE_ID_PREFIX) {
+        if let Some(ref broker) = web_broker {
+            broker.discard_execution_lease_by_id(aid);
+        }
+    } else if let Some(ref hub) = mesh_hub {
+        hub.discard_armed_execution_lease_by_id(aid);
+    }
+}
+
+struct RemoteLeaseCleanupGuard {
+    hub: Option<std::sync::Arc<crate::evolve::server::device_mesh::DeviceMeshHub>>,
+    broker: Option<std::sync::Arc<crate::safety::jit_access::PendingApprovalBroker>>,
+    aid: Option<String>,
+}
+
+impl RemoteLeaseCleanupGuard {
+    fn new(
+        hub: &Option<std::sync::Arc<crate::evolve::server::device_mesh::DeviceMeshHub>>,
+        broker: &Option<std::sync::Arc<crate::safety::jit_access::PendingApprovalBroker>>,
+        aid: Option<String>,
+    ) -> Self {
+        Self {
+            hub: hub.clone(),
+            broker: broker.clone(),
+            aid,
+        }
+    }
+
+    fn set_if_empty_else_replace(&mut self, next_aid: Option<String>) {
+        if let Some(next) = next_aid {
+            if let Some(prev) = self.aid.take() {
+                discard_remote_execution_lease_by_id(&self.hub, &self.broker, &prev);
+            }
+            self.aid = Some(next);
+        }
+    }
+
+    fn take(&mut self) -> Option<String> {
+        self.aid.take()
+    }
+
+    fn disarm(&mut self) {
+        self.aid = None;
+    }
+}
+
+impl Drop for RemoteLeaseCleanupGuard {
+    fn drop(&mut self) {
+        if let Some(ref aid) = self.aid {
+            discard_remote_execution_lease_by_id(&self.hub, &self.broker, aid);
+        }
+    }
+}
+
+async fn consume_and_verify_remote_execution_lease(
+    mesh_hub: &Option<std::sync::Arc<crate::evolve::server::device_mesh::DeviceMeshHub>>,
+    web_broker: &Option<std::sync::Arc<crate::safety::jit_access::PendingApprovalBroker>>,
+    aid: &str,
+    tool_name: &str,
+    tool_args: &Value,
+    ws_root_path: &std::path::Path,
+) -> std::result::Result<tokio::sync::OwnedMutexGuard<()>, String> {
+    if aid.starts_with(crate::safety::jit_access::WEB_EXECUTION_LEASE_ID_PREFIX) {
+        let lease = match web_broker.as_ref() {
+            Some(broker) => broker.take_execution_lease_by_id(aid).ok_or_else(|| {
+                format!(
+                    "missing, expired, replayed, or revoked Web approval execution lease '{}'",
+                    aid
+                )
+            }),
+            None => Err(format!(
+                "Web approval broker detached before verifying execution lease '{}'",
+                aid
+            )),
+        }
+        .map_err(|reason| {
+            format!(
+                "Blocked by Web Panel execution-time TOCTOU revalidation for '{}': {}",
+                tool_name, reason
+            )
+        })?;
+        let ws_guard = lease.acquire_workspace_lock().await;
+        if let Err(toctou_err) = lease.verify_before_execution(tool_name, tool_args, ws_root_path) {
+            drop(ws_guard);
+            return Err(format!(
+                "Blocked by Web Panel execution-time TOCTOU revalidation for '{}': {}",
+                tool_name, toctou_err
+            ));
+        }
+        Ok(ws_guard)
+    } else {
+        let lease = match mesh_hub.as_ref() {
+            Some(hub) => hub.take_armed_execution_lease_by_id(aid).ok_or_else(|| {
+                format!(
+                    "missing, expired, or revoked armed Device Mesh execution lease for approval_id '{}'",
+                    aid
+                )
+            }),
+            None => Err(format!(
+                "Device Mesh hub detached before verifying execution lease '{}'",
+                aid
+            )),
+        }
+        .map_err(|reason| {
+            format!(
+                "Blocked by Device Mesh execution-time TOCTOU revalidation for '{}': {}",
+                tool_name, reason
+            )
+        })?;
+        let ws_guard = lease.acquire_workspace_lock().await;
+        let verify_res = lease
+            .verify_call_binding(tool_name, tool_args, ws_root_path)
+            .and_then(|()| lease.verify_before_execution(tool_name, tool_args, ws_root_path));
+        if let Err(toctou_err) = verify_res {
+            drop(ws_guard);
+            return Err(format!(
+                "Blocked by Device Mesh execution-time TOCTOU revalidation for '{}': {}",
+                tool_name, toctou_err
+            ));
+        }
+        Ok(ws_guard)
+    }
+}
+
+fn capture_git_worktree_porcelain_digest(
+    canon_ws: &std::path::Path,
+) -> std::result::Result<String, String> {
+    use sha2::{Digest, Sha256};
+
+    let head_out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(canon_ws)
+        .args(["rev-parse", "--verify", "HEAD"])
+        .output()
+        .map_err(|e| format!("failed invoking git rev-parse for Web approval snapshot: {e}"))?;
+    let status_out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(canon_ws)
+        .args(["status", "--porcelain=v1", "-z", "-uall"])
+        .output()
+        .map_err(|e| format!("failed invoking git status for Web approval snapshot: {e}"))?;
+    if !status_out.status.success() {
+        return Err(format!(
+            "git status failed during Web approval TOCTOU snapshot in `{}`",
+            canon_ws.display()
+        ));
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(b"selfware-web-git-porcelain:v1\0");
+    hasher.update([u8::from(head_out.status.success())]);
+    hasher.update(&head_out.stdout);
+    hasher.update(b"\0");
+    hasher.update(&status_out.stdout);
+    Ok(hex::encode(hasher.finalize()))
+}
+
+fn collect_rust_workspace_snapshot_targets(
+    canon_ws: &std::path::Path,
+) -> std::result::Result<Vec<std::path::PathBuf>, String> {
+    const MAX_RUST_SNAPSHOT_FILES: usize = 2_048;
+    let mut out = Vec::new();
+    let mut stack = vec![canon_ws.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let rd = std::fs::read_dir(&dir).map_err(|e| {
+            format!(
+                "failed reading Rust workspace directory `{}`: {e}",
+                dir.display()
+            )
+        })?;
+        let mut entries = Vec::new();
+        for item in rd {
+            let ent = item.map_err(|e| {
+                format!(
+                    "failed reading directory entry under `{}`: {e}",
+                    dir.display()
+                )
+            })?;
+            entries.push(ent);
+        }
+        entries.sort_by_key(|e| e.file_name());
+        for ent in entries {
+            let name_os = ent.file_name();
+            let name = name_os.to_string_lossy();
+            if matches!(
+                name.as_ref(),
+                ".git" | ".selfware" | "target" | "node_modules"
+            ) {
+                continue;
+            }
+            let path = ent.path();
+            let meta = std::fs::symlink_metadata(&path).map_err(|e| {
+                format!(
+                    "failed stating Rust workspace entry `{}`: {e}",
+                    path.display()
+                )
+            })?;
+            let ft = meta.file_type();
+            if ft.is_symlink() {
+                if std::fs::metadata(&path).is_ok_and(|m| m.is_dir())
+                    || name.ends_with(".rs")
+                    || matches!(
+                        name.as_ref(),
+                        "Cargo.toml" | "Cargo.lock" | "rustfmt.toml" | ".rustfmt.toml"
+                    )
+                {
+                    return Err(format!(
+                        "refusing symlink `{}` in Rust workspace Web approval snapshot",
+                        path.display()
+                    ));
+                }
+                continue;
+            }
+            if ft.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if !ft.is_file() {
+                continue;
+            }
+            if name.ends_with(".rs")
+                || matches!(
+                    name.as_ref(),
+                    "Cargo.toml" | "Cargo.lock" | "rustfmt.toml" | ".rustfmt.toml"
+                )
+            {
+                out.push(path);
+                if out.len() > MAX_RUST_SNAPSHOT_FILES {
+                    return Err(format!(
+                        "Rust workspace snapshot exceeded {MAX_RUST_SNAPSHOT_FILES} files cap for remote Web approval"
+                    ));
+                }
+            }
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
 /// Whether a FAILED verification-shaped call ran no check at all, so it must
 /// be neither recorded nor counted as a failing verification: the shell could
 /// not execute it (126/127), or the interpreter could not start the runner
@@ -1201,12 +1444,37 @@ impl Agent {
         }
     }
 
+    /// Resolve written paths with an authoritative syntactic post-hoc fallback anchored to
+    /// `workspace_root` when `name == "patch_apply"` (`P0-F`).
+    fn authoritative_written_paths_or_posthoc_fallback(
+        &self,
+        name: &str,
+        args: &Value,
+    ) -> Vec<std::path::PathBuf> {
+        self.authoritative_written_paths_for_dispatch(name, args)
+            .unwrap_or_else(|_| {
+                let root = self.tools.workspace_root();
+                if name == "patch_apply" {
+                    if let Ok(rels) =
+                        crate::tools::patch_apply::extract_authoritative_patch_rel_targets(args)
+                    {
+                        return rels
+                            .into_iter()
+                            .map(|rel| root.anchor_path(std::path::Path::new(&rel)))
+                            .collect();
+                    }
+                }
+                written_paths_for_tool_call(name, args)
+                    .into_iter()
+                    .map(|p| root.anchor_path(&p))
+                    .collect()
+            })
+    }
+
     /// Capture explicit file targets, or observe already tracked identities
     /// around shell/git/formatter mutations whose target list is not explicit.
     fn snapshot_mutation_paths(&self, name: &str, args: &Value) -> Vec<std::path::PathBuf> {
-        let paths = self
-            .authoritative_written_paths_for_dispatch(name, args)
-            .unwrap_or_else(|_| written_paths_for_tool_call(name, args));
+        let paths = self.authoritative_written_paths_or_posthoc_fallback(name, args);
         if paths.is_empty() && tool_call_is_mutating(name, args) {
             self.best_snapshot.tracked_paths()
         } else {
@@ -1226,14 +1494,15 @@ impl Agent {
             .map(|cp| {
                 cp.tool_calls
                     .iter()
+                    .filter(|tc| tc.success)
                     .filter_map(|tc| {
                         serde_json::from_str::<serde_json::Value>(&tc.arguments)
                             .ok()
                             .map(|args| {
-                                self.authoritative_written_paths_for_dispatch(&tc.tool_name, &args)
-                                    .unwrap_or_else(|_| {
-                                        written_paths_for_tool_call(&tc.tool_name, &args)
-                                    })
+                                self.authoritative_written_paths_or_posthoc_fallback(
+                                    &tc.tool_name,
+                                    &args,
+                                )
                             })
                     })
                     .flatten()
@@ -1420,9 +1689,7 @@ impl Agent {
     /// get the current `mutation_sequence`; a mutation without a path list
     /// (shell, VCS, formatter, package tools) may have touched any file.
     fn note_mutated_paths(&mut self, name: &str, args: &serde_json::Value) {
-        let paths = self
-            .authoritative_written_paths_for_dispatch(name, args)
-            .unwrap_or_else(|_| written_paths_for_tool_call(name, args));
+        let paths = self.authoritative_written_paths_or_posthoc_fallback(name, args);
         if paths.is_empty() || tool_call_is_opaque_mutation(name, args) {
             self.last_opaque_mutation_sequence = self.mutation_sequence;
             return;
@@ -2531,10 +2798,7 @@ impl Agent {
         // diff) or a file_fim_edit left no record, so the run summary printed
         // "files changed: none" after a 37-edit multi-edit (W7b finding 5a).
         if tool_call_writes_file(name) {
-            for path in self
-                .authoritative_written_paths_for_dispatch(name, args)
-                .unwrap_or_else(|_| written_paths_for_tool_call(name, args))
-            {
+            for path in self.authoritative_written_paths_or_posthoc_fallback(name, args) {
                 let path_str = path.to_string_lossy().into_owned();
                 self.file_tracker.mark_written(&path_str);
                 self.push_task_state_note(format!(
@@ -3062,11 +3326,25 @@ impl Agent {
     /// (`agent::stale_citations`).
     pub(super) async fn execute_tool_batch(
         &mut self,
-        tool_calls: Vec<super::execution::CollectedToolCall>,
+        mut tool_calls: Vec<super::execution::CollectedToolCall>,
     ) -> Result<()> {
+        // `AG-6`: Deduplicate colliding native `tool_call_id`s on both the incoming
+        // batch triples AND the latest assistant history message's `tool_calls`
+        // before dispatching so strict OpenAI backends never receive duplicate IDs.
+        super::tool_collect::deduplicate_collected_tool_call_ids(&mut tool_calls);
+        let has_native_ids = tool_calls.iter().any(|(_, _, id)| id.is_some());
+        if has_native_ids {
+            if let Some(last_assistant_idx) =
+                self.messages.iter().rposition(|m| m.role == "assistant")
+            {
+                if let Some(ref mut assistant_calls) = self.messages[last_assistant_idx].tool_calls
+                {
+                    super::tool_collect::deduplicate_tool_call_ids(assistant_calls);
+                }
+            }
+        }
         let mutation_sequence = self.mutation_sequence;
         let batch_snapshot = tool_calls.clone();
-        let has_native_ids = batch_snapshot.iter().any(|(_, _, id)| id.is_some());
         let result = self.execute_tool_batch_inner_boxed(tool_calls).await;
         let exit_reason = match &result {
             Err(e) => e.to_string(),
@@ -3198,6 +3476,11 @@ impl Agent {
         } else {
             None
         };
+        if let Some(idx) = last_assistant_idx {
+            if let Some(ref mut calls) = self.messages[idx].tool_calls {
+                super::tool_collect::deduplicate_tool_call_ids(calls);
+            }
+        }
         let assistant_has_native_calls = last_assistant_idx
             .and_then(|idx| self.messages[idx].tool_calls.as_ref())
             .is_some_and(|calls| !calls.is_empty());
@@ -3525,13 +3808,38 @@ impl Agent {
             start_time: std::time::Instant,
             activation_schema: Option<Value>,
             yolo_auto_approved: bool,
+            mesh_approval_id: Option<String>,
         }
 
         let mut validated: Vec<ValidatedTool> = Vec::with_capacity(tool_calls.len());
         let mut deferred_remediations: Vec<super::execution::CollectedToolCall> = Vec::new();
+        let release_validated_reservations =
+            |hub_opt: &Option<
+                std::sync::Arc<crate::evolve::server::device_mesh::DeviceMeshHub>,
+            >,
+             broker_opt: &Option<
+                std::sync::Arc<crate::safety::jit_access::PendingApprovalBroker>,
+            >,
+             yolo_mgr: &crate::safety::yolo::YoloManager,
+             items: &mut [ValidatedTool]| {
+                for vt in items.iter_mut() {
+                    if let Some(aid) = vt.mesh_approval_id.take() {
+                        discard_remote_execution_lease_by_id(hub_opt, broker_opt, &aid);
+                    }
+                    if std::mem::replace(&mut vt.yolo_auto_approved, false) {
+                        yolo_mgr.release_reserved_operation();
+                    }
+                }
+            };
 
         for (name, args_str, tool_call_id) in tool_calls {
             if self.is_cancelled() {
+                release_validated_reservations(
+                    &self.device_mesh_hub,
+                    &self.approval_broker,
+                    &self.yolo_manager,
+                    &mut validated,
+                );
                 return Ok(());
             }
             let args_str = inject_runtime_tool_defaults(&self.config, &name, &args_str);
@@ -3728,6 +4036,12 @@ impl Agent {
                         )
                     );
                     if is_killswitch {
+                        release_validated_reservations(
+                            &self.device_mesh_hub,
+                            &self.approval_broker,
+                            &self.yolo_manager,
+                            &mut validated,
+                        );
                         return Err(e.into());
                     }
                     continue;
@@ -3835,17 +4149,45 @@ impl Agent {
             // silently exempt from the YOLO gate entirely -- e.g. a file_read of a
             // YOLO-protected path would be Block-ed in the sequential path but ran
             // unchecked here just because it happened to land in a >=2-tool batch.
-            let (approved, yolo_auto_approved) = self
+            let (approved, yolo_auto_approved, mesh_approval_id) = match self
                 .confirm_tool_execution_with_audit(&name, &args_str, &call_id, use_native_fc, true)
-                .await?;
+                .await
+            {
+                Ok(res) => res,
+                Err(confirm_err) => {
+                    release_validated_reservations(
+                        &self.device_mesh_hub,
+                        &self.approval_broker,
+                        &self.yolo_manager,
+                        &mut validated,
+                    );
+                    return Err(confirm_err);
+                }
+            };
             if !approved {
+                if let Some(ref aid) = mesh_approval_id {
+                    discard_remote_execution_lease_by_id(
+                        &self.device_mesh_hub,
+                        &self.approval_broker,
+                        aid,
+                    );
+                }
+                if yolo_auto_approved {
+                    self.yolo_manager.release_reserved_operation();
+                }
                 continue;
             }
 
             // Fire PreToolUse hooks (may skip execution)
             let pre_ctx = HookContext::pre_tool(&name, &args_str);
             if let HookAction::Skip { reason, kind } = self.fire_hooks_attributed(&pre_ctx).await {
-                if let Some(ref hub) = self.device_mesh_hub {
+                if let Some(ref aid) = mesh_approval_id {
+                    discard_remote_execution_lease_by_id(
+                        &self.device_mesh_hub,
+                        &self.approval_broker,
+                        aid,
+                    );
+                } else if let Some(ref hub) = self.device_mesh_hub {
                     hub.discard_armed_execution_lease_for_call(&name, &args);
                 }
                 if yolo_auto_approved {
@@ -3889,15 +4231,17 @@ impl Agent {
                 start_time,
                 activation_schema,
                 yolo_auto_approved,
+                mesh_approval_id,
             });
         }
 
         if self.is_cancelled() {
-            for vt in &validated {
-                if vt.yolo_auto_approved {
-                    self.yolo_manager.release_reserved_operation();
-                }
-            }
+            release_validated_reservations(
+                &self.device_mesh_hub,
+                &self.approval_broker,
+                &self.yolo_manager,
+                &mut validated,
+            );
             return Ok(());
         }
 
@@ -3922,11 +4266,12 @@ impl Agent {
                 .collect();
             let all_snapshot_paths: Vec<_> = snapshot_paths.iter().flatten().cloned().collect();
             if let Err(err) = self.best_snapshot.before_mutation(&all_snapshot_paths) {
-                for vt in &validated {
-                    if vt.yolo_auto_approved {
-                        self.yolo_manager.release_reserved_operation();
-                    }
-                }
+                release_validated_reservations(
+                    &self.device_mesh_hub,
+                    &self.approval_broker,
+                    &self.yolo_manager,
+                    &mut validated,
+                );
                 return Err(err.into());
             }
 
@@ -3948,16 +4293,21 @@ impl Agent {
                 use futures::stream::{FuturesUnordered, StreamExt};
                 let mut futures = FuturesUnordered::new();
 
-                for (idx, vt) in validated.iter().enumerate() {
+                for (idx, vt) in validated.iter_mut().enumerate() {
                     let tool_name = vt.name.clone();
                     let tool_args = vt.args.clone();
                     let tool_ref = self.tools.get(&tool_name);
                     let cancel = batch_cancel.clone();
                     let root = self.tools.workspace_root().clone();
                     let mesh_hub = self.device_mesh_hub.clone();
+                    let web_broker = self.approval_broker.clone();
+                    let mesh_aid = vt.mesh_approval_id.take();
+                    let mut lease_drop_guard =
+                        RemoteLeaseCleanupGuard::new(&mesh_hub, &web_broker, mesh_aid.clone());
 
                     futures.push(async move {
                         let Some(tool) = tool_ref else {
+                            drop(lease_drop_guard);
                             let msg = format!("Unknown tool: {}", tool_name);
                             return (
                                 idx,
@@ -3970,41 +4320,44 @@ impl Agent {
                             );
                         };
                         let ws_root_path = root.path();
-                        let armed_mesh_lease = mesh_hub.as_ref().and_then(|hub| {
-                            hub.take_armed_execution_lease_for_call(
+                        let mut _mesh_ws_lease_guard = None;
+                        if let Some(ref aid) = mesh_aid {
+                            lease_drop_guard.disarm();
+                            match consume_and_verify_remote_execution_lease(
+                                &mesh_hub,
+                                &web_broker,
+                                aid,
                                 &tool_name,
                                 &tool_args,
                                 &ws_root_path,
                             )
-                        });
-                        let _mesh_ws_lease_guard = match armed_mesh_lease.as_ref() {
-                            Some(lease) => Some(lease.acquire_workspace_lock().await),
-                            None => None,
-                        };
-                        if let Some(ref lease) = armed_mesh_lease {
-                            if let Err(toctou_err) =
-                                lease.verify_before_execution(&tool_name, &tool_args, &ws_root_path)
+                            .await
                             {
-                                let msg = format!(
-                                    "Blocked by Device Mesh execution-time TOCTOU revalidation for '{}': {}",
-                                    tool_name, toctou_err
-                                );
-                                let summary = crate::output::semantic_summary(
-                                    &tool_name,
-                                    &tool_args,
-                                    Some(&msg),
-                                    false,
-                                    0,
-                                );
-                                return (
-                                    idx,
-                                    (
+                                Ok(ws_guard) => {
+                                    if tool_name == "subagent" {
+                                        drop(ws_guard);
+                                    } else {
+                                        _mesh_ws_lease_guard = Some(ws_guard);
+                                    }
+                                }
+                                Err(msg) => {
+                                    let summary = crate::output::semantic_summary(
+                                        &tool_name,
+                                        &tool_args,
+                                        Some(&msg),
                                         false,
-                                        msg,
-                                        summary,
-                                        StructuralToolStage::PreExecutionBlocked,
-                                    ),
-                                );
+                                        0,
+                                    );
+                                    return (
+                                        idx,
+                                        (
+                                            false,
+                                            msg,
+                                            summary,
+                                            StructuralToolStage::PreExecutionBlocked,
+                                        ),
+                                    );
+                                }
                             }
                         }
                         let start = std::time::Instant::now();
@@ -4154,6 +4507,7 @@ impl Agent {
 
         // Post-process all results
         for (idx, (success, result_str, summary, stage)) in results {
+            let yolo_consumed = std::mem::replace(&mut validated[idx].yolo_auto_approved, false);
             let vt = &validated[idx];
             if let Err(error) = self.best_snapshot.after_mutation(&snapshot_paths[idx]) {
                 warn!(%error, "Could not record parallel post-mutation state for rollback");
@@ -4191,7 +4545,7 @@ impl Agent {
             );
 
             let duration_ms = vt.start_time.elapsed().as_millis() as u64;
-            if vt.yolo_auto_approved {
+            if yolo_consumed {
                 self.record_completed_yolo_auto_approved(
                     &vt.name,
                     &vt.args,
@@ -4279,11 +4633,12 @@ impl Agent {
             }
             // Stagnation accounting (loop 13d).
             if let Err(err) = self.note_workspace_state(&vt.name, &vt.args_str, effective_success) {
-                for rem in validated.iter().skip(idx + 1) {
-                    if rem.yolo_auto_approved {
-                        self.yolo_manager.release_reserved_operation();
-                    }
-                }
+                release_validated_reservations(
+                    &self.device_mesh_hub,
+                    &self.approval_broker,
+                    &self.yolo_manager,
+                    &mut validated,
+                );
                 return Err(err);
             }
 
@@ -4395,6 +4750,12 @@ impl Agent {
             );
         }
 
+        release_validated_reservations(
+            &self.device_mesh_hub,
+            &self.approval_broker,
+            &self.yolo_manager,
+            &mut validated,
+        );
         self.persist_checkpoint_after_mutation();
 
         for (name, args_str, tool_call_id) in deferred_remediations {
@@ -4512,6 +4873,8 @@ impl Agent {
 
         let mut pending_single_file_guard: Option<crate::safety::jit_access::SingleFileOnceGuard> =
             None;
+        let mut remote_lease_guard =
+            RemoteLeaseCleanupGuard::new(&self.device_mesh_hub, &self.approval_broker, None);
 
         if let Some(error_msg) = self.current_task_tool_policy_violation(&name) {
             let mut remediated_read_only = false;
@@ -4520,7 +4883,7 @@ impl Agent {
                 && crate::safety::jit_access::is_jit_edit_tool(&name)
             {
                 if let Ok(parsed_args) = serde_json::from_str::<Value>(&args_str) {
-                    if let Some((guard, _allow_once)) = self
+                    if let Some((guard, _allow_once, jit_lease_id)) = self
                         .try_remediate_jit_block(
                             &name,
                             &args_str,
@@ -4530,6 +4893,7 @@ impl Agent {
                         )
                         .await
                     {
+                        remote_lease_guard.set_if_empty_else_replace(jit_lease_id);
                         pending_single_file_guard = guard;
                         remediated_read_only = true;
                     }
@@ -4594,7 +4958,7 @@ impl Agent {
                 {
                     if let Ok(parsed_args) = serde_json::from_str::<Value>(&args_str) {
                         let reason_text = e.to_string();
-                        if let Some((guard, _)) = self
+                        if let Some((guard, _, jit_lease_id)) = self
                             .try_remediate_jit_block(
                                 &name,
                                 &args_str,
@@ -4625,6 +4989,7 @@ impl Agent {
                             };
                             match recheck {
                                 Ok(_) => {
+                                    remote_lease_guard.set_if_empty_else_replace(jit_lease_id);
                                     pending_single_file_guard = guard;
                                     remediated_preflight = true;
                                 }
@@ -4632,10 +4997,25 @@ impl Agent {
                                     reason,
                                     ..
                                 }) => {
+                                    if let Some(ref lid) = jit_lease_id {
+                                        discard_remote_execution_lease_by_id(
+                                            &self.device_mesh_hub,
+                                            &self.approval_broker,
+                                            lid,
+                                        );
+                                    }
                                     airlock_denial = Some(reason);
                                     remediated_preflight = true;
                                 }
-                                Err(crate::safety::taint_airlock::PreToolPolicyDenial::Safety(_)) => {}
+                                Err(crate::safety::taint_airlock::PreToolPolicyDenial::Safety(_)) => {
+                                    if let Some(ref lid) = jit_lease_id {
+                                        discard_remote_execution_lease_by_id(
+                                            &self.device_mesh_hub,
+                                            &self.approval_broker,
+                                            lid,
+                                        );
+                                    }
+                                }
                             }
                         }
                     }
@@ -4776,17 +5156,31 @@ impl Agent {
             return Ok(());
         }
 
-        let (approved, yolo_auto_approved) = self
+        let (approved, yolo_auto_approved, confirm_lease_id) = self
             .confirm_tool_execution_with_audit(&name, &args_str, &call_id, use_native_fc, true)
             .await?;
         if !approved {
+            if let Some(ref aid) = confirm_lease_id {
+                discard_remote_execution_lease_by_id(
+                    &self.device_mesh_hub,
+                    &self.approval_broker,
+                    aid,
+                );
+            }
             return Ok(());
         }
+        remote_lease_guard.set_if_empty_else_replace(confirm_lease_id);
 
         // Fire PreToolUse hooks (may skip execution)
         let pre_ctx = HookContext::pre_tool(&name, &args_str);
         if let HookAction::Skip { reason, kind } = self.fire_hooks_attributed(&pre_ctx).await {
-            if let Some(ref hub) = self.device_mesh_hub {
+            if let Some(aid) = remote_lease_guard.take() {
+                discard_remote_execution_lease_by_id(
+                    &self.device_mesh_hub,
+                    &self.approval_broker,
+                    &aid,
+                );
+            } else if let Some(ref hub) = self.device_mesh_hub {
                 hub.discard_armed_execution_lease_for_call(&name, &args);
             }
             if yolo_auto_approved {
@@ -4818,6 +5212,7 @@ impl Agent {
         let mut deferred_session_log: Option<(String, bool)> = None;
 
         let had_single_file_guard = pending_single_file_guard.is_some();
+        let mesh_approval_id = remote_lease_guard.take();
         let exec_outcome = self
             .execute_single_tool_with_completion(
                 &name,
@@ -4830,6 +5225,7 @@ impl Agent {
                     .as_ref()
                     .map(|g| g.scoped_safety()),
                 true,
+                mesh_approval_id.as_deref(),
             )
             .await;
         drop(pending_single_file_guard);
@@ -4881,6 +5277,13 @@ impl Agent {
                         false,
                         duration_ms,
                         truncate_result,
+                    );
+                }
+                if let Some(ref aid) = mesh_approval_id {
+                    discard_remote_execution_lease_by_id(
+                        &self.device_mesh_hub,
+                        &self.approval_broker,
+                        aid,
                     );
                 }
                 if yolo_auto_approved {
@@ -5571,7 +5974,7 @@ impl Agent {
     ) -> Result<bool> {
         self.confirm_tool_execution_with_audit(name, args_str, call_id, use_native_fc, false)
             .await
-            .map(|(approved, _)| approved)
+            .map(|(approved, _, _)| approved)
     }
 
     async fn confirm_tool_execution_with_audit(
@@ -5581,7 +5984,7 @@ impl Agent {
         call_id: &str,
         use_native_fc: bool,
         reserve_in_flight: bool,
-    ) -> Result<(bool, bool)> {
+    ) -> Result<(bool, bool, Option<String>)> {
         let mut yolo_auto_approved = false;
         // In Yolo/Daemon mode `needs_confirmation()` below always says "no
         // need to ask" -- but the YoloManager still enforces a hard floor:
@@ -5620,17 +6023,21 @@ impl Agent {
                         use_native_fc,
                         &format!("Blocked by YOLO safety gate: {}", reason),
                     );
-                    return Ok((false, false));
+                    return Ok((false, false, None));
                 }
                 YoloDecision::RequireConfirmation(reason) => {
                     self.ensure_workspace_remote_approval_bridges();
-                    let has_remote_approver =
+                    let any_remote_bridge =
                         self.has_active_device_mesh_approver() || self.has_web_approval_bridge();
+                    let has_remote_approver = self
+                        .has_active_device_mesh_approver_for_tool(name, &args_value)
+                        || self.has_active_web_approver_for_tool(name, &args_value);
                     // No operator to ask in a headless, `--daemon`, `--unattended`,
                     // or supervised background run (unless an active Device Mesh or
-                    // Web approval bridge is attached) -- fail closed on this call with
-                    // an actionable skip message rather than hanging on stdin/TUI
-                    // or aborting an extra-long autonomous run.
+                    // Web approval bridge is attached AND `(name, args_value)` belongs
+                    // to a deterministic TOCTOU-covered class, `§3.1`) -- fail closed
+                    // on this call with an actionable skip message rather than hanging
+                    // on stdin/TUI or falling through unverified.
                     if (!self.is_interactive() && !self.has_tui_renderer() && !has_remote_approver)
                         || (self.is_unattended_autonomous() && !has_remote_approver)
                     {
@@ -5643,21 +6050,32 @@ impl Agent {
                             crate::safety::yolo::AuditResult::Blocked(reason.clone()),
                             0,
                         );
-                        self.push_tool_skip_message(
-                            name,
-                            call_id,
-                            use_native_fc,
-                            &format!(
+                        let skip_msg = if any_remote_bridge {
+                            format!(
+                                "Denied (opaque mutator '{name}' lacks deterministic target/closure TOCTOU revalidation for remote Web/Device Mesh approval, and no local terminal/TUI operator is attached): {reason}. Use a structured workspace-scoped tool instead."
+                            )
+                        } else {
+                            format!(
                                 "Denied (unattended session, no operator to confirm): {}. Choose a non-destructive workspace-scoped alternative to continue.",
                                 reason
-                            ),
+                            )
+                        };
+                        self.record_failed_tool_attempt(
+                            name,
+                            args_str,
+                            if any_remote_bridge {
+                                "remote_toctou_uncovered_opaque_mutator"
+                            } else {
+                                "unattended_denied"
+                            },
+                            &skip_msg,
                         );
-                        return Ok((false, false));
+                        self.push_tool_skip_message(name, call_id, use_native_fc, &skip_msg);
+                        return Ok((false, false, None));
                     }
-                    // An operator is present (CLI or TUI): fall through to
-                    // the normal interactive prompt below instead of the
-                    // usual YOLO auto-approve.
-                    let confirmed = self
+                    // An operator is present (CLI, TUI, or TOCTOU-covered remote bridge):
+                    // fall through to the confirmation prompt below.
+                    let (confirmed, mesh_aid) = self
                         .prompt_tool_confirmation(
                             name,
                             args_str,
@@ -5666,7 +6084,7 @@ impl Agent {
                             Some(&reason),
                         )
                         .await?;
-                    return Ok((confirmed, false));
+                    return Ok((confirmed, false, mesh_aid));
                 }
             }
         }
@@ -5691,67 +6109,34 @@ impl Agent {
             let args_value: serde_json::Value =
                 serde_json::from_str(args_str).unwrap_or(serde_json::Value::Null);
             if self.headless_auto_edit_auto_approve(name, &args_value) == Some(true) {
-                return Ok((true, false));
+                return Ok((true, false, None));
             }
         }
 
-        // Normal mode decides per CALL via the tool-metadata classification
-        // (P1-5) plus the plain-form verification allowance: read-only /
-        // Low-risk tools (`file_read`, `context_bulk_read`, `lsp_*`, ...) and
-        // `cargo_check` / `cargo_test` / non-`fix` `cargo_clippy` run without
-        // asking; writes, shell, network, installs and git mutations prompt.
-        // Session permission grants ("always allow") and the operator's
-        // `safety.require_confirmation` list keep their precedence.
-        //
-        // AutoEdit is the MORE permissive interactive mode, yet its legacy
-        // args-blind list prompted for read-only tools Normal lets through
-        // (`context_focus`, `code_map`, ...). It now prompts only when BOTH
-        // policies would — the union of their allowances, never less strict
-        // than Normal about anything Normal asks for. Yolo/Daemon keep the
-        // legacy `needs_confirmation()` (plus the YOLO floor above).
         let args_for_policy = || {
             serde_json::from_str::<serde_json::Value>(args_str).unwrap_or(serde_json::Value::Null)
         };
         let headless = !self.is_interactive() && !self.has_tui_renderer();
-        // Headless Normal: read-only shell observation (`ls`, `wc`, `grep`,
-        // `git log`, ...) runs — the same classifier headless AutoEdit and
-        // the risk tags use (`Agent::headless_shell_call_allowed`). Like the
-        // headless AutoEdit branch above, this precedes the BUILT-IN
-        // `safety.require_confirmation` default (which lists `shell_exec`):
-        // only a `[reads]` command that passes the checker and every YOLO
-        // guard gets here; everything else still stops. An operator who SET
-        // `require_confirmation` and lists the tool wins: both headless
-        // approvals return `None` for it (`Agent::operator_requires_confirmation`,
-        // 0.9.5 — Rule 2 reversal of the 0.9.4 precedence).
-        // Safe read-only network fetches (GET/HEAD http_request, browser_fetch,
-        // browser_links) that pass the full safety checker (no credential shapes,
-        // no SSRF/private IPs, no exfil sinks) and are not explicitly listed in
-        // safety.require_confirmation run without blocking on a confirmation prompt.
         if matches!(name, "http_request" | "browser_fetch" | "browser_links")
             && self.headless_network_read_allowed(name, &args_for_policy()) == Some(true)
         {
             if yolo_auto_approved && reserve_in_flight {
                 self.yolo_manager.reserve_operation();
             }
-            return Ok((true, yolo_auto_approved));
+            return Ok((true, yolo_auto_approved, None));
         }
         if headless && self.headless_normal_auto_approve(name, &args_for_policy()) == Some(true) {
             if yolo_auto_approved && reserve_in_flight {
                 self.yolo_manager.reserve_operation();
             }
-            return Ok((true, yolo_auto_approved));
+            return Ok((true, yolo_auto_approved, None));
         }
-        // Headless Normal / AutoEdit: a READ refused only because a
-        // recursive reader's root holds a denied/sensitive path (`grep -r x
-        // .` next to `.env`) is answered with a tool error naming the path
-        // and the alternatives; the run goes on. Writes, builds, tests and
-        // network keep the PERMISSION_REQUIRED stop below.
         if headless {
             let args_value: serde_json::Value =
                 serde_json::from_str(args_str).unwrap_or(serde_json::Value::Null);
             if let Some(msg) = self.headless_recursive_read_refusal(name, &args_value) {
                 self.push_tool_skip_message(name, call_id, use_native_fc, &msg);
-                return Ok((false, false));
+                return Ok((false, false, None));
             }
         }
 
@@ -5760,11 +6145,6 @@ impl Agent {
             .registered_tool_metadata(name)
             .or_else(|| crate::safety::tool_metadata::classify_tool_metadata(name));
         let confirmation_needed = match self.config.execution_mode {
-            // Headless Normal does NOT get the plain cargo_check / cargo_test
-            // / cargo_clippy allowance: builds and tests run project code for
-            // minutes, and with nobody to ask they must stop the run
-            // (PERMISSION_REQUIRED) — observed live: a "do not code" review
-            // spent ~25 min in `cargo test`. Interactive Normal keeps it.
             crate::config::ExecutionMode::Normal if headless => {
                 crate::safety::tool_metadata::normal_mode_call_needs_confirmation_without_verification_with_metadata(
                     name,
@@ -5784,10 +6164,6 @@ impl Agent {
                 )
             }
             crate::config::ExecutionMode::AutoEdit => {
-                // AutoEdit's args-blind list approves every cargo_* call; a
-                // `-`-leading string argument would reach cargo as a FLAG
-                // (`--config=…runner=…` = arbitrary program), so such a call
-                // is confirmed like any other unlisted tool.
                 let args = args_for_policy();
                 (self.needs_confirmation(name)
                     || crate::safety::tool_metadata::cargo_call_injects_flags(name, &args))
@@ -5805,13 +6181,13 @@ impl Agent {
             if yolo_auto_approved && reserve_in_flight {
                 self.yolo_manager.reserve_operation();
             }
-            return Ok((true, yolo_auto_approved));
+            return Ok((true, yolo_auto_approved, None));
         }
 
-        let confirmed = self
+        let (confirmed, mesh_aid) = self
             .prompt_tool_confirmation(name, args_str, call_id, use_native_fc, None)
             .await?;
-        Ok((confirmed, false))
+        Ok((confirmed, false, mesh_aid))
     }
 
     /// Interactive (CLI or TUI) confirmation prompt for a single tool call.
@@ -5834,7 +6210,7 @@ impl Agent {
         call_id: &str,
         use_native_fc: bool,
         reason: Option<&str>,
-    ) -> Result<bool> {
+    ) -> Result<(bool, Option<String>)> {
         // Readable, bounded view of the call (diff for edits, `key: value`
         // otherwise) instead of the raw escaped JSON cut at ~240 chars.
         let existing = crate::safety::confirm_view::file_write_target(name, args_str)
@@ -5856,13 +6232,51 @@ impl Agent {
         };
 
         self.ensure_workspace_remote_approval_bridges();
-        let has_remote_approver =
+        let has_local_operator =
+            (self.is_interactive() || self.has_tui_renderer()) && !self.is_unattended_autonomous();
+        let any_remote_bridge_attached =
             self.has_active_device_mesh_approver() || self.has_web_approval_bridge();
+        if any_remote_bridge_attached && !has_local_operator {
+            let parsed_remote_args: serde_json::Value = match serde_json::from_str(args_str) {
+                Ok(v) => v,
+                Err(e) => {
+                    let denial = format!(
+                        "Denied (remote approval staging refused malformed JSON arguments for '{name}'): {e}"
+                    );
+                    self.record_failed_tool_attempt(
+                        name,
+                        args_str,
+                        "remote_toctou_staging_rejected",
+                        &denial,
+                    );
+                    self.push_tool_skip_message(name, call_id, use_native_fc, &denial);
+                    return Ok((false, None));
+                }
+            };
+            if !crate::evolve::server::device_mesh::is_tool_covered_for_remote_approval(
+                name,
+                &parsed_remote_args,
+            ) {
+                let denial = format!(
+                    "Denied (opaque mutator '{name}' lacks deterministic target/closure TOCTOU revalidation and cannot be approved remotely via Web Panel or Device Mesh without a local terminal/TUI operator)"
+                );
+                self.record_failed_tool_attempt(
+                    name,
+                    args_str,
+                    "remote_toctou_uncovered_opaque_mutator",
+                    &denial,
+                );
+                self.push_tool_skip_message(name, call_id, use_native_fc, &denial);
+                return Ok((false, None));
+            }
+        }
+        let has_remote_approver = self.has_active_device_mesh_approver_for_tool(name, &args_value)
+            || self.has_active_web_approver_for_tool(name, &args_value);
 
         // Unattended autonomous runs (`--unattended`, `--daemon`) and supervised
         // background/subagent tasks have no direct terminal/TUI operator to
         // answer confirmation prompts unless an active Device Mesh approver or
-        // Web approval bridge is available (`Audit-04`).
+        // Web approval bridge is available for a TOCTOU-covered tool (`Audit-04`, `§3.1`).
         if self.is_unattended_autonomous() && !has_remote_approver {
             if self.supervised_background || self.subagent_depth > 0 {
                 let denial = match reason {
@@ -5876,7 +6290,7 @@ impl Agent {
                 };
                 self.record_failed_tool_attempt(name, args_str, "unattended_denied", &denial);
                 self.push_tool_skip_message(name, call_id, use_native_fc, &denial);
-                return Ok(false);
+                return Ok((false, None));
             }
             return Err(crate::errors::AgentError::ConfirmationRequired {
                 tool_name: name.to_string(),
@@ -5884,10 +6298,10 @@ impl Agent {
             .into());
         }
 
-        // P0 #3: When a paired, hardware-attested biometric Device Mesh Hub is attached,
+        // P0 #3 / P1 #4: When a paired, hardware-attested biometric Device Mesh Hub is attached,
         // stage a live TOCTOU-checked remote approval card (with RAII cancellation on drop).
-        // If staging fails closed (e.g. symlink, invalid/escaping target path, or malformed
-        // args on a workspace-write tool), deny immediately with an auditable record.
+        // Uncovered opaque mutators are ineligible for remote origination and only fall through
+        // when a local interactive terminal/TUI operator is attached (`§3.1`).
         let mesh_bridge = self
             .device_mesh_hub
             .as_ref()
@@ -5907,45 +6321,52 @@ impl Agent {
                         &denial,
                     );
                     self.push_tool_skip_message(name, call_id, use_native_fc, &denial);
-                    return Ok(false);
+                    return Ok((false, None));
                 }
             };
-            let summary_text = match (reason, body.first()) {
-                (Some(why), Some(head)) => format!("{}: {}", head.text, why),
-                (Some(why), None) => format!("{name}: {why}"),
-                (None, Some(head)) => head.text.clone(),
-                (None, None) => name.to_string(),
-            };
-            let preview_lines = full_diff.as_deref().unwrap_or(body.as_slice());
-            let diff_preview = preview_lines
-                .iter()
-                .map(|l| l.text.as_str())
-                .collect::<Vec<_>>()
-                .join("\n");
-            let ws_root = self.tools.workspace_root().path();
-            match hub.originate_agent_tool_approval(
-                crate::evolve::server::device_mesh::AgentToolApprovalRequest {
-                    tool_name: name,
-                    risk_label: risk.label(),
-                    summary: &summary_text,
-                    diff_preview: &diff_preview,
-                    args: &parsed_args,
-                    workspace_root: &ws_root,
-                    ttl: self.confirmation_timeout,
-                },
+            if !crate::evolve::server::device_mesh::is_tool_covered_for_remote_approval(
+                name,
+                &parsed_args,
             ) {
-                Ok(staged) => Some(staged),
-                Err(err) => {
-                    let denial =
-                        format!("Denied (Device Mesh TOCTOU staging rejected '{name}'): {err}");
-                    self.record_failed_tool_attempt(
-                        name,
-                        args_str,
-                        "mesh_toctou_staging_rejected",
-                        &denial,
-                    );
-                    self.push_tool_skip_message(name, call_id, use_native_fc, &denial);
-                    return Ok(false);
+                None
+            } else {
+                let summary_text = match (reason, body.first()) {
+                    (Some(why), Some(head)) => format!("{}: {}", head.text, why),
+                    (Some(why), None) => format!("{name}: {why}"),
+                    (None, Some(head)) => head.text.clone(),
+                    (None, None) => name.to_string(),
+                };
+                let preview_lines = full_diff.as_deref().unwrap_or(body.as_slice());
+                let diff_preview = preview_lines
+                    .iter()
+                    .map(|l| l.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let ws_root = self.tools.workspace_root().path();
+                match hub.originate_agent_tool_approval(
+                    crate::evolve::server::device_mesh::AgentToolApprovalRequest {
+                        tool_name: name,
+                        risk_label: risk.label(),
+                        summary: &summary_text,
+                        diff_preview: &diff_preview,
+                        args: &parsed_args,
+                        workspace_root: &ws_root,
+                        ttl: self.confirmation_timeout,
+                    },
+                ) {
+                    Ok(staged) => Some(staged),
+                    Err(err) => {
+                        let denial =
+                            format!("Denied (Device Mesh TOCTOU staging rejected '{name}'): {err}");
+                        self.record_failed_tool_attempt(
+                            name,
+                            args_str,
+                            "mesh_toctou_staging_rejected",
+                            &denial,
+                        );
+                        self.push_tool_skip_message(name, call_id, use_native_fc, &denial);
+                        return Ok((false, None));
+                    }
                 }
             }
         } else {
@@ -5981,7 +6402,9 @@ impl Agent {
                         .map(crate::safety::confirm_view::FullDiffView::new),
                 },
             });
-            let (answer, settled_via_mesh) = if let Some(mut staged) = staged_mesh_approval.take() {
+            let (answer, settled_mesh_approval_id) = if let Some(mut staged) =
+                staged_mesh_approval.take()
+            {
                 let cancel_tok = self.cancel_token();
                 let confirm_timeout = self.confirmation_timeout;
                 enum TuiOrMesh {
@@ -5995,25 +6418,27 @@ impl Agent {
                 match raced {
                     TuiOrMesh::Tui(ans) => {
                         staged.cancel();
-                        (ans, false)
+                        (ans, None)
                     }
                     TuiOrMesh::Mesh(StagedApprovalWaitOutcome::Decided { answer, .. }) => {
+                        let aid = staged.approval_id().to_string();
                         if matches!(answer, PermissionAnswer::Once) {
                             staged.arm_execution_lease_for_dispatch();
                         }
                         self.emit_event(AgentEvent::PermissionDismissed);
                         self.drain_stale_tui_permission_responses();
-                        (answer, true)
+                        (answer, Some(aid))
                     }
                     TuiOrMesh::Mesh(
                         StagedApprovalWaitOutcome::TimedOut | StagedApprovalWaitOutcome::Cancelled,
                     ) => {
                         if self.is_cancelled() || confirm_timeout.is_some() {
+                            let aid = staged.approval_id().to_string();
                             self.emit_event(AgentEvent::PermissionDismissed);
                             self.drain_stale_tui_permission_responses();
-                            (PermissionAnswer::Deny, true)
+                            (PermissionAnswer::Deny, Some(aid))
                         } else {
-                            (self.await_tui_permission_response().await, false)
+                            (self.await_tui_permission_response().await, None)
                         }
                     }
                 }
@@ -6029,17 +6454,18 @@ impl Agent {
                     } => None,
                 };
                 match raced {
-                    Some(ans) => (ans, false),
+                    Some(ans) => (ans, None),
                     None => {
                         self.emit_event(AgentEvent::PermissionDismissed);
                         self.drain_stale_tui_permission_responses();
-                        (PermissionAnswer::Deny, false)
+                        (PermissionAnswer::Deny, None)
                     }
                 }
             } else {
-                (self.await_tui_permission_response().await, false)
+                (self.await_tui_permission_response().await, None)
             };
 
+            let settled_via_mesh = settled_mesh_approval_id.is_some();
             let decision = if settled_via_mesh {
                 match answer {
                     PermissionAnswer::Once => ConfirmDecision::ExecuteOnce,
@@ -6055,7 +6481,12 @@ impl Agent {
                 }
             };
             if self.apply_confirm_decision(name, decision, standing_answers, shell_rule) {
-                return Ok(true);
+                return Ok((true, settled_mesh_approval_id));
+            }
+            if let (Some(ref hub), Some(ref aid)) =
+                (&self.device_mesh_hub, &settled_mesh_approval_id)
+            {
+                hub.discard_armed_execution_lease_by_id(aid);
             }
             let denial = if settled_via_mesh {
                 "Tool execution denied via Device Mesh biometric approval"
@@ -6064,7 +6495,7 @@ impl Agent {
             };
             self.record_failed_tool_attempt(name, args_str, "operator_denied", denial);
             self.push_tool_skip_message(name, call_id, use_native_fc, denial);
-            return Ok(false);
+            return Ok((false, None));
         }
 
         if !self.is_interactive() || self.is_unattended_autonomous() {
@@ -6082,6 +6513,7 @@ impl Agent {
                         answer: PermissionAnswer::Once,
                         ..
                     } => {
+                        let aid = staged.approval_id().to_string();
                         if self.apply_confirm_decision(
                             name,
                             ConfirmDecision::ExecuteOnce,
@@ -6089,18 +6521,25 @@ impl Agent {
                             shell_rule,
                         ) {
                             staged.arm_execution_lease_for_dispatch();
-                            return Ok(true);
+                            return Ok((true, Some(aid)));
+                        }
+                        if let Some(ref hub) = self.device_mesh_hub {
+                            hub.discard_armed_execution_lease_by_id(&aid);
                         }
                         let denial = "Tool execution denied via Device Mesh biometric approval";
                         self.record_failed_tool_attempt(name, args_str, "operator_denied", denial);
                         self.push_tool_skip_message(name, call_id, use_native_fc, denial);
-                        return Ok(false);
+                        return Ok((false, None));
                     }
                     StagedApprovalWaitOutcome::Decided { .. } => {
+                        let aid = staged.approval_id().to_string();
+                        if let Some(ref hub) = self.device_mesh_hub {
+                            hub.discard_armed_execution_lease_by_id(&aid);
+                        }
                         let denial = "Tool execution denied via Device Mesh biometric approval";
                         self.record_failed_tool_attempt(name, args_str, "operator_denied", denial);
                         self.push_tool_skip_message(name, call_id, use_native_fc, denial);
-                        return Ok(false);
+                        return Ok((false, None));
                     }
                     StagedApprovalWaitOutcome::TimedOut | StagedApprovalWaitOutcome::Cancelled => {
                         if self.supervised_background || self.subagent_depth > 0 {
@@ -6114,7 +6553,7 @@ impl Agent {
                                 &denial,
                             );
                             self.push_tool_skip_message(name, call_id, use_native_fc, &denial);
-                            return Ok(false);
+                            return Ok((false, None));
                         }
                         return Err(crate::errors::AgentError::ConfirmationRequired {
                             tool_name: name.to_string(),
@@ -6126,45 +6565,94 @@ impl Agent {
 
             if self.has_web_approval_bridge() {
                 if let Some(broker) = self.approval_broker.clone() {
-                    use crate::safety::jit_access::{
-                        PendingApprovalDecision, PendingApprovalKind, PendingApprovalRequest,
+                    use crate::safety::jit_access::PendingApprovalDecision;
+
+                    let parsed_args: serde_json::Value = match serde_json::from_str(args_str) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            let denial = format!(
+                                "Denied (Web Panel approval staging refused malformed JSON arguments for '{name}'): {e}"
+                            );
+                            self.record_failed_tool_attempt(
+                                name,
+                                args_str,
+                                "web_toctou_staging_rejected",
+                                &denial,
+                            );
+                            self.push_tool_skip_message(name, call_id, use_native_fc, &denial);
+                            return Ok((false, None));
+                        }
                     };
-                    let ws_path = self.tools.workspace_root().path();
-                    let target_path =
-                        crate::safety::confirm_view::file_write_target(name, args_str)
-                            .map(std::path::PathBuf::from)
-                            .unwrap_or_else(|| ws_path.clone());
-                    let req = PendingApprovalRequest {
-                        id: uuid::Uuid::new_v4().to_string(),
-                        kind: PendingApprovalKind::JitEditAccess,
-                        tool_name: name.to_string(),
-                        target_path,
-                        current_workdir: ws_path,
-                        suggested_workdir: None,
-                        suggested_allowed_dir: None,
-                        reason: reason
-                            .map(str::to_string)
-                            .unwrap_or_else(|| format!("Confirm execution of '{name}'")),
-                        options: vec!["allow_once".to_string(), "deny".to_string()],
-                        created_at: chrono::Utc::now(),
-                    };
-                    let dec = broker
-                        .request_and_wait(req, self.confirmation_timeout)
-                        .await;
-                    if matches!(dec, PendingApprovalDecision::AllowOnce)
-                        && self.apply_confirm_decision(
+                    if !crate::evolve::server::device_mesh::is_tool_covered_for_remote_approval(
+                        name,
+                        &parsed_args,
+                    ) {
+                        let denial = format!(
+                            "Denied (opaque mutator '{name}' lacks deterministic target/closure TOCTOU revalidation for remote Web Panel approval)"
+                        );
+                        self.record_failed_tool_attempt(
                             name,
-                            ConfirmDecision::ExecuteOnce,
-                            standing_answers,
-                            shell_rule,
-                        )
-                    {
-                        return Ok(true);
+                            args_str,
+                            "remote_toctou_uncovered_opaque_mutator",
+                            &denial,
+                        );
+                        self.push_tool_skip_message(name, call_id, use_native_fc, &denial);
+                        return Ok((false, None));
                     }
-                    let denial = "Tool execution denied via Web Panel approval broker";
-                    self.record_failed_tool_attempt(name, args_str, "operator_denied", denial);
-                    self.push_tool_skip_message(name, call_id, use_native_fc, denial);
-                    return Ok(false);
+                    let (req, extra_revalidator) = match self.build_bound_web_tool_approval_request(
+                        name,
+                        &parsed_args,
+                        reason,
+                    ) {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            let denial = format!(
+                                "Denied (Web Panel TOCTOU staging rejected '{name}'): {err}"
+                            );
+                            self.record_failed_tool_attempt(
+                                name,
+                                args_str,
+                                "web_toctou_staging_rejected",
+                                &denial,
+                            );
+                            self.push_tool_skip_message(name, call_id, use_native_fc, &denial);
+                            return Ok((false, None));
+                        }
+                    };
+                    let outcome = broker
+                        .request_bound_and_wait(req, extra_revalidator, self.confirmation_timeout)
+                        .await;
+                    if matches!(outcome.decision, PendingApprovalDecision::AllowOnce) {
+                        if let Some(lease_id) = outcome.lease_id {
+                            if self.apply_confirm_decision(
+                                name,
+                                ConfirmDecision::ExecuteOnce,
+                                standing_answers,
+                                shell_rule,
+                            ) {
+                                return Ok((true, Some(lease_id)));
+                            }
+                            broker.discard_execution_lease_by_id(&lease_id);
+                        }
+                    }
+                    let denial = match outcome.rejection_reason {
+                        Some(ref why) => format!(
+                            "Blocked by Web Panel decision-time TOCTOU revalidation for '{name}': {why}"
+                        ),
+                        None => "Tool execution denied via Web Panel approval broker".to_string(),
+                    };
+                    self.record_failed_tool_attempt(
+                        name,
+                        args_str,
+                        if outcome.rejection_reason.is_some() {
+                            "web_toctou_decision_rejected"
+                        } else {
+                            "operator_denied"
+                        },
+                        &denial,
+                    );
+                    self.push_tool_skip_message(name, call_id, use_native_fc, &denial);
+                    return Ok((false, None));
                 }
             }
 
@@ -6180,25 +6668,9 @@ impl Agent {
                 };
                 self.record_failed_tool_attempt(name, args_str, "unattended_denied", &denial);
                 self.push_tool_skip_message(name, call_id, use_native_fc, &denial);
-                return Ok(false);
+                return Ok((false, None));
             }
 
-            // Fail closed with the TYPED confirmation error, not an untyped
-            // anyhow. `AgentError::ConfirmationRequired` is recognised
-            // (it is produced nowhere else at runtime) in exactly two places:
-            //
-            // 1. `errors::is_confirmation_error` — the run-loop catch turns
-            //    it into a terminal `AgentState::Failed` (typed stop) and the
-            //    CLI maps it to the `EXIT_CONFIRMATION_REQUIRED` exit code.
-            // 2. `execute_tool_batch` now re-raises it from its per-tool
-            //    catch so the confirmation never reaches the model as a
-            //    "retryable" tool error.
-            //
-            // The previous untyped anyhow was treated as a recoverable tool
-            // failure and re-fed to the model, so a headless AutoEdit run
-            // that needed `cargo_test` after an edit looped for the whole
-            // turn budget (measured: 74 steps / 1.47M tokens) instead of
-            // stopping.
             return Err(crate::errors::AgentError::ConfirmationRequired {
                 tool_name: name.to_string(),
             }
@@ -6245,15 +6717,11 @@ impl Agent {
         );
         enum CliOrMeshPromptOutcome {
             Cli(std::io::Result<Option<String>>),
-            Mesh(crate::safety::confirm_view::PermissionAnswer),
+            Mesh(crate::safety::confirm_view::PermissionAnswer, String),
         }
         // `v` pages the full diff and asks the same question again — it is
         // never an answer (see `confirm_step`).
         let prompt_outcome = loop {
-            // Only a line typed at this question may answer it: a line queued
-            // in the tty before the prompt existed (typed at the model's prose
-            // while the run waited on the model) would otherwise be read as
-            // the answer the moment the question is printed.
             super::execution::discard_pending_stdin();
             cli_prompt!("\x1b[0m\x1b[1m\x1b[97m{}\x1b[0m", question);
             if let Some(ref mut staged) = staged_mesh_approval {
@@ -6289,13 +6757,17 @@ impl Agent {
                         break CliOrMeshPromptOutcome::Cli(response);
                     }
                     StepRace::Mesh(StagedApprovalWaitOutcome::Decided { answer, .. }) => {
-                        if let Some(s) = staged_mesh_approval.take() {
+                        let aid = if let Some(s) = staged_mesh_approval.take() {
+                            let id = s.approval_id().to_string();
                             if matches!(answer, crate::safety::confirm_view::PermissionAnswer::Once)
                             {
                                 s.arm_execution_lease_for_dispatch();
                             }
-                        }
-                        break CliOrMeshPromptOutcome::Mesh(answer);
+                            id
+                        } else {
+                            String::new()
+                        };
+                        break CliOrMeshPromptOutcome::Mesh(answer, aid);
                     }
                     StepRace::Mesh(
                         StagedApprovalWaitOutcome::TimedOut | StagedApprovalWaitOutcome::Cancelled,
@@ -6326,7 +6798,10 @@ impl Agent {
             }
         };
         let response = match prompt_outcome {
-            CliOrMeshPromptOutcome::Mesh(crate::safety::confirm_view::PermissionAnswer::Once) => {
+            CliOrMeshPromptOutcome::Mesh(
+                crate::safety::confirm_view::PermissionAnswer::Once,
+                aid,
+            ) => {
                 if self.apply_confirm_decision(
                     name,
                     ConfirmDecision::ExecuteOnce,
@@ -6337,27 +6812,30 @@ impl Agent {
                         "\n   {}",
                         "Approved once via Device Mesh biometric verification.".bright_green()
                     );
-                    return Ok(true);
+                    return Ok((true, Some(aid)));
+                }
+                if let Some(ref hub) = self.device_mesh_hub {
+                    hub.discard_armed_execution_lease_by_id(&aid);
                 }
                 let skip_msg = "Tool execution denied via Device Mesh biometric approval";
                 self.record_failed_tool_attempt(name, args_str, "operator_denied", skip_msg);
                 cli_println!("\n{} {}", "⏭️".bright_yellow(), skip_msg);
                 self.push_tool_skip_message(name, call_id, use_native_fc, skip_msg);
-                return Ok(false);
+                return Ok((false, None));
             }
-            CliOrMeshPromptOutcome::Mesh(_) => {
+            CliOrMeshPromptOutcome::Mesh(_, aid) => {
+                if let Some(ref hub) = self.device_mesh_hub {
+                    hub.discard_armed_execution_lease_by_id(&aid);
+                }
                 let skip_msg = "Tool execution denied via Device Mesh biometric approval";
                 self.record_failed_tool_attempt(name, args_str, "operator_denied", skip_msg);
                 cli_println!("\n{} {}", "⏭️".bright_yellow(), skip_msg);
                 self.push_tool_skip_message(name, call_id, use_native_fc, skip_msg);
-                return Ok(false);
+                return Ok((false, None));
             }
             CliOrMeshPromptOutcome::Cli(resp) => resp,
         };
         if let Ok(None) = response {
-            // Nobody answered within the one-shot bound: fail closed. The
-            // model is told the call was not run and why, so it can take
-            // another route instead of the run hanging on stdin.
             let limit = self.confirmation_timeout.map(|d| d.as_secs()).unwrap_or(0);
             let skip_msg = format!(
                 "Tool execution skipped: no confirmation within {}s (one-shot run, fail closed){}",
@@ -6369,7 +6847,7 @@ impl Agent {
             cli_println!("\n{} {}", "⏭️".bright_yellow(), skip_msg);
             self.record_failed_tool_attempt(name, args_str, "confirmation_timeout", &skip_msg);
             self.push_tool_skip_message(name, call_id, use_native_fc, &skip_msg);
-            return Ok(false);
+            return Ok((false, None));
         }
         let response = response.map(|line| line.unwrap_or_default());
         if let Ok(response) = response {
@@ -6380,7 +6858,7 @@ impl Agent {
                     ConfirmStep::ShowFullDiff => ConfirmDecision::Skip,
                 };
             if self.apply_confirm_decision(name, decision, standing_answers, shell_rule) {
-                return Ok(true);
+                return Ok((true, None));
             }
         }
 
@@ -6388,7 +6866,7 @@ impl Agent {
         self.record_failed_tool_attempt(name, args_str, "operator_denied", skip_msg);
         cli_println!("{} {}", "⏭️".bright_yellow(), skip_msg);
         self.push_tool_skip_message(name, call_id, use_native_fc, skip_msg);
-        Ok(false)
+        Ok((false, None))
     }
 
     /// Lazily resolve the live workspace [`crate::evolve::server::device_mesh::DeviceMeshHub`]
@@ -6430,6 +6908,253 @@ impl Agent {
             &ws_path,
         )
         .is_some_and(|h| h.can_originate_remote_approvals())
+    }
+
+    /// Returns `true` when [`Self::has_active_device_mesh_approver`] holds AND `(tool_name, args)`
+    /// belongs to an operation-specific TOCTOU-covered class (`P1 #4`).
+    pub fn has_active_device_mesh_approver_for_tool(&self, tool_name: &str, args: &Value) -> bool {
+        crate::evolve::server::device_mesh::is_tool_covered_for_remote_approval(tool_name, args)
+            && self.has_active_device_mesh_approver()
+    }
+
+    /// Returns `true` when [`Self::has_web_approval_bridge`] holds AND `(tool_name, args)`
+    /// belongs to an operation-specific TOCTOU-covered class (`§3.1`).
+    pub fn has_active_web_approver_for_tool(&self, tool_name: &str, args: &Value) -> bool {
+        crate::evolve::server::device_mesh::is_tool_covered_for_remote_approval(tool_name, args)
+            && self.has_web_approval_bridge()
+    }
+
+    /// Build a bound [`crate::safety::jit_access::PendingApprovalRequest`] with canonical
+    /// argument SHA-256, `O_NOFOLLOW` per-target filesystem snapshots, `workspace_state_sha256`,
+    /// and any closure-specific revalidator (`§3.1`).
+    fn build_bound_web_tool_approval_request(
+        &self,
+        tool_name: &str,
+        parsed_args: &Value,
+        reason: Option<&str>,
+    ) -> std::result::Result<
+        (
+            crate::safety::jit_access::PendingApprovalRequest,
+            Option<crate::safety::jit_access::WebClosureRevalidatorFn>,
+        ),
+        String,
+    > {
+        use crate::evolve::server::device_mesh::{
+            capture_shell_workspace_baseline, extract_workspace_write_targets, is_git_mutator_tool,
+            is_package_manifest_mutator_tool, is_rust_workspace_snapshot_tool,
+            is_shell_execution_tool, is_tool_covered_for_remote_approval,
+            is_workspace_file_write_tool,
+        };
+        use crate::safety::jit_access::{
+            canonicalize_approval_args_bytes, capture_approval_target_snapshot,
+            compute_canonical_args_sha256, compute_workspace_state_sha256, PendingApprovalKind,
+            PendingApprovalRequest, WebClosureRevalidatorFn,
+        };
+
+        let trimmed = tool_name.trim();
+        if !is_tool_covered_for_remote_approval(trimmed, parsed_args) {
+            return Err(format!(
+                "opaque mutator '{trimmed}' lacks deterministic target/closure TOCTOU revalidation for remote Web approval"
+            ));
+        }
+
+        let ws_path = self.tools.workspace_root().path();
+        let ws_meta = std::fs::symlink_metadata(&ws_path)
+            .map_err(|e| format!("failed stating workspace_root `{}`: {e}", ws_path.display()))?;
+        if ws_meta.file_type().is_symlink() || !ws_meta.file_type().is_dir() {
+            return Err(format!(
+                "refusing symlinked or non-directory workspace_root `{}`",
+                ws_path.display()
+            ));
+        }
+        let canon_ws = std::fs::canonicalize(&ws_path).map_err(|e| {
+            format!(
+                "failed canonicalizing workspace_root `{}`: {e}",
+                ws_path.display()
+            )
+        })?;
+
+        let canon_args_bytes = canonicalize_approval_args_bytes(parsed_args);
+        let canonical_args_sha256 = compute_canonical_args_sha256(parsed_args);
+        let mut target_paths = std::collections::BTreeSet::new();
+        let mut extra_revalidator: Option<WebClosureRevalidatorFn> = None;
+
+        let pip_freeze_writes_file = trimmed == "pip_freeze"
+            && parsed_args
+                .as_object()
+                .and_then(|o| {
+                    o.get("output_file")
+                        .or_else(|| o.get("output_path"))
+                        .or_else(|| o.get("path"))
+                })
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+
+        if is_shell_execution_tool(trimmed) {
+            let (_, shell_snap, baseline_payload) = capture_shell_workspace_baseline(
+                &canon_ws,
+                trimmed,
+                parsed_args,
+                &canon_args_bytes,
+            )?;
+            for t in &shell_snap.targets {
+                target_paths.insert(t.path.clone());
+            }
+            for d in &shell_snap.directories {
+                target_paths.insert(d.dir_path.clone());
+            }
+            if target_paths.is_empty() {
+                target_paths.insert(canon_ws.clone());
+            }
+            let ws_cl = canon_ws.clone();
+            let tool_cl = trimmed.to_string();
+            let args_cl = parsed_args.clone();
+            let bytes_cl = canon_args_bytes;
+            let snap_cl = shell_snap;
+            let payload_cl = baseline_payload;
+            extra_revalidator = Some(std::sync::Arc::new(move || {
+                let (_, live_snap, live_payload) =
+                    capture_shell_workspace_baseline(&ws_cl, &tool_cl, &args_cl, &bytes_cl)?;
+                if live_snap != snap_cl || live_payload != payload_cl {
+                    return Err(
+                        "shell workspace closure or PTY session state mutated between Web approval and tool dispatch"
+                            .to_string(),
+                    );
+                }
+                Ok(())
+            }));
+        } else if is_workspace_file_write_tool(trimmed) || pip_freeze_writes_file {
+            for target in extract_workspace_write_targets(trimmed, parsed_args, &canon_ws)? {
+                target_paths.insert(target);
+            }
+        } else if is_git_mutator_tool(trimmed) {
+            let dot_git = canon_ws.join(".git");
+            if let Ok(git_meta) = std::fs::symlink_metadata(&dot_git) {
+                if git_meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "refusing symlink `.git` entry `{}` during Web approval staging",
+                        dot_git.display()
+                    ));
+                }
+                if git_meta.file_type().is_dir() {
+                    for rel in [
+                        ".git/HEAD",
+                        ".git/index",
+                        ".git/MERGE_HEAD",
+                        ".git/REBASE_HEAD",
+                        ".git/CHERRY_PICK_HEAD",
+                    ] {
+                        target_paths.insert(canon_ws.join(rel));
+                    }
+                } else if git_meta.file_type().is_file() {
+                    target_paths.insert(dot_git);
+                }
+            }
+            target_paths.insert(canon_ws.clone());
+            let baseline_git_digest = capture_git_worktree_porcelain_digest(&canon_ws)?;
+            let ws_cl = canon_ws.clone();
+            extra_revalidator = Some(std::sync::Arc::new(move || {
+                let live_git_digest = capture_git_worktree_porcelain_digest(&ws_cl)?;
+                if live_git_digest != baseline_git_digest {
+                    return Err(
+                        "git HEAD/index/worktree state mutated between Web approval and tool dispatch"
+                            .to_string(),
+                    );
+                }
+                Ok(())
+            }));
+        } else if is_rust_workspace_snapshot_tool(trimmed, parsed_args) {
+            let rust_files = collect_rust_workspace_snapshot_targets(&canon_ws)?;
+            for rf in &rust_files {
+                target_paths.insert(rf.clone());
+            }
+            target_paths.insert(canon_ws.clone());
+            let expected_files = rust_files;
+            let ws_cl = canon_ws.clone();
+            extra_revalidator = Some(std::sync::Arc::new(move || {
+                let live_files = collect_rust_workspace_snapshot_targets(&ws_cl)?;
+                if live_files != expected_files {
+                    return Err(
+                        "Rust workspace file set mutated between Web approval and tool dispatch"
+                            .to_string(),
+                    );
+                }
+                Ok(())
+            }));
+        } else if is_package_manifest_mutator_tool(trimmed) {
+            for rel in [
+                "Cargo.toml",
+                "Cargo.lock",
+                "package.json",
+                "package-lock.json",
+                "yarn.lock",
+                "pnpm-lock.yaml",
+                "pyproject.toml",
+                "poetry.lock",
+                "uv.lock",
+                "requirements.txt",
+            ] {
+                target_paths.insert(canon_ws.join(rel));
+            }
+            target_paths.insert(canon_ws.clone());
+        } else {
+            if let Some(raw) = parsed_args
+                .as_object()
+                .and_then(|o| o.get("path").or_else(|| o.get("file_path")))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.contains('\0'))
+            {
+                let candidate = if std::path::Path::new(raw).is_absolute() {
+                    std::path::PathBuf::from(raw)
+                } else {
+                    canon_ws.join(raw)
+                };
+                if !candidate
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+                    && candidate.starts_with(&canon_ws)
+                {
+                    target_paths.insert(candidate);
+                }
+            }
+            target_paths.insert(canon_ws.clone());
+        }
+
+        let mut target_snapshots = Vec::with_capacity(target_paths.len());
+        for tp in &target_paths {
+            target_snapshots.push(capture_approval_target_snapshot(tp)?);
+        }
+        let workspace_state_sha256 = compute_workspace_state_sha256(&canon_ws, &target_snapshots);
+
+        let primary_target = target_paths
+            .iter()
+            .find(|p| *p != &canon_ws)
+            .cloned()
+            .or_else(|| {
+                crate::safety::confirm_view::file_write_target(trimmed, &parsed_args.to_string())
+                    .map(std::path::PathBuf::from)
+            })
+            .unwrap_or_else(|| canon_ws.clone());
+
+        let req = PendingApprovalRequest {
+            id: uuid::Uuid::new_v4().to_string(),
+            kind: PendingApprovalKind::JitEditAccess,
+            tool_name: trimmed.to_string(),
+            target_path: primary_target,
+            current_workdir: canon_ws,
+            suggested_workdir: None,
+            suggested_allowed_dir: None,
+            reason: reason
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("Confirm execution of '{trimmed}'")),
+            options: vec!["allow_once".to_string(), "deny".to_string()],
+            created_at: chrono::Utc::now(),
+            canonical_args_sha256: Some(canonical_args_sha256),
+            workspace_state_sha256: Some(workspace_state_sha256),
+            target_snapshots,
+        };
+        Ok((req, extra_revalidator))
     }
 
     /// Cancel-safe non-blocking poll of `permission_response_rx` used when racing local TUI
@@ -6867,19 +7592,25 @@ impl Agent {
     async fn prompt_jit_edit_remediation(
         &mut self,
         tool_name: &str,
+        parsed_args: &Value,
         target_paths: &[std::path::PathBuf],
         suggested_dir: &std::path::Path,
         suggested_project_root: &std::path::Path,
         reason: &str,
-    ) -> (crate::safety::jit_access::JitRemediationChoice, bool) {
+    ) -> (
+        crate::safety::jit_access::JitRemediationChoice,
+        bool,
+        Option<String>,
+    ) {
         use crate::safety::jit_access::{
-            JitRemediationChoice, PendingApprovalDecision, PendingApprovalKind,
-            PendingApprovalRequest,
+            capture_approval_target_snapshot, compute_canonical_args_sha256,
+            compute_workspace_state_sha256, JitRemediationChoice, PendingApprovalDecision,
+            PendingApprovalKind, PendingApprovalRequest,
         };
 
         self.ensure_workspace_remote_approval_bridges();
         if !self.interactive_assist_context().can_prompt_operator() {
-            return (JitRemediationChoice::KeepBlocked, false);
+            return (JitRemediationChoice::KeepBlocked, false, None);
         }
         self.emit_r4_walkthrough_tip_once();
 
@@ -6892,12 +7623,58 @@ impl Agent {
         self.ensure_workspace_remote_approval_bridges();
         if self.has_web_approval_bridge() {
             if let Some(broker) = self.approval_broker.clone() {
+                let canon_ws = match std::fs::symlink_metadata(&current_wd).and_then(|meta| {
+                    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                        Err(std::io::Error::other("symlink or non-dir workspace root"))
+                    } else {
+                        std::fs::canonicalize(&current_wd)
+                    }
+                }) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        warn!("Web JIT remediation refused invalid current_workdir: {e}");
+                        return (JitRemediationChoice::KeepBlocked, false, None);
+                    }
+                };
+                let mut dedup_targets = std::collections::BTreeSet::new();
+                for tp in target_paths {
+                    let anchored = if tp.is_absolute() {
+                        tp.clone()
+                    } else {
+                        canon_ws.join(tp)
+                    };
+                    dedup_targets.insert(anchored);
+                }
+                if dedup_targets.is_empty() {
+                    let anchored = if primary_target.is_absolute() {
+                        primary_target.clone()
+                    } else {
+                        canon_ws.join(&primary_target)
+                    };
+                    dedup_targets.insert(anchored);
+                }
+                let mut target_snapshots = Vec::with_capacity(dedup_targets.len());
+                for tp in &dedup_targets {
+                    match capture_approval_target_snapshot(tp) {
+                        Ok(snap) => target_snapshots.push(snap),
+                        Err(err) => {
+                            warn!(
+                                "Web JIT remediation TOCTOU target snapshot refused `{}`: {err}",
+                                tp.display()
+                            );
+                            return (JitRemediationChoice::KeepBlocked, false, None);
+                        }
+                    }
+                }
+                let canonical_args_sha256 = compute_canonical_args_sha256(parsed_args);
+                let workspace_state_sha256 =
+                    compute_workspace_state_sha256(&canon_ws, &target_snapshots);
                 let req = PendingApprovalRequest {
                     id: uuid::Uuid::new_v4().to_string(),
                     kind: PendingApprovalKind::JitEditAccess,
                     tool_name: tool_name.to_string(),
                     target_path: primary_target.clone(),
-                    current_workdir: current_wd.clone(),
+                    current_workdir: canon_ws,
                     suggested_workdir: Some(suggested_project_root.to_path_buf()),
                     suggested_allowed_dir: Some(suggested_dir.to_path_buf()),
                     reason: reason.to_string(),
@@ -6908,30 +7685,38 @@ impl Agent {
                         "deny".to_string(),
                     ],
                     created_at: chrono::Utc::now(),
+                    canonical_args_sha256: Some(canonical_args_sha256),
+                    workspace_state_sha256: Some(workspace_state_sha256),
+                    target_snapshots,
                 };
-                let dec = broker
-                    .request_and_wait(req, self.confirmation_timeout)
+                let outcome = broker
+                    .request_bound_and_wait(req, None, self.confirmation_timeout)
                     .await;
-                return match dec {
-                    PendingApprovalDecision::AllowOnce => {
-                        (JitRemediationChoice::AllowFileOnce, false)
-                    }
+                return match outcome.decision {
+                    PendingApprovalDecision::AllowOnce => match outcome.lease_id {
+                        Some(lid) => (JitRemediationChoice::AllowFileOnce, false, Some(lid)),
+                        None => (JitRemediationChoice::KeepBlocked, false, None),
+                    },
                     PendingApprovalDecision::SwitchCwdSession {
                         persist_allowed_path,
                     } => (
                         JitRemediationChoice::SwitchWorkdirAndAllow,
                         persist_allowed_path,
+                        None,
                     ),
                     PendingApprovalDecision::PersistAllowedPath {
                         trust_config_confirmed,
                     } => (
                         JitRemediationChoice::PersistAllowedDir,
                         trust_config_confirmed,
+                        None,
                     ),
                     PendingApprovalDecision::AllowExtraScopeSession => {
-                        (JitRemediationChoice::PersistAllowedDir, false)
+                        (JitRemediationChoice::PersistAllowedDir, false, None)
                     }
-                    PendingApprovalDecision::Deny => (JitRemediationChoice::KeepBlocked, false),
+                    PendingApprovalDecision::Deny => {
+                        (JitRemediationChoice::KeepBlocked, false, None)
+                    }
                 };
             }
         }
@@ -6978,17 +7763,19 @@ impl Agent {
                 },
             });
             return match self.await_tui_permission_response().await {
-                PermissionAnswer::Once => (JitRemediationChoice::AllowFileOnce, false),
-                PermissionAnswer::AlwaysTool => (JitRemediationChoice::PersistAllowedDir, false),
-                PermissionAnswer::ShellRule | PermissionAnswer::EnableYolo => {
-                    (JitRemediationChoice::SwitchWorkdirAndAllow, false)
+                PermissionAnswer::Once => (JitRemediationChoice::AllowFileOnce, false, None),
+                PermissionAnswer::AlwaysTool => {
+                    (JitRemediationChoice::PersistAllowedDir, false, None)
                 }
-                PermissionAnswer::Deny => (JitRemediationChoice::KeepBlocked, false),
+                PermissionAnswer::ShellRule | PermissionAnswer::EnableYolo => {
+                    (JitRemediationChoice::SwitchWorkdirAndAllow, false, None)
+                }
+                PermissionAnswer::Deny => (JitRemediationChoice::KeepBlocked, false, None),
             };
         }
 
         if !self.is_interactive() {
-            return (JitRemediationChoice::KeepBlocked, false);
+            return (JitRemediationChoice::KeepBlocked, false, None);
         }
 
         cli_println!(
@@ -7018,11 +7805,11 @@ impl Agent {
         .await;
         let line = match resp {
             Ok(Some(l)) => l.trim().to_ascii_lowercase(),
-            _ => return (JitRemediationChoice::KeepBlocked, false),
+            _ => return (JitRemediationChoice::KeepBlocked, false, None),
         };
         match line.as_str() {
-            "1" | "y" | "yes" => (JitRemediationChoice::AllowFileOnce, false),
-            "2" => (JitRemediationChoice::SwitchWorkdirAndAllow, false),
+            "1" | "y" | "yes" => (JitRemediationChoice::AllowFileOnce, false, None),
+            "2" => (JitRemediationChoice::SwitchWorkdirAndAllow, false, None),
             "3" => {
                 let local_toml_exists = current_wd.join("selfware.toml").exists();
                 let trust_confirmed = if local_toml_exists {
@@ -7030,9 +7817,13 @@ impl Agent {
                 } else {
                     false
                 };
-                (JitRemediationChoice::PersistAllowedDir, trust_confirmed)
+                (
+                    JitRemediationChoice::PersistAllowedDir,
+                    trust_confirmed,
+                    None,
+                )
             }
-            _ => (JitRemediationChoice::KeepBlocked, false),
+            _ => (JitRemediationChoice::KeepBlocked, false, None),
         }
     }
 
@@ -7043,14 +7834,19 @@ impl Agent {
         args: &Value,
         err_kind: crate::safety::jit_access::JitBlockErrorKind,
         reason: &str,
-    ) -> Option<(Option<crate::safety::jit_access::SingleFileOnceGuard>, bool)> {
+    ) -> Option<(
+        Option<crate::safety::jit_access::SingleFileOnceGuard>,
+        bool,
+        Option<String>,
+    )> {
         use crate::safety::jit_access::{JitRemediationChoice, SingleFileOnceGuard};
 
         let (targets, suggested_dir, suggested_project_root) =
             self.classify_jit_targets(tool_name, args_str, args, err_kind)?;
-        let (choice, trust_confirmed) = self
+        let (choice, trust_confirmed, web_lease_id) = self
             .prompt_jit_edit_remediation(
                 tool_name,
+                args,
                 &targets,
                 &suggested_dir,
                 &suggested_project_root,
@@ -7067,8 +7863,15 @@ impl Agent {
                     Some(&workdir),
                     false,
                 ) {
-                    Ok(guard) => Some((Some(guard), true)),
+                    Ok(guard) => Some((Some(guard), true, web_lease_id)),
                     Err(err) => {
+                        if let Some(ref lid) = web_lease_id {
+                            discard_remote_execution_lease_by_id(
+                                &self.device_mesh_hub,
+                                &self.approval_broker,
+                                lid,
+                            );
+                        }
                         warn!("SingleFileOnceGuard refused grant: {err}");
                         None
                     }
@@ -7088,7 +7891,7 @@ impl Agent {
                     warn!("JIT SwitchWorkdirAndAllow failed: {e}");
                     None
                 } else {
-                    Some((None, true))
+                    Some((None, true, None))
                 }
             }
             JitRemediationChoice::PersistAllowedDir => {
@@ -7106,9 +7909,9 @@ impl Agent {
                         if let Some(ref notice) = outcome.trust_notice {
                             cli_println!("  ℹ {notice}");
                         }
-                        Some((None, true))
+                        Some((None, true, None))
                     }
-                    Ok(None) => Some((None, true)),
+                    Ok(None) => Some((None, true, None)),
                     Err(e) => {
                         warn!("JIT PersistAllowedDir failed: {e}");
                         None
@@ -7144,7 +7947,7 @@ impl Agent {
             return None;
         }
 
-        let (guard_opt, _) = self
+        let (guard_opt, _, retry_lease_id) = self
             .try_remediate_jit_block(tool_name, args_str, args, err_kind, error_result)
             .await?;
 
@@ -7161,8 +7964,18 @@ impl Agent {
                 deferred_session_log,
                 guard_opt.as_ref().map(|g| g.scoped_safety()),
                 false,
+                retry_lease_id.as_deref(),
             )
             .await;
+        if retry_res.is_err() {
+            if let Some(ref lid) = retry_lease_id {
+                discard_remote_execution_lease_by_id(
+                    &self.device_mesh_hub,
+                    &self.approval_broker,
+                    lid,
+                );
+            }
+        }
         drop(guard_opt);
 
         retry_res.ok()
@@ -7428,7 +8241,7 @@ impl Agent {
         start_time: std::time::Instant,
     ) -> Result<(bool, String, String)> {
         self.execute_single_tool_with_completion(
-            name, args_str, args, start_time, true, None, None, true,
+            name, args_str, args, start_time, true, None, None, true, None,
         )
         .await
         .map(|(ok, res, sum, _stage)| (ok, res, sum))
@@ -7445,6 +8258,7 @@ impl Agent {
         mut deferred_session_log: Option<&mut Option<(String, bool)>>,
         safety_override: Option<&crate::config::SafetyConfig>,
         count_total_tool_call: bool,
+        mesh_approval_id: Option<&str>,
     ) -> Result<(bool, String, String, StructuralToolStage)> {
         // Track every logical dispatched tool call for FailureMode classification (without
         // double-counting when a post-execution PathValidator block is retried under R4).
@@ -7475,6 +8289,13 @@ impl Agent {
                 }
             }
             Err(err_msg) => {
+                if let Some(aid) = mesh_approval_id {
+                    discard_remote_execution_lease_by_id(
+                        &self.device_mesh_hub,
+                        &self.approval_broker,
+                        aid,
+                    );
+                }
                 let elapsed_ms = start_time.elapsed().as_millis() as u64;
                 let summary =
                     crate::output::semantic_summary(name, args, Some(&err_msg), false, elapsed_ms);
@@ -7525,6 +8346,13 @@ impl Agent {
             .best_snapshot
             .verify_existing_observations(&written_paths)
         {
+            if let Some(aid) = mesh_approval_id {
+                discard_remote_execution_lease_by_id(
+                    &self.device_mesh_hub,
+                    &self.approval_broker,
+                    aid,
+                );
+            }
             return Err(error.into());
         }
 
@@ -7540,6 +8368,13 @@ impl Agent {
                 let existed_non_dir = meta.is_ok_and(|m| !m.is_dir());
                 if existed_non_dir && !self.is_existing_file_overwrite_allowed(raw_path, &anchored)
                 {
+                    if let Some(aid) = mesh_approval_id {
+                        discard_remote_execution_lease_by_id(
+                            &self.device_mesh_hub,
+                            &self.approval_broker,
+                            aid,
+                        );
+                    }
                     let elapsed_ms = start_time.elapsed().as_millis() as u64;
                     let err_msg = format!(
                         "Refusing whole-file `file_write` overwrite of existing file `{}` because its full contents are not in context. Use `file_edit` (or `file_multi_edit` / `patch_apply`) for targeted changes, or call `file_read` on the missing line range / full file first.",
@@ -7613,6 +8448,7 @@ impl Agent {
                         emit_completion_and_learning,
                         deferred_session_log,
                         safety_override,
+                        mesh_approval_id,
                     )
                     .await;
                 if let Err(error) = self.best_snapshot.after_mutation(&written_paths) {
@@ -7628,7 +8464,16 @@ impl Agent {
                 }
                 result
             }
-            Err(error) => Err(error.into()),
+            Err(error) => {
+                if let Some(aid) = mesh_approval_id {
+                    discard_remote_execution_lease_by_id(
+                        &self.device_mesh_hub,
+                        &self.approval_broker,
+                        aid,
+                    );
+                }
+                Err(error.into())
+            }
         };
         let elapsed_ms = start_time.elapsed().as_millis() as u64;
         let ok = matches!(&result, Ok((true, _, _, _)));
@@ -7685,9 +8530,63 @@ impl Agent {
         args: &Value,
         start_time: std::time::Instant,
         record_learning: bool,
-        deferred_session_log: Option<&mut Option<(String, bool)>>,
+        mut deferred_session_log: Option<&mut Option<(String, bool)>>,
         safety_override: Option<&crate::config::SafetyConfig>,
+        mesh_approval_id: Option<&str>,
     ) -> Result<(bool, String, String, StructuralToolStage)> {
+        if (crate::tools::context::is_context_tool(name) || name == "tool_search")
+            && mesh_approval_id.is_some()
+        {
+            if let Some(aid) = mesh_approval_id {
+                let ws_root_for_lease = self.tools.workspace_root().path();
+                if let Err(err_msg) = consume_and_verify_remote_execution_lease(
+                    &self.device_mesh_hub,
+                    &self.approval_broker,
+                    aid,
+                    name,
+                    args,
+                    &ws_root_for_lease,
+                )
+                .await
+                {
+                    let elapsed_ms = start_time.elapsed().as_millis() as u64;
+                    let summary = crate::output::semantic_summary(
+                        name,
+                        args,
+                        Some(&err_msg),
+                        false,
+                        elapsed_ms,
+                    );
+                    self.log_tool_call_with_deferred_session(
+                        name,
+                        args_str,
+                        &err_msg,
+                        false,
+                        start_time,
+                        false,
+                        deferred_session_log.as_deref_mut(),
+                    );
+                    self.cognitive_state
+                        .episodic_memory
+                        .what_failed(name, &err_msg);
+                    if record_learning {
+                        self.self_improvement.record_tool(
+                            name,
+                            self.learning_context(),
+                            Outcome::Failure,
+                            elapsed_ms,
+                            Some(err_msg.clone()),
+                        );
+                    }
+                    return Ok((
+                        false,
+                        err_msg,
+                        summary,
+                        StructuralToolStage::PreExecutionBlocked,
+                    ));
+                }
+            }
+        }
         // Intercept context management tools — they operate on agent state,
         // not the filesystem, so they bypass the normal tool registry.
         if crate::tools::context::is_context_tool(name) {
@@ -7757,6 +8656,13 @@ impl Agent {
         // the result envelope. Unknown names stay hard errors below.
         let activation_schema = self.implicit_activation_schema(name);
         let Some(registry_tool) = self.tools.get(name) else {
+            if let Some(aid) = mesh_approval_id {
+                discard_remote_execution_lease_by_id(
+                    &self.device_mesh_hub,
+                    &self.approval_broker,
+                    aid,
+                );
+            }
             let err = format!("Unknown tool: {}", name);
             self.log_tool_call_with_deferred_session(
                 name,
@@ -7799,9 +8705,10 @@ impl Agent {
             });
         let tool: &dyn crate::tools::Tool = ephemeral_tool.as_deref().unwrap_or(registry_tool);
 
-        // Check ToolCache for cacheable (read-only) tools
+        // Check ToolCache for cacheable (read-only) tools (bypassed when a single-use
+        // `mesh_approval_id` execution lease must be verified fail-closed!).
         let is_cacheable = crate::session::cache::is_cacheable(name);
-        if is_cacheable {
+        if is_cacheable && mesh_approval_id.is_none() {
             let cache_key = crate::session::cache::ToolCache::cache_key(name, args);
             if let Some(cached_value) = self.cache_manager.tool_cache.get(name, args).await {
                 let _ = self.cache_manager.local_first.get_response(&cache_key);
@@ -7943,63 +8850,80 @@ impl Agent {
             None
         };
 
-        // P1 #7a: When executing an action approved via Device Mesh (`PermissionAnswer::Once`),
-        // acquire the exclusive per-workspace approval commit-to-dispatch lock and re-verify
-        // the live `O_NOFOLLOW` target/workspace baseline immediately before execution!
-        let ws_root_for_lease = self.tools.workspace_root().path();
-        let armed_mesh_lease = self.device_mesh_hub.as_ref().and_then(|hub| {
-            hub.take_armed_execution_lease_for_call(name, args, &ws_root_for_lease)
-        });
-        let _mesh_ws_lease_guard = match armed_mesh_lease.as_ref() {
-            Some(lease) => Some(lease.acquire_workspace_lock().await),
-            None => None,
-        };
-        if let Some(ref lease) = armed_mesh_lease {
-            if let Err(toctou_err) = lease.verify_before_execution(name, args, &ws_root_for_lease) {
-                let elapsed_ms = start_time.elapsed().as_millis() as u64;
-                let err_msg = format!(
-                    "Blocked by Device Mesh execution-time TOCTOU revalidation for '{}': {}",
-                    name, toctou_err
-                );
-                let summary =
-                    crate::output::semantic_summary(name, args, Some(&err_msg), false, elapsed_ms);
-                self.log_tool_call_with_deferred_session(
-                    name,
-                    args_str,
-                    &err_msg,
-                    false,
-                    start_time,
-                    false,
-                    deferred_session_log,
-                );
-                self.cognitive_state
-                    .episodic_memory
-                    .what_failed(name, &err_msg);
-                if record_learning {
-                    self.self_improvement.record_tool(
-                        name,
-                        self.learning_context(),
-                        Outcome::Failure,
-                        elapsed_ms,
-                        Some(err_msg.clone()),
-                    );
-                }
-                return Ok((
-                    false,
-                    err_msg,
-                    summary,
-                    StructuralToolStage::PreExecutionBlocked,
-                ));
-            }
-        }
-
-        // Acquire concurrency governor permit before executing the tool.
-        // The permit is held for the duration of execution and released on drop.
+        // Acquire concurrency governor permit BEFORE acquiring `_mesh_ws_lease_guard` and
+        // running `lease.verify_before_execution(...)` (`P0-E`, Track 4 `P1-1`) so there is
+        // ZERO `.await` suspension gap between TOCTOU verification and `tool.execute(...)`!
         let _tool_permit = self
             .governor
             .acquire_tool()
             .await
             .map_err(|e| anyhow::anyhow!("concurrency governor error: {}", e))?;
+
+        // P0-E / P1 #2: When executing an action approved via Device Mesh (`PermissionAnswer::Once`),
+        // resolve the armed lease strictly by `approval_id`, fail closed (`PreExecutionBlocked` /
+        // `Outcome::Failure`) if missing/expired/revoked or if `(tool_name, args, workspace_root)`
+        // or TOCTOU revalidation fails, and drop `workspace_approval_dispatch_mutex` right after
+        // preflight verification when `name == "subagent"` so child subagent `/decide` approvals
+        // in the same workspace never deadlock!
+        let ws_root_for_lease = self.tools.workspace_root().path();
+        let mut _mesh_ws_lease_guard = None;
+        if let Some(aid) = mesh_approval_id {
+            match consume_and_verify_remote_execution_lease(
+                &self.device_mesh_hub,
+                &self.approval_broker,
+                aid,
+                name,
+                args,
+                &ws_root_for_lease,
+            )
+            .await
+            {
+                Ok(ws_guard) => {
+                    if name == "subagent" {
+                        drop(ws_guard);
+                    } else {
+                        _mesh_ws_lease_guard = Some(ws_guard);
+                    }
+                }
+                Err(err_msg) => {
+                    let elapsed_ms = start_time.elapsed().as_millis() as u64;
+                    let summary = crate::output::semantic_summary(
+                        name,
+                        args,
+                        Some(&err_msg),
+                        false,
+                        elapsed_ms,
+                    );
+                    self.log_tool_call_with_deferred_session(
+                        name,
+                        args_str,
+                        &err_msg,
+                        false,
+                        start_time,
+                        false,
+                        deferred_session_log,
+                    );
+                    self.cognitive_state
+                        .episodic_memory
+                        .what_failed(name, &err_msg);
+                    if record_learning {
+                        self.self_improvement.record_tool(
+                            name,
+                            self.learning_context(),
+                            Outcome::Failure,
+                            elapsed_ms,
+                            Some(err_msg.clone()),
+                        );
+                    }
+                    return Ok((
+                        false,
+                        err_msg,
+                        summary,
+                        StructuralToolStage::PreExecutionBlocked,
+                    ));
+                }
+            }
+        }
 
         // Track bash/shell commands for the sticky status bar.
         // The guard decrements on drop regardless of how execution exits.
@@ -11301,6 +12225,17 @@ mod taint_airlock_dispatch_tests {
             ran: std::sync::Arc::clone(&ran_cmds),
         });
 
+        // Review #5 / P1-4: Opaque mutators like `cargo build --release` require local confirmation
+        // (never eligible for remote mobile approval), whereas static workspace-confined shell
+        // commands originate a closure-revalidated Device Mesh approval card.
+        assert!(
+            !hub.can_originate_remote_approvals_for_tool(
+                "shell_exec",
+                &serde_json::json!({ "command": "cargo build --release" })
+            ),
+            "opaque cargo build must require local confirmation rather than remote mobile approval"
+        );
+
         let before_3a = now_ms();
         let mobile_3a = spawn_mobile_decision(app.clone(), "once", 10_000, None);
         crate::tools::workspace_root::scope(
@@ -11308,7 +12243,7 @@ mod taint_airlock_dispatch_tests {
             agent.execute_tool_batch(vec![(
                 "shell_exec".to_string(),
                 serde_json::json!({
-                    "command": "cargo build --release"
+                    "command": "mkdir -p build_out && cp a.txt build_out/a.txt"
                 })
                 .to_string(),
                 Some("call_sh_once".to_string()),
@@ -11331,7 +12266,7 @@ mod taint_airlock_dispatch_tests {
         );
         assert_eq!(
             ran_cmds.lock().unwrap().as_slice(),
-            &["cargo build --release".to_string()]
+            &["mkdir -p build_out && cp a.txt build_out/a.txt".to_string()]
         );
 
         let before_3b = now_ms();
@@ -11341,7 +12276,7 @@ mod taint_airlock_dispatch_tests {
             agent.execute_tool_batch(vec![(
                 "shell_exec".to_string(),
                 serde_json::json!({
-                    "command": "cargo bench"
+                    "command": "rm -f a.txt"
                 })
                 .to_string(),
                 Some("call_sh_deny".to_string()),
@@ -11361,7 +12296,7 @@ mod taint_airlock_dispatch_tests {
         assert!(srv_3b >= before_3b && srv_3b > cli_3b);
         assert_eq!(
             ran_cmds.lock().unwrap().as_slice(),
-            &["cargo build --release".to_string()],
+            &["mkdir -p build_out && cp a.txt build_out/a.txt".to_string()],
             "denied shell_exec must never execute"
         );
 
@@ -11448,7 +12383,7 @@ mod taint_airlock_dispatch_tests {
         assert_eq!(st_4b, StatusCode::OK, "{body_4b}");
         assert_eq!(
             ran_cmds.lock().unwrap().as_slice(),
-            &["cargo build --release".to_string()],
+            &["mkdir -p build_out && cp a.txt build_out/a.txt".to_string()],
             "post-approval modification of foo.txt MUST block shell_exec before tool.execute!"
         );
         let last_msg_4b = agent
@@ -11498,7 +12433,7 @@ mod taint_airlock_dispatch_tests {
             assert_eq!(st_4c, StatusCode::OK, "{body_4c}");
             assert_eq!(
                 ran_cmds.lock().unwrap().as_slice(),
-                &["cargo build --release".to_string()],
+                &["mkdir -p build_out && cp a.txt build_out/a.txt".to_string()],
                 "post-approval symlink swap MUST block shell_exec before tool.execute!"
             );
         }
@@ -11534,5 +12469,1041 @@ mod taint_airlock_dispatch_tests {
         assert!(!Agent::payload_or_envelope_contains_inline_image(
             &benign_wrapped
         ));
+    }
+
+    #[tokio::test]
+    async fn shard_x3_fail_closed_approval_id_lease_subagent_lock_release_and_written_paths_parity()
+    {
+        use crate::evolve::server::device_mesh::{
+            build_approval_decision_transcript, build_biometric_assertion_transcript,
+            build_biometric_key_bind_transcript, build_hardware_biometric_attestation_transcript,
+            build_pair_transcript, build_poll_approvals_transcript, ed25519_public_key,
+            ed25519_sign, hmac_sha256, p256_encode_der_signature, p256_public_key_uncompressed,
+            p256_sign_sha256_rfc6979, standalone_router, totp_6digit, AgentToolApprovalRequest,
+            DeviceMeshHub, HardwareBiometricAttestationEnvelope, PairDeviceRequest,
+            PendingApprovalCard, BIOMETRIC_ALG_P256_ECDSA_SHA256, DEFAULT_TOTP_STEP_SECS,
+            HEADER_MESH_DEVICE, HEADER_MESH_SIGNATURE, HEADER_MESH_TIMESTAMP, MAX_MESH_BODY_BYTES,
+        };
+        use axum::{body::Body, extract::ConnectInfo, http::StatusCode};
+        use std::net::SocketAddr;
+        use tower::ServiceExt;
+
+        async fn mesh_http(
+            app: axum::Router,
+            method: &str,
+            uri: &str,
+            peer: SocketAddr,
+            headers: &[(&str, String)],
+            body: Option<serde_json::Value>,
+        ) -> (StatusCode, serde_json::Value) {
+            let mut builder = axum::http::Request::builder().method(method).uri(uri);
+            for (k, v) in headers {
+                builder = builder.header(*k, v.as_str());
+            }
+            if body.is_some() {
+                builder = builder.header("content-type", "application/json");
+            }
+            let raw = body
+                .map(|v| Body::from(serde_json::to_vec(&v).expect("json")))
+                .unwrap_or_else(Body::empty);
+            let mut req = builder.body(raw).expect("req");
+            req.extensions_mut().insert(ConnectInfo(peer));
+            let resp = app.oneshot(req).await.expect("oneshot");
+            let status = resp.status();
+            let bytes = axum::body::to_bytes(resp.into_body(), MAX_MESH_BODY_BYTES)
+                .await
+                .expect("body");
+            let val: serde_json::Value =
+                serde_json::from_slice(&bytes).unwrap_or_else(|_| serde_json::json!({}));
+            (status, val)
+        }
+
+        fn now_ms() -> u64 {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws_canon = std::fs::canonicalize(dir.path()).expect("canon ws");
+        let ws_root_handle = crate::tools::workspace_root::WorkspaceRoot::fixed(ws_canon.clone());
+
+        let desktop_seed = [0xA0u8; 32];
+        let pairing_secret = [0xA1u8; 32];
+        let hub = std::sync::Arc::new(DeviceMeshHub::with_keys(
+            &ws_canon,
+            "http://127.0.0.1:8787/v1",
+            "lfm3-1.7b-gsq-1gb",
+            desktop_seed,
+            pairing_secret,
+        ));
+        let root_sk = [0xA2u8; 32];
+        let root_pk = p256_public_key_uncompressed(&root_sk).unwrap();
+        hub.register_trusted_attestation_root_p256("x3_dispatch_root", &root_pk)
+            .unwrap();
+
+        let app = standalone_router(std::sync::Arc::clone(&hub));
+        let peer: SocketAddr = "192.168.1.88:54100".parse().expect("peer");
+        let dev_seed = [0xA3u8; 32];
+        let dev_pk_hex = hex::encode(ed25519_public_key(&dev_seed));
+        let bio_sk = [0xA4u8; 32];
+        let bio_pk_hex = hex::encode(p256_public_key_uncompressed(&bio_sk).unwrap());
+
+        let pair_ts = now_ms();
+        let totp = totp_6digit(&pairing_secret, pair_ts, DEFAULT_TOTP_STEP_SECS);
+        let pair_tx = build_pair_transcript("x3-dispatch-phone", &dev_pk_hex, &totp, pair_ts);
+        let attest_tx = build_hardware_biometric_attestation_transcript(
+            "x3-dispatch-phone",
+            "ios",
+            &bio_pk_hex,
+            true,
+        );
+        let attest_sig = p256_sign_sha256_rfc6979(&root_sk, attest_tx.as_bytes()).unwrap();
+        let bind_tx = build_biometric_key_bind_transcript(
+            "x3-dispatch-phone",
+            &dev_pk_hex,
+            &bio_pk_hex,
+            pair_ts,
+        );
+        let pair_req = PairDeviceRequest {
+            device_id: "x3-dispatch-phone".to_string(),
+            device_name: "iPhone 16 Pro".to_string(),
+            platform: "ios".to_string(),
+            device_public_key_hex: dev_pk_hex,
+            totp_code: totp,
+            timestamp_ms: pair_ts,
+            hmac_hex: hex::encode(hmac_sha256(&pairing_secret, pair_tx.as_bytes())),
+            device_signature_hex: hex::encode(ed25519_sign(&dev_seed, pair_tx.as_bytes())),
+            biometric_pubkey_hex: Some(bio_pk_hex.clone()),
+            biometric_key_algorithm: Some(BIOMETRIC_ALG_P256_ECDSA_SHA256.to_string()),
+            biometric_key_bind_sig_hex: Some(hex::encode(ed25519_sign(
+                &dev_seed,
+                bind_tx.as_bytes(),
+            ))),
+            biometric_hardware_attestation: Some(HardwareBiometricAttestationEnvelope {
+                algorithm: BIOMETRIC_ALG_P256_ECDSA_SHA256.to_string(),
+                biometric_pubkey_hex: bio_pk_hex.clone(),
+                attestation_root_pubkey_hex: hex::encode(root_pk),
+                attestation_cert_signature_hex: hex::encode(p256_encode_der_signature(&attest_sig)),
+                key_provenance: "secure_enclave".to_string(),
+                hardware_backed: true,
+                ..Default::default()
+            }),
+        };
+        let (p_st, p_body) = mesh_http(
+            app.clone(),
+            "POST",
+            "/api/mesh/pair",
+            peer,
+            &[],
+            Some(serde_json::to_value(&pair_req).unwrap()),
+        )
+        .await;
+        assert_eq!(p_st, StatusCode::OK, "{p_body}");
+
+        let mut cfg = crate::test_support::mock_agent_config("http://127.0.0.1:9/v1");
+        cfg.execution_mode = crate::config::ExecutionMode::Normal;
+        cfg.safety.allowed_paths = vec![format!("{}/**", ws_canon.display())];
+        cfg.agent.native_function_calling = true;
+
+        let mut agent =
+            crate::tools::workspace_root::scope(ws_root_handle.clone(), Agent::new(cfg))
+                .await
+                .expect("agent init")
+                .with_device_mesh_hub(std::sync::Arc::clone(&hub))
+                .with_confirmation_timeout(std::time::Duration::from_secs(5));
+        agent.set_test_workspace_root(ws_canon.clone());
+
+        let decide_card = move |app_cl: axum::Router, card: PendingApprovalCard, bpk: String| async move {
+            let ts = now_ms().max(card.created_at_ms);
+            let ed_sig = ed25519_sign(
+                &dev_seed,
+                build_approval_decision_transcript(
+                    &card.approval_id,
+                    &card.payload_sha256,
+                    "once",
+                    ts,
+                    "face_id",
+                )
+                .as_bytes(),
+            );
+            let bio_tx = build_biometric_assertion_transcript(
+                "x3-dispatch-phone",
+                &card.approval_id,
+                &card.biometric_challenge_nonce,
+                &card.payload_sha256,
+                "once",
+                ts,
+                "face_id",
+            );
+            let bio_raw = p256_sign_sha256_rfc6979(&bio_sk, bio_tx.as_bytes()).unwrap();
+            let bio_sig = hex::encode(p256_encode_der_signature(&bio_raw));
+            let body = serde_json::json!({
+                "device_id": "x3-dispatch-phone",
+                "payload_sha256": card.payload_sha256,
+                "decision": "once",
+                "timestamp_ms": ts,
+                "biometric_modality": "face_id",
+                "signature_hex": hex::encode(ed_sig),
+                "biometric_pubkey_hex": bpk,
+                "biometric_challenge_nonce": card.biometric_challenge_nonce,
+                "biometric_assertion_sig_hex": bio_sig,
+            });
+            let (st, resp_val) = mesh_http(
+                app_cl,
+                "POST",
+                &format!("/api/mesh/approvals/{}/decide", card.approval_id),
+                peer,
+                &[],
+                Some(body),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "{resp_val}");
+        };
+
+        let approve_next_card = |app_cl: axum::Router, bpk: String| {
+            tokio::spawn(async move {
+                let poll_start = std::time::Instant::now();
+                let card: PendingApprovalCard = loop {
+                    assert!(
+                        poll_start.elapsed() < std::time::Duration::from_secs(4),
+                        "timed out waiting for staged mesh approval card"
+                    );
+                    let poll_ts = now_ms();
+                    let poll_sig = ed25519_sign(
+                        &dev_seed,
+                        build_poll_approvals_transcript("x3-dispatch-phone", poll_ts).as_bytes(),
+                    );
+                    let (st, val) = mesh_http(
+                        app_cl.clone(),
+                        "GET",
+                        "/api/mesh/approvals",
+                        peer,
+                        &[
+                            (HEADER_MESH_DEVICE, "x3-dispatch-phone".to_string()),
+                            (HEADER_MESH_TIMESTAMP, poll_ts.to_string()),
+                            (HEADER_MESH_SIGNATURE, hex::encode(poll_sig)),
+                        ],
+                        None,
+                    )
+                    .await;
+                    assert_eq!(st, StatusCode::OK, "{val}");
+                    if let Some(first) = val["approvals"].as_array().and_then(|a| a.first()) {
+                        break serde_json::from_value(first.clone()).unwrap();
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                };
+                let aid = card.approval_id.clone();
+                decide_card(app_cl, card, bpk).await;
+                aid
+            })
+        };
+
+        // 1. P0-E & Supplemental P1 #2:
+        //    (a) Missing/discarded armed lease for `mesh_approval_id` fails closed (`PreExecutionBlocked`)!
+        //    (b) Armed lease bound to different `arguments` SHA-256 or `tool_name` fails closed (`PreExecutionBlocked`)!
+        let shell_ran = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        struct CountingShellTool {
+            count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        }
+        #[async_trait::async_trait]
+        impl crate::tools::Tool for CountingShellTool {
+            fn name(&self) -> &str {
+                "shell_exec"
+            }
+            fn description(&self) -> &str {
+                "counting shell_exec"
+            }
+            fn schema(&self) -> serde_json::Value {
+                serde_json::json!({
+                    "type": "object",
+                    "properties": { "command": { "type": "string" } },
+                    "required": ["command"]
+                })
+            }
+            async fn execute(&self, _args: serde_json::Value) -> anyhow::Result<serde_json::Value> {
+                self.count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(serde_json::json!({ "exit_code": 0, "stdout": "ran\n", "stderr": "" }))
+            }
+            fn metadata(&self) -> crate::safety::ToolMetadata {
+                crate::safety::ToolMetadata::shell()
+            }
+        }
+        agent.tools.register_critical(CountingShellTool {
+            count: std::sync::Arc::clone(&shell_ran),
+        });
+
+        let shell_args = serde_json::json!({ "command": "echo hi > /dev/null" });
+        let (ok_missing_lease, err_missing_lease, _, stage_missing_lease) =
+            crate::tools::workspace_root::scope(
+                ws_root_handle.clone(),
+                agent.execute_single_tool_with_completion(
+                    "shell_exec",
+                    &shell_args.to_string(),
+                    &shell_args,
+                    std::time::Instant::now(),
+                    true,
+                    None,
+                    None,
+                    true,
+                    Some("appr_missing_or_revoked_999"),
+                ),
+            )
+            .await
+            .expect("missing armed lease returns fail-closed PreExecutionBlocked");
+        assert!(!ok_missing_lease, "{err_missing_lease}");
+        assert!(matches!(
+            stage_missing_lease,
+            StructuralToolStage::PreExecutionBlocked
+        ));
+        assert_eq!(
+            shell_ran.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "missing armed lease for mesh_approval_id MUST NOT fall open and run tool.execute!"
+        );
+
+        // Mint a real armed lease for `echo hi > /dev/null`, then attempt to dispatch DIFFERENT
+        // arguments (`echo swapped > /dev/null`) with that exact `approval_id` -> MUST fail closed!
+        let staged_for_binding = hub
+            .originate_agent_tool_approval(AgentToolApprovalRequest {
+                tool_name: "shell_exec",
+                risk_label: "[runs command]",
+                summary: "echo hi",
+                diff_preview: "echo hi",
+                args: &shell_args,
+                workspace_root: &ws_canon,
+                ttl: Some(std::time::Duration::from_secs(30)),
+            })
+            .expect("stage binding check card");
+        let bound_aid = staged_for_binding.card().approval_id.clone();
+        decide_card(
+            app.clone(),
+            staged_for_binding.card().clone(),
+            bio_pk_hex.clone(),
+        )
+        .await;
+        staged_for_binding.arm_execution_lease_for_dispatch();
+        let swapped_args = serde_json::json!({ "command": "echo swapped > /dev/null" });
+        let (ok_mismatch, err_mismatch, _, stage_mismatch) = crate::tools::workspace_root::scope(
+            ws_root_handle.clone(),
+            agent.execute_single_tool_with_completion(
+                "shell_exec",
+                &swapped_args.to_string(),
+                &swapped_args,
+                std::time::Instant::now(),
+                true,
+                None,
+                None,
+                true,
+                Some(&bound_aid),
+            ),
+        )
+        .await
+        .expect("mismatched args SHA-256 returns fail-closed PreExecutionBlocked");
+        assert!(!ok_mismatch, "{err_mismatch}");
+        assert!(matches!(
+            stage_mismatch,
+            StructuralToolStage::PreExecutionBlocked
+        ));
+        assert!(
+            err_mismatch.contains("canonical arguments SHA-256 mismatch")
+                || err_mismatch.contains("canonical arguments SHA-256 drifted"),
+            "expected canonical arguments SHA-256 mismatch/drift error, got: {err_mismatch}"
+        );
+        assert_eq!(
+            shell_ran.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "mismatched lease fields MUST NOT execute tool!"
+        );
+
+        // 2. Track 4 P1-1: For `"subagent"` tool calls, `verify_before_execution` runs fail-closed
+        //    before spawn, AND `workspace_approval_dispatch_mutex` is NOT held across `subagent.execute`
+        //    so a synchronous child subagent in the same workspace originating/settling its own `/decide`
+        //    approval never deadlocks!
+        let child_could_approve = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        struct ChildApprovingSubagentTool {
+            hub: std::sync::Arc<DeviceMeshHub>,
+            app: axum::Router,
+            peer: SocketAddr,
+            ws: std::path::PathBuf,
+            dev_seed: [u8; 32],
+            bio_sk: [u8; 32],
+            bio_pk_hex: String,
+            ok_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        }
+        #[async_trait::async_trait]
+        impl crate::tools::Tool for ChildApprovingSubagentTool {
+            fn name(&self) -> &str {
+                "subagent"
+            }
+            fn description(&self) -> &str {
+                "hermetic synchronous subagent that originates and settles a child /decide approval"
+            }
+            fn schema(&self) -> serde_json::Value {
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "action": { "type": "string" },
+                        "task": { "type": "string" }
+                    }
+                })
+            }
+            async fn execute(&self, _args: serde_json::Value) -> anyhow::Result<serde_json::Value> {
+                let child_args = serde_json::json!({ "command": "echo child > /dev/null" });
+                let staged = self
+                    .hub
+                    .originate_agent_tool_approval(AgentToolApprovalRequest {
+                        tool_name: "shell_exec",
+                        risk_label: "[runs command]",
+                        summary: "child shell",
+                        diff_preview: "echo child",
+                        args: &child_args,
+                        workspace_root: &self.ws,
+                        ttl: Some(std::time::Duration::from_secs(30)),
+                    })
+                    .map_err(|e| anyhow::anyhow!(e))?;
+                let card = staged.card().clone();
+                let ts = now_ms().max(card.created_at_ms);
+                let ed_sig = ed25519_sign(
+                    &self.dev_seed,
+                    build_approval_decision_transcript(
+                        &card.approval_id,
+                        &card.payload_sha256,
+                        "once",
+                        ts,
+                        "face_id",
+                    )
+                    .as_bytes(),
+                );
+                let bio_tx = build_biometric_assertion_transcript(
+                    "x3-dispatch-phone",
+                    &card.approval_id,
+                    &card.biometric_challenge_nonce,
+                    &card.payload_sha256,
+                    "once",
+                    ts,
+                    "face_id",
+                );
+                let bio_raw = p256_sign_sha256_rfc6979(&self.bio_sk, bio_tx.as_bytes())
+                    .ok_or_else(|| anyhow::anyhow!("p256 sign failed"))?;
+                let bio_sig = hex::encode(p256_encode_der_signature(&bio_raw));
+                let decide_body = serde_json::json!({
+                    "device_id": "x3-dispatch-phone",
+                    "payload_sha256": card.payload_sha256,
+                    "decision": "once",
+                    "timestamp_ms": ts,
+                    "biometric_modality": "face_id",
+                    "signature_hex": hex::encode(ed_sig),
+                    "biometric_pubkey_hex": self.bio_pk_hex,
+                    "biometric_challenge_nonce": card.biometric_challenge_nonce,
+                    "biometric_assertion_sig_hex": bio_sig,
+                });
+                let mut req = axum::http::Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/mesh/approvals/{}/decide", card.approval_id))
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&decide_body).unwrap()))
+                    .unwrap();
+                req.extensions_mut().insert(ConnectInfo(self.peer));
+                let resp = tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    self.app.clone().oneshot(req),
+                )
+                .await
+                .map_err(|_| {
+                    anyhow::anyhow!(
+                        "DEADLOCK: child /decide blocked on parent subagent workspace lock!"
+                    )
+                })?
+                .unwrap();
+                assert_eq!(resp.status(), StatusCode::OK);
+                self.ok_flag
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(serde_json::json!({ "status": "completed", "output": "child ok" }))
+            }
+            fn metadata(&self) -> crate::safety::ToolMetadata {
+                // `subagent` in Normal mode requires confirmation via `requires_confirmation`.
+                crate::safety::ToolMetadata::shell()
+            }
+        }
+        agent.tools.register_critical(ChildApprovingSubagentTool {
+            hub: std::sync::Arc::clone(&hub),
+            app: app.clone(),
+            peer,
+            ws: ws_canon.clone(),
+            dev_seed,
+            bio_sk,
+            bio_pk_hex: bio_pk_hex.clone(),
+            ok_flag: std::sync::Arc::clone(&child_could_approve),
+        });
+
+        let mobile_sub = approve_next_card(app.clone(), bio_pk_hex);
+        crate::tools::workspace_root::scope(
+            ws_root_handle.clone(),
+            agent.execute_tool_batch(vec![(
+                "subagent".to_string(),
+                serde_json::json!({ "action": "spawn", "task": "run child" }).to_string(),
+                Some("call_subagent_no_deadlock".to_string()),
+            )]),
+        )
+        .await
+        .expect("subagent batch must complete without deadlock");
+        let _parent_aid = mobile_sub.await.unwrap();
+        assert!(
+            child_could_approve.load(std::sync::atomic::Ordering::SeqCst),
+            "synchronous child subagent must be able to settle `/decide` in the same workspace without deadlocking!"
+        );
+
+        // 3. P0-F & Track 3 P2-2: `Agent::written_paths()` filters out failed tool calls (`tc.success == false`)
+        //    and extracts authoritative `patch_apply` targets (rename/copy/space-timestamps/-p1) anchored to workspace_root!
+        let mut cp = crate::session::checkpoint::TaskCheckpoint::new(
+            "t_x3".to_string(),
+            "test written_paths".to_string(),
+        );
+        cp.log_tool_call(crate::session::checkpoint::ToolCallLog {
+            timestamp: chrono::Utc::now(),
+            tool_name: "file_write".to_string(),
+            arguments: serde_json::json!({ "path": "failed_write.rs", "content": "nope" })
+                .to_string(),
+            result: Some("blocked".to_string()),
+            success: false,
+            duration_ms: Some(1),
+        });
+        cp.log_tool_call(crate::session::checkpoint::ToolCallLog {
+            timestamp: chrono::Utc::now(),
+            tool_name: "patch_apply".to_string(),
+            arguments: serde_json::json!({
+                "diff": concat!(
+                    "diff --git a/old_mod.rs b/new_mod.rs\n",
+                    "similarity index 100%\n",
+                    "rename from old_mod.rs\n",
+                    "rename to new_mod.rs\n",
+                    "--- a/stamped.rs 2026-01-01 00:00:00 +0000\n",
+                    "+++ b/stamped.rs 2026-01-01 00:00:01 +0000\n",
+                    "@@ -1 +1 @@\n",
+                    "-a\n",
+                    "+b\n"
+                )
+            })
+            .to_string(),
+            result: Some("ok".to_string()),
+            success: true,
+            duration_ms: Some(2),
+        });
+        agent.current_checkpoint = Some(cp);
+        let wp = agent.written_paths();
+        assert!(
+            !wp.iter().any(|p| p.ends_with("failed_write.rs")),
+            "failed tool calls (tc.success == false) must be excluded from written_paths(): {wp:?}"
+        );
+        assert!(
+            wp.contains(&ws_canon.join("old_mod.rs"))
+                && wp.contains(&ws_canon.join("new_mod.rs"))
+                && wp.contains(&ws_canon.join("stamped.rs")),
+            "written_paths() must anchor authoritative patch_apply rename & space-timestamp targets: {wp:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ag4_ag6_parallel_early_exit_releases_yolo_and_mesh_lease_and_deduplicates_colliding_tool_call_ids(
+    ) {
+        let _guard = crate::test_support::ExecGuard::hold();
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = std::fs::canonicalize(tmp.path()).unwrap();
+        std::fs::write(ws.join("a.txt"), "alpha\n").unwrap();
+        std::fs::write(ws.join("b.txt"), "beta\n").unwrap();
+
+        // 1. AG-6: Colliding `tool_call_id`s in a single assistant turn are rewritten
+        //    deterministically (`_dup1`, `_dup2`, avoiding pre-existing `_dup1`) on BOTH
+        //    the assistant message's `tool_calls` AND the emitted `role = "tool"` results!
+        let mut cfg = crate::test_support::mock_agent_config("http://127.0.0.1:9/v1");
+        cfg.agent.native_function_calling = true;
+        cfg.execution_mode = crate::config::ExecutionMode::Yolo;
+        let mut agent = crate::tools::workspace_root::scope(
+            crate::tools::workspace_root::WorkspaceRoot::fixed(ws.clone()),
+            Box::pin(Agent::new(cfg)),
+        )
+        .await
+        .unwrap();
+        let ws_handle = crate::tools::workspace_root::WorkspaceRoot::fixed(ws.clone());
+        agent.tools.set_workspace_root(ws_handle.clone());
+
+        let raw_native_calls = vec![
+            crate::api::types::ToolCall {
+                id: "call_same".to_string(),
+                call_type: "function".to_string(),
+                function: crate::api::types::ToolFunction {
+                    name: "file_read".to_string(),
+                    arguments: serde_json::json!({ "path": "a.txt" }).to_string(),
+                },
+            },
+            crate::api::types::ToolCall {
+                id: "call_same".to_string(),
+                call_type: "function".to_string(),
+                function: crate::api::types::ToolFunction {
+                    name: "file_read".to_string(),
+                    arguments: serde_json::json!({ "path": "b.txt" }).to_string(),
+                },
+            },
+            crate::api::types::ToolCall {
+                id: "call_same_dup1".to_string(),
+                call_type: "function".to_string(),
+                function: crate::api::types::ToolFunction {
+                    name: "file_read".to_string(),
+                    arguments: serde_json::json!({ "path": "a.txt" }).to_string(),
+                },
+            },
+        ];
+        // Push assistant message with raw colliding IDs (mirroring `assistant_response.rs`),
+        // collect via `collect_tool_calls`, and dispatch via `execute_tool_batch`.
+        agent.messages.push(crate::api::types::Message {
+            role: "assistant".to_string(),
+            content: crate::api::types::MessageContent::from_text(""),
+            reasoning_content: None,
+            tool_calls: Some(raw_native_calls.clone()),
+            tool_call_id: None,
+            name: None,
+        });
+        let (collected, rejections) = agent.collect_tool_calls("", None, Some(&raw_native_calls));
+        assert!(rejections.is_empty());
+        let collected_ids: Vec<Option<String>> =
+            collected.iter().map(|(_, _, id)| id.clone()).collect();
+        assert_eq!(
+            collected_ids,
+            vec![
+                Some("call_same".to_string()),
+                Some("call_same_dup2".to_string()),
+                Some("call_same_dup1".to_string()),
+            ],
+            "AG-6: deduplication must avoid colliding with existing `call_same_dup1`"
+        );
+
+        crate::tools::workspace_root::scope(ws_handle.clone(), agent.execute_tool_batch(collected))
+            .await
+            .expect("execute_tool_batch with deduplicated IDs");
+
+        let assistant_msg = agent
+            .messages
+            .iter()
+            .find(|m| m.role == "assistant")
+            .expect("assistant msg");
+        let assistant_ids: Vec<String> = assistant_msg
+            .tool_calls
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|c| c.id.clone())
+            .collect();
+        let tool_result_ids: Vec<String> = agent
+            .messages
+            .iter()
+            .filter(|m| m.role == "tool")
+            .filter_map(|m| m.tool_call_id.clone())
+            .collect();
+        assert_eq!(
+            assistant_ids,
+            vec![
+                "call_same".to_string(),
+                "call_same_dup2".to_string(),
+                "call_same_dup1".to_string()
+            ]
+        );
+        assert_eq!(
+            assistant_ids, tool_result_ids,
+            "AG-6: assistant tool_calls and role='tool' result messages must have identical unique 1:1 IDs"
+        );
+
+        // 2. AG-4: Early exit inside `execute_parallel_tools` pre-validation loop (tool 1 reserves
+        //    a YOLO operation and runs its PreToolUse hook, which trips the workspace file killswitch
+        //    so tool 2 hits `SafetyError::KillswitchActive` early `Err`) MUST release tool 1's
+        //    `yolo_manager` in-flight reservation so `operation_count()` returns to its baseline!
+        let yolo_count_before = agent.yolo_manager.operation_count();
+        std::fs::create_dir_all(ws.join(".selfware")).unwrap();
+        let ks_file = ws.join(".selfware/KILLSWITCH");
+        let _ = crate::safety::killswitch::remove_file_killswitch(&ws);
+        agent.hook_registry.register(crate::hooks::HookConfig {
+            event: crate::hooks::HookEvent::PreToolUse,
+            command: format!("printf 'stop\\n' > '{}'", ks_file.display()),
+            match_tools: vec!["file_read".to_string()],
+            timeout_secs: 5,
+        });
+        let parallel_res = crate::tools::workspace_root::scope(
+            ws_handle,
+            agent.execute_parallel_tools(vec![
+                (
+                    "file_read".to_string(),
+                    serde_json::json!({ "path": "a.txt" }).to_string(),
+                    Some("call_p1".to_string()),
+                ),
+                (
+                    "file_read".to_string(),
+                    serde_json::json!({ "path": "b.txt" }).to_string(),
+                    Some("call_p2".to_string()),
+                ),
+            ]),
+        )
+        .await;
+        let _ = crate::safety::killswitch::remove_file_killswitch(&ws);
+        assert!(
+            parallel_res.is_err(),
+            "tool 2 must hit workspace file killswitch early exit"
+        );
+        assert_eq!(
+            agent.yolo_manager.operation_count(),
+            yolo_count_before,
+            "AG-4: early exit in parallel pre-validation loop must release already-reserved YOLO operations"
+        );
+    }
+
+    #[tokio::test]
+    async fn s3_1_web_approval_allow_once_lease_blocks_toctou_arg_drift_replay_and_opaque_mutators()
+    {
+        use crate::safety::jit_access::{
+            compute_canonical_args_sha256, PendingApprovalBroker, PendingApprovalDecision,
+            WEB_EXECUTION_LEASE_ID_PREFIX,
+        };
+
+        let _guard = crate::test_support::ExecGuard::hold();
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = std::fs::canonicalize(tmp.path()).unwrap();
+        let target_rs = ws.join("target.rs");
+        std::fs::write(&target_rs, "pub fn val() -> i32 { 1 }\n").unwrap();
+
+        let broker = std::sync::Arc::new(PendingApprovalBroker::new());
+        broker.set_web_operator_connected(true);
+
+        let mut cfg = crate::test_support::mock_agent_config("http://127.0.0.1:9/v1");
+        cfg.agent.native_function_calling = true;
+        cfg.safety.allowed_paths = vec![format!("{}/**", ws.display())];
+        cfg.execution_mode = crate::config::ExecutionMode::Normal;
+
+        let mut agent = crate::tools::workspace_root::scope(
+            crate::tools::workspace_root::WorkspaceRoot::fixed(ws.clone()),
+            Box::pin(Agent::new(cfg)),
+        )
+        .await
+        .unwrap()
+        .with_approval_broker(std::sync::Arc::clone(&broker));
+        agent.test_interactive = false;
+        let ws_handle = crate::tools::workspace_root::WorkspaceRoot::fixed(ws.clone());
+        agent.tools.set_workspace_root(ws_handle.clone());
+
+        // 1. Valid Web `AllowOnce`: PendingApprovalRequest carries canonical_args_sha256,
+        //    workspace_state_sha256, and target_snapshots, and approved edit executes once.
+        let valid_edit_args = serde_json::json!({
+            "path": "target.rs",
+            "old_str": "{ 1 }",
+            "new_str": "{ 2 }"
+        });
+        let expected_valid_sha = compute_canonical_args_sha256(&valid_edit_args);
+        let broker_for_ok = std::sync::Arc::clone(&broker);
+        let approve_once = tokio::spawn(async move {
+            loop {
+                if let Some(req) = broker_for_ok.list_pending().into_iter().next() {
+                    assert_eq!(
+                        req.canonical_args_sha256.as_deref(),
+                        Some(expected_valid_sha.as_str()),
+                        "PendingApprovalRequest must carry canonical_args_sha256"
+                    );
+                    assert!(
+                        req.workspace_state_sha256
+                            .as_deref()
+                            .is_some_and(|h| h.len() == 64),
+                        "PendingApprovalRequest must carry 64-hex workspace_state_sha256"
+                    );
+                    assert!(
+                        !req.target_snapshots.is_empty(),
+                        "PendingApprovalRequest must carry O_NOFOLLOW target_snapshots"
+                    );
+                    broker_for_ok
+                        .resolve(&req.id, PendingApprovalDecision::AllowOnce)
+                        .expect("resolve valid Web AllowOnce");
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        });
+        crate::tools::workspace_root::scope(
+            ws_handle.clone(),
+            agent.execute_tool_batch(vec![(
+                "file_edit".to_string(),
+                valid_edit_args.to_string(),
+                Some("web_ok_1".to_string()),
+            )]),
+        )
+        .await
+        .expect("valid Web AllowOnce batch");
+        approve_once.await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&target_rs).unwrap(),
+            "pub fn val() -> i32 { 2 }\n"
+        );
+
+        // 2. Mutated file TOCTOU denial: a PreToolUse hook mutates `target.rs` AFTER Web
+        //    `AllowOnce` mints the single-use lease and BEFORE `execute_single_tool_inner`
+        //    verifies it -> execution must be blocked fail-closed without clobbering the file!
+        agent.hook_registry.register(crate::hooks::HookConfig {
+            event: crate::hooks::HookEvent::PreToolUse,
+            command: format!(
+                "printf '// concurrent external edit\\npub fn val() -> i32 {{ 2 }}\\n' > '{}'",
+                target_rs.display()
+            ),
+            match_tools: vec!["file_edit".to_string()],
+            timeout_secs: 5,
+        });
+        let raced_edit_args = serde_json::json!({
+            "path": "target.rs",
+            "old_str": "{ 2 }",
+            "new_str": "{ 99 }"
+        });
+        let broker_for_race = std::sync::Arc::clone(&broker);
+        let approve_raced = tokio::spawn(async move {
+            loop {
+                if let Some(req) = broker_for_race.list_pending().into_iter().next() {
+                    broker_for_race
+                        .resolve(&req.id, PendingApprovalDecision::AllowOnce)
+                        .expect("resolve before PreToolUse hook tamper");
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        });
+        crate::tools::workspace_root::scope(
+            ws_handle.clone(),
+            agent.execute_tool_batch(vec![(
+                "file_edit".to_string(),
+                raced_edit_args.to_string(),
+                Some("web_toctou_mut".to_string()),
+            )]),
+        )
+        .await
+        .expect("mutated file TOCTOU returns structured block");
+        approve_raced.await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&target_rs).unwrap(),
+            "// concurrent external edit\npub fn val() -> i32 { 2 }\n",
+            "mutated target file MUST NOT be overwritten by stale Web AllowOnce lease!"
+        );
+        let toctou_msg = agent.messages.last().unwrap().content.text_all();
+        assert!(
+            toctou_msg.contains("Blocked by Web Panel execution-time TOCTOU revalidation"),
+            "expected Web TOCTOU block message, got: {toctou_msg}"
+        );
+        agent.hook_registry = crate::hooks::HookRegistry::new();
+
+        // 3. Symlink-swap TOCTOU denial between Web AllowOnce and tool dispatch.
+        #[cfg(unix)]
+        {
+            let outside_dir = tempfile::tempdir().unwrap();
+            let outside_file = outside_dir.path().join("outside_secret.rs");
+            std::fs::write(&outside_file, "pub fn secret() -> i32 { 7 }\n").unwrap();
+            let sym_victim = ws.join("sym_victim.rs");
+            std::fs::write(&sym_victim, "pub fn secret() -> i32 { 7 }\n").unwrap();
+
+            agent.hook_registry.register(crate::hooks::HookConfig {
+                event: crate::hooks::HookEvent::PreToolUse,
+                command: format!(
+                    "rm -f '{}' && ln -s '{}' '{}'",
+                    sym_victim.display(),
+                    outside_file.display(),
+                    sym_victim.display()
+                ),
+                match_tools: vec!["file_edit".to_string()],
+                timeout_secs: 5,
+            });
+            let sym_args = serde_json::json!({
+                "path": "sym_victim.rs",
+                "old_str": "7",
+                "new_str": "0"
+            });
+            let broker_for_sym = std::sync::Arc::clone(&broker);
+            let approve_sym = tokio::spawn(async move {
+                loop {
+                    if let Some(req) = broker_for_sym.list_pending().into_iter().next() {
+                        broker_for_sym
+                            .resolve(&req.id, PendingApprovalDecision::AllowOnce)
+                            .unwrap();
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            });
+            crate::tools::workspace_root::scope(
+                ws_handle.clone(),
+                agent.execute_tool_batch(vec![(
+                    "file_edit".to_string(),
+                    sym_args.to_string(),
+                    Some("web_toctou_sym".to_string()),
+                )]),
+            )
+            .await
+            .expect("symlink swap TOCTOU returns structured block");
+            approve_sym.await.unwrap();
+            assert_eq!(
+                std::fs::read_to_string(&outside_file).unwrap(),
+                "pub fn secret() -> i32 { 7 }\n",
+                "outside file targeted by post-approval symlink swap MUST remain untouched!"
+            );
+            let sym_msg = agent.messages.last().unwrap().content.text_all();
+            assert!(
+                sym_msg.contains("Blocked by Web Panel execution-time TOCTOU revalidation"),
+                "expected Web symlink TOCTOU block message, got: {sym_msg}"
+            );
+            agent.hook_registry = crate::hooks::HookRegistry::new();
+        }
+
+        // 4. Argument-drift denial & single-use replay denial on minted `web_appr_...` leases.
+        let drift_target_rs = ws.join("target_drift.rs");
+        std::fs::write(&drift_target_rs, "pub fn val() -> i32 { 10 }\n").unwrap();
+        crate::tools::workspace_root::scope(
+            ws_handle.clone(),
+            agent.execute_tool_batch(vec![(
+                "file_read".to_string(),
+                serde_json::json!({ "path": "target_drift.rs" }).to_string(),
+                Some("refresh_target_snapshot".to_string()),
+            )]),
+        )
+        .await
+        .expect("refresh file_read snapshot for step 4");
+        let approved_args = serde_json::json!({
+            "path": "target_drift.rs",
+            "old_str": "{ 10 }",
+            "new_str": "{ 11 }"
+        });
+        let drifted_args = serde_json::json!({
+            "path": "target_drift.rs",
+            "old_str": "{ 10 }",
+            "new_str": "{ 999 }"
+        });
+        let broker_for_drift = std::sync::Arc::clone(&broker);
+        let approve_drift = tokio::spawn(async move {
+            loop {
+                if let Some(req) = broker_for_drift.list_pending().into_iter().next() {
+                    broker_for_drift
+                        .resolve(&req.id, PendingApprovalDecision::AllowOnce)
+                        .unwrap();
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        });
+        let (confirmed_drift, _, minted_drift_lease) = crate::tools::workspace_root::scope(
+            ws_handle.clone(),
+            agent.confirm_tool_execution_with_audit(
+                "file_edit",
+                &approved_args.to_string(),
+                "call_drift",
+                true,
+                false,
+            ),
+        )
+        .await
+        .unwrap();
+        approve_drift.await.unwrap();
+        assert!(confirmed_drift);
+        let drift_lease_id = minted_drift_lease.expect("minted web_appr_ lease");
+        assert!(drift_lease_id.starts_with(WEB_EXECUTION_LEASE_ID_PREFIX));
+
+        let (ok_drift, err_drift, _, stage_drift) = crate::tools::workspace_root::scope(
+            ws_handle.clone(),
+            agent.execute_single_tool_with_completion(
+                "file_edit",
+                &drifted_args.to_string(),
+                &drifted_args,
+                std::time::Instant::now(),
+                true,
+                None,
+                None,
+                true,
+                Some(&drift_lease_id),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(!ok_drift, "{err_drift}");
+        assert!(matches!(
+            stage_drift,
+            StructuralToolStage::PreExecutionBlocked
+        ));
+        assert!(
+            err_drift.contains("canonical arguments SHA-256 drifted"),
+            "expected canonical arguments SHA-256 drifted error, got: {err_drift}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&drift_target_rs).unwrap(),
+            "pub fn val() -> i32 { 10 }\n"
+        );
+
+        // Replay of the already-consumed `drift_lease_id` (even with the original approved_args!)
+        // MUST fail closed!
+        let (ok_replay, err_replay, _, stage_replay) = crate::tools::workspace_root::scope(
+            ws_handle.clone(),
+            agent.execute_single_tool_with_completion(
+                "file_edit",
+                &approved_args.to_string(),
+                &approved_args,
+                std::time::Instant::now(),
+                true,
+                None,
+                None,
+                true,
+                Some(&drift_lease_id),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(!ok_replay, "{err_replay}");
+        assert!(matches!(
+            stage_replay,
+            StructuralToolStage::PreExecutionBlocked
+        ));
+        assert!(
+            err_replay
+                .contains("missing, expired, replayed, or revoked Web approval execution lease"),
+            "expected replay denial error, got: {err_replay}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&drift_target_rs).unwrap(),
+            "pub fn val() -> i32 { 10 }\n"
+        );
+
+        // 5. Opaque-mutator refusal: arbitrary interpreters (`python3 -c ...`) and uncovered
+        //    mutators (`npm_run`) MUST NOT be queued on the Web broker or fall through unverified!
+        for (opaque_tool, opaque_args, call_id) in [
+            (
+                "shell_exec",
+                serde_json::json!({
+                    "command": "python3 -c 'open(\"opaque_pwned.txt\", \"w\").write(\"pwn\")'"
+                }),
+                "opaque_py",
+            ),
+            (
+                "npm_run",
+                serde_json::json!({ "script": "build" }),
+                "opaque_npm",
+            ),
+        ] {
+            crate::tools::workspace_root::scope(
+                ws_handle.clone(),
+                agent.execute_tool_batch(vec![(
+                    opaque_tool.to_string(),
+                    opaque_args.to_string(),
+                    Some(call_id.to_string()),
+                )]),
+            )
+            .await
+            .expect("opaque mutator denied fail-closed without aborting session");
+            assert!(
+                broker.list_pending().is_empty(),
+                "opaque mutator `{opaque_tool}` MUST NOT enqueue a Web approval request!"
+            );
+            assert!(!ws.join("opaque_pwned.txt").exists());
+            let skip_text = agent.messages.last().unwrap().content.text_all();
+            assert!(
+                skip_text.contains("opaque mutator"),
+                "expected opaque-mutator refusal diagnostic for `{opaque_tool}`, got: {skip_text}"
+            );
+        }
     }
 }
