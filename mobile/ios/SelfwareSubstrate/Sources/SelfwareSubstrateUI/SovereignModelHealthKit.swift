@@ -1656,8 +1656,11 @@ public extension SovereignModelDoctorReport {
             $0.isRegularFileNoFollow && $0.isValidGgufHeader && ($0.measuredSha256Hex?.count == 64)
         })
 
-        let availMiB = Int((deviceProbe?.availableRamBytes ?? 0) / (1024 * 1024))
-        let measuredDiskMiB = Int(((verifiedDiskArtifact?.byteSize ?? 0) + (1024 * 1024 - 1)) / (1024 * 1024))
+        let mibBytes: UInt64 = 1024 * 1024
+        let availRamBytes: UInt64 = deviceProbe?.availableRamBytes ?? 0
+        let availMiB = Int(availRamBytes / mibBytes)
+        let verifiedDiskBytes: UInt64 = verifiedDiskArtifact?.byteSize ?? 0
+        let measuredDiskMiB = Int((verifiedDiskBytes + (mibBytes - 1)) / mibBytes)
         let estResidentMiB: Int = {
             if let catMb = verifiedModel?.estimatedRamMb, catMb > 0 {
                 return Int(catMb)

@@ -13515,8 +13515,11 @@ mod outbound_credential_shape_tests {
                 );
             }
 
+            // Note: GitHub-hosted Ubuntu runner images provision `/usr/local/bin`
+            // with `0o777` world-writable permissions, which `is_denied_process_env_var`
+            // rightly denies; assert non-world-writable standard system roots `/usr/bin:/bin`.
             assert!(
-                !super::is_denied_process_env_var(var, Some("/usr/bin:/bin:/usr/local/bin")),
+                !super::is_denied_process_env_var(var, Some("/usr/bin:/bin")),
                 "standard non-writable system directories must remain allowed for {var}"
             );
         }

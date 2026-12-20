@@ -568,7 +568,7 @@ pub fn repack_q4_0_to_soa(aos: &[u8]) -> Result<Q4_0SoaBuffer, SplitSoaError> {
     let mut qs_u32 = Vec::with_capacity(n_blocks * 4);
     let mut scales_f16x2_u32 = vec![0u32; n_blocks.div_ceil(2)];
 
-    for (b, block) in aos.chunks_exact(BYTES_Q4_0).enumerate() {
+    for (b, block) in aos.as_chunks::<BYTES_Q4_0>().0.iter().enumerate() {
         let scale_u16 = u16::from_le_bytes([block[0], block[1]]);
         if (b & 1) == 0 {
             scales_f16x2_u32[b >> 1] |= u32::from(scale_u16);
@@ -604,7 +604,7 @@ pub fn dequantize_q4_0_aos(aos: &[u8]) -> Result<Vec<f32>, SplitSoaError> {
     }
     let n_blocks = aos.len() / BYTES_Q4_0;
     let mut out = vec![0.0f32; n_blocks * QK_BLOCK_32];
-    for (b, block) in aos.chunks_exact(BYTES_Q4_0).enumerate() {
+    for (b, block) in aos.as_chunks::<BYTES_Q4_0>().0.iter().enumerate() {
         let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
         let base = b * QK_BLOCK_32;
         for j in 0..16 {
@@ -664,7 +664,7 @@ pub fn repack_q8_0_to_soa(aos: &[u8]) -> Result<Q8_0SoaBuffer, SplitSoaError> {
     let mut quants_u32 = Vec::with_capacity(n_blocks * 8);
     let mut scales_f16x2_u32 = vec![0u32; n_blocks.div_ceil(2)];
 
-    for (b, block) in aos.chunks_exact(BYTES_Q8_0).enumerate() {
+    for (b, block) in aos.as_chunks::<BYTES_Q8_0>().0.iter().enumerate() {
         let scale_u16 = u16::from_le_bytes([block[0], block[1]]);
         if (b & 1) == 0 {
             scales_f16x2_u32[b >> 1] |= u32::from(scale_u16);
@@ -700,7 +700,7 @@ pub fn dequantize_q8_0_aos(aos: &[u8]) -> Result<Vec<f32>, SplitSoaError> {
     }
     let n_blocks = aos.len() / BYTES_Q8_0;
     let mut out = vec![0.0f32; n_blocks * QK_BLOCK_32];
-    for (b, block) in aos.chunks_exact(BYTES_Q8_0).enumerate() {
+    for (b, block) in aos.as_chunks::<BYTES_Q8_0>().0.iter().enumerate() {
         let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
         let base = b * QK_BLOCK_32;
         for i in 0..QK_BLOCK_32 {
@@ -753,7 +753,7 @@ pub fn repack_mxfp4_to_soa(aos: &[u8]) -> Result<Mxfp4SoaBuffer, SplitSoaError> 
     let mut nibbles_u32 = Vec::with_capacity(n_blocks * 4);
     let mut scales_e8m0_u32 = vec![0u32; n_blocks.div_ceil(4)];
 
-    for (b, block) in aos.chunks_exact(BYTES_MXFP4).enumerate() {
+    for (b, block) in aos.as_chunks::<BYTES_MXFP4>().0.iter().enumerate() {
         scales_e8m0_u32[b >> 2] |= u32::from(block[0]) << ((b & 3) * 8);
         for w in 0..4 {
             let off = 1 + w * 4;
@@ -784,7 +784,7 @@ pub fn dequantize_mxfp4_aos(aos: &[u8]) -> Result<Vec<f32>, SplitSoaError> {
     }
     let n_blocks = aos.len() / BYTES_MXFP4;
     let mut out = vec![0.0f32; n_blocks * QK_BLOCK_32];
-    for (b, block) in aos.chunks_exact(BYTES_MXFP4).enumerate() {
+    for (b, block) in aos.as_chunks::<BYTES_MXFP4>().0.iter().enumerate() {
         let d_half = e8m0_to_f32_half(block[0]);
         let base = b * QK_BLOCK_32;
         for j in 0..16 {

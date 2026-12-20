@@ -3370,10 +3370,7 @@ pub(crate) fn record_matches_workspace_strict(
             return false;
         }
     }
-    if !tag_hashes.is_empty() && !tag_hashes.iter().all(|&th| th == expected_ws_hash) {
-        return false;
-    }
-    true
+    tag_hashes.is_empty() || tag_hashes.iter().all(|&th| th == expected_ws_hash)
 }
 
 #[cfg(feature = "consolidation")]

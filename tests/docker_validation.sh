@@ -188,10 +188,21 @@ class Handler(BaseHTTPRequestHandler):
 
         length = int(self.headers.get("Content-Length", "0"))
         request = json.loads(self.rfile.read(length) or b"{}")
-        has_tools = bool(request.get("tools"))
+        tools = request.get("tools") or []
+        tool_names = [t.get("function", {}).get("name") for t in tools]
+        has_tools = bool(tools)
+        messages = request.get("messages") or []
+        has_tool_result = any(
+            m.get("role") == "tool"
+            or "<tool_result" in str(m.get("content") or "")
+            for m in messages
+        )
+        is_workspace_probe = "directory_tree" in tool_names
 
         if request.get("stream"):
             if has_tools:
+                call_name = "directory_tree" if is_workspace_probe else "calculator"
+                call_args = '{"path":".","max_depth":2}' if is_workspace_probe else '{"expression":"2+2"}'
                 event = {
                     "choices": [
                         {
@@ -202,8 +213,8 @@ class Handler(BaseHTTPRequestHandler):
                                         "id": "call_docker_validation",
                                         "type": "function",
                                         "function": {
-                                            "name": "calculator",
-                                            "arguments": '{"expression":"2+2"}',
+                                            "name": call_name,
+                                            "arguments": call_args,
                                         },
                                     }
                                 ]
@@ -224,19 +235,30 @@ class Handler(BaseHTTPRequestHandler):
             )
             return
 
-        message = {"role": "assistant", "content": "hello"}
-        if has_tools:
-            message["content"] = None
-            message["tool_calls"] = [
-                {
-                    "id": "call_docker_validation",
-                    "type": "function",
-                    "function": {
-                        "name": "calculator",
-                        "arguments": '{"expression":"2+2"}',
-                    },
-                }
-            ]
+        if has_tool_result:
+            message = {
+                "role": "assistant",
+                "content": "Inspected workspace directory tree: found README.md, Cargo.toml, and src/lib.rs.",
+            }
+        elif has_tools:
+            call_name = "directory_tree" if is_workspace_probe else "calculator"
+            call_args = '{"path":".","max_depth":2}' if is_workspace_probe else '{"expression":"2+2"}'
+            message = {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "call_docker_validation",
+                        "type": "function",
+                        "function": {
+                            "name": call_name,
+                            "arguments": call_args,
+                        },
+                    }
+                ],
+            }
+        else:
+            message = {"role": "assistant", "content": "hello"}
         self.send_body(
             json.dumps(
                 {

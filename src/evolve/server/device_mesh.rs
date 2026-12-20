@@ -5132,7 +5132,7 @@ impl MeshBootstrap {
         let sec_hex = Zeroizing::new(hex::encode(*self.shared_secret));
         let mut uri = format!(
             "{MESH_PAIRING_URI_PREFIX}v={}&ep={ep_enc}&pk={}&sec={}&fp={}",
-            self.version, self.desktop_public_key_hex, &*sec_hex, self.fingerprint_hex
+            self.version, self.desktop_public_key_hex, *sec_hex, self.fingerprint_hex
         );
         if let Some(ref tls_fp) = self.tls_cert_sha256_hex {
             uri.push_str("&tls_fp=");

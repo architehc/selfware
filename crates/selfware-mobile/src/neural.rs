@@ -7645,10 +7645,8 @@ pub(crate) mod tests {
                 vals.push(((x / 125.0) - 1.0) * scale);
             }
             let mut out = Vec::with_capacity(rows * (cols / 32) * 34);
-            for chunk in vals.chunks_exact(32) {
-                let mut arr = [0.0f32; 32];
-                arr.copy_from_slice(chunk);
-                out.extend_from_slice(&quantize_q8_0_block(&arr));
+            for chunk in vals.as_chunks::<32>().0 {
+                out.extend_from_slice(&quantize_q8_0_block(chunk));
             }
             out
         }
@@ -7784,10 +7782,8 @@ pub(crate) mod tests {
             }
         }
         let mut embd_q8 = Vec::with_capacity(vocab_size * (n_embd / 32) * 34);
-        for chunk in embd_vals.chunks_exact(32) {
-            let mut arr = [0.0f32; 32];
-            arr.copy_from_slice(chunk);
-            embd_q8.extend_from_slice(&quantize_q8_0_block(&arr));
+        for chunk in embd_vals.as_chunks::<32>().0 {
+            embd_q8.extend_from_slice(&quantize_q8_0_block(chunk));
         }
 
         let mut tensors: Vec<(String, Vec<u64>, GgmlType, Vec<u8>)> = Vec::new();

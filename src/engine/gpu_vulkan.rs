@@ -8418,9 +8418,7 @@ pub mod spirv {
 mod vk_ffi {
     #![allow(non_camel_case_types, non_snake_case, dead_code)]
 
-    #[cfg(unix)]
-    use std::ffi::CStr;
-    use std::ffi::{c_char, c_void};
+    use std::ffi::{c_char, c_void, CStr};
 
     pub type VkResult = i32;
     pub type VkFlags = u32;

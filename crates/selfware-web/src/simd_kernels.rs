@@ -64,7 +64,7 @@ pub fn quantize_activations_q8_0(x: &[f32]) -> Result<Vec<u8>, SimdKernelError> 
     }
     let n_blocks = x.len() / QK_BLOCK_32;
     let mut out = Vec::with_capacity(n_blocks * BYTES_Q8_0);
-    for chunk in x.chunks_exact(QK_BLOCK_32) {
+    for chunk in x.as_chunks::<QK_BLOCK_32>().0 {
         let mut amax = 0.0f32;
         for &v in chunk {
             let a = v.abs();
@@ -91,7 +91,7 @@ pub fn quantize_activations_q8_0(x: &[f32]) -> Result<Vec<u8>, SimdKernelError> 
 pub fn vec_dot_q4_0_f32_scalar(weights: &[u8], x: &[f32]) -> Result<f32, SimdKernelError> {
     validate_lengths("Q4_0", weights.len(), BYTES_Q4_0, x.len())?;
     let mut sum = 0.0f32;
-    for (b, block) in weights.chunks_exact(BYTES_Q4_0).enumerate() {
+    for (b, block) in weights.as_chunks::<BYTES_Q4_0>().0.iter().enumerate() {
         let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
         let xb = &x[b * QK_BLOCK_32..(b + 1) * QK_BLOCK_32];
         let mut bsum = 0.0f32;
@@ -110,7 +110,7 @@ pub fn vec_dot_q4_0_f32_scalar(weights: &[u8], x: &[f32]) -> Result<f32, SimdKer
 pub fn vec_dot_q8_0_f32_scalar(weights: &[u8], x: &[f32]) -> Result<f32, SimdKernelError> {
     validate_lengths("Q8_0", weights.len(), BYTES_Q8_0, x.len())?;
     let mut sum = 0.0f32;
-    for (b, block) in weights.chunks_exact(BYTES_Q8_0).enumerate() {
+    for (b, block) in weights.as_chunks::<BYTES_Q8_0>().0.iter().enumerate() {
         let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
         let xb = &x[b * QK_BLOCK_32..(b + 1) * QK_BLOCK_32];
         let mut bsum = 0.0f32;
@@ -140,8 +140,10 @@ pub fn vec_dot_q8_0_q8_0_scalar(weights: &[u8], act_q8: &[u8]) -> Result<f32, Si
     }
     let mut sum = 0.0f32;
     for (wb, ab) in weights
-        .chunks_exact(BYTES_Q8_0)
-        .zip(act_q8.chunks_exact(BYTES_Q8_0))
+        .as_chunks::<BYTES_Q8_0>()
+        .0
+        .iter()
+        .zip(act_q8.as_chunks::<BYTES_Q8_0>().0)
     {
         let dw = f16_to_f32(u16::from_le_bytes([wb[0], wb[1]]));
         let da = f16_to_f32(u16::from_le_bytes([ab[0], ab[1]]));
@@ -158,7 +160,7 @@ pub fn vec_dot_q8_0_q8_0_scalar(weights: &[u8], act_q8: &[u8]) -> Result<f32, Si
 pub fn vec_dot_mxfp4_f32_scalar(weights: &[u8], x: &[f32]) -> Result<f32, SimdKernelError> {
     validate_lengths("MXFP4", weights.len(), BYTES_MXFP4, x.len())?;
     let mut sum = 0.0f32;
-    for (b, block) in weights.chunks_exact(BYTES_MXFP4).enumerate() {
+    for (b, block) in weights.as_chunks::<BYTES_MXFP4>().0.iter().enumerate() {
         let d_half = e8m0_to_f32_half(block[0]);
         let xb = &x[b * QK_BLOCK_32..(b + 1) * QK_BLOCK_32];
         let mut bsum = 0.0f32;
@@ -222,7 +224,7 @@ mod wasm_simd128 {
         let mask_lo = u8x16_splat(0x0F);
         let bias8 = i8x16_splat(8);
         let mut sum = 0.0f32;
-        for (b, block) in weights.chunks_exact(BYTES_Q4_0).enumerate() {
+        for (b, block) in weights.as_chunks::<BYTES_Q4_0>().0.iter().enumerate() {
             let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
             let x_base = b * QK_BLOCK_32;
             // SAFETY: `block` has 18 bytes (`block[2..18]` is 16 bytes) and `x[x_base..x_base+32]`
@@ -243,7 +245,7 @@ mod wasm_simd128 {
     pub fn vec_dot_q8_0_f32_simd(weights: &[u8], x: &[f32]) -> Result<f32, SimdKernelError> {
         validate_lengths("Q8_0", weights.len(), BYTES_Q8_0, x.len())?;
         let mut sum = 0.0f32;
-        for (b, block) in weights.chunks_exact(BYTES_Q8_0).enumerate() {
+        for (b, block) in weights.as_chunks::<BYTES_Q8_0>().0.iter().enumerate() {
             let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
             let x_base = b * QK_BLOCK_32;
             // SAFETY: `block` has 34 bytes (`block[2..34]` is 32 bytes) and `x[x_base..x_base+32]`
@@ -310,7 +312,7 @@ mod wasm_simd128 {
         // SAFETY: `KVALUES_MXFP4_X2` is a static 16-byte array matching `v128` width.
         let lut = unsafe { v128_load(KVALUES_MXFP4_X2.as_ptr() as *const v128) };
         let mut sum_v = f32x4_splat(0.0);
-        for (b, block) in weights.chunks_exact(BYTES_MXFP4).enumerate() {
+        for (b, block) in weights.as_chunks::<BYTES_MXFP4>().0.iter().enumerate() {
             let d_half = e8m0_to_f32_half(block[0]);
             let x_base = b * QK_BLOCK_32;
             // SAFETY: `block` has 17 bytes (`block[1..17]` is 16 bytes) and `x[x_base..x_base+32]`

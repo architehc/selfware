@@ -862,10 +862,8 @@ fn normalize_relative_in_root(
     let rel_source = if candidate.is_absolute() {
         if let Ok(stripped) = candidate.strip_prefix(root) {
             stripped
-        } else if let Some(cr) = canon_root {
-            candidate.strip_prefix(cr).ok()?
         } else {
-            return None;
+            canon_root.and_then(|cr| candidate.strip_prefix(cr).ok())?
         }
     } else {
         candidate

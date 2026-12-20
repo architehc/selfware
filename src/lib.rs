@@ -304,16 +304,14 @@ pub fn request_shutdown() {
 
 /// Check whether a graceful shutdown has been requested.
 pub fn is_shutdown_requested() -> bool {
-    if !SHUTDOWN_FLAG.load(Ordering::SeqCst) {
-        return false;
-    }
+    let requested = SHUTDOWN_FLAG.load(Ordering::SeqCst);
     #[cfg(test)]
     {
-        shutdown_visible_to_current_test_context()
+        requested && shutdown_visible_to_current_test_context()
     }
     #[cfg(not(test))]
     {
-        true
+        requested
     }
 }
 

@@ -5961,6 +5961,7 @@ impl Agent {
         }
     }
 
+    #[allow(clippy::result_large_err)]
     async fn apply_device_tx_entry(
         &mut self,
         verb: &str,
@@ -5982,6 +5983,7 @@ impl Agent {
         .await
     }
 
+    #[allow(clippy::result_large_err)]
     async fn apply_device_tx_entry_with_boot_ops<S, R>(
         &mut self,
         verb: &str,

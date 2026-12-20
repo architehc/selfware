@@ -110,7 +110,7 @@ fn sha256_hex_bytes(data: &[u8]) -> String {
     }
     msg.extend_from_slice(&bit_len.to_be_bytes());
 
-    for chunk in msg.chunks_exact(64) {
+    for chunk in msg.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
         for (i, word) in w.iter_mut().take(16).enumerate() {
             let base = i * 4;
@@ -1631,18 +1631,14 @@ pub fn measure_openai_models_probe_request_bytes(endpoint: &str, api_key: Option
 }
 
 fn metadata_is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
+    let is_sym = meta.file_type().is_symlink();
     #[cfg(windows)]
-    {
+    let is_sym = is_sym || {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return true;
-        }
-    }
-    false
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    };
+    is_sym
 }
 
 fn validate_queue_store_path_no_symlinks(path: &Path) -> Result<PathBuf> {

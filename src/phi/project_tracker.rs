@@ -1054,18 +1054,14 @@ fn validate_store_path_lexically(path: &Path) -> Result<(), ProjectStoreError> {
 }
 
 fn is_symlink_or_reparse_point(meta: &std::fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
+    let is_sym = meta.file_type().is_symlink();
     #[cfg(windows)]
-    {
+    let is_sym = is_sym || {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return true;
-        }
-    }
-    false
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    };
+    is_sym
 }
 
 fn is_verified_macos_root_alias_target(dir: &Path, link_target: &Path) -> bool {

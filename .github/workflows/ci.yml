@@ -845,12 +845,24 @@ jobs:
                       return
                   n = int(self.headers.get("Content-Length", "0"))
                   req = json.loads(self.rfile.read(n) or b"{}")
-                  has_tools = bool(req.get("tools"))
+                  tools = req.get("tools") or []
+                  tool_names = [t.get("function", {}).get("name") for t in tools]
+                  has_tools = bool(tools)
+                  msgs = req.get("messages") or []
+                  has_tool_result = any(m.get("role") == "tool" or "<tool_result" in str(m.get("content") or "") for m in msgs)
+                  is_ws_probe = "directory_tree" in tool_names
+                  call_name = "directory_tree" if is_ws_probe else "calculator"
+                  call_args = "{\"path\":\".\",\"max_depth\":2}" if is_ws_probe else "{\"expression\":\"2+2\"}"
                   if req.get("stream"):
-                      delta = {"tool_calls": [{"index": 0, "id": "c1", "type": "function", "function": {"name": "calculator", "arguments": "{\"expression\":\"2+2\"}"}}]} if has_tools else {"content": "ok"}
+                      delta = {"tool_calls": [{"index": 0, "id": "c1", "type": "function", "function": {"name": call_name, "arguments": call_args}}]} if has_tools else {"content": "ok"}
                       self._send("data: " + json.dumps({"choices": [{"delta": delta, "finish_reason": None}]}) + "\n\ndata: [DONE]\n\n", "text/event-stream")
                       return
-                  msg = {"role": "assistant", "content": None, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "calculator", "arguments": "{\"expression\":\"2+2\"}"}}]} if has_tools else {"role": "assistant", "content": "ok"}
+                  if has_tool_result:
+                      msg = {"role": "assistant", "content": "Inspected workspace directory tree: found README.md, Cargo.toml, and src/lib.rs."}
+                  elif has_tools:
+                      msg = {"role": "assistant", "content": None, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": call_name, "arguments": call_args}}]}
+                  else:
+                      msg = {"role": "assistant", "content": "ok"}
                   self._send(json.dumps({"choices": [{"message": msg, "finish_reason": "stop"}], "usage": {"completion_tokens": 1}}))
 
           srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
@@ -1000,14 +1012,15 @@ jobs:
   bench:
     name: Benchmarks
     runs-on: ubuntu-24.04
-    # Cold-cache `cargo bench --no-run` (full workspace + criterion) OOM-evicts
-    # 16 GB ubuntu-24.04 runners at opt-level=3 when codegen-units=16 spawns 16
-    # concurrent LLVM backend passes; cap CGUs/jobs to 2 and add swap headroom.
-    timeout-minutes: 60
+    # Cold-cache `cargo bench --benches --no-run` compiles all 5 criterion harnesses
+    # at opt-level=3; strip symbols, free runner toolchains, place swap on /mnt when
+    # mounted, and use 8 CGUs across 2 build jobs so neither RAM nor / disk fills.
+    timeout-minutes: 90
     env:
       CARGO_PROFILE_BENCH_DEBUG: "0"
+      CARGO_PROFILE_BENCH_STRIP: "symbols"
       CARGO_PROFILE_BENCH_LTO: "false"
-      CARGO_PROFILE_BENCH_CODEGEN_UNITS: "2"
+      CARGO_PROFILE_BENCH_CODEGEN_UNITS: "8"
       CARGO_BUILD_JOBS: "2"
 
     steps:
@@ -1016,8 +1029,13 @@ jobs:
 
       - name: Free runner disk space and add swap headroom
         run: |
-          sudo rm -rf /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL
-          sudo fallocate -l 8G /swapfile-bench && sudo chmod 600 /swapfile-bench && sudo mkswap /swapfile-bench && sudo swapon /swapfile-bench || true
+          sudo rm -rf /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL /usr/share/dotnet
+          SWAP_DEST="/swapfile-bench"
+          if mountpoint -q /mnt 2>/dev/null; then
+            SWAP_DEST="/mnt/swapfile-bench"
+          fi
+          sudo fallocate -l 4G "$SWAP_DEST" && sudo chmod 600 "$SWAP_DEST" && sudo mkswap "$SWAP_DEST" && sudo swapon "$SWAP_DEST" || true
+          df -h
 
       - name: Install system dependencies
         run: sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/azure*.list || true && sudo apt-get update && sudo apt-get install -y libdbus-1-dev libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev libxcb-composite0-dev
@@ -1028,11 +1046,17 @@ jobs:
       - name: Cache build
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: bench
+          key: bench-v2
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Compile benchmarks
-        run: cargo bench --benches --features extras --no-run
+        run: >-
+          cargo bench --features extras --no-run
+          --bench native_engine
+          --bench orchestrator_lifecycle
+          --bench paste_input
+          --bench subagent_harness
+          --bench vlm_benchmark
 
       - name: Smoke-run synthetic native_engine benchmark
         env:

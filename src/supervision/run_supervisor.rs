@@ -3267,13 +3267,21 @@ impl RunSupervisor {
         if is_in_supervised_subagent_scope() {
             return 0;
         }
-        let prev_gen = self
+        let mut prev_gen = self
             .state
             .declassification_generation
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |g| {
-                Some(g.saturating_add(1))
-            })
-            .unwrap_or_else(|g| g);
+            .load(Ordering::Acquire);
+        loop {
+            let candidate = prev_gen.saturating_add(1);
+            match self
+                .state
+                .declassification_generation
+                .compare_exchange_weak(prev_gen, candidate, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => break,
+                Err(actual) => prev_gen = actual,
+            }
+        }
         let next_gen = prev_gen.saturating_add(1);
         let mut cleared = 0usize;
         {

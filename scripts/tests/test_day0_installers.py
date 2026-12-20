@@ -169,11 +169,66 @@ def _install_mock_cosign(stub_dir: Path) -> Path:
         ),
         encoding="utf-8",
     )
-    (stub_dir / "cosign.cmd").write_text(
-        f'@echo off\r\n"{sys.executable}" "%~dp0cosign_mock.py" %*\r\n',
-        encoding="utf-8",
-    )
+    if os.name == "nt":
+        exe_bytes = _build_windows_mock_cosign_exe()
+        if exe_bytes is not None:
+            (stub_dir / "cosign.exe").write_bytes(exe_bytes)
+        else:
+            (stub_dir / "cosign.ps1").write_text(
+                f'& "{sys.executable}" (Join-Path $PSScriptRoot "cosign_mock.py") @args\r\nexit $LASTEXITCODE\r\n',
+                encoding="utf-8",
+            )
     return cosign_path
+
+
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_WINDOWS_MOCK_COSIGN_EXE_CACHE: bytes | None = None
+
+
+def _unwrap_pwsh_error_output(raw: str) -> str:
+    """Normalize PowerShell 7 80-column ErrorRecord `     | ` line-wraps and ANSI escapes."""
+    clean = _ANSI_ESCAPE_RE.sub("", raw)
+    clean = re.sub(r"\r?\n[ \t]*\|[ \t]*", " ", clean)
+    return re.sub(r"[ \t]+", " ", clean)
+
+
+def _build_windows_mock_cosign_exe() -> bytes | None:
+    """Compile a native Windows PE `cosign.exe` shim once per process so PowerShell never invokes `cmd.exe` `%*`."""
+    global _WINDOWS_MOCK_COSIGN_EXE_CACHE
+    if _WINDOWS_MOCK_COSIGN_EXE_CACHE is not None:
+        return _WINDOWS_MOCK_COSIGN_EXE_CACHE
+    rustc = shutil.which("rustc")
+    if not rustc:
+        return None
+    py_exe = sys.executable.replace("\\", "\\\\").replace('"', '\\"')
+    src = (
+        "use std::path::PathBuf;\n"
+        "use std::process::Command;\n"
+        "fn main() {\n"
+        "    let exe = std::env::current_exe().expect(\"current_exe\");\n"
+        "    let script: PathBuf = exe.parent().expect(\"parent\").join(\"cosign_mock.py\");\n"
+        f'    let status = Command::new("{py_exe}")\n'
+        "        .arg(script)\n"
+        "        .args(std::env::args_os().skip(1))\n"
+        "        .status()\n"
+        "        .expect(\"spawn python cosign_mock.py\");\n"
+        "    std::process::exit(status.code().unwrap_or(1));\n"
+        "}\n"
+    )
+    with tempfile.TemporaryDirectory() as td:
+        rs_path = Path(td) / "cosign_shim.rs"
+        exe_path = Path(td) / "cosign.exe"
+        rs_path.write_text(src, encoding="utf-8")
+        res = subprocess.run(
+            [rustc, "-O", "-C", "target-feature=+crt-static", str(rs_path), "-o", str(exe_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode == 0 and exe_path.is_file():
+            _WINDOWS_MOCK_COSIGN_EXE_CACHE = exe_path.read_bytes()
+            return _WINDOWS_MOCK_COSIGN_EXE_CACHE
+    return None
 
 
 def _make_no_python_path(tmp_dir: Path, extra_dirs: list[Path]) -> str:
@@ -340,6 +395,7 @@ class _MockReleaseServer:
 
 
 class Day0InstallersTests(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt", "POSIX install.sh requires Unix userland; tested on Linux/macOS CI")
     def test_install_sh_syntax_bash32_compat_and_help(self) -> None:
         self.assertTrue(INSTALL_SH.is_file(), f"Missing {INSTALL_SH}")
         self.assertTrue(os.access(INSTALL_SH, os.X_OK), f"{INSTALL_SH} must be executable")
@@ -393,6 +449,7 @@ class Day0InstallersTests(unittest.TestCase):
         ):
             self.assertIn(flag, help_res.stdout)
 
+    @unittest.skipIf(os.name == "nt", "POSIX install.sh requires Unix userland; tested on Linux/macOS CI")
     def test_install_sh_platform_mapping_dry_run(self) -> None:
         cases = [
             ("Linux", "x86_64", "selfware-linux-x86_64.tar.gz"),
@@ -452,6 +509,7 @@ class Day0InstallersTests(unittest.TestCase):
             self.assertNotEqual(res.returncode, 0)
             self.assertIn("Unsupported OS/architecture", res.stderr)
 
+    @unittest.skipIf(os.name == "nt", "POSIX install.sh requires Unix userland; tested on Linux/macOS CI")
     def test_install_sh_linux_targz_and_macos_zip_e2e_with_sha256(self) -> None:
         linux_bytes = _build_mock_tar_gz("linux-ok")
         linux_sha = hashlib.sha256(linux_bytes).hexdigest()
@@ -526,6 +584,7 @@ class Day0InstallersTests(unittest.TestCase):
                         self.assertIn("export PATH=", res.stdout)
                         self.assertIn("selfware boot --auto --guide", res.stdout)
 
+    @unittest.skipIf(os.name == "nt", "POSIX install.sh requires Unix userland; tested on Linux/macOS CI")
     def test_install_sh_checksums_manifest_sidecar_and_github_api_digest(self) -> None:
         tar_bytes = _build_mock_tar_gz("manifest-ok")
         tar_sha = hashlib.sha256(tar_bytes).hexdigest()
@@ -649,6 +708,7 @@ class Day0InstallersTests(unittest.TestCase):
                 self.assertTrue((install_dir / "selfware").is_file())
                 self.assertTrue((install_dir / "models" / MODEL_FILENAME).is_file())
 
+    @unittest.skipIf(os.name == "nt", "POSIX install.sh requires Unix userland; tested on Linux/macOS CI")
     def test_install_sh_fails_closed_on_tampered_or_missing_checksum(self) -> None:
         tar_bytes = _build_mock_tar_gz("tampered")
         tar_sig, tar_pem = _make_cosign_sig_and_pem(tar_bytes)
@@ -975,6 +1035,8 @@ class Day0InstallersTests(unittest.TestCase):
                     [
                         pwsh,
                         "-NoProfile",
+                        "-ExecutionPolicy",
+                        "Bypass",
                         "-File",
                         str(INSTALL_PS1),
                         "-Hotpatch",
@@ -1003,6 +1065,8 @@ class Day0InstallersTests(unittest.TestCase):
                         [
                             pwsh,
                             "-NoProfile",
+                            "-ExecutionPolicy",
+                            "Bypass",
                             "-File",
                             str(INSTALL_PS1),
                             "-BaseUrl",
@@ -1033,6 +1097,8 @@ class Day0InstallersTests(unittest.TestCase):
                         [
                             pwsh,
                             "-NoProfile",
+                            "-ExecutionPolicy",
+                            "Bypass",
                             "-File",
                             str(INSTALL_PS1),
                             "-BaseUrl",
@@ -1060,6 +1126,7 @@ class Day0InstallersTests(unittest.TestCase):
                         b"GGUF-PRESERVED-WEIGHTS",
                     )
 
+    @unittest.skipIf(os.name == "nt", "POSIX install.sh requires Unix userland; tested on Linux/macOS CI")
     def test_install_sh_unlinks_existing_bin_symlink_without_corrupting_binary(self) -> None:
         tar_bytes = _build_mock_tar_gz("symlink-fixed")
         tar_sha = hashlib.sha256(tar_bytes).hexdigest()
@@ -1125,6 +1192,7 @@ class Day0InstallersTests(unittest.TestCase):
                     run_wrapper.stdout,
                 )
 
+    @unittest.skipIf(os.name == "nt", "POSIX install.sh requires Unix userland; tested on Linux/macOS CI")
     def test_install_sh_awk_fallback_without_python3_handles_nested_uploader_json(self) -> None:
         tar_bytes = _build_mock_tar_gz("awk-nested-ok")
         tar_sha = hashlib.sha256(tar_bytes).hexdigest()
@@ -1216,6 +1284,7 @@ class Day0InstallersTests(unittest.TestCase):
                 self.assertTrue((install_dir / "selfware").is_file())
                 self.assertIn("awk-nested-ok", (install_dir / "selfware").read_text(encoding="utf-8"))
 
+    @unittest.skipIf(os.name == "nt", "POSIX install.sh requires Unix userland; tested on Linux/macOS CI")
     def test_install_sh_upgrades_cleanly_over_readonly_0444_files(self) -> None:
         tar_bytes = _build_mock_tar_gz("readonly-upgrade-ok", readme_text=b"# Updated Selfware\n")
         tar_sha = hashlib.sha256(tar_bytes).hexdigest()
@@ -1267,6 +1336,7 @@ class Day0InstallersTests(unittest.TestCase):
                     (install_dir / "selfware").read_text(encoding="utf-8"),
                 )
 
+    @unittest.skipIf(os.name == "nt", "POSIX install.sh requires Unix userland; tested on Linux/macOS CI")
     def test_install_sh_hotpatch_preserves_existing_models_and_bin(self) -> None:
         buf = io.BytesIO()
         with tarfile.open(fileobj=buf, mode="w:gz") as tf:
@@ -1331,6 +1401,7 @@ class Day0InstallersTests(unittest.TestCase):
             )
             self.assertEqual(list(install_dir.glob(".selfware-install-backup.*")), [])
 
+    @unittest.skipIf(os.name == "nt", "POSIX install.sh requires Unix userland; tested on Linux/macOS CI")
     def test_install_sh_rollback_restores_on_copy_failure_and_preserves_backup_when_restore_fails(
         self,
     ) -> None:
@@ -1496,6 +1567,7 @@ class Day0InstallersTests(unittest.TestCase):
         self.assertIn("selfware boot", doc_text)
         self.assertIn("selfware guide", doc_text)
 
+    @unittest.skipIf(os.name == "nt", "POSIX install.sh requires Unix userland; tested on Linux/macOS CI")
     def test_install_sh_refuses_archive_symlink_without_chmodding_target_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -1557,6 +1629,7 @@ class Day0InstallersTests(unittest.TestCase):
                         f"Symlink archive member {member_name!r} must never chmod victim target!",
                     )
 
+    @unittest.skipIf(os.name == "nt", "POSIX install.sh requires Unix userland; tested on Linux/macOS CI")
     def test_install_sh_wrapper_failure_restores_previous_bundle_and_suppresses_banner(self) -> None:
         tar_bytes = _build_mock_tar_gz("new-uncommitted-version")
         tar_sha = hashlib.sha256(tar_bytes).hexdigest()
@@ -1665,6 +1738,7 @@ class Day0InstallersTests(unittest.TestCase):
         self.assertLess(remove_backup_idx, clear_backup_idx)
         self.assertLess(clear_backup_idx, finally_idx)
 
+    @unittest.skipIf(os.name == "nt", "POSIX install.sh requires Unix userland; tested on Linux/macOS CI")
     def test_install_sh_preserves_extra_archive_directory_payload_and_restores_displaced_entry(self) -> None:
         buf = io.BytesIO()
         doc_payload = b"Selfware offline manual v2\n"
@@ -1752,6 +1826,7 @@ class Day0InstallersTests(unittest.TestCase):
                         self.assertFalse((install_dir / "share" / "stale.txt").exists())
                         self.assertEqual(list(install_dir.glob(".selfware-install-*")), [])
 
+    @unittest.skipIf(os.name == "nt", "POSIX install.sh requires Unix userland; tested on Linux/macOS CI")
     def test_install_sh_atomic_dir_exchange_fullfsync_backup_and_post_check_stage_cleanup(self) -> None:
         sh_text = INSTALL_SH.read_text(encoding="utf-8")
         for required_token in (
@@ -1900,6 +1975,7 @@ class Day0InstallersTests(unittest.TestCase):
                     self.assertFalse((install_dir / "bin" / "obsolete-helper").exists())
                     self.assertEqual(list(install_dir.glob(".selfware-install-*")), [])
 
+    @unittest.skipIf(os.name == "nt", "POSIX install.sh requires Unix userland; tested on Linux/macOS CI")
     def test_install_sh_fails_closed_without_vacating_live_entry_when_exchange_unavailable(self) -> None:
         sh_text = INSTALL_SH.read_text(encoding="utf-8")
         # Slice 10 Issue 1: never mv a live file or directory aside before the replacement occupies that path.
@@ -1999,6 +2075,7 @@ class Day0InstallersTests(unittest.TestCase):
                         self.assertTrue(p.exists(), f"Expected {p} to remain untouched")
                     self.assertEqual(list(install_dir.glob(".selfware-install-*")), [])
 
+    @unittest.skipIf(os.name == "nt", "POSIX install.sh requires Unix userland; tested on Linux/macOS CI")
     def test_install_sh_cosign_verify_blob_pass_tamper_missing_and_pinned_fallback(self) -> None:
         asset = "selfware-linux-x86_64.tar.gz"
         good_bytes = _build_mock_tar_gz("cosign-verified")
@@ -2339,6 +2416,8 @@ class Day0InstallersTests(unittest.TestCase):
                     [
                         pwsh,
                         "-NoProfile",
+                        "-ExecutionPolicy",
+                        "Bypass",
                         "-File",
                         str(INSTALL_PS1),
                         "-BaseUrl",
@@ -2369,6 +2448,8 @@ class Day0InstallersTests(unittest.TestCase):
                         [
                             pwsh,
                             "-NoProfile",
+                            "-ExecutionPolicy",
+                            "Bypass",
                             "-File",
                             str(INSTALL_PS1),
                             "-BaseUrl",
@@ -2385,7 +2466,7 @@ class Day0InstallersTests(unittest.TestCase):
                     self.assertNotEqual(proc_fail.returncode, 0)
                     self.assertIn(
                         "Cannot cryptographically verify remote release archive",
-                        proc_fail.stdout + proc_fail.stderr,
+                        _unwrap_pwsh_error_output(proc_fail.stdout + proc_fail.stderr),
                     )
                     self.assertFalse((idir_fail / "selfware.exe").exists())
 
@@ -2396,6 +2477,8 @@ class Day0InstallersTests(unittest.TestCase):
                         [
                             pwsh,
                             "-NoProfile",
+                            "-ExecutionPolicy",
+                            "Bypass",
                             "-File",
                             str(INSTALL_PS1),
                             "-BaseUrl",
@@ -2415,6 +2498,7 @@ class Day0InstallersTests(unittest.TestCase):
                     self.assertEqual(proc_pinned.returncode, 0, proc_pinned.stdout + proc_pinned.stderr)
                     self.assertTrue((idir_pinned / "selfware.exe").is_file())
 
+    @unittest.skipIf(os.name == "nt", "POSIX install.sh requires Unix userland; tested on Linux/macOS CI")
     def test_install_sh_accepts_manual_dispatch_main_oid_and_rejects_untrusted_refs(self) -> None:
         asset_name = "selfware-linux-x86_64.tar.gz"
         archive_bytes = _build_mock_tar_gz()
@@ -2537,128 +2621,130 @@ class Day0InstallersTests(unittest.TestCase):
             )
             return proc, install_dir
 
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
+        if os.name != "nt":
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
 
-            # 1. --from-archive with NO --sha256 and NO --allow-unverified -> fails closed
-            res_no_pin, dir_no_pin = _run_sh_offline(tmp_path, "sh_no_pin", [])
-            self.assertNotEqual(res_no_pin.returncode, 0)
-            self.assertIn("Refusing to install unverified local archive", res_no_pin.stderr)
-            self.assertIn("--sha256", res_no_pin.stderr)
-            self.assertIn("--allow-unverified", res_no_pin.stderr)
-            self.assertFalse((dir_no_pin / "selfware").exists())
+                # 1. --from-archive with NO --sha256 and NO --allow-unverified -> fails closed
+                res_no_pin, dir_no_pin = _run_sh_offline(tmp_path, "sh_no_pin", [])
+                self.assertNotEqual(res_no_pin.returncode, 0)
+                self.assertIn("Refusing to install unverified local archive", res_no_pin.stderr)
+                self.assertIn("--sha256", res_no_pin.stderr)
+                self.assertIn("--allow-unverified", res_no_pin.stderr)
+                self.assertFalse((dir_no_pin / "selfware").exists())
 
-            # 2. --from-archive with ONLY an unauthenticated local .sha256 sidecar (no cosign, no --sha256, no --allow-unverified) -> fails closed
-            res_sidecar_only, dir_sidecar_only = _run_sh_offline(
-                tmp_path,
-                "sh_sidecar_only",
-                [],
-                sidecar_sha=good_sha,
-            )
-            self.assertNotEqual(res_sidecar_only.returncode, 0)
-            self.assertIn("not an independent trust root", res_sidecar_only.stderr)
-            self.assertIn("--sha256", res_sidecar_only.stderr)
-            self.assertIn("--allow-unverified", res_sidecar_only.stderr)
-            self.assertFalse((dir_sidecar_only / "selfware").exists())
-
-            # 2b. --from-archive with --allow-unverified-cosign and NO --sha256 -> fails closed
-            res_bad_cosign_flag, dir_bad_cosign_flag = _run_sh_offline(
-                tmp_path,
-                "sh_bad_cosign_flag",
-                ["--allow-unverified-cosign"],
-                sidecar_sha=good_sha,
-            )
-            self.assertNotEqual(res_bad_cosign_flag.returncode, 0)
-            self.assertIn("requires an explicit caller-pinned --sha256", res_bad_cosign_flag.stderr)
-            self.assertFalse((dir_bad_cosign_flag / "selfware").exists())
-
-            # 3. --from-archive with explicit --sha256 <good> -> succeeds
-            res_pinned, dir_pinned = _run_sh_offline(
-                tmp_path,
-                "sh_pinned",
-                ["--sha256", good_sha],
-            )
-            self.assertEqual(res_pinned.returncode, 0, res_pinned.stdout + res_pinned.stderr)
-            self.assertIn("Verified SHA-256 (explicit --sha256)", res_pinned.stdout)
-            self.assertTrue((dir_pinned / "selfware").is_file())
-
-            # 3b. --from-archive with explicit --checksums-url <good> -> succeeds
-            sums_routes = {"/SHA256SUMS": (200, f"{good_sha}  {asset}\n".encode("utf-8"), "text/plain")}
-            with _MockReleaseServer(sums_routes) as sums_srv:
-                res_url_pin, dir_url_pin = _run_sh_offline(
+                # 2. --from-archive with ONLY an unauthenticated local .sha256 sidecar (no cosign, no --sha256, no --allow-unverified) -> fails closed
+                res_sidecar_only, dir_sidecar_only = _run_sh_offline(
                     tmp_path,
-                    "sh_url_pin",
-                    ["--checksums-url", f"{sums_srv.base_url}/SHA256SUMS"],
+                    "sh_sidecar_only",
+                    [],
+                    sidecar_sha=good_sha,
                 )
-                self.assertEqual(res_url_pin.returncode, 0, res_url_pin.stdout + res_url_pin.stderr)
-                self.assertIn("Verified SHA-256 (explicit --checksums-url", res_url_pin.stdout)
-                self.assertTrue((dir_url_pin / "selfware").is_file())
+                self.assertNotEqual(res_sidecar_only.returncode, 0)
+                self.assertIn("not an independent trust root", res_sidecar_only.stderr)
+                self.assertIn("--sha256", res_sidecar_only.stderr)
+                self.assertIn("--allow-unverified", res_sidecar_only.stderr)
+                self.assertFalse((dir_sidecar_only / "selfware").exists())
 
-            # 3c. --from-archive with verified local cosign .sig + .pem -> succeeds (and verifies local .sha256 if present)
-            res_cosign_ok, dir_cosign_ok = _run_sh_offline(
-                tmp_path,
-                "sh_cosign_ok",
-                [],
-                with_cosign=True,
-                sidecar_sha=good_sha,
-                sig_pem=(good_sig, good_pem),
-            )
-            self.assertEqual(res_cosign_ok.returncode, 0, res_cosign_ok.stdout + res_cosign_ok.stderr)
-            self.assertIn("Verified SHA-256 (local sidecar", res_cosign_ok.stdout)
-            self.assertIn("Verified cosign keyless signature (architehc/selfware)", res_cosign_ok.stdout)
-            self.assertTrue((dir_cosign_ok / "selfware").is_file())
+                # 2b. --from-archive with --allow-unverified-cosign and NO --sha256 -> fails closed
+                res_bad_cosign_flag, dir_bad_cosign_flag = _run_sh_offline(
+                    tmp_path,
+                    "sh_bad_cosign_flag",
+                    ["--allow-unverified-cosign"],
+                    sidecar_sha=good_sha,
+                )
+                self.assertNotEqual(res_bad_cosign_flag.returncode, 0)
+                self.assertIn("requires an explicit caller-pinned --sha256", res_bad_cosign_flag.stderr)
+                self.assertFalse((dir_bad_cosign_flag / "selfware").exists())
 
-            # Forged local cosign .sig fails closed (even with matching .sha256 or --allow-unverified!)
-            res_cosign_forged, dir_cosign_forged = _run_sh_offline(
-                tmp_path,
-                "sh_cosign_forged",
-                ["--allow-unverified"],
-                with_cosign=True,
-                sidecar_sha=good_sha,
-                sig_pem=(forged_sig, good_pem),
-            )
-            self.assertNotEqual(res_cosign_forged.returncode, 0)
-            self.assertIn("Cosign cryptographic signature verification failed", res_cosign_forged.stderr)
-            self.assertFalse((dir_cosign_forged / "selfware").exists())
+                # 3. --from-archive with explicit --sha256 <good> -> succeeds
+                res_pinned, dir_pinned = _run_sh_offline(
+                    tmp_path,
+                    "sh_pinned",
+                    ["--sha256", good_sha],
+                )
+                self.assertEqual(res_pinned.returncode, 0, res_pinned.stdout + res_pinned.stderr)
+                self.assertIn("Verified SHA-256 (explicit --sha256)", res_pinned.stdout)
+                self.assertTrue((dir_pinned / "selfware").is_file())
 
-            # 4. --from-archive with --allow-unverified (and SELFWARE_ALLOW_UNVERIFIED=1) -> succeeds with unmistakable warning
-            res_unverified, dir_unverified = _run_sh_offline(
-                tmp_path,
-                "sh_allow_unverified",
-                ["--allow-unverified"],
-            )
-            self.assertEqual(res_unverified.returncode, 0, res_unverified.stdout + res_unverified.stderr)
-            self.assertIn("Warning:", res_unverified.stderr)
-            self.assertIn("--from-archive", res_unverified.stderr)
-            self.assertIn("--allow-unverified", res_unverified.stderr)
-            self.assertTrue((dir_unverified / "selfware").is_file())
+                # 3b. --from-archive with explicit --checksums-url <good> -> succeeds
+                sums_routes = {"/SHA256SUMS": (200, f"{good_sha}  {asset}\n".encode("utf-8"), "text/plain")}
+                with _MockReleaseServer(sums_routes) as sums_srv:
+                    res_url_pin, dir_url_pin = _run_sh_offline(
+                        tmp_path,
+                        "sh_url_pin",
+                        ["--checksums-url", f"{sums_srv.base_url}/SHA256SUMS"],
+                    )
+                    self.assertEqual(res_url_pin.returncode, 0, res_url_pin.stdout + res_url_pin.stderr)
+                    self.assertIn("Verified SHA-256 (explicit --checksums-url", res_url_pin.stdout)
+                    self.assertTrue((dir_url_pin / "selfware").is_file())
 
-            res_env_unverified, dir_env_unverified = _run_sh_offline(
-                tmp_path,
-                "sh_env_allow_unverified",
-                [],
-                sidecar_sha=good_sha,
-                extra_env={"SELFWARE_ALLOW_UNVERIFIED": "1"},
-            )
-            self.assertEqual(
-                res_env_unverified.returncode,
-                0,
-                res_env_unverified.stdout + res_env_unverified.stderr,
-            )
-            self.assertIn("Warning:", res_env_unverified.stderr)
-            self.assertIn("--allow-unverified", res_env_unverified.stderr)
-            self.assertTrue((dir_env_unverified / "selfware").is_file())
+                # 3c. --from-archive with verified local cosign .sig + .pem -> succeeds (and verifies local .sha256 if present)
+                res_cosign_ok, dir_cosign_ok = _run_sh_offline(
+                    tmp_path,
+                    "sh_cosign_ok",
+                    [],
+                    with_cosign=True,
+                    sidecar_sha=good_sha,
+                    sig_pem=(good_sig, good_pem),
+                )
+                self.assertEqual(res_cosign_ok.returncode, 0, res_cosign_ok.stdout + res_cosign_ok.stderr)
+                self.assertIn("Verified SHA-256 (local sidecar", res_cosign_ok.stdout)
+                self.assertIn("Verified cosign keyless signature (architehc/selfware)", res_cosign_ok.stdout)
+                self.assertTrue((dir_cosign_ok / "selfware").is_file())
 
-            # Mismatched local .sha256 sidecar STILL fails closed even when --allow-unverified is passed!
-            res_bad_sidecar_unverified, dir_bad_sidecar_unverified = _run_sh_offline(
-                tmp_path,
-                "sh_bad_sidecar_unverified",
-                ["--allow-unverified"],
-                sidecar_sha="0" * 64,
-            )
-            self.assertNotEqual(res_bad_sidecar_unverified.returncode, 0)
-            self.assertIn("SHA-256 checksum mismatch", res_bad_sidecar_unverified.stderr)
-            self.assertFalse((dir_bad_sidecar_unverified / "selfware").exists())
+                # Forged local cosign .sig fails closed (even with matching .sha256 or --allow-unverified!)
+                res_cosign_forged, dir_cosign_forged = _run_sh_offline(
+                    tmp_path,
+                    "sh_cosign_forged",
+                    ["--allow-unverified"],
+                    with_cosign=True,
+                    sidecar_sha=good_sha,
+                    sig_pem=(forged_sig, good_pem),
+                )
+                self.assertNotEqual(res_cosign_forged.returncode, 0)
+                self.assertIn("Cosign cryptographic signature verification failed", res_cosign_forged.stderr)
+                self.assertFalse((dir_cosign_forged / "selfware").exists())
+
+                # 4. --from-archive with --allow-unverified (and SELFWARE_ALLOW_UNVERIFIED=1) -> succeeds with unmistakable warning
+                res_unverified, dir_unverified = _run_sh_offline(
+                    tmp_path,
+                    "sh_allow_unverified",
+                    ["--allow-unverified"],
+                )
+                self.assertEqual(res_unverified.returncode, 0, res_unverified.stdout + res_unverified.stderr)
+                self.assertIn("Warning:", res_unverified.stderr)
+                self.assertIn("--from-archive", res_unverified.stderr)
+                self.assertIn("--allow-unverified", res_unverified.stderr)
+                self.assertTrue((dir_unverified / "selfware").is_file())
+
+                res_env_unverified, dir_env_unverified = _run_sh_offline(
+                    tmp_path,
+                    "sh_env_allow_unverified",
+                    [],
+                    sidecar_sha=good_sha,
+                    extra_env={"SELFWARE_ALLOW_UNVERIFIED": "1"},
+                )
+                self.assertEqual(
+                    res_env_unverified.returncode,
+                    0,
+                    res_env_unverified.stdout + res_env_unverified.stderr,
+                )
+                self.assertIn("Warning:", res_env_unverified.stderr)
+                self.assertIn("--allow-unverified", res_env_unverified.stderr)
+                self.assertTrue((dir_env_unverified / "selfware").is_file())
+
+                # Mismatched local .sha256 sidecar STILL fails closed even when --allow-unverified is passed!
+                res_bad_sidecar_unverified, dir_bad_sidecar_unverified = _run_sh_offline(
+                    tmp_path,
+                    "sh_bad_sidecar_unverified",
+                    ["--allow-unverified"],
+                    sidecar_sha="0" * 64,
+                )
+                self.assertNotEqual(res_bad_sidecar_unverified.returncode, 0)
+                self.assertIn("SHA-256 checksum mismatch", res_bad_sidecar_unverified.stderr)
+                self.assertFalse((dir_bad_sidecar_unverified / "selfware").exists())
+
 
         # Verify install.ps1 -FromArchive trust-pin contract statically (always) AND via pwsh when available
         ps1_text = INSTALL_PS1.read_text(encoding="utf-8")
@@ -2736,6 +2822,8 @@ class Day0InstallersTests(unittest.TestCase):
                         [
                             pwsh,
                             "-NoProfile",
+                            "-ExecutionPolicy",
+                            "Bypass",
                             "-File",
                             str(INSTALL_PS1),
                             "-FromArchive",
@@ -2861,142 +2949,144 @@ class Day0InstallersTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
 
-            for use_python in (True, False):
-                mode_tag = "py" if use_python else "nopy"
-                stub_linux = _make_uname_stub_dir(tmp_path / f"lnx_{mode_tag}", "Linux", "x86_64")
-                stub_mac = _make_uname_stub_dir(tmp_path / f"mac_{mode_tag}", "Darwin", "arm64")
-                path_linux = (
-                    f"{stub_linux}{os.pathsep}{os.environ.get('PATH', '')}"
-                    if use_python
-                    else _make_no_python_path(tmp_path / f"nopy_lnx_{mode_tag}", [stub_linux])
-                )
-                path_mac = (
-                    f"{stub_mac}{os.pathsep}{os.environ.get('PATH', '')}"
-                    if use_python
-                    else _make_no_python_path(tmp_path / f"nopy_mac_{mode_tag}", [stub_mac])
-                )
+            if os.name != "nt":
+                for use_python in (True, False):
+                    mode_tag = "py" if use_python else "nopy"
+                    stub_linux = _make_uname_stub_dir(tmp_path / f"lnx_{mode_tag}", "Linux", "x86_64")
+                    stub_mac = _make_uname_stub_dir(tmp_path / f"mac_{mode_tag}", "Darwin", "arm64")
+                    path_linux = (
+                        f"{stub_linux}{os.pathsep}{os.environ.get('PATH', '')}"
+                        if use_python
+                        else _make_no_python_path(tmp_path / f"nopy_lnx_{mode_tag}", [stub_linux])
+                    )
+                    path_mac = (
+                        f"{stub_mac}{os.pathsep}{os.environ.get('PATH', '')}"
+                        if use_python
+                        else _make_no_python_path(tmp_path / f"nopy_mac_{mode_tag}", [stub_mac])
+                    )
 
-                # 1. >256 entries rejected even if SELFWARE_MAX_ARCHIVE_ENTRIES=99999 is set (hard ceiling clamp!)
-                tar_many_file = tmp_path / f"many_{mode_tag}.tar.gz"
-                tar_many_file.write_bytes(many_tar_bytes)
-                idir1 = tmp_path / f"idir_many_{mode_tag}"
-                env1 = os.environ.copy()
-                env1["PATH"] = path_linux
-                env1["SELFWARE_MAX_ARCHIVE_ENTRIES"] = "99999"
-                r1 = subprocess.run(
-                    [
-                        "bash",
-                        str(INSTALL_SH),
-                        "--from-archive",
-                        str(tar_many_file),
-                        "--sha256",
-                        many_tar_sha,
-                        "--allow-unverified-cosign",
-                        "--install-dir",
-                        str(idir1),
-                        "--bin-dir",
-                        str(tmp_path / f"b1_{mode_tag}"),
-                        "--no-modify-path",
-                    ],
-                    env=env1,
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                self.assertNotEqual(r1.returncode, 0, f"{mode_tag}: expected >256 entries to fail")
-                self.assertIn("entry count", r1.stderr)
-                self.assertFalse((idir1 / "selfware").exists())
+                    # 1. >256 entries rejected even if SELFWARE_MAX_ARCHIVE_ENTRIES=99999 is set (hard ceiling clamp!)
+                    tar_many_file = tmp_path / f"many_{mode_tag}.tar.gz"
+                    tar_many_file.write_bytes(many_tar_bytes)
+                    idir1 = tmp_path / f"idir_many_{mode_tag}"
+                    env1 = os.environ.copy()
+                    env1["PATH"] = path_linux
+                    env1["SELFWARE_MAX_ARCHIVE_ENTRIES"] = "99999"
+                    r1 = subprocess.run(
+                        [
+                            "bash",
+                            str(INSTALL_SH),
+                            "--from-archive",
+                            str(tar_many_file),
+                            "--sha256",
+                            many_tar_sha,
+                            "--allow-unverified-cosign",
+                            "--install-dir",
+                            str(idir1),
+                            "--bin-dir",
+                            str(tmp_path / f"b1_{mode_tag}"),
+                            "--no-modify-path",
+                        ],
+                        env=env1,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertNotEqual(r1.returncode, 0, f"{mode_tag}: expected >256 entries to fail")
+                    self.assertIn("entry count", r1.stderr)
+                    self.assertFalse((idir1 / "selfware").exists())
 
-                # 2. Uncompressed tar-bomb rejected before install
-                tar_bomb_file = tmp_path / f"bomb_{mode_tag}.tar.gz"
-                tar_bomb_file.write_bytes(bomb_tar_bytes)
-                idir2 = tmp_path / f"idir_tarbomb_{mode_tag}"
-                env2 = os.environ.copy()
-                env2["PATH"] = path_linux
-                env2["SELFWARE_MAX_UNCOMPRESSED_BYTES"] = "524288"
-                r2 = subprocess.run(
-                    [
-                        "bash",
-                        str(INSTALL_SH),
-                        "--from-archive",
-                        str(tar_bomb_file),
-                        "--sha256",
-                        bomb_tar_sha,
-                        "--allow-unverified-cosign",
-                        "--install-dir",
-                        str(idir2),
-                        "--bin-dir",
-                        str(tmp_path / f"b2_{mode_tag}"),
-                        "--no-modify-path",
-                    ],
-                    env=env2,
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                self.assertNotEqual(r2.returncode, 0, f"{mode_tag}: expected tar-bomb to fail")
-                self.assertIn("safety limit", r2.stderr)
-                self.assertFalse((idir2 / "selfware").exists())
+                    # 2. Uncompressed tar-bomb rejected before install
+                    tar_bomb_file = tmp_path / f"bomb_{mode_tag}.tar.gz"
+                    tar_bomb_file.write_bytes(bomb_tar_bytes)
+                    idir2 = tmp_path / f"idir_tarbomb_{mode_tag}"
+                    env2 = os.environ.copy()
+                    env2["PATH"] = path_linux
+                    env2["SELFWARE_MAX_UNCOMPRESSED_BYTES"] = "524288"
+                    r2 = subprocess.run(
+                        [
+                            "bash",
+                            str(INSTALL_SH),
+                            "--from-archive",
+                            str(tar_bomb_file),
+                            "--sha256",
+                            bomb_tar_sha,
+                            "--allow-unverified-cosign",
+                            "--install-dir",
+                            str(idir2),
+                            "--bin-dir",
+                            str(tmp_path / f"b2_{mode_tag}"),
+                            "--no-modify-path",
+                        ],
+                        env=env2,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertNotEqual(r2.returncode, 0, f"{mode_tag}: expected tar-bomb to fail")
+                    self.assertIn("safety limit", r2.stderr)
+                    self.assertFalse((idir2 / "selfware").exists())
 
-                # 3. Compressed archive size bound rejected
-                idir3 = tmp_path / f"idir_compsize_{mode_tag}"
-                env3 = os.environ.copy()
-                env3["PATH"] = path_linux
-                env3["SELFWARE_MAX_ARCHIVE_BYTES"] = "128"
-                r3 = subprocess.run(
-                    [
-                        "bash",
-                        str(INSTALL_SH),
-                        "--from-archive",
-                        str(tar_bomb_file),
-                        "--sha256",
-                        bomb_tar_sha,
-                        "--allow-unverified-cosign",
-                        "--install-dir",
-                        str(idir3),
-                        "--bin-dir",
-                        str(tmp_path / f"b3_{mode_tag}"),
-                        "--no-modify-path",
-                    ],
-                    env=env3,
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                self.assertNotEqual(r3.returncode, 0, f"{mode_tag}: expected oversized compressed archive to fail")
-                self.assertIn("compressed archive size", r3.stderr)
-                self.assertFalse((idir3 / "selfware").exists())
+                    # 3. Compressed archive size bound rejected
+                    idir3 = tmp_path / f"idir_compsize_{mode_tag}"
+                    env3 = os.environ.copy()
+                    env3["PATH"] = path_linux
+                    env3["SELFWARE_MAX_ARCHIVE_BYTES"] = "128"
+                    r3 = subprocess.run(
+                        [
+                            "bash",
+                            str(INSTALL_SH),
+                            "--from-archive",
+                            str(tar_bomb_file),
+                            "--sha256",
+                            bomb_tar_sha,
+                            "--allow-unverified-cosign",
+                            "--install-dir",
+                            str(idir3),
+                            "--bin-dir",
+                            str(tmp_path / f"b3_{mode_tag}"),
+                            "--no-modify-path",
+                        ],
+                        env=env3,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertNotEqual(r3.returncode, 0, f"{mode_tag}: expected oversized compressed archive to fail")
+                    self.assertIn("compressed archive size", r3.stderr)
+                    self.assertFalse((idir3 / "selfware").exists())
 
-                # 4. Zip-bomb on macOS (.zip) rejected before install
-                zip_bomb_file = tmp_path / f"bomb_{mode_tag}.zip"
-                zip_bomb_file.write_bytes(bomb_zip_bytes)
-                idir4 = tmp_path / f"idir_zipbomb_{mode_tag}"
-                env4 = os.environ.copy()
-                env4["PATH"] = path_mac
-                env4["SELFWARE_MAX_UNCOMPRESSED_BYTES"] = "524288"
-                r4 = subprocess.run(
-                    [
-                        "bash",
-                        str(INSTALL_SH),
-                        "--from-archive",
-                        str(zip_bomb_file),
-                        "--sha256",
-                        bomb_zip_sha,
-                        "--allow-unverified-cosign",
-                        "--install-dir",
-                        str(idir4),
-                        "--bin-dir",
-                        str(tmp_path / f"b4_{mode_tag}"),
-                        "--no-modify-path",
-                    ],
-                    env=env4,
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                self.assertNotEqual(r4.returncode, 0, f"{mode_tag}: expected zip-bomb to fail")
-                self.assertIn("safety limit", r4.stderr)
-                self.assertFalse((idir4 / "selfware").exists())
+                    # 4. Zip-bomb on macOS (.zip) rejected before install
+                    zip_bomb_file = tmp_path / f"bomb_{mode_tag}.zip"
+                    zip_bomb_file.write_bytes(bomb_zip_bytes)
+                    idir4 = tmp_path / f"idir_zipbomb_{mode_tag}"
+                    env4 = os.environ.copy()
+                    env4["PATH"] = path_mac
+                    env4["SELFWARE_MAX_UNCOMPRESSED_BYTES"] = "524288"
+                    r4 = subprocess.run(
+                        [
+                            "bash",
+                            str(INSTALL_SH),
+                            "--from-archive",
+                            str(zip_bomb_file),
+                            "--sha256",
+                            bomb_zip_sha,
+                            "--allow-unverified-cosign",
+                            "--install-dir",
+                            str(idir4),
+                            "--bin-dir",
+                            str(tmp_path / f"b4_{mode_tag}"),
+                            "--no-modify-path",
+                        ],
+                        env=env4,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertNotEqual(r4.returncode, 0, f"{mode_tag}: expected zip-bomb to fail")
+                    self.assertIn("safety limit", r4.stderr)
+                    self.assertFalse((idir4 / "selfware").exists())
+
 
             pwsh = shutil.which("pwsh")
             if pwsh:
@@ -3012,6 +3102,8 @@ class Day0InstallersTests(unittest.TestCase):
                     [
                         pwsh,
                         "-NoProfile",
+                        "-ExecutionPolicy",
+                        "Bypass",
                         "-File",
                         str(INSTALL_PS1),
                         "-FromArchive",
@@ -3035,6 +3127,8 @@ class Day0InstallersTests(unittest.TestCase):
                         [
                             pwsh,
                             "-NoProfile",
+                            "-ExecutionPolicy",
+                            "Bypass",
                             "-File",
                             str(INSTALL_PS1),
                             "-FromArchive",
@@ -3059,6 +3153,8 @@ class Day0InstallersTests(unittest.TestCase):
                         [
                             pwsh,
                             "-NoProfile",
+                            "-ExecutionPolicy",
+                            "Bypass",
                             "-File",
                             str(INSTALL_PS1),
                             "-FromArchive",
@@ -3083,6 +3179,8 @@ class Day0InstallersTests(unittest.TestCase):
                         [
                             pwsh,
                             "-NoProfile",
+                            "-ExecutionPolicy",
+                            "Bypass",
                             "-File",
                             str(INSTALL_PS1),
                             "-FromArchive",
@@ -3101,6 +3199,7 @@ class Day0InstallersTests(unittest.TestCase):
                     self.assertNotEqual(res_ps_comp.returncode, 0)
                     self.assertIn("compressed archive size", res_ps_comp.stdout + res_ps_comp.stderr)
 
+    @unittest.skipIf(os.name == "nt", "POSIX install.sh requires Unix userland; tested on Linux/macOS CI")
     def test_install_sh_missing_cosign_fails_before_archive_download_with_copyable_recovery(self) -> None:
         linux_asset = "selfware-linux-x86_64.tar.gz"
         linux_bytes = _build_mock_tar_gz("pre-download-cosign-gate")
@@ -3210,6 +3309,7 @@ class Day0InstallersTests(unittest.TestCase):
                     self.assertEqual(srv.hit_count(f"/{asset}"), 1)
                     self.assertTrue((install_dir / "selfware").is_file())
 
+    @unittest.skipIf(os.name == "nt", "POSIX install.sh requires Unix userland; tested on Linux/macOS CI")
     def test_install_sh_missing_required_tools_fail_before_network_with_package_manager_recovery(self) -> None:
         asset = "selfware-linux-x86_64.tar.gz"
         tar_bytes = _build_mock_tar_gz("tool-check-ok")
@@ -3310,6 +3410,7 @@ class Day0InstallersTests(unittest.TestCase):
                     self.assertEqual(res_openssl.returncode, 0, res_openssl.stdout + res_openssl.stderr)
                     self.assertTrue((install_dir / "selfware").is_file())
 
+    @unittest.skipIf(os.name == "nt", "POSIX install.sh requires Unix userland; tested on Linux/macOS CI")
     def test_install_sh_non_writable_install_dir_fails_before_download_with_copyable_recovery(self) -> None:
         asset = "selfware-linux-x86_64.tar.gz"
         tar_bytes = _build_mock_tar_gz("writable-recovery-ok")
@@ -3490,7 +3591,7 @@ class Day0InstallersTests(unittest.TestCase):
                 base_env.pop("SELFWARE_ALLOW_UNVERIFIED_COSIGN", None)
 
                 probe = subprocess.run(
-                    [pwsh, "-NoProfile", "-File", str(INSTALL_PS1), "-DryRun"],
+                    [pwsh, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(INSTALL_PS1), "-DryRun"],
                     env=base_env,
                     capture_output=True,
                     text=True,
@@ -3504,6 +3605,8 @@ class Day0InstallersTests(unittest.TestCase):
                         [
                             pwsh,
                             "-NoProfile",
+                            "-ExecutionPolicy",
+                            "Bypass",
                             "-File",
                             str(INSTALL_PS1),
                             "-Version",
@@ -3519,7 +3622,7 @@ class Day0InstallersTests(unittest.TestCase):
                         text=True,
                         check=False,
                     )
-                    out_nocosign = res_nocosign.stdout + res_nocosign.stderr
+                    out_nocosign = _unwrap_pwsh_error_output(res_nocosign.stdout + res_nocosign.stderr)
                     self.assertNotEqual(res_nocosign.returncode, 0)
                     self.assertEqual(
                         srv.hit_count(f"/{win_asset}"),
@@ -3539,6 +3642,8 @@ class Day0InstallersTests(unittest.TestCase):
                         [
                             pwsh,
                             "-NoProfile",
+                            "-ExecutionPolicy",
+                            "Bypass",
                             "-File",
                             str(INSTALL_PS1),
                             "-BaseUrl",
@@ -3552,11 +3657,12 @@ class Day0InstallersTests(unittest.TestCase):
                         text=True,
                         check=False,
                     )
-                    out_unwritable = res_unwritable.stdout + res_unwritable.stderr
+                    out_unwritable = _unwrap_pwsh_error_output(res_unwritable.stdout + res_unwritable.stderr)
                     self.assertNotEqual(res_unwritable.returncode, 0)
                     self.assertEqual(srv.total_hits(), 0)
                     self.assertIn('-InstallDir "$env:LOCALAPPDATA\\selfware\\bin"', out_unwritable)
 
+    @unittest.skipIf(os.name == "nt", "POSIX install.sh requires Unix userland; tested on Linux/macOS CI")
     def test_install_sh_rejects_symlink_and_hardlink_archive_members_pre_extraction(self) -> None:
         def build_symlink_tar() -> bytes:
             buf = io.BytesIO()

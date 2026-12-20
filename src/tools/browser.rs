@@ -116,16 +116,10 @@ fn executable_candidate_exists(bin: &str) -> bool {
         return false;
     };
     std::env::split_paths(&path_os).any(|dir| {
-        if dir.join(bin).is_file() {
-            return true;
-        }
+        let found = dir.join(bin).is_file();
         #[cfg(windows)]
-        {
-            if !bin.ends_with(".exe") && dir.join(format!("{bin}.exe")).is_file() {
-                return true;
-            }
-        }
-        false
+        let found = found || (!bin.ends_with(".exe") && dir.join(format!("{bin}.exe")).is_file());
+        found
     })
 }
 
