@@ -434,13 +434,22 @@ fn try_parse_sed_substitution(command: &str) -> Option<SedSubstitution> {
     let mut backup_suffix: Option<String> = None;
     for token in trimmed["sed".len()..quote_idx].split_whitespace() {
         if token == "-i" || token == "--in-place" {
+            if saw_in_place {
+                return None;
+            }
             saw_in_place = true;
         } else if token.starts_with("-i") && token.len() > 2 {
+            if saw_in_place {
+                return None;
+            }
             // GNU attached-suffix form: -i.bak
             saw_in_place = true;
             backup_suffix = Some(token[2..].to_string());
         } else {
             let suffix = token.strip_prefix("--in-place=")?;
+            if saw_in_place {
+                return None;
+            }
             saw_in_place = true;
             backup_suffix = Some(suffix.to_string());
         }
@@ -1391,6 +1400,21 @@ mod sandbox_sed_guard_tests {
         assert!(try_parse_sed_substitution(r#"sed -i 's/foo/bar/g' "$FILE""#).is_none());
         // Single-quoted literal replacement without regex metacharacters still intercepts cleanly.
         assert!(try_parse_sed_substitution("sed -i 's/foo/bar/g' target.txt").is_some());
+        // Duplicate `-i` / `--in-place` flags have divergent GNU vs BSD backup semantics and must
+        // be refused by host interception (`None` -> real sed / opaque mutator).
+        for dup in [
+            "sed -i -i 's/foo/bar/g' target.txt",
+            "sed -i.bak -i 's/foo/bar/g' target.txt",
+            "sed -i -i.bak 's/foo/bar/g' target.txt",
+            "sed -i.a -i.b 's/foo/bar/g' target.txt",
+            "sed --in-place -i.bak 's/foo/bar/g' target.txt",
+            "sed -i.bak --in-place=.orig 's/foo/bar/g' target.txt",
+        ] {
+            assert!(
+                try_parse_sed_substitution(dup).is_none(),
+                "duplicate in-place sed `{dup}` must not be intercepted as a covered edit"
+            );
+        }
 
         #[cfg(unix)]
         {

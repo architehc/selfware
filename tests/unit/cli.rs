@@ -67,3 +67,26 @@ fn binary_runs_with_tiny_main_thread_stack() {
     );
     assert!(!output.stdout.is_empty());
 }
+
+/// Regression: non-LLM inspection/codegen commands (`workflow codegen`, `workflow validate`,
+/// `status`, etc.) must not attempt to auto-start a local neural boot server on port 8787
+/// even when the loaded config targets `http://127.0.0.1:8787/v1` with an oversized or
+/// unreachable local GGUF context setting.
+#[test]
+fn workflow_codegen_skips_boot_server_autostart_on_port_8787_config() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cfg_path = tmp.path().join("port8787.toml");
+    std::fs::write(
+        &cfg_path,
+        "endpoint = \"http://127.0.0.1:8787/v1\"\nmodel = \"qwen3.8-27b\"\ncontext_length = 524288\n",
+    )
+    .expect("write config");
+
+    let mut cmd = assert_cmd::Command::cargo_bin("selfware").unwrap();
+    cmd.arg("-c")
+        .arg(&cfg_path)
+        .args(["workflow", "codegen", "workflows/bug_investigation.swl"])
+        .assert()
+        .success()
+        .stdout(predicates::str::is_empty().not());
+}

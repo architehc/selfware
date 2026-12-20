@@ -47,11 +47,67 @@ pub struct AgentDefinition {
     pub sub_agents: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+fn deserialize_positive_u32_opt<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<u32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<u32>::deserialize(deserializer)?;
+    if opt == Some(0) {
+        return Err(serde::de::Error::custom(
+            "max_tokens must be > 0; omit the field for unbounded",
+        ));
+    }
+    Ok(opt)
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(untagged)]
 pub enum ModelSpec {
     Simple(String),
     Detailed(ModelConfig),
+}
+
+impl<'de> Deserialize<'de> for ModelSpec {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct ModelSpecVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for ModelSpecVisitor {
+            type Value = ModelSpec;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a model name string or model configuration mapping")
+            }
+
+            fn visit_str<E>(self, v: &str) -> std::result::Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(ModelSpec::Simple(v.to_string()))
+            }
+
+            fn visit_string<E>(self, v: String) -> std::result::Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(ModelSpec::Simple(v))
+            }
+
+            fn visit_map<M>(self, map: M) -> std::result::Result<Self::Value, M::Error>
+            where
+                M: serde::de::MapAccess<'de>,
+            {
+                ModelConfig::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+                    .map(ModelSpec::Detailed)
+            }
+        }
+
+        deserializer.deserialize_any(ModelSpecVisitor)
+    }
 }
 
 impl ModelSpec {
@@ -70,7 +126,7 @@ pub struct ModelConfig {
     pub name: String,
     #[serde(default)]
     pub temperature: Option<f64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_positive_u32_opt")]
     pub max_tokens: Option<u32>,
 }
 

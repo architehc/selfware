@@ -209,6 +209,49 @@ static SHUTDOWN_FLAG: AtomicBool = AtomicBool::new(false);
 static SHUTDOWN_REASON: AtomicU8 = AtomicU8::new(0);
 static REPL_WAITING_FOR_INPUT: AtomicBool = AtomicBool::new(false);
 
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TestShutdownScope {
+    thread_id: std::thread::ThreadId,
+    runtime_id: Option<tokio::runtime::Id>,
+}
+
+#[cfg(test)]
+impl TestShutdownScope {
+    fn current() -> Self {
+        Self {
+            thread_id: std::thread::current().id(),
+            runtime_id: tokio::runtime::Handle::try_current().ok().map(|h| h.id()),
+        }
+    }
+
+    fn matches_current(&self) -> bool {
+        if self.thread_id == std::thread::current().id() {
+            return true;
+        }
+        if let (Some(expected_rt), Ok(current_handle)) =
+            (self.runtime_id, tokio::runtime::Handle::try_current())
+        {
+            if expected_rt == current_handle.id() {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+#[cfg(test)]
+static TEST_SHUTDOWN_SCOPE: std::sync::Mutex<Option<TestShutdownScope>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn shutdown_visible_to_current_test_context() -> bool {
+    TEST_SHUTDOWN_SCOPE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some_and(|scope| scope.matches_current())
+}
+
 #[allow(dead_code)]
 const SHUTDOWN_NONE: u8 = 0;
 const SHUTDOWN_USER_INTERRUPT: u8 = 1;
@@ -222,12 +265,24 @@ pub fn request_shutdown_with_reason(reason: ShutdownReason) {
         ShutdownReason::SignalTerminate => SHUTDOWN_SIGNAL_TERMINATE,
         ShutdownReason::Timeout => SHUTDOWN_TIMEOUT,
     };
+    #[cfg(test)]
+    {
+        *TEST_SHUTDOWN_SCOPE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(TestShutdownScope::current());
+    }
     SHUTDOWN_REASON.store(val, Ordering::SeqCst);
     SHUTDOWN_FLAG.store(true, Ordering::SeqCst);
 }
 
 /// Check the specific reason shutdown was requested, if any.
 pub fn shutdown_reason() -> Option<ShutdownReason> {
+    #[cfg(test)]
+    {
+        if !SHUTDOWN_FLAG.load(Ordering::SeqCst) || !shutdown_visible_to_current_test_context() {
+            return None;
+        }
+    }
     match SHUTDOWN_REASON.load(Ordering::SeqCst) {
         SHUTDOWN_USER_INTERRUPT => Some(ShutdownReason::UserInterrupt),
         SHUTDOWN_SIGNAL_TERMINATE => Some(ShutdownReason::SignalTerminate),
@@ -249,7 +304,17 @@ pub fn request_shutdown() {
 
 /// Check whether a graceful shutdown has been requested.
 pub fn is_shutdown_requested() -> bool {
-    SHUTDOWN_FLAG.load(Ordering::SeqCst)
+    if !SHUTDOWN_FLAG.load(Ordering::SeqCst) {
+        return false;
+    }
+    #[cfg(test)]
+    {
+        shutdown_visible_to_current_test_context()
+    }
+    #[cfg(not(test))]
+    {
+        true
+    }
 }
 
 /// Run `f` inside [`tokio::task::block_in_place`] when executing on a
@@ -341,6 +406,9 @@ impl Drop for ReplInputWaitGuard {
 pub(crate) fn reset_shutdown_for_test() {
     SHUTDOWN_REASON.store(SHUTDOWN_NONE, Ordering::SeqCst);
     SHUTDOWN_FLAG.store(false, Ordering::SeqCst);
+    *TEST_SHUTDOWN_SCOPE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
     REPL_WAITING_FOR_INPUT.store(false, Ordering::SeqCst);
 }
 

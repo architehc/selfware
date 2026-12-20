@@ -486,7 +486,13 @@ pub(crate) fn resolve_step_client(
         }
     }
 
-    if let Some(mt) = max_tokens.filter(|&v| v > 0) {
+    if let Some(mt) = max_tokens {
+        if mt == 0 {
+            return Err(crate::errors::SelfwareError::Internal(
+                "workflow step invalid configuration (CT-3): max_tokens must be > 0; omit the field for unbounded"
+                    .to_string(),
+            ));
+        }
         if cfg.max_tokens != mt {
             cfg.max_tokens = mt;
             changed = true;
@@ -1126,7 +1132,7 @@ impl SwlRuntime {
                     let Some(cap) = (match &agent.model {
                         crate::swl::parser::ast::ModelSpec::Simple(_) => None,
                         crate::swl::parser::ast::ModelSpec::Detailed(cfg) => {
-                            cfg.max_tokens.map(u64::from)
+                            cfg.max_tokens.filter(|&v| v > 0).map(u64::from)
                         }
                     }) else {
                         return true;
@@ -2555,6 +2561,15 @@ impl SwlRuntime {
         info!("Executing agent: {}", name);
 
         let agent_tracker = ToolGuardTracker::default();
+
+        if matches!(
+            &agent.model,
+            crate::swl::parser::ast::ModelSpec::Detailed(cfg) if cfg.max_tokens == Some(0)
+        ) {
+            return Err(SelfwareError::Internal(format!(
+                "SWL agent '{name}' invalid configuration (CT-3): max_tokens must be > 0; omit the field for unbounded"
+            )));
+        }
 
         self.check_budget_before_step()?;
 

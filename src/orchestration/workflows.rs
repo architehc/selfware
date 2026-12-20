@@ -268,6 +268,21 @@ impl From<i32> for VarValue {
     }
 }
 
+fn deserialize_positive_usize_opt<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<usize>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<usize>::deserialize(deserializer)?;
+    if opt == Some(0) {
+        return Err(serde::de::Error::custom(
+            "max_tokens must be > 0; omit the field for unbounded",
+        ));
+    }
+    Ok(opt)
+}
+
 /// Workflow step type
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -295,7 +310,7 @@ pub enum StepType {
         context: Vec<String>,
         #[serde(default)]
         tools: Vec<String>,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "deserialize_positive_usize_opt")]
         max_tokens: Option<usize>,
         #[serde(default)]
         temperature: Option<f32>,
@@ -935,19 +950,66 @@ pub struct WorkflowBudget {
 }
 
 impl WorkflowBudget {
-    /// Filter positive (`> 0`) fields when constructing from already-validated
-    /// positive programmatic values. Note that declarative YAML/JSON/TOML/CLI
-    /// caps reject explicit `0` / `0.0` fail-closed (`CT-3` / `P2-12`; omit the
-    /// field for unbounded), while explicit programmatic
-    /// `WorkflowBudget { max_wall_secs: Some(0), .. }` passed directly to
+    /// Normalize a [`WorkflowBudget`] while preserving explicit zero caps as
+    /// exhausted 0-budgets (`Some(0) -> Some(0)`) and omitted caps as unbounded
+    /// (`None -> None`), matching `formal/PhiArenaAndTrustBounds.lean`
+    /// (`normalizeBudgetCap` / `normalize_budget_cap_never_widens_some_to_uncapped`).
+    ///
+    /// Note that declarative YAML/JSON/TOML/SWL/CLI caps reject explicit `0` /
+    /// `0.0` fail-closed at parse/validation time (`CT-3` / `P2-12`; see
+    /// [`Self::validate`] and [`Self::try_normalized`]), whereas explicit
+    /// programmatic `WorkflowBudget { max_wall_secs: Some(0), .. }` passed to
     /// [`WorkflowExecutor::set_budget`] or [`Self::exceeded`] represents an
-    /// exhausted 0-second/0-token/0-tool-call cap.
+    /// immediately exhausted 0-cap and is never widened to unbounded `None`.
     pub fn normalized(self) -> Self {
-        Self {
-            max_wall_secs: self.max_wall_secs.filter(|&s| s > 0),
-            max_tokens: self.max_tokens.filter(|&t| t > 0),
-            max_tool_calls: self.max_tool_calls.filter(|&n| n > 0),
+        self
+    }
+
+    /// Validate that all present budget caps are strictly positive (`> 0`) and
+    /// within legal bounds (`max_wall_secs <= MAX_WALL_SECS_LIMIT`), rejecting
+    /// explicit `Some(0)` fail-closed with [`crate::config::BudgetValidationError`]
+    /// (`CT-3`). Omitted caps (`None`) represent unbounded limits.
+    pub fn validate(&self) -> std::result::Result<(), crate::config::BudgetValidationError> {
+        match self.max_wall_secs {
+            None => {}
+            Some(0) => {
+                return Err(crate::config::BudgetValidationError::new(
+                    "workflow.budget.max_wall_secs",
+                    "max_wall_secs must be > 0; omit the field for unbounded",
+                ));
+            }
+            Some(s) if s > crate::config::MAX_WALL_SECS_LIMIT => {
+                return Err(crate::config::BudgetValidationError::new(
+                    "workflow.budget.max_wall_secs",
+                    format!(
+                        "max_wall_secs ({s}) exceeds maximum allowed ({} = 30 days)",
+                        crate::config::MAX_WALL_SECS_LIMIT
+                    ),
+                ));
+            }
+            Some(_) => {}
         }
+        if self.max_tokens == Some(0) {
+            return Err(crate::config::BudgetValidationError::new(
+                "workflow.budget.max_tokens",
+                "max_tokens must be > 0; omit the field for unbounded",
+            ));
+        }
+        if self.max_tool_calls == Some(0) {
+            return Err(crate::config::BudgetValidationError::new(
+                "workflow.budget.max_tool_calls",
+                "max_tool_calls must be > 0; omit the field for unbounded",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Validate and return this [`WorkflowBudget`], rejecting explicit `Some(0)`
+    /// or out-of-range caps fail-closed with [`crate::config::BudgetValidationError`]
+    /// (`CT-3`).
+    pub fn try_normalized(self) -> std::result::Result<Self, crate::config::BudgetValidationError> {
+        self.validate()?;
+        Ok(self.normalized())
     }
 
     /// Validate and build a normalized [`WorkflowBudget`] from
@@ -2762,6 +2824,15 @@ impl WorkflowExecutor {
                         self.validate_workflow_recursive(workflow_name, stack, validated, issues);
                     }
                 }
+                StepType::Llm {
+                    max_tokens: Some(0),
+                    ..
+                } => {
+                    issues.push(format!(
+                        "Workflow '{}' llm step '{}' max_tokens must be > 0; omit the field for unbounded",
+                        name, step.id
+                    ));
+                }
                 _ => {}
             }
         }
@@ -3195,6 +3266,22 @@ impl WorkflowExecutor {
             .ok_or_else(|| anyhow!("Workflow not found: {}", name))?
             .clone();
 
+        for step in &workflow.steps {
+            if matches!(
+                step.step_type,
+                StepType::Llm {
+                    max_tokens: Some(0),
+                    ..
+                }
+            ) {
+                return Err(anyhow!(
+                    "Workflow '{}' llm step '{}' invalid configuration (CT-3): max_tokens must be > 0; omit the field for unbounded",
+                    workflow.name,
+                    step.id
+                ));
+            }
+        }
+
         let mut context = WorkflowContext::new(working_dir.clone());
         context.dry_run = self.dry_run;
         if let Some(taint_handle) = session_taint.or_else(|| self.session_taint.clone()) {
@@ -3346,8 +3433,9 @@ impl WorkflowExecutor {
                         Some(now_unix_ms.saturating_add(remaining_from_elapsed));
                 }
             } else {
-                // Unified uncapped semantics (`None` or declarative `0`): never carry over
-                // a stale `absolute_deadline_unix_ms` when the resumed run has no wall cap.
+                // Unified uncapped semantics (`None` / omitted cap; explicit `0` is
+                // rejected fail-closed per `CT-3`): never carry over a stale
+                // `absolute_deadline_unix_ms` when the resumed run has no wall cap.
                 context.absolute_deadline_unix_ms = None;
                 context.segment_wall_budget_ms = None;
             }
@@ -10539,6 +10627,14 @@ impl WorkflowExecutor {
                 system_prompt,
                 model,
             } => {
+                if *max_tokens == Some(0) {
+                    return Err(anyhow!(
+                        "LLM step '{}' invalid configuration (CT-3): max_tokens must be > 0; omit the field for unbounded",
+                        current_step_meta
+                            .map(|meta| meta.id.as_str())
+                            .unwrap_or("<llm>")
+                    ));
+                }
                 let resolved_prompt = context.substitute(prompt);
                 let resolved_context: Vec<String> =
                     ctx_vars.iter().map(|c| context.substitute(c)).collect();
@@ -10589,7 +10685,7 @@ impl WorkflowExecutor {
                             .unwrap_or_default(),
                         variables: context.variables.clone(),
                         tools: tools.clone(),
-                        max_tokens: max_tokens.filter(|&m| m > 0),
+                        max_tokens: *max_tokens,
                         temperature: *temperature,
                         system_prompt: resolved_system_prompt,
                         model: model.clone(),
@@ -11785,30 +11881,54 @@ impl WorkflowExecutor {
                     temperature,
                     system_prompt,
                     model,
-                } => (
-                    PreparedStep::Llm {
-                        prompt: context.substitute(prompt),
-                        ctx: ctx_vars.iter().map(|c| context.substitute(c)).collect(),
-                    },
-                    WorkflowStepRuntimeContext {
-                        workflow_name: context.workflow_name.clone(),
-                        step_id: step.id.clone(),
-                        variables: context.variables.clone(),
-                        tools: tools.clone(),
-                        max_tokens: max_tokens.filter(|&m| m > 0),
-                        temperature: *temperature,
-                        system_prompt: system_prompt.as_deref().map(|s| context.substitute(s)),
-                        model: model.clone(),
-                        late_llm_settlements: std::sync::Arc::clone(&context.late_llm_settlements),
-                        partial_llm_attempt: std::sync::Arc::new(std::sync::Mutex::new(None)),
-                        prior_tool_calls: context.prior_tool_calls,
-                        segment_tool_calls: std::sync::Arc::clone(&context.segment_tool_calls),
-                        max_tool_calls: context.budget.max_tool_calls,
-                        accounted_tool_calls: std::sync::Arc::new(
-                            std::sync::atomic::AtomicUsize::new(0),
-                        ),
-                    },
-                ),
+                } => {
+                    if *max_tokens == Some(0) {
+                        let msg = format!(
+                            "LLM step '{}' invalid configuration (CT-3): max_tokens must be > 0; omit the field for unbounded",
+                            step.id
+                        );
+                        context.log(LogLevel::Error, msg.clone(), Some(step.id.clone()));
+                        immediate_outcomes.push((
+                            idx,
+                            StepResult {
+                                step_id: step.id.clone(),
+                                status: StepStatus::Failed,
+                                output: None,
+                                error: Some(msg),
+                                duration_ms: 0,
+                                retry_count: 0,
+                            },
+                            Vec::new(),
+                        ));
+                        continue;
+                    }
+                    (
+                        PreparedStep::Llm {
+                            prompt: context.substitute(prompt),
+                            ctx: ctx_vars.iter().map(|c| context.substitute(c)).collect(),
+                        },
+                        WorkflowStepRuntimeContext {
+                            workflow_name: context.workflow_name.clone(),
+                            step_id: step.id.clone(),
+                            variables: context.variables.clone(),
+                            tools: tools.clone(),
+                            max_tokens: *max_tokens,
+                            temperature: *temperature,
+                            system_prompt: system_prompt.as_deref().map(|s| context.substitute(s)),
+                            model: model.clone(),
+                            late_llm_settlements: std::sync::Arc::clone(
+                                &context.late_llm_settlements,
+                            ),
+                            partial_llm_attempt: std::sync::Arc::new(std::sync::Mutex::new(None)),
+                            prior_tool_calls: context.prior_tool_calls,
+                            segment_tool_calls: std::sync::Arc::clone(&context.segment_tool_calls),
+                            max_tool_calls: context.budget.max_tool_calls,
+                            accounted_tool_calls: std::sync::Arc::new(
+                                std::sync::atomic::AtomicUsize::new(0),
+                            ),
+                        },
+                    )
+                }
                 StepType::Tool { name, args } => (
                     PreparedStep::Tool {
                         name: name.clone(),

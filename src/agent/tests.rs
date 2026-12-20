@@ -1266,6 +1266,7 @@ async fn test_agent_new_rejects_tiny_context_budget() {
 )]
 #[cfg(feature = "resilience")]
 async fn test_apply_recovery_action_fallback_switches_endpoint() {
+    let _exec_guard = crate::test_support::ExecGuard::hold();
     let _tok = crate::token_count::IsolatedTokenizerGuard::isolate_for_test(Some("mock-model"));
     let server = MockLlmServer::builder().with_response("done").build().await;
     let remote_endpoint = format!("{}/v1", server.url());

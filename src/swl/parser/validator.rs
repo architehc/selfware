@@ -1,6 +1,6 @@
 use super::ast::{
-    CodeLanguage, GuardCondition, Guardrail, ReduceStage, SwlDocument, WorkflowDefinition,
-    WorkflowStep, WorkflowType,
+    CodeLanguage, GuardCondition, Guardrail, ModelSpec, ReduceStage, SwlDocument,
+    WorkflowDefinition, WorkflowStep, WorkflowType,
 };
 use crate::swl::guardrails::{GuardrailType, ViolationAction};
 
@@ -46,6 +46,13 @@ pub fn validate_document(doc: &SwlDocument) -> Vec<ValidationIssue> {
             issues.push(ValidationIssue::new(
                 format!("agents.{agent_name}.model"),
                 "model must not be empty",
+            ));
+        }
+
+        if matches!(&agent.model, ModelSpec::Detailed(cfg) if cfg.max_tokens == Some(0)) {
+            issues.push(ValidationIssue::new(
+                format!("agents.{agent_name}.model.max_tokens"),
+                "max_tokens must be > 0; omit the field for unbounded",
             ));
         }
 
@@ -139,6 +146,33 @@ fn validate_workflow(
     path: &str,
     issues: &mut Vec<ValidationIssue>,
 ) {
+    match workflow.budget.max_wall_secs {
+        Some(0) => issues.push(ValidationIssue::new(
+            format!("{path}.max_wall_secs"),
+            "max_wall_secs must be > 0; omit the field for unbounded",
+        )),
+        Some(s) if s > crate::config::MAX_WALL_SECS_LIMIT => issues.push(ValidationIssue::new(
+            format!("{path}.max_wall_secs"),
+            format!(
+                "max_wall_secs ({s}) exceeds maximum allowed ({} = 30 days)",
+                crate::config::MAX_WALL_SECS_LIMIT
+            ),
+        )),
+        _ => {}
+    }
+    if workflow.budget.max_tokens == Some(0) {
+        issues.push(ValidationIssue::new(
+            format!("{path}.max_tokens"),
+            "max_tokens must be > 0; omit the field for unbounded",
+        ));
+    }
+    if workflow.budget.max_tool_calls == Some(0) {
+        issues.push(ValidationIssue::new(
+            format!("{path}.max_tool_calls"),
+            "max_tool_calls must be > 0; omit the field for unbounded",
+        ));
+    }
+
     if matches!(workflow.workflow_type, WorkflowType::MapReduce) {
         if workflow.map.is_none() {
             issues.push(ValidationIssue::new(

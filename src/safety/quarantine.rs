@@ -74,9 +74,9 @@ use std::time::{Duration, Instant};
 pub const SYSTEM_PATH: &[&str] = &["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
 
 #[cfg(windows)]
-const NULL_DEVICE: &str = "NUL";
+pub(crate) const NULL_DEVICE: &str = "NUL";
 #[cfg(not(windows))]
-const NULL_DEVICE: &str = "/dev/null";
+pub(crate) const NULL_DEVICE: &str = "/dev/null";
 
 /// The operator's toolchain and environment an arm is quarantined FROM.
 #[derive(Debug, Clone)]

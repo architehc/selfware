@@ -1328,10 +1328,27 @@ async fn git_diff_pins_submodule_short_and_never_leaks_submodule_private_files()
         .unwrap()
         .success());
 
+    let clean_raw_git = |cwd: &std::path::Path| {
+        let mut cmd = std::process::Command::new("git");
+        cmd.current_dir(cwd)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", crate::safety::quarantine::NULL_DEVICE)
+            .env_remove("GIT_CONFIG_COUNT")
+            .env_remove("GIT_CONFIG_PARAMETERS");
+        for (k, _) in std::env::vars_os() {
+            if let Some(ks) = k.to_str() {
+                let upper = ks.to_ascii_uppercase();
+                if upper.starts_with("GIT_CONFIG_KEY_") || upper.starts_with("GIT_CONFIG_VALUE_") {
+                    cmd.env_remove(&k);
+                }
+            }
+        }
+        cmd
+    };
+
     // Add submodule `vendor` to parent (allowing local file transport for this setup command only).
     let sub_url = sub_origin.path().to_string_lossy().to_string();
-    assert!(std::process::Command::new("git")
-        .current_dir(parent.path())
+    assert!(clean_raw_git(parent.path())
         .args([
             "-c",
             "protocol.file.allow=always",
@@ -1344,8 +1361,7 @@ async fn git_diff_pins_submodule_short_and_never_leaks_submodule_private_files()
         .status()
         .unwrap()
         .success());
-    assert!(std::process::Command::new("git")
-        .current_dir(parent.path())
+    assert!(clean_raw_git(parent.path())
         .args(["commit", "-qm", "add vendor submodule"])
         .status()
         .unwrap()
@@ -1354,12 +1370,20 @@ async fn git_diff_pins_submodule_short_and_never_leaks_submodule_private_files()
     // Configure `diff.submodule=diff` in the parent repo AND modify `.claude/secret.txt`
     // inside `vendor/` so an unpinned `git diff` prints `diff --git a/vendor/.claude/secret.txt`
     // and the secret hunk.
-    assert!(std::process::Command::new("git")
-        .current_dir(parent.path())
+    assert!(clean_raw_git(parent.path())
         .args(["config", "diff.submodule", "diff"])
         .status()
         .unwrap()
         .success());
+    let local_cfg = clean_raw_git(parent.path())
+        .args(["config", "--local", "--get", "diff.submodule"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&local_cfg.stdout).trim(),
+        "diff",
+        "repo-local diff.submodule must be set to diff"
+    );
     std::fs::write(
         parent.path().join("vendor/.claude/secret.txt"),
         "SUBMODULE_SECRET_LEAKED_V2\n",
@@ -1367,9 +1391,11 @@ async fn git_diff_pins_submodule_short_and_never_leaks_submodule_private_files()
     .unwrap();
 
     // Sanity check: raw unhardened git diff DOES print the submodule private hunk.
-    let raw = std::process::Command::new("git")
-        .current_dir(parent.path())
-        .arg("diff")
+    // Strip inherited `GIT_CONFIG_COUNT` / `GIT_CONFIG_PARAMETERS` and pass `-c diff.submodule=diff`
+    // explicitly because some git builds (e.g. Apple Git 2.50.1) ignore repo-level `diff.submodule`
+    // on bare `git diff`.
+    let raw = clean_raw_git(parent.path())
+        .args(["-c", "diff.submodule=diff", "diff"])
         .output()
         .unwrap();
     let raw_text = String::from_utf8_lossy(&raw.stdout);

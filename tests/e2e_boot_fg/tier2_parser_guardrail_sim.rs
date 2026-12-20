@@ -146,13 +146,39 @@ fn t2_guide_clean_preserves_active_model_and_refuses_explicit_active_target() {
     write_dummy_gguf(&env.boot_dir, MODEL_FILE_NAME, 4096);
     write_dummy_gguf(&env.boot_dir, "LFM3-1.7B-GSQ-1GB-IQ4_XS_RCO.gguf", 8192);
 
-    // `clean unused --json` deletes unused GGUFs and records `[ACTIVE]` in `skipped_active`
+    // Non-TTY `clean unused --json` without `--yes` fails closed with ConfirmationRequired (exit 6)
+    let unconfirmed_unused = env
+        .cmd()
+        .args([
+            "--config",
+            cfg.to_str().unwrap(),
+            "guide",
+            "--clean",
+            "unused",
+            "--json",
+        ])
+        .output()
+        .expect("run unconfirmed guide --clean unused");
+    assert_eq!(
+        unconfirmed_unused.status.code(),
+        Some(6),
+        "non-TTY `guide --clean unused` without `--yes` must fail closed with exit 6"
+    );
+    assert!(
+        env.boot_dir
+            .join("LFM3-1.7B-GSQ-1GB-IQ4_XS_RCO.gguf")
+            .is_file(),
+        "unconfirmed `guide --clean unused` must not remove files"
+    );
+
+    // `clean unused --yes --json` deletes unused GGUFs and records `[ACTIVE]` in `skipped_active`
     let clean_unused = env.run_json(&[
         "--config",
         cfg.to_str().unwrap(),
         "guide",
         "--clean",
         "unused",
+        "--yes",
         "--json",
     ]);
     let removed = clean_unused["removed_files"]
@@ -170,14 +196,14 @@ fn t2_guide_clean_preserves_active_model_and_refuses_explicit_active_target() {
         "active model must remain on disk after `clean unused`"
     );
 
-    // Targeting `[ACTIVE]` slug directly must fail closed and keep file intact
+    // Targeting `[ACTIVE]` slug directly must fail closed even with `--yes` and keep file intact
     let clean_active_out = env
         .cmd()
         .arg("--config")
         .arg(&cfg)
-        .args(["guide", "--clean", "gemma", "--json"])
+        .args(["guide", "--clean", "gemma", "--yes", "--json"])
         .output()
-        .expect("run guide --clean gemma");
+        .expect("run guide --clean gemma --yes");
     assert!(
         !clean_active_out.status.success(),
         "explicit `clean gemma` when boot-assistant is active must refuse"
@@ -1127,12 +1153,35 @@ fn t2_eval_sim_clean_model_cache_all_refusal_vs_offline_guide_clean_all() {
         "selfware.toml",
         "endpoint = \"http://127.0.0.1:8787/v1\"\nmodel = \"boot-assistant\"\n",
     );
+    let unconfirmed_all = env
+        .cmd()
+        .args([
+            "--config",
+            cfg.to_str().unwrap(),
+            "guide",
+            "--clean",
+            "all",
+            "--json",
+        ])
+        .output()
+        .expect("run unconfirmed guide --clean all");
+    assert_eq!(
+        unconfirmed_all.status.code(),
+        Some(6),
+        "non-TTY `guide --clean all` without `--yes` must fail closed with exit 6"
+    );
+    assert!(
+        active_gguf.is_file(),
+        "unconfirmed `guide --clean all` must not delete active GGUF"
+    );
+
     let clean_all_cli = env.run_json(&[
         "--config",
         cfg.to_str().unwrap(),
         "guide",
         "--clean",
         "all",
+        "--yes",
         "--json",
     ]);
     assert_eq!(

@@ -3005,19 +3005,74 @@ async fn zero_valued_declarative_budgets_normalize_consistently_with_agent_confi
             && wf_budget.max_tool_calls == Some(0),
         "CT-3: infallible from_agent_config must fail closed on Some(0), got {wf_budget:?}"
     );
+    let zero_budget = WorkflowBudget {
+        max_wall_secs: Some(0),
+        max_tokens: Some(0),
+        max_tool_calls: Some(0),
+    };
     assert_eq!(
-        WorkflowBudget {
-            max_wall_secs: Some(0),
-            max_tokens: Some(0),
-            max_tool_calls: Some(0),
-        }
-        .normalized(),
+        zero_budget.normalized(),
+        zero_budget,
+        "CT-3 / Lean normalize_budget_cap_never_widens_some_to_uncapped: normalized() must never widen Some(0) to None"
+    );
+    assert!(!zero_budget.normalized().is_unbounded());
+    assert!(
+        zero_budget
+            .normalized()
+            .exceeded(0, &WorkflowTelemetry::default())
+            .is_some(),
+        "normalized Some(0) budget must remain immediately exhausted at 0 usage"
+    );
+    assert_eq!(
+        WorkflowBudget::default().normalized(),
         WorkflowBudget::default()
     );
+    assert_eq!(
+        WorkflowBudget {
+            max_wall_secs: Some(120),
+            max_tokens: Some(500),
+            max_tool_calls: Some(8),
+        }
+        .try_normalized()
+        .unwrap(),
+        WorkflowBudget {
+            max_wall_secs: Some(120),
+            max_tokens: Some(500),
+            max_tool_calls: Some(8),
+        }
+    );
+    for invalid_budget in [
+        WorkflowBudget {
+            max_wall_secs: Some(0),
+            ..Default::default()
+        },
+        WorkflowBudget {
+            max_tokens: Some(0),
+            ..Default::default()
+        },
+        WorkflowBudget {
+            max_tool_calls: Some(0),
+            ..Default::default()
+        },
+        WorkflowBudget {
+            max_wall_secs: Some(crate::config::MAX_WALL_SECS_LIMIT + 1),
+            ..Default::default()
+        },
+    ] {
+        assert!(
+            invalid_budget.validate().is_err(),
+            "CT-3: WorkflowBudget::validate must reject {invalid_budget:?}"
+        );
+        assert!(
+            invalid_budget.try_normalized().is_err(),
+            "CT-3: WorkflowBudget::try_normalized must reject {invalid_budget:?}"
+        );
+    }
 
-    // 2. Omitted top-level YAML workflow caps are unbounded (`None`), while step-level
-    //    operational `timeout_secs: 0` and LLM step `max_tokens: 0` fall back to executor/model
-    //    defaults cleanly.
+    // 2. Omitted top-level YAML workflow caps and omitted step-level LLM `max_tokens` remain
+    //    `None` (unbounded / model default), while operational `timeout_secs: 0` falls back to
+    //    the executor's bounded default step timeout. Explicit step-level `max_tokens: 0` is
+    //    rejected fail-closed per `CT-3` across YAML/JSON, programmatic `StepType::Llm`, and SWL.
     let seen_runtime_max = Arc::new(std::sync::Mutex::new(Vec::<Option<usize>>::new()));
     let seen_cl = Arc::clone(&seen_runtime_max);
     let mut exec = WorkflowExecutor::new()
@@ -3033,6 +3088,29 @@ async fn zero_valued_declarative_budgets_normalize_consistently_with_agent_confi
                 }))
             })
         }));
+    let step_zero_err = exec
+        .load_yaml(
+            r#"
+name: yaml_step_zero_max_tokens
+steps:
+  - id: ask
+    name: Ask
+    type: llm
+    prompt: hello
+    max_tokens: 0
+"#,
+        )
+        .expect_err("CT-3: explicit step-level LLM max_tokens: 0 must be rejected fail-closed");
+    assert!(
+        format!("{step_zero_err:#}")
+            .contains("max_tokens must be > 0; omit the field for unbounded"),
+        "expected CT-3 diagnostic on step max_tokens: 0, got: {step_zero_err:#}"
+    );
+    assert!(
+        serde_json::from_str::<StepType>(r#"{"type":"llm","prompt":"hi","max_tokens":0}"#).is_err(),
+        "CT-3: JSON deserialization of StepType::Llm with max_tokens: 0 must fail closed"
+    );
+
     exec.load_yaml(
         r#"
 name: yaml_omitted_unbounded
@@ -3041,7 +3119,6 @@ steps:
     name: Ask
     type: llm
     prompt: hello
-    max_tokens: 0
     timeout_secs: 0
 "#,
     )
@@ -3236,6 +3313,182 @@ fn yaml_zero_caps_rejected_ct3() {
             "expected `{field}` CT-3 diagnostic with `must be > 0; omit the field for unbounded`, got: {rendered}"
         );
     }
+}
+
+#[tokio::test]
+async fn step_and_swl_zero_max_tokens_and_budgets_fail_closed_ct3() {
+    // 1. Programmatically constructed `StepType::Llm { max_tokens: Some(0) }` fails closed
+    //    in `validate_loaded_workflow`, sequential `execute`, `dry_run`, and parallel waves.
+    let make_prog_zero_wf = |name: &str| Workflow {
+        name: name.to_string(),
+        description: "programmatic zero max_tokens".to_string(),
+        version: "1.0.0".to_string(),
+        author: String::new(),
+        category: "test".to_string(),
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        steps: vec![WorkflowStep {
+            id: "zero_llm".to_string(),
+            name: "Zero LLM".to_string(),
+            description: String::new(),
+            step_type: StepType::Llm {
+                prompt: "hi".to_string(),
+                context: Vec::new(),
+                tools: Vec::new(),
+                max_tokens: Some(0),
+                temperature: None,
+                system_prompt: None,
+                model: None,
+            },
+            required: true,
+            retry: RetryConfig::default(),
+            timeout_secs: None,
+            depends_on: Vec::new(),
+        }],
+        tags: Vec::new(),
+    };
+
+    let mut seq_exec = WorkflowExecutor::new()
+        .with_llm_handler(|_p: &str, _c: &[String]| Ok("unexpected".to_string()));
+    seq_exec.register(make_prog_zero_wf("prog_seq_zero"));
+    let issues = seq_exec.validate_loaded_workflow("prog_seq_zero");
+    assert!(
+        issues
+            .iter()
+            .any(|msg| msg.contains("max_tokens must be > 0; omit the field for unbounded")),
+        "validate_loaded_workflow must reject max_tokens: Some(0), got: {issues:?}"
+    );
+    let seq_err = seq_exec
+        .execute("prog_seq_zero", HashMap::new(), PathBuf::from("/tmp"))
+        .await
+        .expect_err("sequential execute must reject programmatic max_tokens: Some(0)");
+    assert!(
+        format!("{seq_err:#}").contains("max_tokens must be > 0; omit the field for unbounded"),
+        "unexpected error: {seq_err:#}"
+    );
+
+    let mut dry_exec = WorkflowExecutor::new_dry_run();
+    dry_exec.register(make_prog_zero_wf("prog_dry_zero"));
+    assert!(
+        dry_exec
+            .execute("prog_dry_zero", HashMap::new(), PathBuf::from("/tmp"))
+            .await
+            .is_err(),
+        "dry-run execute must also reject programmatic max_tokens: Some(0)"
+    );
+
+    let mut par_exec = WorkflowExecutor::new()
+        .with_llm_handler(|_p: &str, _c: &[String]| Ok("unexpected".to_string()));
+    par_exec.enable_parallel_waves("prog_par_zero");
+    par_exec.register(make_prog_zero_wf("prog_par_zero"));
+    assert!(
+        par_exec
+            .execute("prog_par_zero", HashMap::new(), PathBuf::from("/tmp"))
+            .await
+            .is_err(),
+        "parallel-wave execute must reject programmatic max_tokens: Some(0)"
+    );
+
+    // 2. SWL `model: { name: ..., max_tokens: 0 }` and SWL workflow zero budgets fail closed
+    //    at `parse_document`, `validate_document`, `lower_document`, and `resolve_step_client`.
+    let bad_swl_agent = r#"
+version: "2.0"
+name: swl_zero_model_tokens
+agents:
+  worker:
+    model:
+      name: mock-model
+      max_tokens: 0
+    instruction: "say hi"
+workflows:
+  run:
+    type: sequential
+    steps:
+      - delegate: worker
+"#;
+    let swl_err = crate::swl::parse_document(bad_swl_agent)
+        .expect_err("CT-3: SWL agent model.max_tokens: 0 must fail closed");
+    assert!(
+        swl_err
+            .to_string()
+            .contains("max_tokens must be > 0; omit the field for unbounded"),
+        "expected CT-3 diagnostic on SWL model.max_tokens: 0, got: {swl_err}"
+    );
+
+    for bad_swl_wf_cap in [
+        "max_tokens: 0",
+        "max_wall_secs: 0",
+        "max_wall_time_ms: 0",
+        "max_tool_calls: 0",
+        "max_cost_usd: 0.0",
+        "budget:\n      max_tokens: 0",
+        "budget:\n      max_cost_usd: 0",
+    ] {
+        let swl = format!(
+            "version: \"2.0\"\nname: swl_zero_wf_cap\nagents:\n  worker:\n    model: mock-model\nworkflows:\n  run:\n    type: sequential\n    {bad_swl_wf_cap}\n    steps:\n      - delegate: worker\n"
+        );
+        let err = crate::swl::parse_document(&swl).expect_err(&format!(
+            "CT-3: SWL workflow cap `{bad_swl_wf_cap}` must fail closed"
+        ));
+        assert!(
+            err.to_string()
+                .contains("must be > 0; omit the field for unbounded"),
+            "expected CT-3 diagnostic for `{bad_swl_wf_cap}`, got: {err}"
+        );
+    }
+
+    // Programmatic SwlDocument bypassing `parse_document` also fails closed in
+    // `validate_document` and `lower_document`.
+    let mut valid_doc = crate::swl::parse_document(
+        r#"
+version: "2.0"
+name: swl_prog_zero
+agents:
+  worker:
+    model:
+      name: mock-model
+      max_tokens: 64
+workflows:
+  run:
+    type: sequential
+    steps:
+      - delegate: worker
+"#,
+    )
+    .unwrap();
+    if let crate::swl::parser::ModelSpec::Detailed(ref mut cfg) =
+        valid_doc.agents.get_mut("worker").unwrap().model
+    {
+        cfg.max_tokens = Some(0);
+    }
+    let val_issues = crate::swl::validate_document(&valid_doc);
+    assert!(
+        val_issues
+            .iter()
+            .any(|i| i.path == "agents.worker.model.max_tokens"),
+        "validate_document must reject programmatic ModelConfig max_tokens: Some(0), got: {val_issues:?}"
+    );
+    let lower_err = crate::swl::lower_document(&valid_doc)
+        .expect_err("lower_document must reject programmatic ModelConfig max_tokens: Some(0)");
+    assert!(
+        lower_err
+            .to_string()
+            .contains("max_tokens must be > 0; omit the field for unbounded"),
+        "unexpected lower_document error: {lower_err}"
+    );
+
+    let cfg = crate::config::Config::default();
+    let client = Arc::new(crate::api::ApiClient::new(&cfg).unwrap());
+    let resolve_err = match crate::swl::runtime::resolve_step_client(&client, None, Some(0), None) {
+        Ok(_) => panic!("resolve_step_client must reject max_tokens: Some(0) fail-closed"),
+        Err(err) => err,
+    };
+    assert!(
+        resolve_err
+            .to_string()
+            .contains("max_tokens must be > 0; omit the field for unbounded"),
+        "unexpected resolve_step_client error: {resolve_err}"
+    );
 }
 
 #[tokio::test]

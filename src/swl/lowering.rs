@@ -38,6 +38,10 @@ impl LoweredSwl {
 }
 
 pub fn lower_document(doc: &SwlDocument) -> Result<LoweredSwl> {
+    for (agent_name, agent) in &doc.agents {
+        let _ = agent_model_params(agent, agent_name)?;
+    }
+
     let mut lowered = Vec::new();
     let mut warnings = Vec::new();
     let mut budgets = Vec::new();
@@ -51,6 +55,11 @@ pub fn lower_document(doc: &SwlDocument) -> Result<LoweredSwl> {
         .collect();
 
     for (name, workflow) in &doc.workflows {
+        if let Err(err) = workflow.budget.validate() {
+            return Err(SelfwareError::Internal(format!(
+                "SWL workflow '{name}' invalid budget (CT-3): {err}"
+            )));
+        }
         let mut ctx = LoweringContext::new(doc, name, workflow);
         lowered.push(ctx.lower_workflow()?);
         warnings.extend(ctx.warnings);
@@ -825,7 +834,8 @@ impl<'a> LoweringContext<'a> {
                 .or_default()
                 .extend(self.pending_parallel_tool_guards.iter().cloned());
         }
-        let (model_name, model_max_tokens, model_temperature) = agent_model_params(agent);
+        let (model_name, model_max_tokens, model_temperature) =
+            agent_model_params(agent, agent_name)?;
         let llm_step = WorkflowStep {
             id: step_id.clone(),
             name: step
@@ -1064,7 +1074,8 @@ impl<'a> LoweringContext<'a> {
                 prompt.push_str(&normalized_instr);
             }
         }
-        let (model_name, model_max_tokens, model_temperature) = agent_model_params(agent);
+        let (model_name, model_max_tokens, model_temperature) =
+            agent_model_params(agent, &stage.agent)?;
 
         steps.push(WorkflowStep {
             id: stage_id.clone(),
@@ -1264,14 +1275,28 @@ impl<'a> LoweringContext<'a> {
     }
 }
 
-fn agent_model_params(agent: &AgentDefinition) -> (String, Option<usize>, Option<f32>) {
+fn agent_model_params(
+    agent: &AgentDefinition,
+    agent_name: &str,
+) -> Result<(String, Option<usize>, Option<f32>)> {
     match &agent.model {
-        crate::swl::parser::ast::ModelSpec::Simple(name) => (name.clone(), None, None),
-        crate::swl::parser::ast::ModelSpec::Detailed(cfg) => (
-            cfg.name.clone(),
-            cfg.max_tokens.map(|v| v as usize),
-            cfg.temperature.map(|t| t as f32),
-        ),
+        crate::swl::parser::ast::ModelSpec::Simple(name) => Ok((name.clone(), None, None)),
+        crate::swl::parser::ast::ModelSpec::Detailed(cfg) => {
+            let max_tokens = match cfg.max_tokens {
+                None => None,
+                Some(0) => {
+                    return Err(SelfwareError::Internal(format!(
+                        "SWL agent '{agent_name}' invalid configuration (CT-3): max_tokens must be > 0; omit the field for unbounded"
+                    )));
+                }
+                Some(v) => Some(v as usize),
+            };
+            Ok((
+                cfg.name.clone(),
+                max_tokens,
+                cfg.temperature.map(|t| t as f32),
+            ))
+        }
     }
 }
 

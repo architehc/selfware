@@ -22,12 +22,14 @@ use std::sync::{Condvar, Mutex};
 // and EnvGuard) on the same thread without deadlocking.
 struct StateLockInner {
     owner: Option<std::thread::ThreadId>,
+    owner_runtime: Option<tokio::runtime::Id>,
     depth: usize,
 }
 
 static STATE_LOCK: (Mutex<StateLockInner>, Condvar) = (
     Mutex::new(StateLockInner {
         owner: None,
+        owner_runtime: None,
         depth: 0,
     }),
     Condvar::new(),
@@ -39,15 +41,41 @@ pub(crate) struct StateLockGuard {
 
 pub(crate) fn state_lock() -> StateLockGuard {
     let me = std::thread::current().id();
+    let rt = tokio::runtime::Handle::try_current().ok().map(|h| h.id());
     let mut inner = STATE_LOCK.0.lock().unwrap_or_else(|e| e.into_inner());
     while inner.owner.is_some_and(|owner| owner != me) {
         inner = STATE_LOCK.1.wait(inner).unwrap_or_else(|e| e.into_inner());
     }
     inner.owner = Some(me);
+    if inner.owner_runtime.is_none() {
+        inner.owner_runtime = rt;
+    }
     inner.depth += 1;
     StateLockGuard {
         _not_send: std::marker::PhantomData,
     }
+}
+
+/// Returns `true` when `STATE_LOCK` is currently held by a DIFFERENT test
+/// thread / Tokio runtime (`EnvGuard`, `CwdGuard`, `ExecGuard`, …), allowing
+/// test-only process-env readers (`env_flag_truthy`) to avoid observing an
+/// unrelated parallel test's temporary `SELFWARE_OFFLINE` / `HF_HUB_OFFLINE`
+/// mutation while the lock-owning test (and its Tokio worker threads) still
+/// sees its own mutated environment.
+pub(crate) fn state_lock_held_by_other_caller() -> bool {
+    let me = std::thread::current().id();
+    let rt = tokio::runtime::Handle::try_current().ok().map(|h| h.id());
+    let inner = STATE_LOCK.0.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(owner) = inner.owner else {
+        return false;
+    };
+    if owner == me {
+        return false;
+    }
+    if inner.owner_runtime.is_some() && inner.owner_runtime == rt {
+        return false;
+    }
+    true
 }
 
 impl Drop for StateLockGuard {
@@ -56,6 +84,7 @@ impl Drop for StateLockGuard {
         inner.depth -= 1;
         if inner.depth == 0 {
             inner.owner = None;
+            inner.owner_runtime = None;
             STATE_LOCK.1.notify_one();
         }
     }
@@ -253,6 +282,12 @@ impl EnvGuard {
 
     /// Set an environment variable while holding the guard.
     pub(crate) fn set(&self, key: &str, value: impl AsRef<std::ffi::OsStr>) {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let mut inner = STATE_LOCK.0.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.owner_runtime.is_none() {
+                inner.owner_runtime = Some(handle.id());
+            }
+        }
         std::env::set_var(key, value);
     }
 

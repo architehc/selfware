@@ -749,10 +749,10 @@ fn run_engine_command_inner(
             ctx,
             json: as_json,
         } => {
-            let hw = crate::engine::hardware_probe::try_probe_hardware()?;
             if *ctx == Some(0) {
                 bail!("requested context_length (`--ctx`) must be > 0 (got 0)");
             }
+            let hw = crate::engine::hardware_probe::try_probe_hardware()?;
             let pf = inspect_gguf_file(path)?;
             let loaded_cfg = if ctx.is_none() {
                 load_optional_engine_config()

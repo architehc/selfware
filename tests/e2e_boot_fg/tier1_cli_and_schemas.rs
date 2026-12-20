@@ -433,8 +433,22 @@ fn t1_boot_help_auto_and_guide_flag_contracts() {
         "expected guide next-step hint:\n{auto_stdout}"
     );
     assert!(
+        !env.home.join(".selfware").join("trusted_repos").exists(),
+        "boot --auto must preserve prior trust state without silently auto-trusting unconfirmed configs"
+    );
+    let trust_out = env
+        .cmd()
+        .args(["trust", cfg_path.to_str().unwrap()])
+        .output()
+        .expect("run selfware trust on auto_boot.toml");
+    assert!(
+        trust_out.status.success(),
+        "selfware trust failed: {}",
+        String::from_utf8_lossy(&trust_out.stderr)
+    );
+    assert!(
         env.home.join(".selfware").join("trusted_repos").is_file(),
-        "boot --auto must register trusted config in isolated HOME"
+        "explicit `selfware trust` must register trusted config in isolated HOME"
     );
 
     // 3. `boot --auto --guide` in non-TTY writes config and fails closed on interactive TTY guide

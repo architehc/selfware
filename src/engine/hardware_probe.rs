@@ -871,6 +871,10 @@ pub fn resolve_or_probe_hardware(simulate_hardware_json: Option<&str>) -> Result
 /// (when present in the environment) BEFORE touching live OS telemetry (`sysinfo`,
 /// NVML, KFD, Metal, Vulkan).
 pub fn try_probe_hardware() -> Result<HardwareProfile> {
+    #[cfg(test)]
+    if crate::test_support::state_lock_held_by_other_caller() {
+        return Ok(probe_live_host_hardware());
+    }
     match std::env::var("SELFWARE_SIMULATE_HARDWARE_JSON") {
         Ok(sim_raw) => HardwareProfile::from_simulated_env_value(&sim_raw),
         Err(std::env::VarError::NotPresent) => Ok(probe_live_host_hardware()),

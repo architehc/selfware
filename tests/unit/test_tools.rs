@@ -120,7 +120,10 @@ async fn test_file_edit_empty_old_string_returns_error() {
     let file_path = temp_dir.path().join("edit_test.txt");
     std::fs::write(&file_path, "Hello, world!").unwrap();
 
-    let tool = FileEdit::new();
+    let tool = FileEdit::with_safety_config(selfware::config::SafetyConfig {
+        allowed_paths: vec![format!("{}/**", temp_dir.path().display())],
+        ..Default::default()
+    });
     let args = json!({
         "path": file_path.to_str().unwrap(),
         "old_str": "",

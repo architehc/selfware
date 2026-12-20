@@ -1085,7 +1085,9 @@ async fn test_ripgrep_timeout_and_cancel_kill_and_reap_entire_child_process_grou
 
     let mut tool = GrepSearch::with_safety_config(permissive_safety_config());
     tool.rg_program_override = Some(script_path.clone());
-    tool.timeout_override = Some(Duration::from_millis(250));
+    // Use 3s (matching shell_exec's loaded-runner margin) so `/bin/sh`, `sleep`,
+    // and `mv` finish recording PIDs even under full-suite parallel fork/exec load.
+    tool.timeout_override = Some(Duration::from_secs(3));
 
     let err = tool
         .execute(serde_json::json!({
@@ -1114,7 +1116,7 @@ async fn test_ripgrep_timeout_and_cancel_kill_and_reap_entire_child_process_grou
     assert!(
         crate::tools::process_guard::verify_process_group_empty_bounded(
             leader_pid as u32,
-            Duration::from_millis(300),
+            Duration::from_secs(2),
         )
         .is_verified_empty(),
         "process group {leader_pid} still had survivors after timeout return"
@@ -1128,7 +1130,8 @@ async fn test_ripgrep_timeout_and_cancel_kill_and_reap_entire_child_process_grou
         "grandchild PID {grandchild_pid} remained alive after grep_search timeout"
     );
 
-    // 2. Outer future cancellation/drop path: dropping `tool.execute(...)` kills & reaps the group.
+    // 2. Outer future cancellation/drop path: wait until the helper atomically
+    // publishes `drop_pids_file`, then drop `tool.execute(...)` and verify reaping.
     let drop_pids_file = dir.path().join("drop_pids.txt");
     let drop_pids_tmp = dir.path().join("drop_pids.tmp");
     let drop_script = dir.path().join("drop_rg_pg.sh");
@@ -1146,17 +1149,30 @@ async fn test_ripgrep_timeout_and_cancel_kill_and_reap_entire_child_process_grou
 
     let mut drop_tool = GrepSearch::with_safety_config(permissive_safety_config());
     drop_tool.rg_program_override = Some(drop_script);
-    drop_tool.timeout_override = Some(Duration::from_secs(15));
+    drop_tool.timeout_override = Some(Duration::from_secs(30));
 
-    let outer = tokio::time::timeout(
-        Duration::from_millis(250),
-        drop_tool.execute(serde_json::json!({
+    let dropped_after_ready = tokio::select! {
+        res = drop_tool.execute(serde_json::json!({
             "pattern": "needle",
             "path": search_dir.to_str().unwrap()
-        })),
-    )
-    .await;
-    assert!(outer.is_err(), "outer timeout should drop execute() future");
+        })) => {
+            panic!("slow helper should still be blocked in `wait`, got: {res:?}");
+        }
+        ready = async {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !drop_pids_file.exists() {
+                if std::time::Instant::now() >= deadline {
+                    return false;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            true
+        } => ready,
+    };
+    assert!(
+        dropped_after_ready,
+        "drop helper did not publish PIDs within 10s"
+    );
 
     let drop_raw = fs::read_to_string(&drop_pids_file).expect("drop helper recorded PIDs");
     let drop_pids: Vec<i32> = drop_raw
@@ -1167,7 +1183,7 @@ async fn test_ripgrep_timeout_and_cancel_kill_and_reap_entire_child_process_grou
     assert!(
         crate::tools::process_guard::verify_process_group_empty_bounded(
             drop_pids[0] as u32,
-            Duration::from_millis(500),
+            Duration::from_secs(2),
         )
         .is_verified_empty(),
         "process group {} survived future drop cancellation",

@@ -45,6 +45,7 @@ fn t3_boot_to_guide_clean_then_switch_flow_on_isolated_boot_dir() {
         "guide",
         "--clean",
         "unused",
+        "--yes",
         "--json",
     ]);
     assert_eq!(
@@ -68,6 +69,7 @@ fn t3_boot_to_guide_clean_then_switch_flow_on_isolated_boot_dir() {
         "guide",
         "--clean",
         "gemma",
+        "--yes",
         "--json",
     ]);
     assert_eq!(

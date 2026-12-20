@@ -173,6 +173,7 @@ fn t4_scenario_tight_disk_active_safe_cleanup_and_reserve_gate() {
         "guide",
         "--clean",
         "unused",
+        "--yes",
         "--json",
     ]);
     assert_eq!(

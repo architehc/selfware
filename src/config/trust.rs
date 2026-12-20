@@ -367,6 +367,42 @@ pub(crate) fn add_trusted_config_to(trust_file: &Path, config_path: &Path) -> Re
             config_path.display()
         );
     }
+
+    let digest = content_digest(config_path).ok_or_else(|| {
+        anyhow::anyhow!(
+            "cannot read '{}' to record what was trusted",
+            config_path.display()
+        )
+    })?;
+    let target = canonical(config_path);
+    if !std::fs::symlink_metadata(config_path)
+        .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+    {
+        anyhow::bail!(
+            "refusing to trust symlink '{}': trust targets a regular config file",
+            config_path.display()
+        );
+    }
+    if target.is_dir() {
+        anyhow::bail!(
+            "refusing to trust directory '{}': trust names one config file (e.g. {})",
+            config_path.display(),
+            config_path.join("selfware.toml").display()
+        );
+    }
+    let target_str = target.to_string_lossy();
+    // `trusted_repos` is a newline-delimited list of absolute canonical paths.
+    // A path containing `\n` or `\r` (for example inside a directory named
+    // `repo\nselfware.toml`) would split into a second line — and if that tail
+    // line is the relative `selfware.toml`, `canonical("selfware.toml")` would
+    // match `./selfware.toml` in EVERY working directory.
+    if !target.is_absolute() || target_str.contains(['\n', '\r']) {
+        anyhow::bail!(
+            "refusing to trust '{}': canonical path must be single-line and absolute",
+            config_path.display()
+        );
+    }
+
     if has_user_symlink_ancestor(trust_file, true)? {
         anyhow::bail!(
             "refusing to write under symlinked or traversal trust ancestor '{}'",
@@ -382,7 +418,33 @@ pub(crate) fn add_trusted_config_to(trust_file: &Path, config_path: &Path) -> Re
                 );
             }
         }
+        std::fs::create_dir_all(parent)?;
+        if has_user_symlink_ancestor(trust_file, true)? {
+            anyhow::bail!(
+                "refusing to write under symlinked trust ancestor '{}'",
+                parent.display()
+            );
+        }
+        let parent_meta = std::fs::symlink_metadata(parent)?;
+        if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
+            anyhow::bail!(
+                "refusing to write under symlinked or non-directory trust parent '{}'",
+                parent.display()
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
     }
+
+    // Missing parent directory returns `Ok(false)` above without touching disk.
+    // When the parent directory already exists, `FileLock::acquire(trust_file)` opens
+    // a persistent `0o600` `<trust_file>.lock` advisory-lock inode (never unlinked,
+    // matching `session::checkpoint::FileLock` so unlinking cannot race a concurrent
+    // `flock` waiter on `add_trusted_config_to`).
+    let _lock = crate::session::checkpoint::FileLock::acquire(trust_file)?;
 
     let existing_raw = match std::fs::symlink_metadata(trust_file) {
         Ok(meta) => {
@@ -412,57 +474,24 @@ pub(crate) fn add_trusted_config_to(trust_file: &Path, config_path: &Path) -> Re
         }
     };
 
-    let digest = content_digest(config_path).ok_or_else(|| {
-        anyhow::anyhow!(
-            "cannot read '{}' to record what was trusted",
-            config_path.display()
-        )
-    })?;
-    let target = canonical(config_path);
-    if !std::fs::symlink_metadata(config_path)
-        .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_file())
-    {
-        anyhow::bail!(
-            "refusing to trust symlink '{}': trust targets a regular config file",
-            config_path.display()
-        );
-    }
-    let target_str = target.to_string_lossy();
-    // `trusted_repos` is a newline-delimited list of absolute canonical paths.
-    // A path containing `\n` or `\r` (for example inside a directory named
-    // `repo\nselfware.toml`) would split into a second line — and if that tail
-    // line is the relative `selfware.toml`, `canonical("selfware.toml")` would
-    // match `./selfware.toml` in EVERY working directory.
-    if !target.is_absolute() || target_str.contains(['\n', '\r']) {
-        anyhow::bail!(
-            "refusing to trust '{}': canonical path must be single-line and absolute",
-            config_path.display()
-        );
-    }
-    if is_config_trusted_in(trust_file, config_path) {
-        return Ok(());
-    }
-    if let Some(parent) = trust_file.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)?;
-        if has_user_symlink_ancestor(trust_file, true)? {
-            anyhow::bail!(
-                "refusing to write under symlinked trust ancestor '{}'",
-                parent.display()
-            );
-        }
-        let parent_meta = std::fs::symlink_metadata(parent)?;
-        if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
-            anyhow::bail!(
-                "refusing to write under symlinked or non-directory trust parent '{}'",
-                parent.display()
-            );
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+    if let Some(ref raw) = existing_raw {
+        let matches_for_target: Vec<Option<&str>> = raw
+            .lines()
+            .filter_map(|line| {
+                let line = line.trim();
+                if line.is_empty() {
+                    return None;
+                }
+                let (recorded, path) = parse_trust_line(line);
+                let entry = Path::new(path);
+                (entry.is_absolute() && canonical(entry) == target).then_some(recorded)
+            })
+            .collect();
+        if matches_for_target.as_slice() == [Some(digest.as_str())] {
+            return Ok(());
         }
     }
+
     // Drop any earlier line for this path (stale digest or legacy bare path):
     // trust follows the content reviewed now, not every content ever reviewed.
     let mut existing: String = existing_raw
@@ -476,6 +505,7 @@ pub(crate) fn add_trusted_config_to(trust_file: &Path, config_path: &Path) -> Re
         .collect();
     existing.push_str(&format!("{digest}  {target_str}\n"));
     crate::session::checkpoint::write_bytes_atomically(trust_file, existing.as_bytes(), 0o600)?;
+    drop(_lock);
     Ok(())
 }
 
@@ -541,6 +571,13 @@ pub(crate) fn remove_trusted_config_from(trust_file: &Path, config_path: &Path) 
         }
     }
 
+    // Missing parent directory returns `Ok(false)` above without touching disk.
+    // When the parent directory already exists, `FileLock::acquire(trust_file)` opens
+    // a persistent `0o600` `<trust_file>.lock` advisory-lock inode (never unlinked,
+    // matching `session::checkpoint::FileLock` so unlinking cannot race a concurrent
+    // `flock` waiter on `add_trusted_config_to`).
+    let _lock = crate::session::checkpoint::FileLock::acquire(trust_file)?;
+
     let existing_raw = match std::fs::symlink_metadata(trust_file) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.file_type().is_file() {
@@ -592,12 +629,139 @@ pub(crate) fn remove_trusted_config_from(trust_file: &Path, config_path: &Path) 
     }
 
     crate::session::checkpoint::write_bytes_atomically(trust_file, kept.as_bytes(), 0o600)?;
+    drop(_lock);
     Ok(true)
 }
 
 #[cfg(test)]
 #[path = "../../tests/unit/config/trust/trust_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod concurrency_tests {
+    use super::*;
+    use std::collections::HashSet;
+    use std::sync::Barrier;
+
+    #[test]
+    fn concurrent_add_and_remove_preserve_all_additions_and_revocations() {
+        let dir = tempfile::tempdir().unwrap();
+        let trust_file = dir.path().join(".selfware").join("trusted_repos");
+        let missing_cfg = dir.path().join("untrusted.toml");
+        std::fs::write(&missing_cfg, "model = \"none\"\n").unwrap();
+
+        // Revoking when parent directory does not exist yet must return Ok(false)
+        // cleanly without creating the parent directory or a lock file.
+        assert!(!remove_trusted_config_from(&trust_file, &missing_cfg).unwrap());
+        assert!(!trust_file.parent().unwrap().exists());
+
+        const ROUNDS: usize = 3;
+        const ADDERS_PER_ROUND: usize = 12;
+        const REVOKERS_PER_ROUND: usize = 4;
+        const THREADS: usize = ADDERS_PER_ROUND + REVOKERS_PER_ROUND; // 16 threads
+
+        let mut all_added = Vec::with_capacity(ROUNDS * ADDERS_PER_ROUND);
+        let mut all_revoked = Vec::with_capacity(ROUNDS * REVOKERS_PER_ROUND);
+
+        for round in 0..ROUNDS {
+            let mut round_revoked = Vec::with_capacity(REVOKERS_PER_ROUND);
+            for r in 0..REVOKERS_PER_ROUND {
+                let repo_dir = dir.path().join(format!("revoke_r{round}_{r}"));
+                std::fs::create_dir_all(&repo_dir).unwrap();
+                let cfg = repo_dir.join("selfware.toml");
+                std::fs::write(
+                    &cfg,
+                    format!("endpoint = \"https://revoke-{round}-{r}.example/v1\"\n"),
+                )
+                .unwrap();
+                add_trusted_config_to(&trust_file, &cfg).unwrap();
+                assert!(is_config_trusted_in(&trust_file, &cfg));
+                round_revoked.push(cfg);
+            }
+
+            let mut round_added = Vec::with_capacity(ADDERS_PER_ROUND);
+            for a in 0..ADDERS_PER_ROUND {
+                let repo_dir = dir.path().join(format!("add_r{round}_{a}"));
+                std::fs::create_dir_all(&repo_dir).unwrap();
+                let cfg = repo_dir.join("selfware.toml");
+                std::fs::write(
+                    &cfg,
+                    format!("endpoint = \"https://add-{round}-{a}.example/v1\"\n"),
+                )
+                .unwrap();
+                round_added.push(cfg);
+            }
+
+            let barrier = Barrier::new(THREADS);
+            std::thread::scope(|s| {
+                for cfg in &round_added {
+                    let tf = &trust_file;
+                    let b = &barrier;
+                    s.spawn(move || {
+                        b.wait();
+                        add_trusted_config_to(tf, cfg).unwrap();
+                    });
+                }
+
+                for cfg in &round_revoked {
+                    let tf = &trust_file;
+                    let b = &barrier;
+                    s.spawn(move || {
+                        b.wait();
+                        let removed = remove_trusted_config_from(tf, cfg).unwrap();
+                        assert!(
+                            removed,
+                            "expected pre-seeded entry {} to be removed",
+                            cfg.display()
+                        );
+                    });
+                }
+            });
+
+            all_added.extend(round_added);
+            all_revoked.extend(round_revoked);
+        }
+
+        for cfg in &all_added {
+            assert_eq!(
+                inspect_config_trust_in(&trust_file, cfg),
+                TrustState::Trusted,
+                "lost concurrent trust addition for {}",
+                cfg.display()
+            );
+            assert!(is_config_trusted_in(&trust_file, cfg));
+        }
+
+        for cfg in &all_revoked {
+            assert_eq!(
+                inspect_config_trust_in(&trust_file, cfg),
+                TrustState::Untrusted,
+                "resurrected concurrent trust revocation for {}",
+                cfg.display()
+            );
+            assert!(!is_config_trusted_in(&trust_file, cfg));
+        }
+
+        let raw = std::fs::read_to_string(&trust_file).unwrap();
+        let non_empty_lines: Vec<&str> = raw
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        assert_eq!(
+            non_empty_lines.len(),
+            all_added.len(),
+            "expected exactly {} persisted entries, got {}: {raw}",
+            all_added.len(),
+            non_empty_lines.len()
+        );
+        let unique_paths: HashSet<PathBuf> = non_empty_lines
+            .iter()
+            .map(|line| canonical(Path::new(parse_trust_line(line).1)))
+            .collect();
+        assert_eq!(unique_paths.len(), all_added.len());
+    }
+}
 
 #[cfg(all(test, unix))]
 mod audit17_symlink_tests {

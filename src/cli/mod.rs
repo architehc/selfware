@@ -1562,6 +1562,67 @@ async fn run_live_informed_provisioning_choice(
 /// completely fresh (bare defaults, no CLI overrides). `autoconfig` and
 /// `unpack` run their own calibration in `handle_command` (honoring flags
 /// such as `--scan` and `--save`), so startup calibration is skipped for them.
+/// Returns `true` for diagnostic, setup, inspection, codegen, editor-server,
+/// and `--dry-run` CLI invocations that do not start an interactive/agentic LLM
+/// turn and therefore must never auto-start a background local boot server or
+/// block on startup `sglang` capability probes before dispatching the subcommand.
+pub(crate) fn command_skips_boot_autostart(cli: &Cli) -> bool {
+    if cli.validate_config {
+        return true;
+    }
+    match &cli.command {
+        Some(
+            Commands::Boot { .. }
+            | Commands::Guide { .. }
+            | Commands::Init { .. }
+            | Commands::Config { .. }
+            | Commands::Trust { .. }
+            | Commands::AutoConfig { .. }
+            | Commands::Unpack { .. }
+            | Commands::Doctor { .. }
+            | Commands::LlmDoctor
+            | Commands::Test { .. }
+            | Commands::Status
+            | Commands::Review { .. }
+            | Commands::Garden { .. }
+            | Commands::Graph { .. }
+            | Commands::Journal { .. }
+            | Commands::JournalEntry { .. }
+            | Commands::JournalDelete { .. }
+            | Commands::Skill { .. }
+            | Commands::Mcp { .. }
+            | Commands::McpServer
+            | Commands::Lsp
+            | Commands::State { .. }
+            | Commands::Runs { .. }
+            | Commands::Resources { .. }
+            | Commands::Killswitch { .. }
+            | Commands::Tasks { .. }
+            | Commands::Agents { .. }
+            | Commands::Task { .. }
+            | Commands::Engine { .. }
+            | Commands::Models { .. }
+            | Commands::Mobile { .. }
+            | Commands::Access { .. }
+            | Commands::Schedule { .. }
+            | Commands::Tools { .. }
+            | Commands::Tour { .. }
+            | Commands::Probe { .. }
+            | Commands::Phi { .. },
+        ) => true,
+        #[cfg(feature = "tui")]
+        Some(Commands::Demo { .. }) => true,
+        Some(Commands::Workflow { command }) => {
+            !matches!(command, args::WorkflowCommands::Run { dry_run: false, .. })
+        }
+        #[cfg(feature = "self-improvement")]
+        Some(Commands::Improve { dry_run: true, .. }) => true,
+        #[cfg(feature = "self-improvement")]
+        Some(Commands::Evolve(EvolveArgs { dry_run: true, .. })) => true,
+        _ => false,
+    }
+}
+
 fn should_skip_calibration(cli: &Cli, config: &Config) -> bool {
     // Commands that run their own calibration pass in handle_command.
     let is_opt_in = matches!(
@@ -4710,17 +4771,7 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
     if let Some(ref handoff) = guide_keep_warm_handoff {
         handoff.apply_keep_warm_to_config(&mut config);
     }
-    let skip_boot_autostart = cli.validate_config
-        || matches!(
-            cli.command,
-            Some(
-                Commands::Boot { .. }
-                    | Commands::Guide { .. }
-                    | Commands::Init { .. }
-                    | Commands::Config { .. }
-                    | Commands::Trust { .. }
-            )
-        );
+    let skip_boot_autostart = command_skips_boot_autostart(&cli);
     let is_chat_or_dashboard = |cmd: &Option<Commands>| -> bool {
         match cmd {
             Some(Commands::Chat) => true,
@@ -4892,7 +4943,8 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
     if config.agent.offline_mode {
         crate::boot::offline_fallback::set_process_offline_mode(true);
     }
-    if !crate::boot::offline_fallback::is_offline_forced(&config)
+    if !skip_boot_autostart
+        && !crate::boot::offline_fallback::is_offline_forced(&config)
         && !requires_explicit_unattended_provider_decision(&config, offline_forced_startup)
     {
         let _ = tokio::time::timeout(

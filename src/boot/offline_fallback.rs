@@ -2272,6 +2272,10 @@ pub fn is_offline_connectivity_error(error: &str) -> bool {
 }
 
 pub(crate) fn env_flag_truthy(name: &str) -> bool {
+    #[cfg(test)]
+    if crate::test_support::state_lock_held_by_other_caller() {
+        return false;
+    }
     std::env::var(name).ok().is_some_and(|v| {
         matches!(
             v.trim().to_ascii_lowercase().as_str(),

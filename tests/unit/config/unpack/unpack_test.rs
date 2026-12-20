@@ -404,10 +404,15 @@ async fn test_auto_calibrate_does_not_skip_when_default_endpoint_only() {
     // Keep endpoint as default, set model to custom
     config.model = "custom-model".to_string();
 
-    // This will try to scan endpoints (network). In a test environment
-    // with no local servers, it should eventually return Ok(true) after
-    // hardware analysis. We just verify it doesn't skip (returns Ok).
-    let result = auto_calibrate(&mut config).await;
+    // Hermetic skip-predicate check (no live localhost port scan racing sibling mock servers).
+    let result = auto_calibrate_with_probes(
+        &mut config,
+        false,
+        || async { Vec::new() },
+        || false,
+        |_, _| async { anyhow::bail!("no local boot server") },
+    )
+    .await;
     assert!(result.is_ok(), "auto_calibrate should not error");
     // It should return true because it tried to calibrate (even if nothing found)
     assert!(
@@ -991,7 +996,14 @@ async fn test_auto_calibrate_with_known_default_endpoints() {
     config.endpoint = "http://localhost:8000/v1".to_string();
     config.model = "custom-model".to_string();
 
-    let result = auto_calibrate(&mut config).await;
+    let result = auto_calibrate_with_probes(
+        &mut config,
+        false,
+        || async { Vec::new() },
+        || false,
+        |_, _| async { anyhow::bail!("no local boot server") },
+    )
+    .await;
     assert!(result.is_ok());
     // Should proceed with calibration since endpoint is a known default
     assert!(
@@ -1008,7 +1020,14 @@ async fn test_auto_calibrate_with_lm_studio_default_endpoint() {
     config.endpoint = "http://127.0.0.1:1234/v1".to_string();
     config.model = "custom-model".to_string();
 
-    let result = auto_calibrate(&mut config).await;
+    let result = auto_calibrate_with_probes(
+        &mut config,
+        false,
+        || async { Vec::new() },
+        || false,
+        |_, _| async { anyhow::bail!("no local boot server") },
+    )
+    .await;
     assert!(result.is_ok());
     assert!(result.unwrap());
 }
@@ -1025,7 +1044,14 @@ async fn test_auto_calibrate_default_model_custom_endpoint_skips() {
     config.endpoint = "http://my-server:9999/v1".to_string();
     // model stays as default
 
-    let result = auto_calibrate(&mut config).await;
+    let result = auto_calibrate_with_probes(
+        &mut config,
+        false,
+        || async { Vec::new() },
+        || false,
+        |_, _| async { anyhow::bail!("no local boot server") },
+    )
+    .await;
     assert!(result.is_ok());
     // Should proceed because one of the two is still default
     assert!(result.unwrap());

@@ -4,7 +4,7 @@ These manifests run Selfware (`0.9.23`) as a hardened long-lived CLI toolbox pod
 
 ## Quick Start (Local Cluster)
 
-> **Image provenance & digest pinning:** Selfware GitHub Releases distribute Sigstore-signed binary archives (`https://github.com/architehc/selfware/releases/latest/download/install.sh`, or `bash install.sh --version v0.9.23` once `v0.9.23` is published) and SBOMs, and do **not** automatically push an unpinned public container image to `ghcr.io/architehc/selfware`. Build the image from the repository `Dockerfile` for local `kind` / `minikube` use, or push it to your own registry and pin an immutable `@sha256:<digest>` reference for production clusters (see below).
+> **Image provenance & digest pinning:** Starting in `v0.9.23`, Selfware GitHub Releases distribute Sigstore-signed binary archives, SBOMs, and standalone installers (`https://github.com/architehc/selfware/releases/latest/download/install.sh` and `bash install.sh --version v0.9.23` — note that `/releases/latest/download/install.sh` only resolves when the latest published GitHub Release is `v0.9.23` or newer; before `v0.9.23` is published or on older tags, use `cargo install --locked selfware`, `scripts/install.sh --from-archive`, or build from source), and do **not** automatically push an unpinned public container image to `ghcr.io/architehc/selfware`. Build the image from the repository `Dockerfile` for local `kind` / `minikube` use, or push it to your own registry and pin an immutable `@sha256:<digest>` reference for production clusters (see below).
 
 1. Build the `v0.9.23` toolbox image locally from `Dockerfile` and load it into your local cluster (`imagePullPolicy: IfNotPresent`):
    ```bash

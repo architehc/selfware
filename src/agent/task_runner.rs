@@ -990,6 +990,7 @@ impl Agent {
 
     /// Return an error when the agent's lifecycle [`EventLog`](crate::lifecycle::EventLog)
     /// has latched degraded persistence during the session.
+    #[allow(dead_code)]
     pub(crate) fn event_log_persistence_error(&self) -> Option<anyhow::Error> {
         self.event_log
             .is_persistence_degraded()

@@ -585,6 +585,7 @@ fn test_count_safety_denials_threshold_rule() {
     ignore = "mock TCP server unreliable on Windows CI"
 )]
 async fn test_progress_injection_agent_denial_aware_from_message_history() {
+    let _state = crate::test_support::ExecGuard::hold();
     // End-to-end on a real Agent: 3 consecutive skipped denials in the
     // message history (the live /etc/passwd probe shape) must flip the next
     // injection to the honest blocker note — no "Good progress", no
@@ -629,6 +630,7 @@ async fn test_progress_injection_agent_denial_aware_from_message_history() {
     ignore = "mock TCP server unreliable on Windows CI"
 )]
 async fn test_recovery_failure_advice_returns_nonempty_for_known_error() {
+    let _state = crate::test_support::ExecGuard::hold();
     let server = MockLlmServer::builder().with_response("done").build().await;
     let config = mock_agent_config(format!("{}/v1", server.url()), false);
     let agent = Agent::new(config).await.unwrap();
@@ -655,6 +657,7 @@ async fn test_recovery_failure_advice_returns_nonempty_for_known_error() {
     ignore = "mock TCP server unreliable on Windows CI"
 )]
 async fn test_recovery_failure_advice_returns_empty_for_success_like_state() {
+    let _state = crate::test_support::ExecGuard::hold();
     let server = MockLlmServer::builder().with_response("done").build().await;
     let mut agent = Agent::new(mock_agent_config(format!("{}/v1", server.url()), false))
         .await
@@ -687,6 +690,7 @@ async fn test_recovery_failure_advice_returns_empty_for_success_like_state() {
     ignore = "mock TCP server unreliable on Windows CI"
 )]
 async fn test_progress_injection_agent_no_checkpoint() {
+    let _state = crate::test_support::ExecGuard::hold();
     let server = MockLlmServer::builder().with_response("done").build().await;
     let config = mock_agent_config(format!("{}/v1", server.url()), false);
     let agent = Agent::new(config).await.unwrap();
@@ -703,6 +707,7 @@ async fn test_progress_injection_agent_no_checkpoint() {
     ignore = "mock TCP server unreliable on Windows CI"
 )]
 async fn test_progress_injection_agent_with_cargo_check() {
+    let _state = crate::test_support::ExecGuard::hold();
     let server = MockLlmServer::builder().with_response("done").build().await;
     let config = mock_agent_config(format!("{}/v1", server.url()), false);
     let mut agent = Agent::new(config).await.unwrap();
@@ -729,6 +734,7 @@ async fn test_progress_injection_agent_with_cargo_check() {
     ignore = "mock TCP server unreliable on Windows CI"
 )]
 async fn test_progress_injection_agent_failed_verification() {
+    let _state = crate::test_support::ExecGuard::hold();
     let server = MockLlmServer::builder().with_response("done").build().await;
     let config = mock_agent_config(format!("{}/v1", server.url()), false);
     let mut agent = Agent::new(config).await.unwrap();
@@ -755,6 +761,7 @@ async fn test_progress_injection_agent_failed_verification() {
     ignore = "mock TCP server unreliable on Windows CI"
 )]
 async fn test_progress_injection_agent_cargo_test() {
+    let _state = crate::test_support::ExecGuard::hold();
     let server = MockLlmServer::builder().with_response("done").build().await;
     let config = mock_agent_config(format!("{}/v1", server.url()), false);
     let mut agent = Agent::new(config).await.unwrap();
@@ -781,6 +788,7 @@ async fn test_progress_injection_agent_cargo_test() {
     ignore = "mock TCP server unreliable on Windows CI"
 )]
 async fn test_progress_injection_agent_cargo_clippy() {
+    let _state = crate::test_support::ExecGuard::hold();
     let server = MockLlmServer::builder().with_response("done").build().await;
     let config = mock_agent_config(format!("{}/v1", server.url()), false);
     let mut agent = Agent::new(config).await.unwrap();
@@ -807,6 +815,7 @@ async fn test_progress_injection_agent_cargo_clippy() {
     ignore = "mock TCP server unreliable on Windows CI"
 )]
 async fn test_progress_injection_agent_non_verification_tool() {
+    let _state = crate::test_support::ExecGuard::hold();
     let server = MockLlmServer::builder().with_response("done").build().await;
     let config = mock_agent_config(format!("{}/v1", server.url()), false);
     let mut agent = Agent::new(config).await.unwrap();
@@ -837,6 +846,7 @@ async fn test_progress_injection_agent_non_verification_tool() {
     ignore = "mock TCP server unreliable on Windows CI"
 )]
 async fn test_memory_stats_returns_tuple() {
+    let _state = crate::test_support::ExecGuard::hold();
     let server = MockLlmServer::builder().with_response("done").build().await;
     let config = mock_agent_config(format!("{}/v1", server.url()), false);
     let agent = Agent::new(config).await.unwrap();
@@ -942,14 +952,20 @@ fn test_delete_nonexistent_task_ok() {
     ignore = "mock TCP server unreliable on Windows CI"
 )]
 async fn test_run_task_completes_with_plain_text() {
+    let _state = crate::test_support::ExecGuard::hold();
+    let ws = tempfile::tempdir().unwrap();
+    let root = crate::tools::workspace_root::WorkspaceRoot::fixed(ws.path());
     let server = MockLlmServer::builder()
         .with_response("Analyzed.")
         .with_response("Complete.")
         .build()
         .await;
     let config = mock_agent_config(format!("{}/v1", server.url()), false);
-    let mut agent = Agent::new(config).await.unwrap();
-    let result = agent.run_task("Do a simple task").await;
+    let mut agent = crate::tools::workspace_root::scope(root.clone(), Agent::new(config))
+        .await
+        .unwrap();
+    let result =
+        crate::tools::workspace_root::scope(root, agent.run_task("Do a simple task")).await;
     assert!(
         result.is_ok(),
         "run_task should succeed: {:?}",
@@ -969,20 +985,29 @@ async fn session_usage_folds_every_task_while_run_summary_stays_per_task() {
     // total with a process-global counter and /quit printed a third number.
     // After two tasks the session total must be the sum of both tasks'
     // run-summary totals, and the main-loop share must fit inside it.
+    let _state = crate::test_support::ExecGuard::hold();
+    let ws = tempfile::tempdir().unwrap();
+    let root = crate::tools::workspace_root::WorkspaceRoot::fixed(ws.path());
     let server = MockLlmServer::builder()
         .with_default_response(MockResponse::Text("Complete.".to_string()))
         .with_usage(75_000, 20, 75_020)
         .build()
         .await;
     let config = mock_agent_config(format!("{}/v1", server.url()), false);
-    let mut agent = Agent::new(config).await.unwrap();
+    let mut agent = crate::tools::workspace_root::scope(root.clone(), Agent::new(config))
+        .await
+        .unwrap();
 
-    agent.run_task("Do a simple task").await.unwrap();
+    crate::tools::workspace_root::scope(root.clone(), agent.run_task("Do a simple task"))
+        .await
+        .unwrap();
     let first = agent.run_summary().total_tokens;
     assert!(first > 0, "the mock reports usage");
     assert_eq!(agent.session_usage().total_tokens, first);
 
-    agent.run_task("Do another simple task").await.unwrap();
+    crate::tools::workspace_root::scope(root, agent.run_task("Do another simple task"))
+        .await
+        .unwrap();
     let second = agent.run_summary().total_tokens;
     let session = agent.session_usage();
     assert_eq!(session.tasks, 2);
@@ -1009,6 +1034,7 @@ async fn session_usage_folds_every_task_while_run_summary_stays_per_task() {
     ignore = "mock TCP server unreliable on Windows CI"
 )]
 async fn run_task_persistent_empty_responses_terminate_as_loop_break() {
+    let _state = crate::test_support::ExecGuard::hold();
     // Acceptance (defects 1 + 2 from the empty-response follow-up review):
     //
     // 1. The mutation no-action handler used to run BEFORE the empty-response
@@ -1065,6 +1091,7 @@ async fn run_task_persistent_empty_responses_terminate_as_loop_break() {
     ignore = "mock TCP server unreliable on Windows CI"
 )]
 async fn test_run_task_terminal_401_planning_error_not_retried() {
+    let _state = crate::test_support::ExecGuard::hold();
     // Every request gets a 401. Client-level retries are disabled so each
     // planning attempt is exactly one HTTP request, and the mock records
     // how many hit the wire. The agent-level planning retry loop must NOT
@@ -1109,6 +1136,7 @@ async fn test_run_task_terminal_401_planning_error_not_retried() {
     ignore = "mock TCP server unreliable on Windows CI"
 )]
 async fn test_run_task_503_planning_error_still_retried() {
+    let _state = crate::test_support::ExecGuard::hold();
     // A 503 is a transient server error: the planning-level retry loop
     // must preserve its existing behavior (MAX_PLANNING_RETRIES = 3
     // attempts) for retryable failures. Client-level retries are disabled
@@ -1150,6 +1178,7 @@ async fn test_run_task_503_planning_error_still_retried() {
     ignore = "mock TCP server unreliable on Windows CI"
 )]
 async fn test_run_task_terminates_at_token_budget() {
+    let _state = crate::test_support::ExecGuard::hold();
     // Every mock response reports 15 total tokens (see mock_api.rs), and the
     // budget check runs at the top of each loop iteration against the
     // cumulative usage the planning + step calls accrue. A 10-token cap must
@@ -1184,6 +1213,7 @@ async fn test_run_task_terminates_at_token_budget() {
     ignore = "mock TCP server unreliable on Windows CI"
 )]
 async fn test_budget_enforced_after_completing_step() {
+    let _state = crate::test_support::ExecGuard::hold();
     // Each mock response reports 15 total tokens (see mock_api.rs). The
     // planning LLM call brings cumulative usage to 15, which is still
     // under the 20-token cap at the next loop entry. The executing step
@@ -1232,6 +1262,7 @@ async fn test_budget_enforced_after_completing_step() {
     ignore = "mock TCP server unreliable on Windows CI"
 )]
 async fn test_run_task_checkpoint_description() {
+    let _state = crate::test_support::ExecGuard::hold();
     let server = MockLlmServer::builder()
         .with_response("Plan.")
         .with_response("Done.")
@@ -1253,6 +1284,7 @@ async fn test_run_task_checkpoint_description() {
     ignore = "mock TCP server unreliable on Windows CI"
 )]
 async fn test_run_task_queued_task_gets_fresh_checkpoint() {
+    let _state = crate::test_support::ExecGuard::hold();
     // Bug #11: When an Agent is reused for a queued second task, the
     // checkpoint from task 1 must NOT persist — the new task needs its
     // own checkpoint with the correct task_description.
@@ -1295,6 +1327,7 @@ async fn test_run_task_queued_task_gets_fresh_checkpoint() {
     ignore = "mock TCP server unreliable on Windows CI"
 )]
 async fn test_run_task_adds_user_message() {
+    let _state = crate::test_support::ExecGuard::hold();
     let server = MockLlmServer::builder()
         .with_response("Planning.")
         .with_response("Completion.")
@@ -1317,6 +1350,7 @@ async fn test_run_task_adds_user_message() {
     ignore = "mock TCP server unreliable on Windows CI"
 )]
 async fn test_run_task_resets_loop_for_second_task() {
+    let _state = crate::test_support::ExecGuard::hold();
     let server = MockLlmServer::builder()
         .with_response("Plan 1.")
         .with_response("Done 1.")
@@ -1337,6 +1371,7 @@ async fn test_run_task_resets_loop_for_second_task() {
     ignore = "mock TCP server unreliable on Windows CI"
 )]
 async fn test_run_task_with_tool_call() {
+    let _state = crate::test_support::ExecGuard::hold();
     let server = MockLlmServer::builder()
         .with_response(
             r#"<tool>
@@ -1369,6 +1404,7 @@ async fn test_run_task_with_tool_call() {
     ignore = "mock TCP server unreliable on Windows CI"
 )]
 async fn test_run_task_sets_strategic_goals() {
+    let _state = crate::test_support::ExecGuard::hold();
     let server = MockLlmServer::builder()
         .with_response("Plan.")
         .with_response("Done.")
@@ -1388,6 +1424,7 @@ async fn test_run_task_sets_strategic_goals() {
     ignore = "mock TCP server unreliable on Windows CI"
 )]
 async fn test_run_task_sets_operational_plan() {
+    let _state = crate::test_support::ExecGuard::hold();
     let server = MockLlmServer::builder()
         .with_response("Plan.")
         .with_response("Done.")
@@ -1411,6 +1448,7 @@ async fn test_run_task_sets_operational_plan() {
     ignore = "mock TCP server unreliable on Windows CI"
 )]
 async fn test_run_task_preserves_existing_checkpoint() {
+    let _state = crate::test_support::ExecGuard::hold();
     let server = MockLlmServer::builder()
         .with_response("Plan.")
         .with_response("Done.")
@@ -1439,6 +1477,7 @@ async fn test_run_task_preserves_existing_checkpoint() {
     ignore = "mock TCP server unreliable on Windows CI"
 )]
 async fn test_run_task_cancellation() {
+    let _state = crate::test_support::ExecGuard::hold();
     let server = MockLlmServer::builder()
         .with_response("Plan.")
         .with_response("More.")
@@ -1509,6 +1548,7 @@ async fn test_shutdown_request_latches_agent_cancellation() {
     ignore = "mock TCP server unreliable on Windows CI"
 )]
 async fn test_run_task_streaming_mode() {
+    let _state = crate::test_support::ExecGuard::hold();
     // A substantial (>= 40 char) tool-less final answer completes a
     // non-mutation task via the read-only acceptance path. (Earlier this
     // test relied on an empty response being accepted as done, which is no
@@ -1538,6 +1578,7 @@ async fn test_run_task_streaming_mode() {
     ignore = "mock TCP server unreliable on Windows CI"
 )]
 async fn test_run_task_starts_learning_session() {
+    let _state = crate::test_support::ExecGuard::hold();
     let server = MockLlmServer::builder()
         .with_response("Plan.")
         .with_response("Done.")
@@ -1556,6 +1597,7 @@ async fn test_run_task_starts_learning_session() {
     ignore = "mock TCP server unreliable on Windows CI"
 )]
 async fn test_run_task_max_iterations_exhaustion() {
+    let _state = crate::test_support::ExecGuard::hold();
     // Plain-text responses are treated as task completion, so to force the
     // agent to keep iterating we must provide tool-call responses.  Each
     // file_read tool call keeps the agent in the loop until max_iterations
@@ -1871,6 +1913,7 @@ async fn test_continue_execution_no_action_error_is_recoverable() {
     ignore = "mock TCP server unreliable on Windows CI"
 )]
 async fn test_analyze_calls_run_task() {
+    let _state = crate::test_support::ExecGuard::hold();
     let server = MockLlmServer::builder()
         .with_response("Analysis.")
         .with_response("Done.")
@@ -1892,6 +1935,7 @@ async fn test_analyze_calls_run_task() {
     ignore = "mock TCP server unreliable on Windows CI"
 )]
 async fn test_review_reads_file() {
+    let _state = crate::test_support::ExecGuard::hold();
     let tmp = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(tmp.path(), b"fn main() { println!(\"hello\"); }").unwrap();
     let server = MockLlmServer::builder()
@@ -1915,6 +1959,7 @@ async fn test_review_reads_file() {
     ignore = "mock TCP server unreliable on Windows CI"
 )]
 async fn review_relative_path_follows_the_agents_workspace_root() {
+    let _state = crate::test_support::ExecGuard::hold();
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("review.rs"),
@@ -1945,6 +1990,7 @@ async fn review_relative_path_follows_the_agents_workspace_root() {
     ignore = "mock TCP server unreliable on Windows CI"
 )]
 async fn test_review_nonexistent_file() {
+    let _state = crate::test_support::ExecGuard::hold();
     let server = MockLlmServer::builder().with_response("done").build().await;
     let config = mock_agent_config(format!("{}/v1", server.url()), false);
     let mut agent = Agent::new(config).await.unwrap();
@@ -2128,6 +2174,7 @@ fn test_careful_mode_directive_is_nonempty_and_specific() {
     ignore = "mock TCP server unreliable on Windows CI"
 )]
 async fn test_completion_gate_rejects_in_rigor_mode_without_verification() {
+    let _state = crate::test_support::ExecGuard::hold();
     let server = MockLlmServer::builder().with_response("done").build().await;
     let url = server.url();
     let mut config = mock_agent_config(format!("{}/v1", url), false);
@@ -2152,6 +2199,7 @@ async fn test_completion_gate_rejects_in_rigor_mode_without_verification() {
     ignore = "mock TCP server unreliable on Windows CI"
 )]
 async fn test_completion_gate_accepts_in_rigor_mode_with_verification() {
+    let _state = crate::test_support::ExecGuard::hold();
     let server = MockLlmServer::builder().with_response("done").build().await;
     let url = server.url();
     let mut config = mock_agent_config(format!("{}/v1", url), false);
@@ -2483,6 +2531,7 @@ async fn test_planning_answer_ready_to_finalize_gates() {
 
 #[tokio::test]
 async fn commit_mode_directive_fires_at_65_and_85_percent_once_each() {
+    let _state = crate::test_support::ExecGuard::hold();
     let server = MockLlmServer::builder().with_response("done").build().await;
     let mut config = mock_agent_config(format!("{}/v1", server.url()), false);
     config.agent.max_wall_secs = Some(100);
@@ -2526,6 +2575,7 @@ async fn commit_mode_directive_fires_at_65_and_85_percent_once_each() {
 
 #[tokio::test]
 async fn commit_mode_is_silent_without_wall_budget() {
+    let _state = crate::test_support::ExecGuard::hold();
     let server = MockLlmServer::builder().with_response("done").build().await;
     let config = mock_agent_config(format!("{}/v1", server.url()), false);
     let mut agent = Agent::new(config).await.unwrap();
@@ -2554,10 +2604,10 @@ async fn synthesis_auto_write_claims_success_only_after_batch_succeeds() {
     // has_written_any_file and push a "code was auto-written" directive
     // BEFORE the write attempt, swallowing any execute_tool_batch error.
     // The success claim must only follow an Ok batch.
-    let cwd = crate::test_support::CwdGuard::hold();
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join("src")).unwrap();
-    cwd.switch_to(dir.path());
+    let _state = crate::test_support::ExecGuard::hold();
+    let _cwd = crate::test_support::CwdGuard::enter(dir.path());
 
     let code_answer = "Here is the implementation for src/lib.rs:\n```rust\npub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n\npub fn sub(a: i32, b: i32) -> i32 {\n    a - b\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n}\n```";
     let server = MockLlmServer::builder()
@@ -2625,6 +2675,7 @@ fn productive_turn(name: &str, args_hash: u64) -> crate::agent::loop_control::Tu
 
 #[tokio::test]
 async fn adaptive_budget_extends_repeatedly_on_sustained_productive_streak() {
+    let _state = crate::test_support::ExecGuard::hold();
     let server = MockLlmServer::builder().with_response("done").build().await;
     let mut agent = Agent::new(mock_agent_config(format!("{}/v1", server.url()), false))
         .await
@@ -2684,6 +2735,7 @@ async fn adaptive_budget_extends_repeatedly_on_sustained_productive_streak() {
 
 #[tokio::test]
 async fn adaptive_budget_aborts_without_progress_signals() {
+    let _state = crate::test_support::ExecGuard::hold();
     let server = MockLlmServer::builder().with_response("done").build().await;
     let mut agent = Agent::new(mock_agent_config(format!("{}/v1", server.url()), false))
         .await
@@ -2769,6 +2821,7 @@ fn nonfailure_verdicts_and_errors_pass_through() {
     ignore = "mock TCP server unreliable on Windows CI"
 )]
 async fn run_task_without_required_edit_is_not_reported_as_success() {
+    let _state = crate::test_support::ExecGuard::hold();
     let mut builder = MockLlmServer::builder().with_response(
         r#"<tool>
 <name>file_read</name>
@@ -2836,6 +2889,7 @@ fn restored_files_are_named_in_files_changed() {
 /// plain change.
 #[tokio::test]
 async fn best_snapshot_restore_is_named_in_run_summary() {
+    let _state = crate::test_support::ExecGuard::hold();
     let server = MockLlmServer::builder().with_response("done").build().await;
     let mut agent = Agent::new(mock_agent_config(format!("{}/v1", server.url()), false))
         .await
@@ -2927,6 +2981,7 @@ fn credited_verification_verdict_combines_gate_and_tool_evidence() {
 /// "verification: not performed".
 #[tokio::test]
 async fn run_summary_verification_credits_shell_cargo_test() {
+    let _state = crate::test_support::ExecGuard::hold();
     let server = MockLlmServer::builder().with_response("done").build().await;
     let mut agent = Agent::new(mock_agent_config(format!("{}/v1", server.url()), false))
         .await
@@ -2952,6 +3007,7 @@ async fn run_summary_verification_credits_shell_cargo_test() {
 
 #[tokio::test]
 async fn run_summary_reflects_tracked_state_honestly() {
+    let _state = crate::test_support::ExecGuard::hold();
     let server = MockLlmServer::builder().with_response("done").build().await;
     let mut agent = Agent::new(mock_agent_config(format!("{}/v1", server.url()), false))
         .await
@@ -2988,14 +3044,24 @@ async fn run_summary_reflects_tracked_state_honestly() {
 
 #[tokio::test]
 async fn preamble_has_no_mutation_mandates_on_read_only_task() {
+    let _state = crate::test_support::ExecGuard::hold();
+    let ws = tempfile::tempdir().unwrap();
+    let root = crate::tools::workspace_root::WorkspaceRoot::fixed(ws.path());
     let server = MockLlmServer::builder().with_response("done").build().await;
-    let mut agent = Agent::new(mock_agent_config(format!("{}/v1", server.url()), false))
-        .await
-        .unwrap();
-    agent
-        .run_task("Review the authentication module and report findings. Do NOT edit any files.")
-        .await
-        .expect("read-only task completes");
+    let mut agent = crate::tools::workspace_root::scope(
+        root.clone(),
+        Agent::new(mock_agent_config(format!("{}/v1", server.url()), false)),
+    )
+    .await
+    .unwrap();
+    crate::tools::workspace_root::scope(
+        root,
+        agent.run_task(
+            "Review the authentication module and report findings. Do NOT edit any files.",
+        ),
+    )
+    .await
+    .expect("read-only task completes");
 
     let system = agent.messages[0].content.text();
     assert!(
@@ -3012,14 +3078,24 @@ async fn preamble_has_no_mutation_mandates_on_read_only_task() {
 
 #[tokio::test]
 async fn preamble_keeps_mutation_workflow_on_mutation_task() {
+    let _state = crate::test_support::ExecGuard::hold();
+    let ws = tempfile::tempdir().unwrap();
+    let root = crate::tools::workspace_root::WorkspaceRoot::fixed(ws.path());
     let server = MockLlmServer::builder().with_response("done").build().await;
-    let mut agent = Agent::new(mock_agent_config(format!("{}/v1", server.url()), false))
-        .await
-        .unwrap();
+    let mut agent = crate::tools::workspace_root::scope(
+        root.clone(),
+        Agent::new(mock_agent_config(format!("{}/v1", server.url()), false)),
+    )
+    .await
+    .unwrap();
     // The mock can't satisfy the mutation completion gate (no real edit) —
     // the run will fail at the cap, but the preamble is injected BEFORE the
     // loop, and that is what this asserts.
-    let _ = agent.run_task("Fix the off-by-one bug in src/lib.rs").await;
+    let _ = crate::tools::workspace_root::scope(
+        root,
+        agent.run_task("Fix the off-by-one bug in src/lib.rs"),
+    )
+    .await;
 
     let system = agent.messages[0].content.text();
     assert!(
@@ -3032,12 +3108,17 @@ async fn preamble_keeps_mutation_workflow_on_mutation_task() {
 
 #[tokio::test]
 async fn deferred_manifest_note_is_injected_at_task_start() {
+    let _state = crate::test_support::ExecGuard::hold();
+    let ws = tempfile::tempdir().unwrap();
+    let root = crate::tools::workspace_root::WorkspaceRoot::fixed(ws.path());
     let server = MockLlmServer::builder().with_response("done").build().await;
-    let mut agent = Agent::new(mock_agent_config(format!("{}/v1", server.url()), false))
-        .await
-        .unwrap();
-    agent
-        .run_task("Do a simple task")
+    let mut agent = crate::tools::workspace_root::scope(
+        root.clone(),
+        Agent::new(mock_agent_config(format!("{}/v1", server.url()), false)),
+    )
+    .await
+    .unwrap();
+    crate::tools::workspace_root::scope(root, agent.run_task("Do a simple task"))
         .await
         .expect("task completes");
 
@@ -3058,6 +3139,7 @@ async fn deferred_manifest_note_is_injected_at_task_start() {
 
 #[tokio::test]
 async fn switch_model_hot_switches_session_model() {
+    let _state = crate::test_support::ExecGuard::hold();
     let _tok = crate::token_count::IsolatedTokenizerGuard::isolate_for_test(Some("mock-model"));
     let server = MockLlmServer::builder().with_response("done").build().await;
     let mut agent = Agent::new(mock_agent_config(format!("{}/v1", server.url()), false))
@@ -3084,6 +3166,7 @@ async fn switch_model_hot_switches_session_model() {
 
 #[tokio::test]
 async fn undo_redo_round_trip_restores_bytes() {
+    let _state = crate::test_support::ExecGuard::hold();
     let server = MockLlmServer::builder().with_response("done").build().await;
     let mut agent = Agent::new(mock_agent_config(format!("{}/v1", server.url()), false))
         .await
@@ -3132,6 +3215,7 @@ async fn undo_redo_round_trip_restores_bytes() {
 
 #[tokio::test]
 async fn undo_reports_nothing_when_no_snapshot_exists() {
+    let _state = crate::test_support::ExecGuard::hold();
     let server = MockLlmServer::builder().with_response("done").build().await;
     let mut agent = Agent::new(mock_agent_config(format!("{}/v1", server.url()), false))
         .await
@@ -3143,6 +3227,7 @@ async fn undo_reports_nothing_when_no_snapshot_exists() {
 
 #[tokio::test]
 async fn shell_passthrough_runs_command_into_context_without_starting_a_task() {
+    let _state = crate::test_support::ExecGuard::hold();
     let server = MockLlmServer::builder().with_response("done").build().await;
     let mut agent = Agent::new(mock_agent_config(format!("{}/v1", server.url()), false))
         .await
@@ -3171,6 +3256,7 @@ async fn shell_passthrough_runs_command_into_context_without_starting_a_task() {
 
 #[tokio::test]
 async fn shell_passthrough_marks_truncation_and_exit_codes() {
+    let _state = crate::test_support::ExecGuard::hold();
     let server = MockLlmServer::builder().with_response("done").build().await;
     let mut agent = Agent::new(mock_agent_config(format!("{}/v1", server.url()), false))
         .await
@@ -3198,6 +3284,7 @@ async fn shell_passthrough_marks_truncation_and_exit_codes() {
 
 #[tokio::test]
 async fn shell_passthrough_redacts_secrets_in_context_and_plan_mode_stays_synced() {
+    let _state = crate::test_support::ExecGuard::hold();
     let server = MockLlmServer::builder().with_response("done").build().await;
     let mut cfg = mock_agent_config(format!("{}/v1", server.url()), false);
     cfg.plan_mode = true;
@@ -3485,6 +3572,7 @@ async fn swarm_caveated_ok_phase_records_partial_blocks_dependents_and_fails_ver
     use crate::agent::failure_mode::{FailureKind, FailureMode, VERIFICATION_NOT_PERFORMED_NOTE};
     use crate::orchestration::swarm::TaskStatus;
 
+    let _state = crate::test_support::ExecGuard::hold();
     let (phases, mut swarm, task_ids) = queue_standard_swarm_phases();
     let mut agent = Agent::new(mock_agent_config(
         "http://127.0.0.1:9/v1".to_string(),
@@ -3725,10 +3813,10 @@ fn create_probe_files(dir: &std::path::Path, count: usize) -> Vec<String> {
     ignore = "mock TCP server unreliable on Windows CI"
 )]
 async fn auto_continue_chains_once_on_productive_cap_and_writes_checkpoint() {
-    let cwd = crate::test_support::CwdGuard::hold();
     let dir = tempfile::tempdir().unwrap();
     let files = create_probe_files(dir.path(), 12);
-    cwd.switch_to(dir.path());
+    let _state = crate::test_support::ExecGuard::hold();
+    let _cwd = crate::test_support::CwdGuard::enter(dir.path());
 
     let mut builder = MockLlmServer::builder();
     // Segment 0 consumes exactly 10 responses: 1 planning turn + 8 executing
@@ -3807,11 +3895,11 @@ async fn auto_continue_chains_once_on_productive_cap_and_writes_checkpoint() {
     ignore = "mock TCP server unreliable on Windows CI"
 )]
 async fn auto_continue_stops_with_typed_limit_after_three_chains() {
-    let cwd = crate::test_support::CwdGuard::hold();
     let dir = tempfile::tempdir().unwrap();
     // Far more distinct files than the run can possibly consume.
     let files = create_probe_files(dir.path(), 80);
-    cwd.switch_to(dir.path());
+    let _state = crate::test_support::ExecGuard::hold();
+    let _cwd = crate::test_support::CwdGuard::enter(dir.path());
 
     let mut builder = MockLlmServer::builder();
     for f in files.iter().take(60) {
@@ -3844,6 +3932,7 @@ async fn auto_continue_stops_with_typed_limit_after_three_chains() {
 /// to the plain `Failed{Max iterations exceeded}` path.
 #[tokio::test]
 async fn auto_continue_refuses_unproductive_runs_at_the_cap() {
+    let _state = crate::test_support::ExecGuard::hold();
     let server = MockLlmServer::builder().with_response("done").build().await;
     let mut agent = Agent::new(mock_agent_config(format!("{}/v1", server.url()), false))
         .await
@@ -3880,6 +3969,7 @@ async fn auto_continue_refuses_unproductive_runs_at_the_cap() {
 /// (the +25%×4 grant behavior is preserved byte-for-byte).
 #[tokio::test]
 async fn auto_continue_defers_to_adaptive_extensions_while_available() {
+    let _state = crate::test_support::ExecGuard::hold();
     let server = MockLlmServer::builder().with_response("done").build().await;
     let mut agent = Agent::new(mock_agent_config(format!("{}/v1", server.url()), false))
         .await
@@ -3912,6 +4002,7 @@ async fn auto_continue_defers_to_adaptive_extensions_while_available() {
 /// field-level contract behind the restart E2E.
 #[tokio::test]
 async fn auto_continue_count_persists_and_restores_via_checkpoint() {
+    let _state = crate::test_support::ExecGuard::hold();
     let server = MockLlmServer::builder().with_response("done").build().await;
     let mut agent = Agent::new(mock_agent_config(format!("{}/v1", server.url()), false))
         .await
@@ -3950,13 +4041,12 @@ async fn auto_continue_chain_bound_survives_process_restart() {
     // at a temp home so the whole task store (phase-1 writes, phase-2
     // resume reads) is isolated from the real user data dir.
     let fake_home = tempfile::tempdir().unwrap();
-    let env = crate::test_support::EnvGuard::capture(&["HOME"]);
-    env.set("HOME", fake_home.path().as_os_str());
-
-    let cwd = crate::test_support::CwdGuard::hold();
     let dir = tempfile::tempdir().unwrap();
     let files = create_probe_files(dir.path(), 200);
-    cwd.switch_to(dir.path());
+    let _state = crate::test_support::ExecGuard::hold();
+    let env = crate::test_support::EnvGuard::capture(&["HOME"]);
+    env.set("HOME", fake_home.path().as_os_str());
+    let _cwd = crate::test_support::CwdGuard::enter(dir.path());
 
     // ---- Phase 1: one productive segment chains once and completes. ----
     // Segment 0 consumes exactly 10 responses (1 planning + 8 executing
@@ -4091,6 +4181,7 @@ async fn auto_continue_chain_bound_survives_process_restart() {
 /// total a manual `Agent::resume` restores from a checkpoint.
 #[tokio::test]
 async fn auto_continue_folds_segment_elapsed_into_cumulative_wall_clock() {
+    let _state = crate::test_support::ExecGuard::hold();
     let server = MockLlmServer::builder().with_response("done").build().await;
     let mut agent = Agent::new(mock_agent_config(format!("{}/v1", server.url()), false))
         .await
@@ -4143,6 +4234,7 @@ async fn auto_continue_folds_segment_elapsed_into_cumulative_wall_clock() {
 /// everything).
 #[tokio::test]
 async fn auto_continue_aborts_without_claim_when_checkpoint_save_fails() {
+    let _state = crate::test_support::ExecGuard::hold();
     let server = MockLlmServer::builder().with_response("done").build().await;
     let mut agent = Agent::new(mock_agent_config(format!("{}/v1", server.url()), false))
         .await
@@ -4202,6 +4294,7 @@ async fn auto_continue_aborts_without_claim_when_checkpoint_save_fails() {
 /// consumed budget, no "checkpointed and continuing" claim.
 #[tokio::test]
 async fn auto_continue_aborts_without_manager_at_the_boundary() {
+    let _state = crate::test_support::ExecGuard::hold();
     let server = MockLlmServer::builder().with_response("done").build().await;
     let mut agent = Agent::new(mock_agent_config(format!("{}/v1", server.url()), false))
         .await
@@ -4249,6 +4342,7 @@ async fn auto_continue_aborts_without_manager_at_the_boundary() {
 
 #[tokio::test]
 async fn test_enforce_hard_budgets_zero_caps_rejected_fail_closed_ct3() {
+    let _state = crate::test_support::ExecGuard::hold();
     let server = MockLlmServer::builder().with_response("done").build().await;
     let base = mock_agent_config(format!("{}/v1", server.url()), false);
     for mut bad in [
@@ -4283,6 +4377,7 @@ async fn test_enforce_hard_budgets_zero_caps_rejected_fail_closed_ct3() {
 
 #[tokio::test]
 async fn test_reset_failure_mode_counters_clears_task_history_buffers() {
+    let _state = crate::test_support::ExecGuard::hold();
     let server = MockLlmServer::builder().with_response("done").build().await;
     let config = mock_agent_config(format!("{}/v1", server.url()), false);
     let mut agent = Agent::new(config).await.unwrap();
@@ -4314,6 +4409,7 @@ async fn test_reset_failure_mode_counters_clears_task_history_buffers() {
 
 #[tokio::test]
 async fn test_maybe_inject_commit_mode_uses_cumulative_budget_elapsed_secs() {
+    let _state = crate::test_support::ExecGuard::hold();
     let server = MockLlmServer::builder().with_response("done").build().await;
     let mut config = mock_agent_config(format!("{}/v1", server.url()), false);
     config.agent.max_wall_secs = Some(100);
@@ -4408,6 +4504,9 @@ fn context_overflow_recovery_bound_is_tighter_than_generic() {
     ignore = "mock TCP server unreliable on Windows CI"
 )]
 async fn run_task_provider_context_overflow_is_retried_with_compression_and_bounded() {
+    let _state = crate::test_support::ExecGuard::hold();
+    let ws = tempfile::tempdir().unwrap();
+    let root = crate::tools::workspace_root::WorkspaceRoot::fixed(ws.path());
     let server = MockLlmServer::builder()
         .with_default_response(MockResponse::Error {
             status: 400,
@@ -4421,10 +4520,11 @@ async fn run_task_provider_context_overflow_is_retried_with_compression_and_boun
         base_delay_ms: 1,
         max_delay_ms: 1,
     };
-    let mut agent = Agent::new(config).await.unwrap();
+    let mut agent = crate::tools::workspace_root::scope(root.clone(), Agent::new(config))
+        .await
+        .unwrap();
 
-    let err = agent
-        .run_task("Summarize the repo")
+    let err = crate::tools::workspace_root::scope(root, agent.run_task("Summarize the repo"))
         .await
         .expect_err("a prompt the provider never accepts must stop the run");
     assert!(
@@ -4450,6 +4550,9 @@ async fn run_task_provider_context_overflow_is_retried_with_compression_and_boun
     ignore = "mock TCP server unreliable on Windows CI"
 )]
 async fn run_task_genuine_400_stays_fatal() {
+    let _state = crate::test_support::ExecGuard::hold();
+    let ws = tempfile::tempdir().unwrap();
+    let root = crate::tools::workspace_root::WorkspaceRoot::fixed(ws.path());
     let server = MockLlmServer::builder()
         .with_default_response(MockResponse::Error {
             status: 400,
@@ -4464,10 +4567,11 @@ async fn run_task_genuine_400_stays_fatal() {
         base_delay_ms: 1,
         max_delay_ms: 1,
     };
-    let mut agent = Agent::new(config).await.unwrap();
+    let mut agent = crate::tools::workspace_root::scope(root.clone(), Agent::new(config))
+        .await
+        .unwrap();
 
-    let err = agent
-        .run_task("Summarize the repo")
+    let err = crate::tools::workspace_root::scope(root, agent.run_task("Summarize the repo"))
         .await
         .expect_err("a genuine 400 must stop the run");
     assert!(!crate::errors::is_context_overflow_error(&err), "{err:#}");
@@ -4493,6 +4597,7 @@ fn terminal_progress_events(kinds: &[&str]) -> usize {
     ignore = "mock TCP server unreliable on Windows CI"
 )]
 async fn budget_stop_emits_exactly_one_terminal_event() {
+    let _state = crate::test_support::ExecGuard::hold();
     // 2026-09-24 live finding: a budget stop emitted `task_failed` twice —
     // once where `enforce_hard_budgets` tripped (it finalizes the failure
     // mode) and again when the error reached the loop's failure branch.
@@ -4542,6 +4647,7 @@ async fn budget_stop_emits_exactly_one_terminal_event() {
     ignore = "mock TCP server unreliable on Windows CI"
 )]
 async fn max_iterations_stop_emits_exactly_one_terminal_event() {
+    let _state = crate::test_support::ExecGuard::hold();
     // Rule 5 sweep of the same latch: the iteration-cap failure path.
     use std::sync::Arc;
     let mut builder = MockLlmServer::builder();
@@ -4600,6 +4706,9 @@ fn captured_kwargs_effort(raw: &str) -> Option<String> {
     ignore = "mock TCP server unreliable on Windows CI"
 )]
 async fn test_planning_reasoning_exhaustion_retries_once_with_lower_effort() {
+    let _state = crate::test_support::ExecGuard::hold();
+    let ws = tempfile::tempdir().unwrap();
+    let root = crate::tools::workspace_root::WorkspaceRoot::fixed(ws.path());
     for streaming in [false, true] {
         let server = MockLlmServer::builder()
             .with_finished_response("", Some("planning until the budget runs out"), "length")
@@ -4608,9 +4717,10 @@ async fn test_planning_reasoning_exhaustion_retries_once_with_lower_effort() {
             .build()
             .await;
         let config = pinned_xhigh_planning_config(format!("{}/v1", server.url()), streaming);
-        let mut agent = Agent::new(config).await.unwrap();
-        agent
-            .run_task("Describe the login bug")
+        let mut agent = crate::tools::workspace_root::scope(root.clone(), Agent::new(config))
+            .await
+            .unwrap();
+        crate::tools::workspace_root::scope(root.clone(), agent.run_task("Describe the login bug"))
             .await
             .unwrap_or_else(|e| panic!("streaming={streaming}: step-down retry must recover: {e}"));
         let bodies = server.captured_request_bodies().await;
@@ -4631,6 +4741,9 @@ async fn test_planning_reasoning_exhaustion_retries_once_with_lower_effort() {
     ignore = "mock TCP server unreliable on Windows CI"
 )]
 async fn test_planning_reasoning_exhaustion_twice_is_terminal_and_names_the_retry() {
+    let _state = crate::test_support::ExecGuard::hold();
+    let ws = tempfile::tempdir().unwrap();
+    let root = crate::tools::workspace_root::WorkspaceRoot::fixed(ws.path());
     for streaming in [false, true] {
         let server = MockLlmServer::builder()
             .with_default_response(MockResponse::Finished {
@@ -4641,11 +4754,15 @@ async fn test_planning_reasoning_exhaustion_twice_is_terminal_and_names_the_retr
             .build()
             .await;
         let config = pinned_xhigh_planning_config(format!("{}/v1", server.url()), streaming);
-        let mut agent = Agent::new(config).await.unwrap();
-        let err = agent
-            .run_task("Describe the login bug")
+        let mut agent = crate::tools::workspace_root::scope(root.clone(), Agent::new(config))
             .await
-            .expect_err("double exhaustion must fail the task");
+            .unwrap();
+        let err = crate::tools::workspace_root::scope(
+            root.clone(),
+            agent.run_task("Describe the login bug"),
+        )
+        .await
+        .expect_err("double exhaustion must fail the task");
         assert!(
             err.to_string()
                 .contains("retried once with reasoning_effort xhigh -> high, also exhausted"),
@@ -4741,6 +4858,7 @@ fn read_snapshots(dir: &std::path::Path) -> Vec<serde_json::Value> {
     ignore = "mock TCP server unreliable on Windows CI"
 )]
 async fn completed_run_writes_one_snapshot_with_terminal_counters_and_not_run_checks() {
+    let _state = crate::test_support::ExecGuard::hold();
     let ws = tempfile::tempdir().unwrap();
     let root = crate::tools::workspace_root::WorkspaceRoot::fixed(ws.path());
     let server = MockLlmServer::builder()
@@ -4875,6 +4993,7 @@ async fn caveated_natural_completion_withholds_completed_bit_and_fallback_usage_
 {
     use crate::agent::failure_mode::VERIFICATION_NOT_PERFORMED_NOTE;
 
+    let _state = crate::test_support::ExecGuard::hold();
     let server = MockLlmServer::builder().with_response("ok").build().await;
     let cfg = mock_agent_config(format!("{}/v1", server.url()), false);
     let mut agent = Agent::new(cfg).await.unwrap();
@@ -4948,6 +5067,9 @@ async fn caveated_natural_completion_withholds_completed_bit_and_fallback_usage_
     ignore = "mock TCP server unreliable on Windows CI"
 )]
 async fn failed_run_writes_a_failure_snapshot_and_persists_learning() {
+    let _state = crate::test_support::ExecGuard::hold();
+    let ws = tempfile::tempdir().unwrap();
+    let root = crate::tools::workspace_root::WorkspaceRoot::fixed(ws.path());
     let server = MockLlmServer::builder()
         .with_default_response(MockResponse::Error {
             status: 401,
@@ -4961,14 +5083,20 @@ async fn failed_run_writes_a_failure_snapshot_and_persists_learning() {
         base_delay_ms: 1,
         max_delay_ms: 1,
     };
-    let mut agent = Agent::new(config).await.unwrap();
+    let mut agent = crate::tools::workspace_root::scope(root.clone(), Agent::new(config))
+        .await
+        .unwrap();
     let data = tempfile::tempdir().unwrap();
     agent.learning_data_dir = Some(data.path().to_path_buf());
     // Start from an empty engine: `Agent::new` loads whatever state other
     // tests in this process saved.
     agent.self_improvement = crate::cognitive::self_improvement::SelfImprovementEngine::new();
 
-    assert!(agent.run_task("Do a simple task").await.is_err());
+    assert!(
+        crate::tools::workspace_root::scope(root, agent.run_task("Do a simple task"))
+            .await
+            .is_err()
+    );
 
     let snapshots = read_snapshots(data.path());
     assert_eq!(snapshots.len(), 1, "the failure is in the denominator");
@@ -5001,13 +5129,18 @@ async fn failed_run_writes_a_failure_snapshot_and_persists_learning() {
     ignore = "mock TCP server unreliable on Windows CI"
 )]
 async fn interrupted_run_writes_an_interrupted_snapshot() {
+    let _state = crate::test_support::ExecGuard::hold();
+    let ws = tempfile::tempdir().unwrap();
+    let root = crate::tools::workspace_root::WorkspaceRoot::fixed(ws.path());
     let server = MockLlmServer::builder()
         .with_response("Analyzed.")
         .with_response("Complete.")
         .build()
         .await;
     let config = mock_agent_config(format!("{}/v1", server.url()), false);
-    let mut agent = Agent::new(config).await.unwrap();
+    let mut agent = crate::tools::workspace_root::scope(root.clone(), Agent::new(config))
+        .await
+        .unwrap();
     let data = tempfile::tempdir().unwrap();
     agent.learning_data_dir = Some(data.path().to_path_buf());
     // Start from an empty engine: `Agent::new` loads whatever state other
@@ -5017,7 +5150,11 @@ async fn interrupted_run_writes_an_interrupted_snapshot() {
         .cancelled
         .store(true, std::sync::atomic::Ordering::SeqCst);
 
-    assert!(agent.run_task("Do a simple task").await.is_err());
+    assert!(
+        crate::tools::workspace_root::scope(root, agent.run_task("Do a simple task"))
+            .await
+            .is_err()
+    );
 
     let snapshots = read_snapshots(data.path());
     assert_eq!(snapshots.len(), 1);
@@ -5058,13 +5195,12 @@ fn step_status_message_never_shows_the_iteration_cap() {
     ignore = "mock TCP server unreliable on Windows CI"
 )]
 async fn planning_fast_path_answer_is_kept_in_the_completed_checkpoint() {
-    let _state = crate::test_support::ExecGuard::hold();
-    let cwd = crate::test_support::CwdGuard::hold();
     let dir = tempfile::Builder::new()
         .prefix("fastpath")
         .tempdir()
         .unwrap();
-    cwd.switch_to(dir.path());
+    let _state = crate::test_support::ExecGuard::hold();
+    let _cwd = crate::test_support::CwdGuard::enter(dir.path());
     let answer = "A hash map stores key-value pairs in an array of buckets; a hash \
                   function picks the bucket, and collisions are resolved by chaining \
                   or open addressing, giving O(1) average lookups.";
@@ -5098,6 +5234,7 @@ async fn planning_fast_path_answer_is_kept_in_the_completed_checkpoint() {
 /// still fails the run.
 #[tokio::test]
 async fn finalize_rechecks_a_stale_post_edit_failure_before_classifying() {
+    let _state = crate::test_support::ExecGuard::hold();
     for installed in [true, false] {
         let tmp = tempfile::tempdir().expect("tempdir");
         let mut agent = Agent::new(Config::default()).await.unwrap();
@@ -5202,6 +5339,7 @@ async fn a_project_question_is_not_answered_from_the_prompt_in_planning() {
 /// success, a failing one fails the run.
 #[tokio::test]
 async fn finalize_rechecks_a_stale_post_edit_pass_before_classifying() {
+    let _state = crate::test_support::ExecGuard::hold();
     for still_green in [true, false] {
         let tmp = tempfile::tempdir().expect("tempdir");
         let mut agent = Agent::new(Config::default()).await.unwrap();
@@ -5315,6 +5453,7 @@ fn error_recovery_below_the_lifetime_cap_is_not_stopped() {
 /// other banner (mutation tasks, ⚠️ citation notes) is still printed.
 #[tokio::test]
 async fn plain_no_change_banner_is_suppressed_only_for_tasks_without_implied_changes() {
+    let _state = crate::test_support::ExecGuard::hold();
     let config = mock_agent_config("http://127.0.0.1:1/v1".to_string(), false);
     let mut agent = Agent::new(config).await.unwrap();
     let plain = crate::agent::failure_mode::FailureMode {
@@ -5359,6 +5498,7 @@ async fn plain_no_change_banner_is_suppressed_only_for_tasks_without_implied_cha
 
 #[tokio::test]
 async fn side_chat_cancelable_aborts_in_flight_call_when_cancelled() {
+    let _state = crate::test_support::ExecGuard::hold();
     // Hold an accepted TCP connection open without responding so `side_chat`
     // would block for its full cap unless cancellation wins the select!.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5405,7 +5545,6 @@ async fn side_chat_cancelable_aborts_in_flight_call_when_cancelled() {
     ignore = "mock TCP server unreliable on Windows CI"
 )]
 async fn synthesis_auto_write_blocked_path_does_not_credit_write() {
-    let cwd = crate::test_support::CwdGuard::hold();
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join("src")).unwrap();
     std::fs::write(
@@ -5413,7 +5552,8 @@ async fn synthesis_auto_write_blocked_path_does_not_credit_write() {
         "pub fn existing() -> i32 { 0 }\n",
     )
     .unwrap();
-    cwd.switch_to(dir.path());
+    let _state = crate::test_support::ExecGuard::hold();
+    let _cwd = crate::test_support::CwdGuard::enter(dir.path());
 
     let blocked_code_answer = "Write this to src/blocked_secret.rs:\n```rust\npub fn nope() -> i32 {\n    let a = 1;\n    let b = 2;\n    let c = 3;\n    let d = 4;\n    let e = 5;\n    let f = 6;\n    let g = 7;\n    let h = 8;\n    a + b + c + d + e + f + g + h\n}\n```";
     let server = MockLlmServer::builder()
@@ -5460,6 +5600,7 @@ async fn synthesis_auto_write_blocked_path_does_not_credit_write() {
 
 #[tokio::test]
 async fn cancelled_completion_gate_and_finalize_failure_mode_fail_closed() {
+    let _state = crate::test_support::ExecGuard::hold();
     let config = mock_agent_config("http://127.0.0.1:1/v1".to_string(), false);
     let mut agent = Agent::new(config).await.unwrap();
     agent.current_task_context = "Summarize the repository structure".to_string();
@@ -5601,6 +5742,7 @@ async fn settle_natural_completion_gates_checkpoint_status_and_progress_finish_a
     use crate::checkpoint::{CheckpointManager, TaskCheckpoint, TaskStatus};
     use crate::output::PhaseStatus;
 
+    let _state = crate::test_support::ExecGuard::hold();
     let dir = tempfile::tempdir().unwrap();
     let server = MockLlmServer::builder().with_response("ok").build().await;
     let endpoint = format!("{}/v1", server.url());
