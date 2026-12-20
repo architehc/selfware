@@ -14666,6 +14666,7 @@ public protocol SelfwareSubstrateManaging: AnyObject, Sendable {
         onToken: @escaping (String) -> Bool
     ) throws -> MicroAppBundle
     func cancelOperation(_ operationId: UInt64) -> Int32
+    func resolveCurrentCoreOpGeneration() -> UInt64
     func listMicroApps() throws -> [MicroAppBundle]
     func getMicroApp(appId: String) throws -> MicroAppBundle
     func rollbackMicroApp(appId: String) throws -> MicroAppBundle
@@ -14788,6 +14789,10 @@ public extension SelfwareSubstrateManaging {
     func cancelOperation(_ operationId: UInt64 = 0) -> Int32 {
         _ = operationId
         return 0
+    }
+
+    func resolveCurrentCoreOpGeneration() -> UInt64 {
+        1
     }
 
     func jepaSuggestNextSteps(
@@ -15076,6 +15081,7 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
     private var qrPinnedSession: QrPinnedMeshSession?
     private var activeKvPrecision: KvPrecision
     private var privacyLedgerDegradedFlag: Bool = false
+    private var latestKnownOpGeneration: UInt64 = 1
 
     private let biometricSignerLock = NSLock()
     private var customBiometricProofSigner: BiometricProofSigner?
@@ -17636,6 +17642,42 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
         isVaultWiped = true
         vaultKeyBackedByKeychain = false
         loadedModelsDirectory = nil
+        latestKnownOpGeneration = 1
+    }
+
+    private func recordKnownOpGenerationLocked(fromRawJson json: String) {
+        guard let data = json.data(using: .utf8),
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        else {
+            return
+        }
+        func extractU64(_ val: Any?) -> UInt64? {
+            if let u = val as? UInt64, u > 0 { return u }
+            if let i = val as? Int, i > 0 { return UInt64(i) }
+            if let n = val as? NSNumber, n.int64Value > 0 { return n.uint64Value }
+            return nil
+        }
+        let candidate = extractU64(obj["op_generation"])
+            ?? extractU64((obj["lifecycle"] as? [String: Any])?["op_generation"])
+            ?? extractU64((obj["bundle"] as? [String: Any])?["op_generation"])
+        if let candidate, candidate > 0 {
+            latestKnownOpGeneration = max(latestKnownOpGeneration, candidate)
+        }
+    }
+
+    public func resolveCurrentCoreOpGeneration() -> UInt64 {
+        if let json = try? invokeStringOperation("sw_mobile_privacy_ledger_json", body: { h in
+            sw_mobile_privacy_ledger_json(h)
+        }) {
+            lock.lock()
+            let synced = max(1, latestKnownOpGeneration)
+            lock.unlock()
+            _ = json
+            return synced
+        }
+        lock.lock()
+        defer { lock.unlock() }
+        return max(1, latestKnownOpGeneration)
     }
 
     private func invokeVaultWriteDecodedOperation<T: Decodable>(
@@ -17658,6 +17700,7 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
             defer { sw_mobile_free_string(ownedPtr) }
             json = String(cString: ownedPtr)
         }
+        recordKnownOpGenerationLocked(fromRawJson: json)
         do {
             try checkFfiError(json)
             return try decode(T.self, from: json, operation: operation)
@@ -17704,7 +17747,9 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
         defer {
             sw_mobile_free_string(ownedPtr)
         }
-        return String(cString: ownedPtr)
+        let json = String(cString: ownedPtr)
+        recordKnownOpGenerationLocked(fromRawJson: json)
+        return json
     }
 
     /// Build capability-tiered Router (`FunctionGemma-270M`), Builder (`LFM3-1.7B`), and

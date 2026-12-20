@@ -5428,10 +5428,12 @@ pub unsafe extern "C" fn sw_mobile_list_micro_apps_json(
     json_ffi_boundary(|| {
         let mut state = lock_handle(handle)?;
         enforce_burnable_ttl_if_expired(&mut state);
+        let op_generation = state._op_guard.inner.op_generation.load(Ordering::Acquire);
         let apps = state.vault.list_summaries().map_err(|e| e.to_string())?;
         Ok(json!({
             "ok": true,
-            "apps": apps
+            "apps": apps,
+            "op_generation": op_generation
         }))
     })
 }
@@ -5462,6 +5464,7 @@ pub unsafe extern "C" fn sw_mobile_get_micro_app_json(
             .vault
             .list_snapshot_versions(app_id)
             .map_err(|e| e.to_string())?;
+        let op_generation = state._op_guard.inner.op_generation.load(Ordering::Acquire);
         let rendered_state = render_app_state(&envelope.bundle, &data, None, None);
         Ok(json!({
             "ok": true,
@@ -5469,7 +5472,8 @@ pub unsafe extern "C" fn sw_mobile_get_micro_app_json(
             "manifest_swl": envelope.manifest_swl,
             "data": data,
             "snapshot_versions": snapshot_versions,
-            "rendered_state": rendered_state
+            "rendered_state": rendered_state,
+            "op_generation": op_generation
         }))
     })
 }
@@ -5535,9 +5539,11 @@ pub unsafe extern "C" fn sw_mobile_rollback_micro_app(
 pub unsafe extern "C" fn sw_mobile_privacy_ledger_json(handle: *mut SwMobileHandle) -> *mut c_char {
     json_ffi_boundary(|| {
         let state = lock_handle(handle)?;
+        let op_generation = state._op_guard.inner.op_generation.load(Ordering::Acquire);
         let strict_snapshot = StrictPrivacySnapshot::from_ledger(&state.ledger);
         Ok(json!({
             "ok": true,
+            "op_generation": op_generation,
             "airgapped": state.ledger.is_airgapped(),
             "hard_locked": state._op_guard.inner.air_gap_controller.is_hard_locked(),
             "active_transfers": state._op_guard.inner.air_gap_controller.active_transfers(),

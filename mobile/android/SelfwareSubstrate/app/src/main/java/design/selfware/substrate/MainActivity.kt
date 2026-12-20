@@ -5345,8 +5345,9 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
         val wasPendingReinit = healthWipePendingReinit
         lifecycleScope.launch(Dispatchers.IO) {
             try {
+                val coreFence = fence.copy(opGeneration = activeClient.resolveCurrentOpGeneration())
                 val result = activeClient.dispatchFencedWidgetAction(
-                    fence = fence,
+                    fence = coreFence,
                     actionId = actionId,
                     inputs = inputs,
                     searchQuery = searchQuery,

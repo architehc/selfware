@@ -2261,6 +2261,7 @@ class SelfwareSubstrateClient private constructor(
     fun probeDevice(): DeviceProbeReport = withHandle { h ->
         val json = SelfwareCoreJni.nativeProbeDeviceJson(h)
             ?: error("sw_mobile_probe_device_json returned null")
+        recordKnownOpGenerationFromRawJson(json)
         val report = SelfwareJsonParser.parseDeviceProbeReport(json)
         if (!report.ok) {
             throw IllegalStateException(report.error ?: "sw_mobile_probe_device_json reported ok=false")
@@ -2338,11 +2339,31 @@ class SelfwareSubstrateClient private constructor(
         val opGen = runCatching {
             val obj = JSONObject(rawJson)
             val top = obj.optLong("op_generation", 0L)
-            if (top > 0L) top else (obj.optJSONObject("bundle")?.optLong("op_generation", 0L) ?: 0L)
+            when {
+                top > 0L -> top
+                (obj.optJSONObject("lifecycle")?.optLong("op_generation", 0L) ?: 0L) > 0L ->
+                    obj.optJSONObject("lifecycle")?.optLong("op_generation", 0L) ?: 0L
+                else -> obj.optJSONObject("bundle")?.optLong("op_generation", 0L) ?: 0L
+            }
         }.getOrDefault(0L)
         if (opGen > 0L) {
             latestKnownOpGeneration.updateAndGet { prev -> maxOf(prev, opGen) }
         }
+    }
+
+    /** Returns the live core `op_generation` from `SwMobileHandle` (falling back to cached generation when mocked). */
+    fun resolveCurrentOpGeneration(): Long {
+        if (!usingJvmFallbackCore) {
+            runCatching {
+                withHandle { h ->
+                    val json = SelfwareCoreJni.nativePrivacyLedgerJson(h)
+                    if (json != null) {
+                        recordKnownOpGenerationFromRawJson(json)
+                    }
+                }
+            }
+        }
+        return latestKnownOpGeneration.get().coerceAtLeast(1L)
     }
 
     /** Runs the full on-device Voice Morph loop with live UX state (`ux=...`) and local Vision digest (`vis=...`). */
@@ -2509,6 +2530,7 @@ class SelfwareSubstrateClient private constructor(
     fun listMicroApps(): List<MicroAppBundle> = withHandle { h ->
         val json = SelfwareCoreJni.nativeListMicroAppsJson(h)
             ?: error("sw_mobile_list_micro_apps_json returned null")
+        recordKnownOpGenerationFromRawJson(json)
         val summaries = SelfwareJsonParser.parseMicroAppList(json)
         summaries.map { summary ->
             val resolved = if (summary.ui.id.startsWith("placeholder-")) {
@@ -2529,6 +2551,7 @@ class SelfwareSubstrateClient private constructor(
     fun getMicroApp(appId: String): MicroAppBundle = withHandle { h ->
         val json = SelfwareCoreJni.nativeGetMicroAppJson(h, appId)
             ?: error("sw_mobile_get_micro_app_json returned null")
+        recordKnownOpGenerationFromRawJson(json)
         SelfwareJsonParser.parseMicroAppBundle(json).also { bundle ->
             if (bundle.appId.isNotEmpty() && bundle.version >= 1) {
                 latestKnownAppVersions[bundle.appId] = bundle.version

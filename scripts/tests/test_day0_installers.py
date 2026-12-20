@@ -2846,13 +2846,19 @@ class Day0InstallersTests(unittest.TestCase):
                     # 1. No -Sha256 and no -AllowUnverified -> fails closed
                     p_nopin, d_nopin = _run_ps1_offline("ps_no_pin", [])
                     self.assertNotEqual(p_nopin.returncode, 0)
-                    self.assertIn("Refusing to install unverified local archive", p_nopin.stdout + p_nopin.stderr)
+                    self.assertIn(
+                        "Refusing to install unverified local archive",
+                        _unwrap_pwsh_error_output(p_nopin.stdout + p_nopin.stderr),
+                    )
                     self.assertFalse((d_nopin / "selfware.exe").exists())
 
                     # 2. Only local .sha256 sidecar without cosign / -Sha256 / -AllowUnverified -> fails closed
                     p_side, d_side = _run_ps1_offline("ps_sidecar_only", [], sidecar_sha=win_sha)
                     self.assertNotEqual(p_side.returncode, 0)
-                    self.assertIn("not an independent trust root", p_side.stdout + p_side.stderr)
+                    self.assertIn(
+                        "not an independent trust root",
+                        _unwrap_pwsh_error_output(p_side.stdout + p_side.stderr),
+                    )
                     self.assertFalse((d_side / "selfware.exe").exists())
 
                     # 3. Explicit -Sha256 <good> -> succeeds
@@ -2874,7 +2880,7 @@ class Day0InstallersTests(unittest.TestCase):
                     # 5. -AllowUnverified -> succeeds with warning (and still fails on mismatched .sha256!)
                     p_unv, d_unv = _run_ps1_offline("ps_unverified", ["-AllowUnverified"])
                     self.assertEqual(p_unv.returncode, 0, p_unv.stdout + p_unv.stderr)
-                    self.assertIn("-AllowUnverified", p_unv.stdout + p_unv.stderr)
+                    self.assertIn("-AllowUnverified", _unwrap_pwsh_error_output(p_unv.stdout + p_unv.stderr))
                     self.assertTrue((d_unv / "selfware.exe").is_file())
 
                     p_bad_unv, d_bad_unv = _run_ps1_offline(
@@ -2883,7 +2889,10 @@ class Day0InstallersTests(unittest.TestCase):
                         sidecar_sha="0" * 64,
                     )
                     self.assertNotEqual(p_bad_unv.returncode, 0)
-                    self.assertIn("SHA-256 checksum mismatch", p_bad_unv.stdout + p_bad_unv.stderr)
+                    self.assertIn(
+                        "SHA-256 checksum mismatch",
+                        _unwrap_pwsh_error_output(p_bad_unv.stdout + p_bad_unv.stderr),
+                    )
                     self.assertFalse((d_bad_unv / "selfware.exe").exists())
 
     def test_archive_extraction_bounds_reject_bombs_and_excess_entries_in_sh_and_ps1(self) -> None:
@@ -3145,7 +3154,7 @@ class Day0InstallersTests(unittest.TestCase):
                         check=False,
                     )
                     self.assertNotEqual(res_ps_many.returncode, 0)
-                    self.assertIn("entry count", res_ps_many.stdout + res_ps_many.stderr)
+                    self.assertIn("entry count", _unwrap_pwsh_error_output(res_ps_many.stdout + res_ps_many.stderr))
 
                     env_ps_bomb = ps_env_base.copy()
                     env_ps_bomb["SELFWARE_MAX_UNCOMPRESSED_BYTES"] = "524288"
@@ -3171,7 +3180,7 @@ class Day0InstallersTests(unittest.TestCase):
                         check=False,
                     )
                     self.assertNotEqual(res_ps_bomb.returncode, 0)
-                    self.assertIn("safety limit", res_ps_bomb.stdout + res_ps_bomb.stderr)
+                    self.assertIn("safety limit", _unwrap_pwsh_error_output(res_ps_bomb.stdout + res_ps_bomb.stderr))
 
                     env_ps_comp = ps_env_base.copy()
                     env_ps_comp["SELFWARE_MAX_ARCHIVE_BYTES"] = "128"
@@ -3197,7 +3206,10 @@ class Day0InstallersTests(unittest.TestCase):
                         check=False,
                     )
                     self.assertNotEqual(res_ps_comp.returncode, 0)
-                    self.assertIn("compressed archive size", res_ps_comp.stdout + res_ps_comp.stderr)
+                    self.assertIn(
+                        "compressed archive size",
+                        _unwrap_pwsh_error_output(res_ps_comp.stdout + res_ps_comp.stderr),
+                    )
 
     @unittest.skipIf(os.name == "nt", "POSIX install.sh requires Unix userland; tested on Linux/macOS CI")
     def test_install_sh_missing_cosign_fails_before_archive_download_with_copyable_recovery(self) -> None:

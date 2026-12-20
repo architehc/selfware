@@ -10460,19 +10460,24 @@ pub fn build_phone_tooling_prompt_with_policy_and_metadata_at(
 /// Hardware capability tier governing prompt verbosity, output token ceilings,
 /// UI widget complexity, KV precision, and clinical MedGemma availability.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
 pub enum DeviceCapabilityTier {
     /// `<= 4 GiB` total RAM, `< 2,048 MiB` available RAM, or `Critical` thermal
     /// (e.g. iPhone 13 4 GB, Android Emulator 2.5 GB, budget 4 GB Android).
     /// Ultra-compact single-line schema prompts, `TurboQuantK3V2` KV, `<= 6` widgets.
+    #[serde(rename = "tier0_constrained_4gb", alias = "tier0_constrained4_gb")]
     Tier0Constrained4Gb,
     /// `6–10 GiB` total RAM, `2,048..5,632 MiB` available RAM, or `Serious` thermal
     /// (e.g. iPhone 14 6 GB, iPhone 16 Pro 8 GB, Solana Seeker 8 GB, iPhone 17 Pro under Jetsam).
     /// Balanced single/dual-resident prompts, `TurboQuantK3V2`/`RotatedQ4_0` KV, `<= 14` widgets.
+    #[serde(rename = "tier1_balanced_8gb", alias = "tier1_balanced8_gb")]
     Tier1Balanced8Gb,
     /// `> 10 GiB` total RAM with `>= 5,632 MiB` available RAM under `Nominal`/`Fair` thermals
     /// (e.g. Galaxy S25/S26 12 GB, Galaxy Tab S12+ 12 GB, Pixel 11 Pro 12 GB, Apple Silicon macOS).
     /// Rich multi-view / chart / clinical / Seeker Seed Vault prompts, `<= 32` widgets.
+    #[serde(
+        rename = "tier2_flagship_12gb_plus",
+        alias = "tier2_flagship12_gb_plus"
+    )]
     Tier2Flagship12GbPlus,
 }
 

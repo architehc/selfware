@@ -669,8 +669,10 @@ final class Wave18HardenedControlPlaneRealDeviceUITests: XCTestCase {
         XCTAssertTrue(cloudBytes.waitForExistence(timeout: 10), "Expected sw.privacy.cloudBytes")
         let cloudBytesLabel = normalizeSpaces(cloudBytes.label)
         XCTAssertTrue(
-            cloudBytesLabel == "0 B" || cloudBytesLabel.hasSuffix(": 0 B"),
-            "Expected 0 B cloud egress in PrivacyLedger, got '\(cloudBytesLabel)'"
+            cloudBytesLabel == "CORE GATE 0 B · OS SOCKET UNMEASURED"
+                || cloudBytesLabel == "0 B"
+                || cloudBytesLabel.hasSuffix(": 0 B"),
+            "Expected honest core-gate 0 B cloud egress in PrivacyLedger, got '\(cloudBytesLabel)'"
         )
         XCTAssertTrue(honestUidNotice.waitForExistence(timeout: 10), "Expected sw.privacy.honestUidNotice")
         let honestUidLabel = normalizeSpaces(honestUidNotice.label)

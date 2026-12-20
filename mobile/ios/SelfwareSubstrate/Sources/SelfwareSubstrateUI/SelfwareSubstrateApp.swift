@@ -2720,10 +2720,11 @@ public final class SubstrateAppCoordinator: ObservableObject {
 
         do {
             let rawResult = try await exec.run {
-                try client.dispatchFencedWidgetAction(
+                let coreOpGen = max(1, client.resolveCurrentCoreOpGeneration())
+                return try client.dispatchFencedWidgetAction(
                     appId: currentAppId,
                     expectedVersion: expectedVersion,
-                    opGeneration: fencedGen,
+                    opGeneration: coreOpGen,
                     actionId: actionId,
                     inputs: inputs,
                     searchQuery: searchQuery,

@@ -133,7 +133,11 @@ final class SelfwareSubstrateUITests: XCTestCase {
 
         let cloudBytes = app.staticTexts["sw.privacy.cloudBytes"]
         XCTAssertTrue(cloudBytes.waitForExistence(timeout: 5), "Expected Cloud Bytes Sent readout")
-        XCTAssertEqual(cloudBytes.label, "0 B", "Expected 0 B cloud egress under Air-Gap Hard Lock")
+        XCTAssertEqual(
+            cloudBytes.label,
+            "CORE GATE 0 B · OS SOCKET UNMEASURED",
+            "Expected honest Darwin core-gate 0 B + unmeasured OS socket readout under Air-Gap Hard Lock"
+        )
 
         let privacyBadge = app.descendants(matching: .any)["sw.privacy.airGapBadge"]
         XCTAssertTrue(privacyBadge.waitForExistence(timeout: 5), "Expected Privacy Ledger Air-Gap badge")

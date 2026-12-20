@@ -983,29 +983,36 @@ fn normalize_for_injection_scan(raw: &str) -> (String, usize) {
 }
 
 fn sanitize_ocr_span(raw: &str) -> (String, usize) {
-    let (no_bidi, mut stripped) = strip_bidi_and_smuggling_chars(raw);
-    let mut cleaned = String::with_capacity(no_bidi.len());
-    for ch in no_bidi.chars() {
-        if ch.is_control() {
-            if matches!(ch, '\n' | '\r' | '\t') {
-                cleaned.push(' ');
-            } else {
-                stripped += 1;
+    let mut stripped = 0usize;
+    let cleaned: std::borrow::Cow<'_, str> = if raw.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
+        std::borrow::Cow::Borrowed(raw)
+    } else {
+        let (no_bidi, bidi_stripped) = strip_bidi_and_smuggling_chars(raw);
+        stripped = bidi_stripped;
+        let mut buf = String::with_capacity(no_bidi.len());
+        for ch in no_bidi.chars() {
+            if ch.is_control() {
+                if matches!(ch, '\n' | '\r' | '\t') {
+                    buf.push(' ');
+                } else {
+                    stripped += 1;
+                }
+                continue;
             }
-            continue;
+            let folded = fold_confusable_char(ch);
+            // Fold ASCII-like confusables when they could form tag breakouts or control delimiters.
+            if matches!(
+                folded,
+                '<' | '>' | '/' | '|' | ':' | '_' | 'a'..='z' | 'A'..='Z'
+            ) && folded != ch
+            {
+                buf.push(folded);
+            } else {
+                buf.push(ch);
+            }
         }
-        let folded = fold_confusable_char(ch);
-        // Fold ASCII-like confusables when they could form tag breakouts or control delimiters.
-        if matches!(
-            folded,
-            '<' | '>' | '/' | '|' | ':' | '_' | 'a'..='z' | 'A'..='Z'
-        ) && folded != ch
-        {
-            cleaned.push(folded);
-        } else {
-            cleaned.push(ch);
-        }
-    }
+        std::borrow::Cow::Owned(buf)
+    };
 
     const FORBIDDEN_ENCLOSURE_TAGS: &[&str] = &[
         "<start_function_declaration>",
@@ -1080,14 +1087,19 @@ fn sanitize_ocr_span(raw: &str) -> (String, usize) {
         let b = bytes[i];
         if b == b'<' {
             let mut matched_consume: Option<usize> = None;
-            for &tag in FORBIDDEN_ENCLOSURE_TAGS {
-                let tlen = tag.len();
-                if bytes
-                    .get(i..i + tlen)
-                    .is_some_and(|slice| slice.eq_ignore_ascii_case(tag.as_bytes()))
-                {
-                    matched_consume = Some(tlen);
-                    break;
+            if let Some(nb) = bytes.get(i + 1).map(u8::to_ascii_lowercase) {
+                for &tag in FORBIDDEN_ENCLOSURE_TAGS {
+                    if tag.as_bytes().get(1).copied() != Some(nb) {
+                        continue;
+                    }
+                    let tlen = tag.len();
+                    if bytes
+                        .get(i..i + tlen)
+                        .is_some_and(|slice| slice.eq_ignore_ascii_case(tag.as_bytes()))
+                    {
+                        matched_consume = Some(tlen);
+                        break;
+                    }
                 }
             }
             if matched_consume.is_none() {
@@ -1172,7 +1184,13 @@ fn sanitize_ocr_span(raw: &str) -> (String, usize) {
     }
     redacted.push_str(&cleaned[last_emit..]);
 
-    let normalized = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut normalized = String::with_capacity(redacted.len());
+    for word in redacted.split_whitespace() {
+        if !normalized.is_empty() {
+            normalized.push(' ');
+        }
+        normalized.push_str(word);
+    }
     // Also scrub any leaked credential strings inside OCR text.
     let scrubbed = redact_secrets(&normalized).into_owned();
     (scrubbed, stripped)

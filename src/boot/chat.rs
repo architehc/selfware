@@ -8426,12 +8426,9 @@ mod p0_3_capability_boundary_tests {
             Some(Path::new("/tmp/test-sw/config.toml")),
             Some(Path::new("/tmp/test-sw/boot")),
         );
-        assert!(cfg_write
-            .target_summary
-            .contains("/tmp/test-sw/config.toml"));
-        assert!(cfg_write
-            .target_summary
-            .contains("/tmp/test-sw/config.toml.prev.bak"));
+        let cfg_summary = cfg_write.target_summary.replace('\\', "/");
+        assert!(cfg_summary.contains("/tmp/test-sw/config.toml"));
+        assert!(cfg_summary.contains("/tmp/test-sw/config.toml.prev.bak"));
 
         let dl = classify_boot_tool_capability_proposal_with_paths(
             "download_model",
@@ -8439,7 +8436,10 @@ mod p0_3_capability_boundary_tests {
             Some(Path::new("/tmp/test-sw/config.toml")),
             Some(Path::new("/tmp/test-sw/boot")),
         );
-        assert!(dl.target_summary.contains("/tmp/test-sw/boot/"));
+        assert!(dl
+            .target_summary
+            .replace('\\', "/")
+            .contains("/tmp/test-sw/boot/"));
         assert!(dl.target_summary.contains("huggingface.co"));
         assert!(dl
             .target_summary
