@@ -622,16 +622,28 @@ impl std::fmt::Debug for BoundTriggerVault {
     }
 }
 
+/// Durable cumulative fire telemetry persisted per `trigger_id` inside `triggers/rules_v1.enc`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalTriggerFireStats {
+    /// Monotonic cumulative fire count across the lifetime of the trigger rule (survives UTC day rollovers and restarts).
+    #[serde(default)]
+    pub fire_count: u64,
+    /// Unix epoch milliseconds when this rule last fired (`None` if never fired).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_fired_ms: Option<u64>,
+}
+
 /// Encrypted local trigger automation store persisted at `<vault_root>/triggers/rules_v1.enc`.
 #[derive(Debug, Clone, Default)]
 pub struct LocalTriggerStore {
     rules: Vec<LocalTriggerRule>,
+    fire_stats: std::collections::BTreeMap<String, LocalTriggerFireStats>,
     bound_vault: Option<BoundTriggerVault>,
 }
 
 impl PartialEq for LocalTriggerStore {
     fn eq(&self, other: &Self) -> bool {
-        self.rules == other.rules
+        self.rules == other.rules && self.fire_stats == other.fire_stats
     }
 }
 
@@ -746,6 +758,7 @@ impl LocalTriggerStore {
             LOCAL_TRIGGERS_FILENAME,
         )?);
         let value: serde_json::Value = serde_json::from_slice(&plaintext)?;
+        let raw_stats_from_json = extract_persisted_fire_stats(&value);
         let mut rules: Vec<LocalTriggerRule> = match value {
             serde_json::Value::Array(_) => serde_json::from_value(value)?,
             serde_json::Value::Object(ref map) => {
@@ -785,6 +798,7 @@ impl LocalTriggerStore {
             });
         }
         let mut seen_ids = std::collections::HashSet::with_capacity(rules.len());
+        let mut fire_stats = std::collections::BTreeMap::new();
         for rule in &mut rules {
             let _ = validate_and_normalize_rule_fields(rule)?;
             if !seen_ids.insert(rule.trigger_id.clone()) {
@@ -792,9 +806,30 @@ impl LocalTriggerStore {
                     trigger_id: rule.trigger_id.clone(),
                 });
             }
+            let fallback_count =
+                u64::from(rule.fires_today).max(u64::from(rule.last_fired_unix.is_some()));
+            let fallback_ms = rule.last_fired_unix.map(|u| u.saturating_mul(1_000));
+            let merged = match raw_stats_from_json.get(&rule.trigger_id) {
+                Some(persisted) => {
+                    let last_ms = persisted.last_fired_ms.or(fallback_ms);
+                    if rule.last_fired_unix.is_none() {
+                        rule.last_fired_unix = last_ms.map(|ms| ms / 1_000);
+                    }
+                    LocalTriggerFireStats {
+                        fire_count: persisted.fire_count.max(fallback_count),
+                        last_fired_ms: last_ms,
+                    }
+                }
+                None => LocalTriggerFireStats {
+                    fire_count: fallback_count,
+                    last_fired_ms: fallback_ms,
+                },
+            };
+            fire_stats.insert(rule.trigger_id.clone(), merged);
         }
         let mut store = Self {
             rules,
+            fire_stats,
             bound_vault: None,
         };
         store.bind_vault(vault);
@@ -809,6 +844,56 @@ impl LocalTriggerStore {
     /// Look up a single trigger rule by `trigger_id` (read-only).
     pub fn get(&self, trigger_id: &str) -> Option<&LocalTriggerRule> {
         self.rules.iter().find(|r| r.trigger_id == trigger_id)
+    }
+
+    /// Return the durable cumulative `fire_count` for `trigger_id` (`None` if rule does not exist).
+    pub fn fire_count(&self, trigger_id: &str) -> Option<u64> {
+        let rule = self.get(trigger_id)?;
+        let fallback = u64::from(rule.fires_today).max(u64::from(rule.last_fired_unix.is_some()));
+        Some(
+            self.fire_stats
+                .get(trigger_id)
+                .map_or(fallback, |s| s.fire_count.max(fallback)),
+        )
+    }
+
+    /// Return the durable `last_fired_ms` timestamp (Unix milliseconds) for `trigger_id`
+    /// (`None` if rule does not exist or has never fired).
+    pub fn last_fired_ms(&self, trigger_id: &str) -> Option<u64> {
+        let rule = self.get(trigger_id)?;
+        self.fire_stats
+            .get(trigger_id)
+            .and_then(|s| s.last_fired_ms)
+            .or_else(|| rule.last_fired_unix.map(|u| u.saturating_mul(1_000)))
+    }
+
+    /// Inspect durable [`LocalTriggerFireStats`] (`fire_count` and `last_fired_ms`) for `trigger_id`.
+    pub fn fire_stats(&self, trigger_id: &str) -> Option<LocalTriggerFireStats> {
+        let _ = self.get(trigger_id)?;
+        Some(LocalTriggerFireStats {
+            fire_count: self.fire_count(trigger_id).unwrap_or(0),
+            last_fired_ms: self.last_fired_ms(trigger_id),
+        })
+    }
+
+    /// Serialize a single [`LocalTriggerRule`] enriched with durable `fire_count` and `last_fired_ms`.
+    pub fn rule_with_fire_stats_json(&self, rule: &LocalTriggerRule) -> serde_json::Value {
+        let stats = self
+            .fire_stats(&rule.trigger_id)
+            .unwrap_or_else(|| LocalTriggerFireStats {
+                fire_count: u64::from(rule.fires_today)
+                    .max(u64::from(rule.last_fired_unix.is_some())),
+                last_fired_ms: rule.last_fired_unix.map(|u| u.saturating_mul(1_000)),
+            });
+        serialize_rule_with_stats(rule, &stats)
+    }
+
+    /// Serialize all registered trigger rules enriched with durable `fire_count` and `last_fired_ms`.
+    pub fn list_with_fire_stats_json(&self) -> Vec<serde_json::Value> {
+        self.rules
+            .iter()
+            .map(|r| self.rule_with_fire_stats_json(r))
+            .collect()
     }
 
     /// Validate, normalize, and crash-atomically persist a new [`LocalTriggerRule`].
@@ -852,9 +937,18 @@ impl LocalTriggerStore {
         };
 
         let mut candidate = self.rules.clone();
+        let mut candidate_stats = self.fire_stats.clone();
+        candidate_stats.insert(
+            rule.trigger_id.clone(),
+            LocalTriggerFireStats {
+                fire_count: 0,
+                last_fired_ms: None,
+            },
+        );
         candidate.push(rule.clone());
-        persist_rules(vault, &candidate)?;
+        persist_rules(vault, &candidate, &candidate_stats)?;
         self.rules = candidate;
+        self.fire_stats = candidate_stats;
         self.bind_vault(vault);
 
         let status = if peripheral_grant_present {
@@ -890,7 +984,7 @@ impl LocalTriggerStore {
             })?;
         rule.paused = true;
         let updated = rule.clone();
-        persist_rules(vault, &candidate)?;
+        persist_rules(vault, &candidate, &self.fire_stats)?;
         self.rules = candidate;
         self.bind_vault(vault);
         Ok(updated)
@@ -912,7 +1006,7 @@ impl LocalTriggerStore {
             })?;
         rule.paused = false;
         let updated = rule.clone();
-        persist_rules(vault, &candidate)?;
+        persist_rules(vault, &candidate, &self.fire_stats)?;
         self.rules = candidate;
         self.bind_vault(vault);
         Ok(updated)
@@ -932,22 +1026,26 @@ impl LocalTriggerStore {
             });
         };
         let removed = candidate.remove(pos);
-        persist_rules(vault, &candidate)?;
+        let mut candidate_stats = self.fire_stats.clone();
+        candidate_stats.remove(trigger_id);
+        persist_rules(vault, &candidate, &candidate_stats)?;
         self.rules = candidate;
+        self.fire_stats = candidate_stats;
         self.bind_vault(vault);
         Ok(removed)
     }
 
     fn evaluate_rules_stage(
         candidate_rules: &mut [LocalTriggerRule],
+        candidate_stats: &mut std::collections::BTreeMap<String, LocalTriggerFireStats>,
         event: &LocalTriggerSensorEvent,
         prefs: &UserPreferencesStore,
         peripherals: &mut PeripheralPolicyEngine,
-        now_unix: u64,
+        now_ms: u64,
     ) -> Vec<TriggeredActionIntent> {
         let mut intents = Vec::new();
+        let now_unix = now_ms / 1_000;
         let day_idx = now_unix / 86_400;
-        let now_ms = now_unix.saturating_mul(1_000);
         let in_quiet_hours = prefs.is_in_quiet_hours_unix(now_unix);
         let is_foreground = event.is_foreground();
 
@@ -1033,6 +1131,9 @@ impl LocalTriggerStore {
             rule.last_fired_unix = Some(now_unix);
             rule.fires_day_index = day_idx;
             rule.fires_today = effective_fires_today.saturating_add(1);
+            let entry = candidate_stats.entry(rule.trigger_id.clone()).or_default();
+            entry.fire_count = entry.fire_count.saturating_add(1);
+            entry.last_fired_ms = Some(now_ms);
 
             intents.push(TriggeredActionIntent {
                 trigger_id: rule.trigger_id.clone(),
@@ -1057,8 +1158,9 @@ impl LocalTriggerStore {
     /// 4. Condition match
     /// 5. Active [`PeripheralPolicyEngine`] grant (and foreground requirement for covert-risk HALs)
     /// 6. Clinical `lock=1` read-only / user-tap preservation (`bundle_mutated: false`)
-    /// 7. Crash-atomic persistence of updated `last_fired_unix` / `fires_today` counters to the
-    ///    bound vault so process restarts or reloads cannot bypass cooldown or daily rate caps.
+    /// 7. Crash-atomic persistence of updated `fire_count`, `last_fired_ms`, `last_fired_unix`, and
+    ///    `fires_today` counters to the bound vault so process restarts or reloads cannot lose telemetry
+    ///    or bypass cooldown / daily rate caps.
     pub fn evaluate_sensor_event(
         &mut self,
         event: &LocalTriggerSensorEvent,
@@ -1066,9 +1168,28 @@ impl LocalTriggerStore {
         peripherals: &mut PeripheralPolicyEngine,
         now_unix: u64,
     ) -> Vec<TriggeredActionIntent> {
+        self.evaluate_sensor_event_at_ms(event, prefs, peripherals, now_unix.saturating_mul(1_000))
+    }
+
+    /// Evaluate an incoming local sensor/clock event using an explicit millisecond timestamp
+    /// (`now_ms`), persisting `fire_count` and `last_fired_ms` durably across reloads.
+    pub fn evaluate_sensor_event_at_ms(
+        &mut self,
+        event: &LocalTriggerSensorEvent,
+        prefs: &UserPreferencesStore,
+        peripherals: &mut PeripheralPolicyEngine,
+        now_ms: u64,
+    ) -> Vec<TriggeredActionIntent> {
         let mut candidate = self.rules.clone();
-        let intents =
-            Self::evaluate_rules_stage(&mut candidate, event, prefs, peripherals, now_unix);
+        let mut candidate_stats = self.fire_stats.clone();
+        let intents = Self::evaluate_rules_stage(
+            &mut candidate,
+            &mut candidate_stats,
+            event,
+            prefs,
+            peripherals,
+            now_ms,
+        );
         if intents.is_empty() {
             return intents;
         }
@@ -1079,16 +1200,17 @@ impl LocalTriggerStore {
             ) else {
                 return Vec::new();
             };
-            if persist_rules(&vault, &candidate).is_err() {
+            if persist_rules(&vault, &candidate, &candidate_stats).is_err() {
                 return Vec::new();
             }
         }
         self.rules = candidate;
+        self.fire_stats = candidate_stats;
         intents
     }
 
     /// Evaluate an incoming local sensor/clock event and crash-atomically persist updated
-    /// cooldown and daily fire-counter state directly against `vault`.
+    /// cooldown, `fire_count`, `last_fired_ms`, and daily fire-counter state directly against `vault`.
     pub fn evaluate_sensor_event_and_persist(
         &mut self,
         vault: &EncryptedVault,
@@ -1097,25 +1219,53 @@ impl LocalTriggerStore {
         peripherals: &mut PeripheralPolicyEngine,
         now_unix: u64,
     ) -> Result<Vec<TriggeredActionIntent>, LocalTriggerError> {
+        self.evaluate_sensor_event_and_persist_at_ms(
+            vault,
+            event,
+            prefs,
+            peripherals,
+            now_unix.saturating_mul(1_000),
+        )
+    }
+
+    /// Evaluate an incoming local sensor/clock event at `now_ms` (Unix milliseconds) and
+    /// crash-atomically persist updated `fire_count`, `last_fired_ms`, and cooldown state to `vault`.
+    pub fn evaluate_sensor_event_and_persist_at_ms(
+        &mut self,
+        vault: &EncryptedVault,
+        event: &LocalTriggerSensorEvent,
+        prefs: &UserPreferencesStore,
+        peripherals: &mut PeripheralPolicyEngine,
+        now_ms: u64,
+    ) -> Result<Vec<TriggeredActionIntent>, LocalTriggerError> {
         self.bind_vault(vault);
         let mut candidate = self.rules.clone();
-        let intents =
-            Self::evaluate_rules_stage(&mut candidate, event, prefs, peripherals, now_unix);
+        let mut candidate_stats = self.fire_stats.clone();
+        let intents = Self::evaluate_rules_stage(
+            &mut candidate,
+            &mut candidate_stats,
+            event,
+            prefs,
+            peripherals,
+            now_ms,
+        );
         if !intents.is_empty() {
-            persist_rules(vault, &candidate)?;
+            persist_rules(vault, &candidate, &candidate_stats)?;
             self.rules = candidate;
+            self.fire_stats = candidate_stats;
         }
         Ok(intents)
     }
 
-    /// Persist the current in-memory trigger rules (including updated fire counters) atomically.
+    /// Persist the current in-memory trigger rules (including updated `fire_count` and `last_fired_ms`) atomically.
     pub fn persist(&self, vault: &EncryptedVault) -> Result<(), LocalTriggerError> {
-        persist_rules(vault, &self.rules)
+        persist_rules(vault, &self.rules, &self.fire_stats)
     }
 
     /// Clear all in-memory rules without writing to disk (used after cryptographic vault wipe).
     pub fn clear_in_memory(&mut self) {
         self.rules.clear();
+        self.fire_stats.clear();
         self.bound_vault = None;
     }
 }
@@ -1513,16 +1663,110 @@ fn triggers_file_path(vault: &EncryptedVault) -> PathBuf {
         .join(LOCAL_TRIGGERS_FILENAME)
 }
 
+fn serialize_rule_with_stats(
+    rule: &LocalTriggerRule,
+    stats: &LocalTriggerFireStats,
+) -> serde_json::Value {
+    let mut val = serde_json::to_value(rule).unwrap_or(serde_json::Value::Null);
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert(
+            "fire_count".to_string(),
+            serde_json::json!(stats.fire_count),
+        );
+        obj.insert(
+            "last_fired_ms".to_string(),
+            serde_json::json!(stats.last_fired_ms),
+        );
+    }
+    val
+}
+
+fn extract_persisted_fire_stats(
+    value: &serde_json::Value,
+) -> std::collections::BTreeMap<String, LocalTriggerFireStats> {
+    let mut out = std::collections::BTreeMap::new();
+    let extract_from_rules_array =
+        |arr: &[serde_json::Value],
+         map: &mut std::collections::BTreeMap<String, LocalTriggerFireStats>| {
+            for item in arr {
+                let Some(tid) = item.get("trigger_id").and_then(serde_json::Value::as_str) else {
+                    continue;
+                };
+                let fc = item.get("fire_count").and_then(serde_json::Value::as_u64);
+                let lms = item
+                    .get("last_fired_ms")
+                    .and_then(serde_json::Value::as_u64);
+                if fc.is_some() || lms.is_some() {
+                    let entry = map.entry(tid.to_string()).or_default();
+                    if let Some(c) = fc {
+                        entry.fire_count = entry.fire_count.max(c);
+                    }
+                    if let Some(ms) = lms {
+                        entry.last_fired_ms = Some(entry.last_fired_ms.map_or(ms, |p| p.max(ms)));
+                    }
+                }
+            }
+        };
+
+    match value {
+        serde_json::Value::Array(arr) => {
+            extract_from_rules_array(arr, &mut out);
+        }
+        serde_json::Value::Object(obj) => {
+            if let Some(serde_json::Value::Array(arr)) = obj.get("rules") {
+                extract_from_rules_array(arr, &mut out);
+            }
+            if let Some(serde_json::Value::Object(stats_map)) = obj.get("fire_stats") {
+                for (tid, raw_stat) in stats_map {
+                    if let Ok(parsed) =
+                        serde_json::from_value::<LocalTriggerFireStats>(raw_stat.clone())
+                    {
+                        let entry = out.entry(tid.clone()).or_default();
+                        entry.fire_count = entry.fire_count.max(parsed.fire_count);
+                        if let Some(ms) = parsed.last_fired_ms {
+                            entry.last_fired_ms =
+                                Some(entry.last_fired_ms.map_or(ms, |p| p.max(ms)));
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
 fn persist_rules(
     vault: &EncryptedVault,
     rules: &[LocalTriggerRule],
+    fire_stats: &std::collections::BTreeMap<String, LocalTriggerFireStats>,
 ) -> Result<(), LocalTriggerError> {
     let dir = vault.root_dir().join("triggers");
     ensure_private_dir_confined(vault.root_dir(), &dir)?;
-    let envelope = LocalTriggerFileEnvelope {
-        schema_version: LOCAL_TRIGGERS_SCHEMA_VERSION,
-        rules: rules.to_vec(),
-    };
+    let mut normalized_stats = std::collections::BTreeMap::new();
+    let mut rules_json = Vec::with_capacity(rules.len());
+    for rule in rules {
+        let fallback_count =
+            u64::from(rule.fires_today).max(u64::from(rule.last_fired_unix.is_some()));
+        let fallback_ms = rule.last_fired_unix.map(|u| u.saturating_mul(1_000));
+        let effective = match fire_stats.get(&rule.trigger_id) {
+            Some(s) => LocalTriggerFireStats {
+                fire_count: s.fire_count.max(fallback_count),
+                last_fired_ms: s.last_fired_ms.or(fallback_ms),
+            },
+            None => LocalTriggerFireStats {
+                fire_count: fallback_count,
+                last_fired_ms: fallback_ms,
+            },
+        };
+        rules_json.push(serialize_rule_with_stats(rule, &effective));
+        normalized_stats.insert(rule.trigger_id.clone(), effective);
+    }
+    let envelope = serde_json::json!({
+        "schema_version": LOCAL_TRIGGERS_SCHEMA_VERSION,
+        "rules": rules_json,
+        "fire_stats": normalized_stats,
+    });
     let plaintext = Zeroizing::new(serde_json::to_vec(&envelope)?);
     let ciphertext = vault.encrypt_scoped_bytes(LOCAL_TRIGGERS_AAD, &plaintext)?;
     atomic_write_file_confined(vault.root_dir(), &triggers_file_path(vault), &ciphertext)?;
@@ -2103,5 +2347,128 @@ mod tests {
                 .is_empty(),
             "reloaded store must enforce persisted max_fires_per_day cap"
         );
+    }
+
+    #[test]
+    fn trigger_fire_count_and_last_fired_ms_persist_durably_across_save_pause_resume_and_reload() {
+        let dir = TriggersTempDir::new("persisted_fire_count_and_ms");
+        let vault =
+            EncryptedVault::open_with_zeroizing_key(&dir.0, EncryptedVault::generate_device_key())
+                .expect("open vault");
+        let prefs = UserPreferencesStore::new();
+        let mut peripherals = PeripheralPolicyEngine::new();
+
+        let day1_base_unix = 86_400 * 19_680 + 9 * 3_600;
+        let mut store = LocalTriggerStore::load_or_default(&vault).expect("initial store");
+        let cron_rule = LocalTriggerRule {
+            trigger_id: "lifetime_fire_counter".to_string(),
+            target_app_id: "symptom_tracker".to_string(),
+            target_action_id: "open_app".to_string(),
+            condition: LocalTriggerCondition::TimeCron {
+                cron_expr: "* * * * *".to_string(),
+            },
+            required_interface: None,
+            cooldown_seconds: 120,
+            max_fires_per_day: 5,
+            respect_quiet_hours: false,
+            paused: false,
+            last_fired_unix: None,
+            fires_today: 0,
+            fires_day_index: 0,
+            label: "Durable lifetime fire_count rule".to_string(),
+            created_at_unix: day1_base_unix,
+            clinical_lock_downgraded: false,
+        };
+        store
+            .create_rule(&vault, &peripherals, cron_rule, day1_base_unix)
+            .expect("create rule");
+        assert_eq!(store.fire_count("lifetime_fire_counter"), Some(0));
+        assert_eq!(store.last_fired_ms("lifetime_fire_counter"), None);
+
+        // Fire #1 on Day 1 with sub-second millisecond precision (+432 ms).
+        let fire1_ms = day1_base_unix * 1_000 + 432;
+        let ev1 = LocalTriggerSensorEvent::TimeTick {
+            unix_secs: day1_base_unix,
+            is_foreground: true,
+        };
+        assert_eq!(
+            store
+                .evaluate_sensor_event_at_ms(&ev1, &prefs, &mut peripherals, fire1_ms)
+                .len(),
+            1
+        );
+        assert_eq!(store.fire_count("lifetime_fire_counter"), Some(1));
+        assert_eq!(store.last_fired_ms("lifetime_fire_counter"), Some(fire1_ms));
+
+        // Fire #2 on Day 1 (+180s + 789 ms).
+        let fire2_unix = day1_base_unix + 180;
+        let fire2_ms = fire2_unix * 1_000 + 789;
+        let ev2 = LocalTriggerSensorEvent::TimeTick {
+            unix_secs: fire2_unix,
+            is_foreground: true,
+        };
+        assert_eq!(
+            store
+                .evaluate_sensor_event_at_ms(&ev2, &prefs, &mut peripherals, fire2_ms)
+                .len(),
+            1
+        );
+        assert_eq!(store.fire_count("lifetime_fire_counter"), Some(2));
+        assert_eq!(store.last_fired_ms("lifetime_fire_counter"), Some(fire2_ms));
+
+        // Pause -> Resume -> Reload from disk: fire_count and exact last_fired_ms MUST survive!
+        store
+            .pause_rule(&vault, "lifetime_fire_counter")
+            .expect("pause");
+        store
+            .resume_rule(&vault, "lifetime_fire_counter")
+            .expect("resume");
+        let mut reloaded_day1 =
+            LocalTriggerStore::load_or_default(&vault).expect("reload after pause/resume");
+        assert_eq!(reloaded_day1.fire_count("lifetime_fire_counter"), Some(2));
+        assert_eq!(
+            reloaded_day1.last_fired_ms("lifetime_fire_counter"),
+            Some(fire2_ms)
+        );
+
+        // Advance to Day 2 (+86,400s): `fires_today` resets to 1 on the new UTC day, while
+        // cumulative `fire_count` advances monotonically from 2 -> 3 and persists across reload!
+        let day2_unix = day1_base_unix + 86_400;
+        let fire3_ms = day2_unix * 1_000 + 915;
+        let ev3 = LocalTriggerSensorEvent::TimeTick {
+            unix_secs: day2_unix,
+            is_foreground: true,
+        };
+        assert_eq!(
+            reloaded_day1
+                .evaluate_sensor_event_and_persist_at_ms(
+                    &vault,
+                    &ev3,
+                    &prefs,
+                    &mut peripherals,
+                    fire3_ms
+                )
+                .expect("fire on day 2")
+                .len(),
+            1
+        );
+
+        let reloaded_day2 = LocalTriggerStore::load_or_default(&vault).expect("reload on day 2");
+        assert_eq!(
+            reloaded_day2
+                .get("lifetime_fire_counter")
+                .unwrap()
+                .fires_today,
+            1
+        );
+        assert_eq!(reloaded_day2.fire_count("lifetime_fire_counter"), Some(3));
+        assert_eq!(
+            reloaded_day2.last_fired_ms("lifetime_fire_counter"),
+            Some(fire3_ms)
+        );
+        let enriched = reloaded_day2.list_with_fire_stats_json();
+        assert_eq!(enriched.len(), 1);
+        assert_eq!(enriched[0]["fire_count"], 3);
+        assert_eq!(enriched[0]["last_fired_ms"], fire3_ms);
     }
 }

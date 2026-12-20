@@ -3090,6 +3090,9 @@ pub(crate) async fn run_mobile_command_with_options(
                     "  SHA-256 Fingerprint: {}",
                     bundle["fingerprint_hex"].as_str().unwrap_or("")
                 );
+                if let Some(tls_fp) = bundle["tls_cert_sha256_hex"].as_str() {
+                    println!("  TLS Cert SHA-256   : {tls_fp}");
+                }
                 println!(
                     "  6-Digit TOTP Code  : {} (step={}s, expires_in={}s)",
                     bundle["totp_code"].as_str().unwrap_or(""),
@@ -3552,7 +3555,8 @@ pub(crate) fn build_sovereign_mesh_pairing_bundle(
 }
 
 /// Build a Sovereign Device Mesh pairing bundle for an explicit `project_root`, loading or
-/// creating `<project_root>/.selfware/mesh_hub_identity.json` (`0600`, `O_NOFOLLOW`, `nlink == 1`)
+/// creating `<project_root>/.selfware/mesh_hub_identity.json` and
+/// `<project_root>/.selfware/mesh_lan_tls_identity.json` (`0600`, `O_NOFOLLOW`, `nlink == 1`)
 /// so the QR/TOTP bundle matches a running `EvolveServer` on the same workspace.
 pub(crate) fn build_sovereign_mesh_pairing_bundle_for_project(
     project_root: &std::path::Path,
@@ -3566,12 +3570,16 @@ pub(crate) fn build_sovereign_mesh_pairing_bundle_for_project(
         configured_model,
     )
     .map_err(|e| anyhow::anyhow!("failed loading sovereign mesh bootstrap identity: {e}"))?;
+    let clean_endpoint = validate_sovereign_mesh_endpoint(endpoint)?;
+    let extra_ips = crate::evolve::server::device_mesh::parse_endpoint_san_ips(&clean_endpoint);
+    hub.load_or_create_pinned_lan_tls_identity(&extra_ips)
+        .map_err(|e| anyhow::anyhow!("failed loading sovereign mesh LAN TLS identity: {e}"))?;
     let unix_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis()
         .min(u128::from(u64::MAX)) as u64;
-    build_sovereign_mesh_pairing_bundle_with_hub(&hub, endpoint, unix_ms, include_qr)
+    build_sovereign_mesh_pairing_bundle_with_hub(&hub, Some(&clean_endpoint), unix_ms, include_qr)
 }
 
 /// Deterministic helper building a Sovereign Device Mesh pairing bundle from an explicit `DeviceMeshHub` and clock.
@@ -3602,6 +3610,8 @@ pub(crate) fn build_sovereign_mesh_pairing_bundle_with_hub(
         "pairing_uri": pairing_uri.as_str(),
         "desktop_public_key_hex": bootstrap.desktop_public_key_hex,
         "fingerprint_hex": bootstrap.fingerprint_hex,
+        "tls_cert_sha256_hex": bootstrap.tls_cert_sha256_hex,
+        "tls_spki_sha256_hex": bootstrap.tls_spki_sha256_hex,
         "totp_code": totp_code,
         "totp_step_secs": bootstrap.totp_step_secs,
         "totp_expires_in_secs": totp_expires_in_secs,
@@ -4684,11 +4694,23 @@ mod tests {
         assert_eq!(bundle["endpoint"], json!("http://192.168.1.42:7777"));
         assert_eq!(bundle["totp_code"], json!("819424"));
         assert_eq!(bundle["fingerprint_hex"].as_str().map(str::len), Some(64));
+        assert_eq!(
+            bundle["tls_cert_sha256_hex"].as_str().map(str::len),
+            Some(64)
+        );
+        assert_eq!(
+            bundle["tls_spki_sha256_hex"].as_str().map(str::len),
+            Some(64)
+        );
         let uri = bundle["pairing_uri"].as_str().expect("pairing_uri");
         assert!(uri.starts_with("selfware://mesh/pair?v=1&ep=http%3A%2F%2F192.168.1.42%3A7777&pk="));
         assert!(uri.contains(&format!(
             "&fp={}",
             bundle["fingerprint_hex"].as_str().unwrap()
+        )));
+        assert!(uri.contains(&format!(
+            "&tls_fp={}",
+            bundle["tls_cert_sha256_hex"].as_str().unwrap()
         )));
 
         let qr = bundle["ascii_qr"].as_str().expect("ascii_qr present");

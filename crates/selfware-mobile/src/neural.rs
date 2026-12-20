@@ -858,6 +858,9 @@ pub struct MobileNeuralRuntime {
     isolated_gpu_guard: Option<Arc<MetalLifecycleGuard>>,
     gpu_backgrounded: bool,
     cancel_token: Arc<AtomicBool>,
+    active_op_cancel_token: Option<Arc<AtomicBool>>,
+    #[cfg(test)]
+    health_decode_step_hook: Option<Arc<dyn Fn(usize) + Send + Sync>>,
     applied_thermal_clamp: AppliedEngineClamp,
 }
 
@@ -890,7 +893,7 @@ impl std::fmt::Debug for MobileNeuralRuntime {
             )
             .field("last_grammar_stats", &self.last_grammar_stats)
             .field("gpu_backgrounded", &self.gpu_backgrounded)
-            .field("cancelled", &self.cancel_token.load(Ordering::Acquire))
+            .field("cancelled", &self.is_cancelled())
             .field("applied_thermal_clamp", &self.applied_thermal_clamp)
             .finish()
     }
@@ -944,6 +947,9 @@ impl MobileNeuralRuntime {
             isolated_gpu_guard: None,
             gpu_backgrounded: false,
             cancel_token: Arc::new(AtomicBool::new(false)),
+            active_op_cancel_token: None,
+            #[cfg(test)]
+            health_decode_step_hook: None,
             applied_thermal_clamp: AppliedEngineClamp::default(),
         }
     }
@@ -1045,6 +1051,9 @@ impl MobileNeuralRuntime {
             isolated_gpu_guard: Some(Arc::new(MetalLifecycleGuard::new())),
             gpu_backgrounded: false,
             cancel_token: Arc::new(AtomicBool::new(false)),
+            active_op_cancel_token: None,
+            #[cfg(test)]
+            health_decode_step_hook: None,
             applied_thermal_clamp: AppliedEngineClamp {
                 max_context_tokens: builder_max_context.max(32_768),
                 ..AppliedEngineClamp::default()
@@ -1062,6 +1071,21 @@ impl MobileNeuralRuntime {
         self.cancel_token = token;
     }
 
+    /// Bind or clear a per-operation cooperative cancellation token (`M5`, `P1/P2 #5`) checked
+    /// alongside [`Self::cancel_token`] on every prefill and token decode step without mutating
+    /// the handle-wide cancellation token.
+    pub fn set_active_op_cancel_token(&mut self, token: Option<Arc<AtomicBool>>) {
+        self.active_op_cancel_token = token;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_health_decode_step_hook(
+        &mut self,
+        hook: Option<Arc<dyn Fn(usize) + Send + Sync>>,
+    ) {
+        self.health_decode_step_hook = hook;
+    }
+
     /// Assert cooperative cancellation for any in-flight or upcoming prefill/decode loop.
     pub fn request_cancel(&self) {
         self.cancel_token.store(true, Ordering::Release);
@@ -1072,9 +1096,14 @@ impl MobileNeuralRuntime {
         self.cancel_token.store(false, Ordering::Release);
     }
 
-    /// Returns `true` when cooperative cancellation has been requested.
+    /// Returns `true` when cooperative cancellation has been requested on either the runtime
+    /// token or the currently bound per-operation token.
     pub fn is_cancelled(&self) -> bool {
         self.cancel_token.load(Ordering::Acquire)
+            || self
+                .active_op_cancel_token
+                .as_ref()
+                .is_some_and(|tok| tok.load(Ordering::Acquire))
     }
 
     /// Return the currently applied thermal and context clamp (`P1 #5`).
@@ -3949,12 +3978,13 @@ impl MobileNeuralRuntime {
         Ok(cap)
     }
 
-    /// Execute deterministic greedy MedGemma 2 E4B inference (`temperature = 0.0`).
+    /// Execute deterministic greedy MedGemma 2 E4B inference (`temperature = 0.0`) with
+    /// cooperative per-token decode cancellation (`M5`).
     ///
     /// For `ephemeral == true`, strictly enforces `engine.set_ephemeral_cpu_only(true)`
     /// prior to inference and guarantees via an RAII `Drop` guard that
     /// `engine.burn_ephemeral_session()` + `engine.set_ephemeral_cpu_only(false)` run
-    /// before returning (including on error or panic unwind).
+    /// before returning (including on cancellation, error, or panic unwind).
     pub fn run_medgemma_deterministic(
         &mut self,
         prompt: &str,
@@ -3962,7 +3992,30 @@ impl MobileNeuralRuntime {
         seed: u64,
         ephemeral: bool,
     ) -> Result<Gemma4GenerationOutput, NeuralError> {
-        if self.is_cancelled() {
+        self.run_medgemma_deterministic_cancellable(prompt, max_tokens, seed, ephemeral, None)
+    }
+
+    /// Execute deterministic greedy MedGemma 2 E4B inference checking `cancel_token` (and optional
+    /// `per_op_cancel`) at entry, during prefill, and on **every token decode step** (`M5`).
+    pub fn run_medgemma_deterministic_cancellable(
+        &mut self,
+        prompt: &str,
+        max_tokens: usize,
+        seed: u64,
+        ephemeral: bool,
+        per_op_cancel: Option<&AtomicBool>,
+    ) -> Result<Gemma4GenerationOutput, NeuralError> {
+        let global_cancel = Arc::clone(&self.cancel_token);
+        let active_op_cancel = self.active_op_cancel_token.clone();
+        let primary_cancel = CombinedCancel {
+            global: global_cancel.as_ref(),
+            per_op: active_op_cancel.as_deref(),
+        };
+        let combined_cancel = CombinedCancelPair {
+            primary: &primary_cancel,
+            aux: per_op_cancel,
+        };
+        if combined_cancel.is_cancelled() {
             return Err(NeuralError::Cancelled {
                 phase: "prefill",
                 completed_tokens: 0,
@@ -3974,21 +4027,118 @@ impl MobileNeuralRuntime {
             ));
         }
         self.ensure_health_engine_loaded()?;
+        if combined_cancel.is_cancelled() {
+            return Err(NeuralError::Cancelled {
+                phase: "prefill",
+                completed_tokens: 0,
+            });
+        }
         let clamped_max_tokens =
             max_tokens.min(self.applied_thermal_clamp.max_decode_tokens.max(1));
+        #[cfg(test)]
+        let step_hook = self.health_decode_step_hook.clone();
         let engine = self
             .health_engine
             .as_mut()
             .ok_or_else(|| NeuralError::BuilderUnavailable("MedGemma engine unavailable".into()))?;
+        let cpu_isa = engine.cpu_isa();
         let guard =
             EphemeralMedGemmaGuard::new(engine, &mut self.health_ephemeral_active, ephemeral);
-        guard
-            .engine
-            .generate_deterministic(prompt, clamped_max_tokens, seed, true)
-            .map_err(|e| NeuralError::Engine(e.to_string()))
+
+        let effective_prompt = strip_closed_gemma4_history_thoughts(prompt);
+        let bridge_cancel = AtomicBool::new(false);
+        let prefill_cancel_ref: &AtomicBool = match (active_op_cancel.as_deref(), per_op_cancel) {
+            (None, None) => global_cancel.as_ref(),
+            (Some(op_tok), None) if !global_cancel.load(Ordering::Acquire) => op_tok,
+            (None, Some(aux_tok)) if !global_cancel.load(Ordering::Acquire) => aux_tok,
+            _ => {
+                if combined_cancel.is_cancelled() {
+                    bridge_cancel.store(true, Ordering::Release);
+                }
+                &bridge_cancel
+            }
+        };
+
+        let mut completed_steps = 0usize;
+        let mut cancelled_in_decode = false;
+        let mut on_piece = |_piece: &str| -> bool {
+            if combined_cancel.is_cancelled() {
+                cancelled_in_decode = true;
+                return false;
+            }
+            completed_steps += 1;
+            #[cfg(test)]
+            if let Some(ref hook) = step_hook {
+                hook(completed_steps);
+            }
+            if combined_cancel.is_cancelled() {
+                cancelled_in_decode = true;
+                return false;
+            }
+            true
+        };
+
+        let (res, reused) = match NativeCausalModel::generate_streaming_cancellable(
+            guard.engine,
+            &effective_prompt,
+            clamped_max_tokens,
+            0.0,
+            0,
+            1.0,
+            seed,
+            true,
+            prefill_cancel_ref,
+            None,
+            &mut on_piece,
+        ) {
+            Ok(pair) => pair,
+            Err(err) => {
+                if combined_cancel.is_cancelled()
+                    || err
+                        .downcast_ref::<crate::engine::NativeInferenceError>()
+                        .is_some_and(|ne| {
+                            matches!(ne, crate::engine::NativeInferenceError::Cancelled(_))
+                        })
+                {
+                    return Err(NeuralError::Cancelled {
+                        phase: if completed_steps == 0 {
+                            "prefill"
+                        } else {
+                            "decode"
+                        },
+                        completed_tokens: completed_steps,
+                    });
+                }
+                return Err(NeuralError::Engine(err.to_string()));
+            }
+        };
+
+        if cancelled_in_decode || res.finish_reason == "cancelled" || combined_cancel.is_cancelled()
+        {
+            return Err(NeuralError::Cancelled {
+                phase: "decode",
+                completed_tokens: completed_steps.min(res.token_ids.len()),
+            });
+        }
+
+        Ok(Gemma4GenerationOutput {
+            generated_tokens: res.token_ids.len(),
+            text: res.text,
+            token_ids: res.token_ids,
+            prompt_tokens: res.prompt_tokens,
+            prefill_ms: res.prefill_ms,
+            decode_ms: res.decode_ms,
+            prefill_tps: res.prompt_tps,
+            decode_tps: res.decode_tps,
+            kv_prefix_reused_tokens: reused,
+            engine_kind: crate::engine::EngineKind::InProcessRust,
+            cpu_isa,
+            kv_stats: res.kv_stats,
+        })
     }
 
-    /// Execute multimodal MedGemma 2 E4B inference (image before text, supplied audio after text).
+    /// Execute multimodal MedGemma 2 E4B inference (image before text, supplied audio after text)
+    /// with cooperative per-token decode cancellation (`M5`).
     ///
     /// Fails closed when encoder weights are unavailable and enforces the same RAII
     /// `set_ephemeral_cpu_only(true)` + `burn_ephemeral_session()` guarantees for ephemeral runs.
@@ -3999,7 +4149,40 @@ impl MobileNeuralRuntime {
         seed: u64,
         ephemeral: bool,
     ) -> Result<Gemma4GenerationOutput, NeuralError> {
-        if self.is_cancelled() {
+        self.run_medgemma_multimodal_cancellable(input, max_tokens, seed, ephemeral, None)
+    }
+
+    /// Execute multimodal MedGemma 2 E4B inference checking `cancel_token` (and optional
+    /// `per_op_cancel`) at entry and on **every token decode step** (`M5`).
+    pub fn run_medgemma_multimodal_cancellable(
+        &mut self,
+        input: &Gemma4MultimodalInput,
+        max_tokens: usize,
+        seed: u64,
+        ephemeral: bool,
+        per_op_cancel: Option<&AtomicBool>,
+    ) -> Result<Gemma4GenerationOutput, NeuralError> {
+        if input.image.is_none() && input.audio.is_none() {
+            return self.run_medgemma_deterministic_cancellable(
+                &input.prompt_text,
+                max_tokens,
+                seed,
+                ephemeral,
+                per_op_cancel,
+            );
+        }
+
+        let global_cancel = Arc::clone(&self.cancel_token);
+        let active_op_cancel = self.active_op_cancel_token.clone();
+        let primary_cancel = CombinedCancel {
+            global: global_cancel.as_ref(),
+            per_op: active_op_cancel.as_deref(),
+        };
+        let combined_cancel = CombinedCancelPair {
+            primary: &primary_cancel,
+            aux: per_op_cancel,
+        };
+        if combined_cancel.is_cancelled() {
             return Err(NeuralError::Cancelled {
                 phase: "prefill",
                 completed_tokens: 0,
@@ -4011,18 +4194,107 @@ impl MobileNeuralRuntime {
             ));
         }
         self.ensure_health_engine_loaded()?;
+        if combined_cancel.is_cancelled() {
+            return Err(NeuralError::Cancelled {
+                phase: "prefill",
+                completed_tokens: 0,
+            });
+        }
         let clamped_max_tokens =
             max_tokens.min(self.applied_thermal_clamp.max_decode_tokens.max(1));
+        #[cfg(test)]
+        let step_hook = self.health_decode_step_hook.clone();
         let engine = self
             .health_engine
             .as_mut()
             .ok_or_else(|| NeuralError::BuilderUnavailable("MedGemma engine unavailable".into()))?;
         let guard =
             EphemeralMedGemmaGuard::new(engine, &mut self.health_ephemeral_active, ephemeral);
-        guard
+
+        // Step 0: validate multimodal attachments/encoders, run canonical multimodal prefill,
+        // and decode at most 1 initial token so every subsequent decode step checks cancellation!
+        let initial_budget = clamped_max_tokens.min(1);
+        let mut out = guard
             .engine
-            .generate_multimodal_embeddings(input, clamped_max_tokens, seed, true)
-            .map_err(|e| NeuralError::Engine(e.to_string()))
+            .generate_multimodal_embeddings(input, initial_budget, seed, true)
+            .map_err(|e| NeuralError::Engine(e.to_string()))?;
+
+        #[cfg(test)]
+        if !out.token_ids.is_empty() {
+            if let Some(ref hook) = step_hook {
+                hook(out.token_ids.len());
+            }
+        }
+        if combined_cancel.is_cancelled() {
+            return Err(NeuralError::Cancelled {
+                phase: "decode",
+                completed_tokens: out.token_ids.len(),
+            });
+        }
+        if clamped_max_tokens <= 1 || out.token_ids.is_empty() {
+            return Ok(out);
+        }
+
+        let decode_start = Instant::now();
+        let mut pos = out.prompt_tokens;
+        let mut prev_tok = out.token_ids[0];
+        let mut extra_decode_steps = 0usize;
+
+        while out.token_ids.len() < clamped_max_tokens {
+            if combined_cancel.is_cancelled() {
+                return Err(NeuralError::Cancelled {
+                    phase: "decode",
+                    completed_tokens: out.token_ids.len(),
+                });
+            }
+            if pos >= guard.engine.max_context() {
+                break;
+            }
+            let logits = guard
+                .engine
+                .forward_logits(prev_tok, pos)
+                .map_err(|e| NeuralError::Engine(e.to_string()))?;
+            extra_decode_steps += 1;
+            pos += 1;
+            if combined_cancel.is_cancelled() {
+                return Err(NeuralError::Cancelled {
+                    phase: "decode",
+                    completed_tokens: out.token_ids.len(),
+                });
+            }
+            if !logits.iter().any(|v| v.is_finite()) {
+                break;
+            }
+            let next_tok = crate::engine::gguf_loader::greedy_argmax_f32(logits);
+            if guard.engine.tokenizer().is_eog(next_tok) {
+                break;
+            }
+            out.token_ids.push(next_tok);
+            prev_tok = next_tok;
+            #[cfg(test)]
+            if let Some(ref hook) = step_hook {
+                hook(out.token_ids.len());
+            }
+            if combined_cancel.is_cancelled() {
+                return Err(NeuralError::Cancelled {
+                    phase: "decode",
+                    completed_tokens: out.token_ids.len(),
+                });
+            }
+        }
+
+        let extra_ms = decode_start.elapsed().as_secs_f64() * 1000.0;
+        out.decode_ms += extra_ms;
+        let total_steps = extra_decode_steps;
+        out.decode_tps = if total_steps > 0 && out.decode_ms > 0.0 {
+            (total_steps as f64) / (out.decode_ms / 1000.0)
+        } else {
+            out.decode_tps
+        };
+        out.generated_tokens = out.token_ids.len();
+        out.text = guard.engine.tokenizer().decode(&out.token_ids, false);
+        out.kv_stats = guard.engine.kv_stats();
+        Ok(out)
     }
 
     /// Explicitly burn and zeroize any active ephemeral state on the resident MedGemma engine.
@@ -4287,6 +4559,35 @@ impl Drop for EphemeralMedGemmaGuard<'_> {
             *self.ephemeral_active_flag = false;
         }
     }
+}
+
+/// Strip completed historical `<|channel>thought...<channel|>` blocks while preserving any
+/// trailing open `<|channel>thought` turn starter when `enable_thinking == true`.
+fn strip_closed_gemma4_history_thoughts(prompt: &str) -> String {
+    const OPEN: &str = "<|channel>thought";
+    const CLOSE: &str = "<channel|>";
+    if !prompt.contains(OPEN) {
+        return prompt.to_string();
+    }
+    let mut out = String::with_capacity(prompt.len());
+    let mut rest = prompt;
+    while let Some(open_idx) = rest.find(OPEN) {
+        out.push_str(&rest[..open_idx]);
+        let after_open = &rest[open_idx + OPEN.len()..];
+        if let Some(close_idx) = after_open.find(CLOSE) {
+            let mut tail = &after_open[close_idx + CLOSE.len()..];
+            while tail.starts_with('\r') || tail.starts_with('\n') {
+                tail = &tail[1..];
+            }
+            rest = tail;
+        } else {
+            // Trailing unclosed active-turn `<|channel>thought\n` — preserve verbatim!
+            out.push_str(&rest[open_idx..]);
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 const PREFILL_CANCEL_CHUNK_BYTES: usize = 96;
@@ -5909,7 +6210,7 @@ pub fn neural_runtime_status_json(rt: &MobileNeuralRuntime) -> Value {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::voice_router::parse_functiongemma_tool_call;
 
@@ -7192,5 +7493,455 @@ mod tests {
         assert_eq!(rt.active_tier(), ModelTier::Tier1RouterOnly);
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn m5_medgemma_text_and_multimodal_check_cancel_on_every_token_decode_step() {
+        let raw_mm = build_synthetic_gemma4_health_gguf_bytes(true);
+        let engine =
+            NativeGemma4Engine::from_gguf_bytes(raw_mm, 256, KvPrecision::RotatedQ4_0).unwrap();
+        let cap = assess_medgemma_e4b_capability(8_192, 5_120, true, MobileThermalLevel::Nominal);
+        let mut rt = MobileNeuralRuntime::new(PrivacyMode::SovereignDeviceOnly)
+            .with_health_engine(engine, Some(cap));
+
+        // 1. Text decode loop checks `cancel_token` on EVERY token step (`step == 2` trips cancel -> aborts at `completed_tokens == 2`, NOT 32!).
+        let text_cancel = Arc::new(AtomicBool::new(false));
+        let text_cancel_hook = Arc::clone(&text_cancel);
+        rt.set_active_op_cancel_token(Some(Arc::clone(&text_cancel)));
+        rt.set_health_decode_step_hook(Some(Arc::new(move |step| {
+            if step == 2 {
+                text_cancel_hook.store(true, Ordering::SeqCst);
+            }
+        })));
+        let err = rt
+            .run_medgemma_deterministic("Explain benign headache hydration tips.", 32, 42, true)
+            .expect_err("mid-decode cancellation must abort text generation");
+        match err {
+            NeuralError::Cancelled {
+                phase,
+                completed_tokens,
+            } => {
+                assert_eq!(phase, "decode");
+                assert_eq!(completed_tokens, 2);
+            }
+            other => panic!("expected NeuralError::Cancelled, got {other:?}"),
+        }
+
+        // 2. Multimodal decode loop checks `cancel_token` on EVERY token step (`step == 1` trips cancel -> aborts at `completed_tokens == 1`, NOT 32!).
+        let mm_cancel = Arc::new(AtomicBool::new(false));
+        let mm_cancel_hook = Arc::clone(&mm_cancel);
+        rt.set_active_op_cancel_token(Some(Arc::clone(&mm_cancel)));
+        rt.set_health_decode_step_hook(Some(Arc::new(move |step| {
+            if step == 1 {
+                mm_cancel_hook.store(true, Ordering::SeqCst);
+            }
+        })));
+        let mm_input = Gemma4MultimodalInput {
+            prompt_text: "Summarize attached skin photo.".to_string(),
+            image: Some(crate::engine::native_gemma4::Gemma4ImageInput {
+                max_soft_tokens: 70,
+                soft_token_embeddings: Some(vec![0.05f32; 70 * 64]),
+            }),
+            audio: None,
+        };
+        let mm_err = rt
+            .run_medgemma_multimodal(&mm_input, 32, 42, true)
+            .expect_err("mid-decode cancellation must abort multimodal generation");
+        match mm_err {
+            NeuralError::Cancelled {
+                phase,
+                completed_tokens,
+            } => {
+                assert_eq!(phase, "decode");
+                assert_eq!(completed_tokens, 1);
+            }
+            other => panic!("expected NeuralError::Cancelled, got {other:?}"),
+        }
+        rt.set_health_decode_step_hook(None);
+        rt.set_active_op_cancel_token(None);
+    }
+
+    pub(crate) fn build_synthetic_gemma4_health_gguf_bytes(with_fake_encoders: bool) -> Vec<u8> {
+        use crate::engine::gguf_loader::{TOKEN_TYPE_CONTROL, TOKEN_TYPE_NORMAL};
+        use crate::engine::gguf_preflight::GGUF_MAGIC;
+        use crate::engine::quant_kernels::quantize_q8_0_block;
+        use crate::engine::GgmlType;
+
+        fn write_str(out: &mut Vec<u8>, s: &str) {
+            out.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            out.extend_from_slice(s.as_bytes());
+        }
+        fn kv_u32(out: &mut Vec<u8>, k: &str, v: u32) {
+            write_str(out, k);
+            out.extend_from_slice(&4u32.to_le_bytes());
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        fn kv_f32(out: &mut Vec<u8>, k: &str, v: f32) {
+            write_str(out, k);
+            out.extend_from_slice(&6u32.to_le_bytes());
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        fn kv_bool(out: &mut Vec<u8>, k: &str, v: bool) {
+            write_str(out, k);
+            out.extend_from_slice(&7u32.to_le_bytes());
+            out.push(u8::from(v));
+        }
+        fn kv_bool_arr(out: &mut Vec<u8>, k: &str, vals: &[bool]) {
+            write_str(out, k);
+            out.extend_from_slice(&9u32.to_le_bytes());
+            out.extend_from_slice(&7u32.to_le_bytes());
+            out.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+            for &b in vals {
+                out.push(u8::from(b));
+            }
+        }
+        fn kv_str(out: &mut Vec<u8>, k: &str, v: &str) {
+            write_str(out, k);
+            out.extend_from_slice(&8u32.to_le_bytes());
+            write_str(out, v);
+        }
+        fn kv_str_arr(out: &mut Vec<u8>, k: &str, vals: &[String]) {
+            write_str(out, k);
+            out.extend_from_slice(&9u32.to_le_bytes());
+            out.extend_from_slice(&8u32.to_le_bytes());
+            out.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+            for s in vals {
+                write_str(out, s);
+            }
+        }
+        fn kv_i32_arr(out: &mut Vec<u8>, k: &str, vals: &[i32]) {
+            write_str(out, k);
+            out.extend_from_slice(&9u32.to_le_bytes());
+            out.extend_from_slice(&5u32.to_le_bytes());
+            out.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+            for &v in vals {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        fn kv_f32_arr(out: &mut Vec<u8>, k: &str, vals: &[f32]) {
+            write_str(out, k);
+            out.extend_from_slice(&9u32.to_le_bytes());
+            out.extend_from_slice(&6u32.to_le_bytes());
+            out.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+            for &v in vals {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        fn enc_f32(vals: &[f32]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(vals.len() * 4);
+            for &v in vals {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            out
+        }
+        fn det_q8(rows: usize, cols: usize, seed: usize, scale: f32) -> Vec<u8> {
+            let mut vals = Vec::with_capacity(rows * cols);
+            for i in 0..(rows * cols) {
+                let x = ((i
+                    .wrapping_mul(67)
+                    .wrapping_add(seed.wrapping_mul(131))
+                    .wrapping_add(17))
+                    % 251) as f32;
+                vals.push(((x / 125.0) - 1.0) * scale);
+            }
+            let mut out = Vec::with_capacity(rows * (cols / 32) * 34);
+            for chunk in vals.chunks_exact(32) {
+                let mut arr = [0.0f32; 32];
+                arr.copy_from_slice(chunk);
+                out.extend_from_slice(&quantize_q8_0_block(&arr));
+            }
+            out
+        }
+
+        const ALIGN: usize = 32;
+        let n_layers = 4usize;
+        let n_embd = 64usize;
+        let n_ff = 128usize;
+        let n_head = 4usize;
+        let n_head_kv = 2usize;
+        let head_dim_local = 32usize;
+        let head_dim_global = 64usize;
+        let rope_dim_local = 32usize;
+        let rope_dim_global = 16usize;
+        let vocab_size = 32usize;
+
+        let mut tokens = vec![
+            "<pad>".to_string(),
+            "<eos>".to_string(),
+            "<bos>".to_string(),
+            "<unk>".to_string(),
+            "<|turn>".to_string(),
+            "<turn|>".to_string(),
+            "<|think|>".to_string(),
+            "<|channel>".to_string(),
+            "<channel|>".to_string(),
+        ];
+        let mut token_types = vec![TOKEN_TYPE_CONTROL; tokens.len()];
+        for idx in tokens.len()..vocab_size {
+            let ch = (b'a' + ((idx - 9) as u8 % 26)) as char;
+            tokens.push(if idx == 9 {
+                format!("\u{2581}{ch}")
+            } else {
+                ch.to_string()
+            });
+            token_types.push(TOKEN_TYPE_NORMAL);
+        }
+        let scores = vec![0.0f32; vocab_size];
+
+        let mut kv_buf = Vec::new();
+        let mut kv_count = 0u64;
+        kv_str(&mut kv_buf, "general.architecture", "gemma4");
+        kv_count += 1;
+        kv_str(&mut kv_buf, "general.name", "micro-medgemma-2-e4b-test");
+        kv_count += 1;
+        kv_u32(&mut kv_buf, "gemma4.block_count", n_layers as u32);
+        kv_count += 1;
+        kv_u32(&mut kv_buf, "gemma4.context_length", 512);
+        kv_count += 1;
+        kv_u32(&mut kv_buf, "gemma4.embedding_length", n_embd as u32);
+        kv_count += 1;
+        kv_u32(&mut kv_buf, "gemma4.feed_forward_length", n_ff as u32);
+        kv_count += 1;
+        kv_u32(&mut kv_buf, "gemma4.attention.head_count", n_head as u32);
+        kv_count += 1;
+        kv_u32(
+            &mut kv_buf,
+            "gemma4.attention.head_count_kv",
+            n_head_kv as u32,
+        );
+        kv_count += 1;
+        kv_u32(
+            &mut kv_buf,
+            "gemma4.attention.key_length",
+            head_dim_global as u32,
+        );
+        kv_count += 1;
+        kv_u32(
+            &mut kv_buf,
+            "gemma4.attention.key_length_swa",
+            head_dim_local as u32,
+        );
+        kv_count += 1;
+        kv_u32(&mut kv_buf, "gemma4.attention.sliding_window", 4);
+        kv_count += 1;
+        kv_bool_arr(
+            &mut kv_buf,
+            "gemma4.attention.sliding_window_pattern",
+            &[true, false, true, false],
+        );
+        kv_count += 1;
+        kv_u32(&mut kv_buf, "gemma4.attention.shared_kv_layers", 2);
+        kv_count += 1;
+        kv_bool(&mut kv_buf, "gemma4.attention.k_eq_v", true);
+        kv_count += 1;
+        kv_u32(
+            &mut kv_buf,
+            "gemma4.rope.dimension_count",
+            rope_dim_global as u32,
+        );
+        kv_count += 1;
+        kv_u32(
+            &mut kv_buf,
+            "gemma4.rope.dimension_count_swa",
+            rope_dim_local as u32,
+        );
+        kv_count += 1;
+        kv_f32(&mut kv_buf, "gemma4.rope.freq_base", 1_000_000.0);
+        kv_count += 1;
+        kv_f32(&mut kv_buf, "gemma4.rope.freq_base_swa", 10_000.0);
+        kv_count += 1;
+        kv_f32(&mut kv_buf, "gemma4.attention.layer_norm_rms_epsilon", 1e-6);
+        kv_count += 1;
+        kv_str(&mut kv_buf, "tokenizer.ggml.model", "llama");
+        kv_count += 1;
+        kv_str_arr(&mut kv_buf, "tokenizer.ggml.tokens", &tokens);
+        kv_count += 1;
+        kv_i32_arr(&mut kv_buf, "tokenizer.ggml.token_type", &token_types);
+        kv_count += 1;
+        kv_f32_arr(&mut kv_buf, "tokenizer.ggml.scores", &scores);
+        kv_count += 1;
+        kv_u32(&mut kv_buf, "tokenizer.ggml.bos_token_id", 2);
+        kv_count += 1;
+        kv_u32(&mut kv_buf, "tokenizer.ggml.eos_token_id", 1);
+        kv_count += 1;
+        kv_bool(&mut kv_buf, "tokenizer.ggml.add_bos_token", true);
+        kv_count += 1;
+
+        // Build antipodal non-EOS rows on `token_embd.weight` while zeroing control rows `0..9`
+        // (`<eos>=1`, `<turn|>=5`) so greedy decode is mathematically guaranteed never to hit early EOS!
+        let mut embd_vals = vec![0.0f32; vocab_size * n_embd];
+        for pair_idx in 0..11usize {
+            let pos_row = 9 + 2 * pair_idx;
+            let neg_row = pos_row + 1;
+            for col in 0..n_embd {
+                let v = if col % 11 == pair_idx {
+                    0.45f32
+                } else {
+                    0.05f32
+                };
+                embd_vals[pos_row * n_embd + col] = v;
+                embd_vals[neg_row * n_embd + col] = -v;
+            }
+        }
+        let mut embd_q8 = Vec::with_capacity(vocab_size * (n_embd / 32) * 34);
+        for chunk in embd_vals.chunks_exact(32) {
+            let mut arr = [0.0f32; 32];
+            arr.copy_from_slice(chunk);
+            embd_q8.extend_from_slice(&quantize_q8_0_block(&arr));
+        }
+
+        let mut tensors: Vec<(String, Vec<u64>, GgmlType, Vec<u8>)> = Vec::new();
+        tensors.push((
+            "token_embd.weight".to_string(),
+            vec![n_embd as u64, vocab_size as u64],
+            GgmlType::Q8_0,
+            embd_q8,
+        ));
+        tensors.push((
+            "output_norm.weight".to_string(),
+            vec![n_embd as u64],
+            GgmlType::F32,
+            enc_f32(&vec![1.0f32; n_embd]),
+        ));
+        if with_fake_encoders {
+            tensors.push((
+                "v.patch_embd.weight".to_string(),
+                vec![32, 32],
+                GgmlType::Q8_0,
+                det_q8(32, 32, 91, 0.1),
+            ));
+            tensors.push((
+                "a.conv1.weight".to_string(),
+                vec![32, 32],
+                GgmlType::Q8_0,
+                det_q8(32, 32, 92, 0.1),
+            ));
+        }
+
+        for l in 0..n_layers {
+            let is_global = (l + 1).is_multiple_of(2);
+            let hd = if is_global {
+                head_dim_global
+            } else {
+                head_dim_local
+            };
+            let s = (l + 1) * 23;
+            tensors.push((
+                format!("blk.{l}.attn_norm.weight"),
+                vec![n_embd as u64],
+                GgmlType::F32,
+                enc_f32(&vec![1.0f32; n_embd]),
+            ));
+            tensors.push((
+                format!("blk.{l}.attn_q.weight"),
+                vec![n_embd as u64, (n_head * hd) as u64],
+                GgmlType::Q8_0,
+                det_q8(n_head * hd, n_embd, s + 1, 0.2),
+            ));
+            tensors.push((
+                format!("blk.{l}.attn_q_norm.weight"),
+                vec![hd as u64],
+                GgmlType::F32,
+                enc_f32(&vec![1.0f32; hd]),
+            ));
+            if l < 2 {
+                tensors.push((
+                    format!("blk.{l}.attn_k.weight"),
+                    vec![n_embd as u64, (n_head_kv * hd) as u64],
+                    GgmlType::Q8_0,
+                    det_q8(n_head_kv * hd, n_embd, s + 2, 0.2),
+                ));
+                if !is_global {
+                    tensors.push((
+                        format!("blk.{l}.attn_v.weight"),
+                        vec![n_embd as u64, (n_head_kv * hd) as u64],
+                        GgmlType::Q8_0,
+                        det_q8(n_head_kv * hd, n_embd, s + 3, 0.2),
+                    ));
+                }
+                tensors.push((
+                    format!("blk.{l}.attn_k_norm.weight"),
+                    vec![hd as u64],
+                    GgmlType::F32,
+                    enc_f32(&vec![1.0f32; hd]),
+                ));
+            }
+            tensors.push((
+                format!("blk.{l}.attn_output.weight"),
+                vec![(n_head * hd) as u64, n_embd as u64],
+                GgmlType::Q8_0,
+                det_q8(n_embd, n_head * hd, s + 4, 0.2),
+            ));
+            tensors.push((
+                format!("blk.{l}.post_attention_norm.weight"),
+                vec![n_embd as u64],
+                GgmlType::F32,
+                enc_f32(&vec![0.95f32; n_embd]),
+            ));
+            tensors.push((
+                format!("blk.{l}.ffn_norm.weight"),
+                vec![n_embd as u64],
+                GgmlType::F32,
+                enc_f32(&vec![1.0f32; n_embd]),
+            ));
+            tensors.push((
+                format!("blk.{l}.ffn_gate.weight"),
+                vec![n_embd as u64, n_ff as u64],
+                GgmlType::Q8_0,
+                det_q8(n_ff, n_embd, s + 5, 0.15),
+            ));
+            tensors.push((
+                format!("blk.{l}.ffn_up.weight"),
+                vec![n_embd as u64, n_ff as u64],
+                GgmlType::Q8_0,
+                det_q8(n_ff, n_embd, s + 6, 0.15),
+            ));
+            tensors.push((
+                format!("blk.{l}.ffn_down.weight"),
+                vec![n_ff as u64, n_embd as u64],
+                GgmlType::Q8_0,
+                det_q8(n_embd, n_ff, s + 7, 0.15),
+            ));
+            tensors.push((
+                format!("blk.{l}.post_ffw_norm.weight"),
+                vec![n_embd as u64],
+                GgmlType::F32,
+                enc_f32(&vec![0.95f32; n_embd]),
+            ));
+        }
+
+        let mut offsets = Vec::with_capacity(tensors.len());
+        let mut cursor = 0usize;
+        for (_, _, _, data) in &tensors {
+            let aligned = cursor.div_ceil(ALIGN) * ALIGN;
+            offsets.push(aligned);
+            cursor = aligned + data.len();
+        }
+
+        let mut out = Vec::new();
+        out.extend_from_slice(&GGUF_MAGIC);
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        out.extend_from_slice(&kv_count.to_le_bytes());
+        out.extend_from_slice(&kv_buf);
+        for ((name, dims, qtype, _), &off) in tensors.iter().zip(offsets.iter()) {
+            write_str(&mut out, name);
+            out.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for &d in dims {
+                out.extend_from_slice(&d.to_le_bytes());
+            }
+            out.extend_from_slice(&qtype.id().to_le_bytes());
+            out.extend_from_slice(&(off as u64).to_le_bytes());
+        }
+        let data_start = out.len().div_ceil(ALIGN) * ALIGN;
+        out.resize(data_start, 0);
+        for ((_, _, _, data), &off) in tensors.iter().zip(offsets.iter()) {
+            let target = data_start + off;
+            if out.len() < target {
+                out.resize(target, 0);
+            }
+            out.extend_from_slice(data);
+        }
+        out
     }
 }

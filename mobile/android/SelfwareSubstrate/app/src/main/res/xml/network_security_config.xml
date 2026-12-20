@@ -5,12 +5,16 @@
             <certificates src="system" />
         </trust-anchors>
     </base-config>
-    <!-- AN-1: Permit cleartext HTTP strictly on local on-device loopback and Android emulator host loopback (10.0.2.2).
-         All remote and RFC-1918 LAN pairing endpoints require https:// TLS. -->
+    <!-- M4 / AN-1 Transport Contract:
+         1. Permit cleartext http:// STRICTLY on local on-device loopback (127.0.0.1, localhost, ::1).
+         2. Android Emulator host testing must either tunnel via `adb reverse tcp:8787 tcp:8787` to
+            on-device `http://127.0.0.1:8787` or pair over `https://10.0.2.2:8443` with QR-pinned TLS.
+         3. All RFC-1918 LAN and remote desktop pairing endpoints require `https://` TLS verified against
+            the desktop `tokio-rustls` `PinnedLanTlsIdentity` certificate/SPKI SHA-256 pin via
+            `PinnedTlsSocketFactory` (cleartext LAN `http://` is blocked fail-closed). -->
     <domain-config cleartextTrafficPermitted="true">
         <domain includeSubdomains="false">127.0.0.1</domain>
         <domain includeSubdomains="false">localhost</domain>
         <domain includeSubdomains="false">::1</domain>
-        <domain includeSubdomains="false">10.0.2.2</domain>
     </domain-config>
 </network-security-config>

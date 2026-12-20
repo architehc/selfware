@@ -13,8 +13,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use selfware_mobile::ed25519_mesh::{
+    build_hardware_biometric_attestation_transcript, hex_encode, p256_encode_der_signature,
+    p256_public_key_uncompressed, p256_sign_sha256_rfc6979,
+};
 use selfware_mobile::ffi::{
-    sw_mobile_build_or_edit_micro_app, sw_mobile_confirm_export_encrypted_backup_json,
+    seed_trusted_p256_attestation_root_for_vault, sw_mobile_build_or_edit_micro_app,
+    sw_mobile_confirm_biometric_intent_json, sw_mobile_confirm_export_encrypted_backup_json,
     sw_mobile_destroy, sw_mobile_dispatch_action, sw_mobile_free_string,
     sw_mobile_get_micro_app_json, sw_mobile_init, sw_mobile_list_micro_apps_json,
     sw_mobile_local_triggers_json, sw_mobile_peripherals_audit_json,
@@ -33,6 +38,7 @@ use selfware_mobile::peripherals::{
     BLE_UUID_BATTERY_SERVICE, BLE_UUID_HEALTH_THERMOMETER_SERVICE, BLE_UUID_HEART_RATE_SERVICE,
     BLE_UUID_WEIGHT_SCALE_SERVICE,
 };
+use selfware_mobile::pq_identity::BiometricApprovalProof;
 use selfware_mobile::{
     clamp_radial_ring_angles, clamp_radial_ring_positions, decode_ble_battery_2a19,
     decode_ble_health_thermometer_2a1c, decode_ble_heart_rate_2a37, decode_ble_weight_2a9d,
@@ -1163,10 +1169,13 @@ fn t2_f10_04_synthesize_micro_app_resilient_to_empty_and_adversarial_prompts() {
 /// safe rollback handling on an empty encrypted vault.
 #[test]
 fn t2_f10_05_deterministic_routing_and_empty_vault_rollback_safety() {
-    // 1. Ambiguous / empty utterances route deterministically without panic.
+    // 1. Ambiguous / empty utterances route deterministically to abstain-clarification without panic.
     for utterance in ["", "   ", "hmm", "something nice"] {
         let routed = route_voice_intent_deterministic(utterance, &[]);
-        assert_eq!(routed.routed_by, "deterministic-local-router");
+        assert_eq!(
+            routed.routed_by,
+            "deterministic-local-router:abstain-clarification"
+        );
         assert!(routed.confidence > 0.0);
     }
 
@@ -6138,20 +6147,26 @@ fn t4_08_m4_binary_header_symbol_parity_and_r4_clean_cargo_manifests() {
         }
     }
 
-    // R4: Root Cargo.toml must remain untouched, and crates/selfware-mobile/Cargo.toml
-    // must strictly stay within the lean pure-Rust allowlist (including only the audited
-    // NIST FIPS 203 `ml-kem` and FIPS 204 `ml-dsa` PQ crates, zero desktop/HTTP/OpenSSL bloat).
-    let git_diff_root = std::process::Command::new("git")
+    // R4: crates/selfware-mobile/Cargo.toml must remain untouched and strictly within the lean
+    // pure-Rust allowlist (including only the audited NIST FIPS 203 `ml-kem` and FIPS 204
+    // `ml-dsa` PQ crates, zero desktop/HTTP/TLS/OpenSSL bloat — root Cargo.toml may carry
+    // desktop-only `tokio-rustls` for M4/MC1 pinned-HTTPS pairing, never `selfware-mobile`).
+    let git_diff_mobile_manifest = std::process::Command::new("git")
         .arg("-C")
         .arg(&root)
-        .args(["diff", "--name-only", "--", "Cargo.toml"])
+        .args([
+            "diff",
+            "--name-only",
+            "--",
+            "crates/selfware-mobile/Cargo.toml",
+        ])
         .output()
-        .expect("run git diff on root Cargo.toml");
-    assert!(git_diff_root.status.success(), "git diff failed");
-    let changed_root = String::from_utf8_lossy(&git_diff_root.stdout);
+        .expect("run git diff on crates/selfware-mobile/Cargo.toml");
+    assert!(git_diff_mobile_manifest.status.success(), "git diff failed");
+    let changed_mobile_manifest = String::from_utf8_lossy(&git_diff_mobile_manifest.stdout);
     assert!(
-        changed_root.trim().is_empty(),
-        "R4 violation: root Cargo.toml modified:\n{changed_root}"
+        changed_mobile_manifest.trim().is_empty(),
+        "R4 violation: crates/selfware-mobile/Cargo.toml modified:\n{changed_mobile_manifest}"
     );
 
     let mobile_cargo = fs::read_to_string(
@@ -6314,10 +6329,60 @@ fn t4_v45_device_probe_v2_frontier_tools_and_pq_shamir_ffi() {
     let tmp = TempSandbox::new("t4_v45_ffi");
     let vault_c = CString::new(tmp.path().to_str().unwrap()).unwrap();
     let key = [0x5Au8; 32];
+    let root_sk = [0x33u8; 32];
+    let root_pk = p256_public_key_uncompressed(&root_sk).expect("p256 root pubkey");
+    let root_pk_hex = hex_encode(&root_pk);
+    let bio_sk = [0x44u8; 32];
+    let bio_pk = p256_public_key_uncompressed(&bio_sk).expect("p256 biometric pubkey");
+    let bio_pk_hex = hex_encode(&bio_pk);
+    {
+        let seed_vault =
+            EncryptedVault::open_with_zeroizing_key(tmp.path(), key.into()).expect("open vault");
+        seed_trusted_p256_attestation_root_for_vault(&seed_vault, &root_pk_hex)
+            .expect("seed trusted P-256 attestation root");
+    }
 
     // SAFETY: Valid vault directory path, 32-byte key, and privacy mode 0.
     let handle = unsafe { sw_mobile_init(vault_c.as_ptr(), key.as_ptr(), key.len(), 0) };
     assert!(!handle.is_null(), "sw_mobile_init must succeed");
+
+    // Enroll hardware-attested P-256 biometric key for P0 #3 sensitive export/Shamir/backup ceremonies.
+    let attest_tx =
+        build_hardware_biometric_attestation_transcript("e2e-se-host", "ios", &bio_pk_hex, true);
+    let attest_sig = p256_encode_der_signature(
+        &p256_sign_sha256_rfc6979(&root_sk, attest_tx.as_bytes()).expect("sign attestation"),
+    );
+    let enroll_cmd_c = CString::new("enroll_hardware_biometric").unwrap();
+    let enroll_payload_c = CString::new(
+        json!({
+            "device_id": "e2e-se-host",
+            "platform": "ios",
+            "hardware_attestation": {
+                "algorithm": "p256_ecdsa_sha256",
+                "biometric_pubkey_hex": bio_pk_hex,
+                "attestation_root_pubkey_hex": root_pk_hex,
+                "attestation_cert_signature_hex": hex_encode(&attest_sig),
+                "key_provenance": "secure_enclave",
+                "hardware_backed": true,
+                "attestation_format": "p256_root_transcript_v1"
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let enrolled_ok = take_ffi_json(
+        // SAFETY: Valid handle and NUL-terminated JSON CStrings.
+        unsafe {
+            sw_mobile_confirm_biometric_intent_json(
+                handle,
+                enroll_cmd_c.as_ptr(),
+                ptr::null(),
+                enroll_payload_c.as_ptr(),
+            )
+        },
+    );
+    assert_eq!(enrolled_ok["ok"], true, "enroll failed: {enrolled_ok}");
+    assert_eq!(enrolled_ok["enrolled"], true);
 
     // 1. Canonical selfware-device-probe-v2 receipt via C-FFI.
     let host_probe_in = CString::new(
@@ -6498,11 +6563,52 @@ fn t4_v45_device_probe_v2_frontier_tools_and_pq_shamir_ffi() {
         .unwrap_or("")
         .starts_with("did:swpq1:"));
 
+    // Unauthenticated Shamir split must fail closed and issue a core challenge (`P0 #3`).
+    let shamir_gate = take_ffi_json(
+        // SAFETY: Valid handle.
+        unsafe { sw_mobile_pq_split_shamir_json(handle, 2, 3) },
+    );
+    assert_eq!(shamir_gate["ok"], false, "{shamir_gate}");
+    assert_eq!(shamir_gate["error_code"], "biometric_receipt_required");
+    assert!(shamir_gate.get("kit").is_none());
+    let sh_nonce = shamir_gate["challenge_nonce"].as_str().unwrap();
+    let sh_sha = shamir_gate["payload_sha256"].as_str().unwrap();
+    let sh_now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let sh_proof = BiometricApprovalProof::sign_with_p256(
+        &bio_sk,
+        "pq_split_shamir",
+        sh_nonce,
+        sh_sha,
+        sh_now_ms,
+        "secure_enclave",
+    )
+    .expect("sign Shamir biometric proof");
+    let sh_nonce_c = CString::new(sh_nonce).unwrap();
+    let sh_proof_c = CString::new(serde_json::to_string(&sh_proof).unwrap()).unwrap();
+    let sh_confirm = take_ffi_json(
+        // SAFETY: Valid handle and CStrings.
+        unsafe {
+            sw_mobile_confirm_biometric_intent_json(
+                handle,
+                sh_nonce_c.as_ptr(),
+                ptr::null(),
+                sh_proof_c.as_ptr(),
+            )
+        },
+    );
+    assert_eq!(
+        sh_confirm["ok"], true,
+        "Shamir confirm failed: {sh_confirm}"
+    );
+
     let shamir_kit = take_ffi_json(
         // SAFETY: Valid handle.
         unsafe { sw_mobile_pq_split_shamir_json(handle, 2, 3) },
     );
-    assert_eq!(shamir_kit["ok"], true);
+    assert_eq!(shamir_kit["ok"], true, "{shamir_kit}");
     let shares: Vec<String> = shamir_kit["kit"]["shares_bech32m"]
         .as_array()
         .unwrap()
@@ -6561,23 +6667,31 @@ fn t4_v45_device_probe_v2_frontier_tools_and_pq_shamir_ffi() {
     );
 
     // 7. Biometric-confirmed PQ-wrapped `swbk1` offline backup sealing (`0 B` egress).
-    let now_unix = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-    let nonce = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4";
-    let vault =
-        EncryptedVault::open_with_zeroizing_key(tmp.path(), key.into()).expect("open vault");
-    let preview = selfware_mobile::vault_backup::prepare_export_backup_preview_with_destination(
-        &vault,
-        selfware_mobile::vault_backup::BackupScope::All,
-        None,
-        true,
-        selfware_mobile::vault_backup::BackupDestination::LocalVaultExports,
-        now_unix,
-        nonce,
+    let bk_req_base = CString::new(
+        json!({
+            "scope": "all",
+            "include_preferences": true,
+            "destination": "local_vault_exports",
+            "archive_id": "swbk_e2e_test"
+        })
+        .to_string(),
     )
-    .expect("prepare backup preview");
+    .unwrap();
+    let empty_proof_c = CString::new("{}").unwrap();
+    let bk_challenge = take_ffi_json(unsafe {
+        sw_mobile_confirm_export_encrypted_backup_json(
+            handle,
+            bk_req_base.as_ptr(),
+            empty_proof_c.as_ptr(),
+        )
+    });
+    assert_eq!(bk_challenge["ok"], false, "{bk_challenge}");
+    assert_eq!(bk_challenge["error_code"], "biometric_receipt_required");
+    let bkp_nonce = bk_challenge["confirmation_nonce"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let bkp_sha = bk_challenge["intent_sha256"].as_str().unwrap().to_string();
 
     let bk_req = CString::new(
         json!({
@@ -6585,22 +6699,48 @@ fn t4_v45_device_probe_v2_frontier_tools_and_pq_shamir_ffi() {
             "include_preferences": true,
             "destination": "local_vault_exports",
             "archive_id": "swbk_e2e_test",
-            "confirmation_nonce": nonce
+            "confirmation_nonce": bkp_nonce
         })
         .to_string(),
     )
     .unwrap();
-    let bk_proof = CString::new(
+    let now_unix_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+
+    // Forged non-P256 attestation payload must fail closed without burning the challenge.
+    let forged_bk_proof = CString::new(
         json!({
-            "challenge_nonce": nonce,
-            "intent_sha256": preview.intent_sha256,
+            "challenge_nonce": bkp_nonce,
+            "intent_sha256": bkp_sha,
             "hsm_posture": "secure_enclave",
             "attestation_payload": "deadbeefcafe0123456789abcdef0123",
-            "verified_at_unix": now_unix
+            "verified_at_unix": now_unix_ms
         })
         .to_string(),
     )
     .unwrap();
+    let forged_bk_res = take_ffi_json(unsafe {
+        sw_mobile_confirm_export_encrypted_backup_json(
+            handle,
+            bk_req.as_ptr(),
+            forged_bk_proof.as_ptr(),
+        )
+    });
+    assert_eq!(forged_bk_res["ok"], false, "{forged_bk_res}");
+    assert_eq!(forged_bk_res["error_code"], "biometric_signature_invalid");
+
+    let signed_bk_proof = BiometricApprovalProof::sign_with_p256(
+        &bio_sk,
+        "export_encrypted_backup",
+        &bkp_nonce,
+        &bkp_sha,
+        now_unix_ms,
+        "secure_enclave",
+    )
+    .expect("sign backup export biometric proof");
+    let bk_proof = CString::new(serde_json::to_string(&signed_bk_proof).unwrap()).unwrap();
     let bk_res = take_ffi_json(unsafe {
         sw_mobile_confirm_export_encrypted_backup_json(handle, bk_req.as_ptr(), bk_proof.as_ptr())
     });

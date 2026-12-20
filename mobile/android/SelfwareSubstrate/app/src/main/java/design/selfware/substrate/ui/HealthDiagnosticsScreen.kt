@@ -170,7 +170,8 @@ fun HealthDiagnosticsScreen(
     var snapshotPayload by remember(sessionKey) { mutableStateOf("") }
     var latestExport by remember(sessionKey) { mutableStateOf<HealthSnapshotExportResult?>(null) }
     var latestRestore by remember(sessionKey) { mutableStateOf<HealthSnapshotRestoreResult?>(null) }
-    var uidTxBytes by remember(sessionKey) { mutableLongStateOf(TrafficStats.getUidTxBytes(uid)) }
+    val baselineUidTxBytes = remember(sessionKey) { TrafficStats.getUidTxBytes(uid) }
+    var uidTxBytes by remember(sessionKey) { mutableLongStateOf(baselineUidTxBytes) }
     var calcExpanded by remember(sessionKey) { mutableStateOf(false) }
     var pedWeightKg by remember(sessionKey) { mutableStateOf("14.0") }
     var pedAgeMonths by remember(sessionKey) { mutableStateOf("36") }
@@ -375,7 +376,23 @@ fun HealthDiagnosticsScreen(
                     // 1. Live 0 B Egress + Honest Inference Mode + RAM Capability Banner
                     HealthCard {
                         val cap = capability
-                        val egressOk = (cap?.egressCloudBytes ?: 0L) == 0L && (uidTxBytes <= 0L)
+                        val sessionUidTxDelta = if (uidTxBytes >= 0L && baselineUidTxBytes >= 0L) {
+                            (uidTxBytes - baselineUidTxBytes).coerceAtLeast(0L)
+                        } else {
+                            -1L
+                        }
+                        val egressMeasured = cap != null && sessionUidTxDelta >= 0L
+                        val egressViolated = (cap?.egressCloudBytes ?: 0L) > 0L || sessionUidTxDelta > 0L
+                        val egressBadgeLabel = when {
+                            egressViolated -> "CLOUD EGRESS DETECTED"
+                            egressMeasured -> "MEASURED 0 B CLOUD"
+                            else -> "EGRESS UNMEASURED"
+                        }
+                        val egressBadgeLevel = when {
+                            egressViolated -> HonestStatusLevel.BLOCKED
+                            egressMeasured -> HonestStatusLevel.VERIFIED
+                            else -> HonestStatusLevel.INFO
+                        }
                         val modeLabel = when (cap?.inferenceMode ?: HealthInferenceMode.DETERMINISTIC_FALLBACK) {
                             HealthInferenceMode.NEURAL_LIVE -> "NEURAL LIVE"
                             HealthInferenceMode.DETERMINISTIC_FALLBACK -> "DETERMINISTIC FALLBACK"
@@ -391,8 +408,8 @@ fun HealthDiagnosticsScreen(
                             verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             HonestStatusBadge(
-                                label = "0 B CLOUD EGRESS",
-                                level = if (egressOk) HonestStatusLevel.VERIFIED else HonestStatusLevel.BLOCKED,
+                                label = egressBadgeLabel,
+                                level = egressBadgeLevel,
                                 modifier = Modifier.testTag("health_zero_egress_badge")
                             )
                             HonestStatusBadge(
@@ -656,7 +673,7 @@ fun HealthDiagnosticsScreen(
                     // 4. Prompt & Supplied-Only Multimodal Attachments
                     HealthCard {
                         Text(
-                            text = "3. SYMPTOMS, LABS OR QUESTION (0 B CLOUD)",
+                            text = "3. SYMPTOMS, LABS OR QUESTION (LOCAL VAULT)",
                             fontFamily = FontFamily.Monospace,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.SemiBold,
@@ -837,7 +854,7 @@ fun HealthDiagnosticsScreen(
                                 .fillMaxWidth()
                                 .testTag("health_submit_button")
                         ) {
-                            Text("Run Private Assessment (0 B Cloud)")
+                            Text("Run Local Private Assessment")
                         }
                     }
 
@@ -1634,64 +1651,18 @@ fun HealthDiagnosticsScreen(
                         errorMessage = null
                         isBusy = true
                         scope.launch {
-                            var biometricOk = true
-                            val requireBiometric = biometricGate != null
-                            if (biometricGate != null) {
-                                val challengeBytes = ByteArray(16).also { SecureRandom().nextBytes(it) }
-                                val challengeHex = challengeBytes.joinToString("") { "%02x".format(it) }
-                                val authResult = runCatching {
-                                    biometricGate.authenticate(
-                                        nonce = challengeHex,
-                                        intentSummary = "whole_vault_cryptographic_wipe",
-                                        title = "Confirm Cryptographic Vault Wipe",
-                                        subtitle = "Permanent erasure of encrypted vault records and StrongBox/Keystore keys"
-                                    )
-                                }.getOrElse { err ->
-                                    BiometricGateResult.Failed(
-                                        err.message ?: "Class 3 biometric authentication failed."
-                                    )
-                                }
-                                if (authResult !is BiometricGateResult.Approved) {
-                                    biometricOk = false
-                                    val failureDetail = when (authResult) {
-                                        is BiometricGateResult.Cancelled -> authResult.reason
-                                        is BiometricGateResult.Failed -> authResult.message
-                                        is BiometricGateResult.Approved -> ""
-                                    }.ifBlank { "Class 3 Biometric Authentication Required" }
-                                    val blockedResult = HealthWipeResult(
-                                        ok = false,
-                                        filesWiped = 0,
-                                        keyZeroized = false,
-                                        kvZeroized = false,
-                                        requiresPlatformKeyDelete = true,
-                                        offlinePqKeyNotice = "Vault untouched: Class 3 biometric authentication was not completed.",
-                                        egressCloudBytes = 0L,
-                                        platformKeyDeleted = false,
-                                        keystoreVerifiedEmpty = false,
-                                        residualArtifacts = -1,
-                                        failedSubsystems = listOf(failureDetail),
-                                        biometricVerified = false,
-                                        error = "Wipe Blocked: $failureDetail"
-                                    )
-                                    isBusy = false
-                                    latestWipe = blockedResult
-                                    errorMessage = blockedResult.failureBannerTitle
-                                    return@launch
-                                }
-                            }
-
-                            val wipeRes = withContext(Dispatchers.IO) {
-                                runCatching {
-                                    activeClient.wipeAllHealthRecords(
-                                        biometricVerified = biometricOk,
-                                        requireBiometricVerification = requireBiometric
-                                    )
-                                }
-                            }
+                            val wipeRes = executeFailClosedHealthVaultWipe(
+                                activeClient = activeClient,
+                                biometricGate = biometricGate
+                            )
                             isBusy = false
                             refreshUidTx()
                             wipeRes.onSuccess { w ->
                                 latestWipe = w
+                                if (!w.biometricVerified && !w.ok) {
+                                    errorMessage = w.failureBannerTitle
+                                    return@onSuccess
+                                }
                                 val wipeVerifiedComplete =
                                     w.ok && w.keystoreVerifiedEmpty && w.residualArtifacts == 0 && w.isCompleteVerifiedErasure
                                 if (w.keyZeroized || wipeVerifiedComplete) {
@@ -2021,6 +1992,108 @@ internal object PediatricFeverInputValidator {
             )
         }
         return Result.success(weight to ageMonths)
+    }
+}
+
+/**
+ * Fail-closed caller gate for [SelfwareSubstrateClient.wipeAllHealthRecords] (`M8`).
+ *
+ * `requireBiometricVerification` is ALWAYS `true`: a `null` [biometricGate], unavailable hardware sensor,
+ * user cancellation, or failed `BiometricPrompt` refuses the wipe fail-closed without touching the vault.
+ */
+internal suspend fun executeFailClosedHealthVaultWipe(
+    activeClient: SelfwareSubstrateClient?,
+    biometricGate: BiometricGateAuthenticating?
+): Result<HealthWipeResult> {
+    if (biometricGate == null) {
+        val failureDetail = "Class 3 Biometric Authentication Required (hardware biometric gate unavailable)"
+        return Result.success(
+            HealthWipeResult(
+                ok = false,
+                filesWiped = 0,
+                keyZeroized = false,
+                kvZeroized = false,
+                requiresPlatformKeyDelete = true,
+                offlinePqKeyNotice = "Vault untouched: null biometric gate refused unauthenticated wipe (M8 fail-closed).",
+                egressCloudBytes = 0L,
+                platformKeyDeleted = false,
+                keystoreVerifiedEmpty = false,
+                residualArtifacts = -1,
+                failedSubsystems = listOf(failureDetail),
+                biometricVerified = false,
+                error = "Wipe Blocked: $failureDetail"
+            )
+        )
+    }
+
+    val challengeBytes = ByteArray(16).also { SecureRandom().nextBytes(it) }
+    val challengeHex = challengeBytes.joinToString("") { "%02x".format(it) }
+    val authResult = runCatching {
+        biometricGate.authenticate(
+            nonce = challengeHex,
+            intentSummary = "whole_vault_cryptographic_wipe",
+            title = "Confirm Cryptographic Vault Wipe",
+            subtitle = "Permanent erasure of encrypted vault records and StrongBox/Keystore keys"
+        )
+    }.getOrElse { err ->
+        BiometricGateResult.Failed(
+            err.message ?: "Class 3 biometric authentication failed."
+        )
+    }
+
+    if (authResult !is BiometricGateResult.Approved) {
+        val failureDetail = when (authResult) {
+            is BiometricGateResult.Cancelled -> authResult.reason
+            is BiometricGateResult.Failed -> authResult.message
+            is BiometricGateResult.Approved -> ""
+        }.ifBlank { "Class 3 Biometric Authentication Required" }
+        return Result.success(
+            HealthWipeResult(
+                ok = false,
+                filesWiped = 0,
+                keyZeroized = false,
+                kvZeroized = false,
+                requiresPlatformKeyDelete = true,
+                offlinePqKeyNotice = "Vault untouched: Class 3 biometric authentication was not completed.",
+                egressCloudBytes = 0L,
+                platformKeyDeleted = false,
+                keystoreVerifiedEmpty = false,
+                residualArtifacts = -1,
+                failedSubsystems = listOf(failureDetail),
+                biometricVerified = false,
+                error = "Wipe Blocked: $failureDetail"
+            )
+        )
+    }
+
+    if (activeClient == null) {
+        val failureDetail = "Active substrate client unavailable"
+        return Result.success(
+            HealthWipeResult(
+                ok = false,
+                filesWiped = 0,
+                keyZeroized = false,
+                kvZeroized = false,
+                requiresPlatformKeyDelete = true,
+                offlinePqKeyNotice = "Vault untouched: no active substrate client bound.",
+                egressCloudBytes = 0L,
+                platformKeyDeleted = false,
+                keystoreVerifiedEmpty = false,
+                residualArtifacts = -1,
+                failedSubsystems = listOf(failureDetail),
+                biometricVerified = false,
+                error = "Wipe Blocked: $failureDetail"
+            )
+        )
+    }
+
+    return withContext(Dispatchers.IO) {
+        runCatching {
+            activeClient.wipeAllHealthRecords(
+                biometricVerified = true,
+                requireBiometricVerification = true
+            )
+        }
     }
 }
 

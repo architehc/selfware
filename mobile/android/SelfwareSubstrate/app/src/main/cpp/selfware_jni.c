@@ -2683,6 +2683,124 @@ Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeSmartCoachUndoJson(
     return take_rust_json_to_jstring(env, raw);
 }
 
+/* Checked, clamped JSON buffer formatting helpers (`P1/P2 #5`):
+ * - Never advance `*used` when `vsnprintf` returns `n < 0`, restoring `buf[prev_used] = '\0'`.
+ * - Detect truncation (`n < 0 || (size_t)n >= rem`) and flag `*truncated = true` so JNI JSON
+ *   producers fail closed with valid static JSON instead of silently truncating mid-object.
+ */
+static bool append_snprintf_checked(
+    char *buf,
+    size_t cap,
+    size_t *used,
+    bool *truncated,
+    const char *fmt,
+    ...
+) __attribute__((format(printf, 5, 6)));
+
+static bool append_snprintf_checked(
+    char *buf,
+    size_t cap,
+    size_t *used,
+    bool *truncated,
+    const char *fmt,
+    ...
+) {
+    if (buf == NULL || cap == 0u || used == NULL || fmt == NULL) {
+        if (truncated != NULL) {
+            *truncated = true;
+        }
+        return false;
+    }
+    if (*used >= cap) {
+        buf[cap - 1u] = '\0';
+        *used = cap - 1u;
+        if (truncated != NULL) {
+            *truncated = true;
+        }
+        return false;
+    }
+    size_t prev_used = *used;
+    size_t rem = cap - prev_used;
+    if (rem <= 1u) {
+        buf[prev_used] = '\0';
+        if (truncated != NULL) {
+            *truncated = true;
+        }
+        return false;
+    }
+    va_list args;
+    va_start(args, fmt);
+    int n = vsnprintf(buf + prev_used, rem, fmt, args);
+    va_end(args);
+    if (n < 0) {
+        buf[prev_used] = '\0';
+        if (truncated != NULL) {
+            *truncated = true;
+        }
+        return false;
+    }
+    if ((size_t)n >= rem) {
+        *used = cap - 1u;
+        buf[cap - 1u] = '\0';
+        if (truncated != NULL) {
+            *truncated = true;
+        }
+        return false;
+    }
+    *used = prev_used + (size_t)n;
+    buf[*used] = '\0';
+    return true;
+}
+
+static bool append_json_escaped_checked(
+    char *buf,
+    size_t cap,
+    size_t *pos,
+    bool *truncated,
+    const char *s
+) {
+    if (buf == NULL || cap == 0u || pos == NULL) {
+        if (truncated != NULL) {
+            *truncated = true;
+        }
+        return false;
+    }
+    if (*pos >= cap) {
+        buf[cap - 1u] = '\0';
+        *pos = cap - 1u;
+        if (truncated != NULL) {
+            *truncated = true;
+        }
+        return false;
+    }
+    if (s == NULL) {
+        buf[*pos] = '\0';
+        return true;
+    }
+    const unsigned char *p = (const unsigned char *)s;
+    while (*p != '\0') {
+        size_t need = (*p == '"' || *p == '\\') ? 2u : 1u;
+        if (*pos + need >= cap) {
+            buf[*pos] = '\0';
+            if (truncated != NULL) {
+                *truncated = true;
+            }
+            return false;
+        }
+        if (*p == '"' || *p == '\\') {
+            buf[(*pos)++] = '\\';
+            buf[(*pos)++] = (char)*p;
+        } else if (*p >= 0x20u && *p < 0x7fu) {
+            buf[(*pos)++] = (char)*p;
+        } else {
+            buf[(*pos)++] = ' ';
+        }
+        ++p;
+    }
+    buf[*pos] = '\0';
+    return true;
+}
+
 /* Live OpenCL 1024f vector-add GPU compute smoke via dlopen (zero compile-time OpenCL SDK dep). */
 JNIEXPORT jstring JNICALL
 Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeRunOpenClComputeSmokeJson(
@@ -2760,22 +2878,42 @@ Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeRunOpenClComputeSmok
     FnReleaseObj pRelCtx = (FnReleaseObj)dlsym(lib, "clReleaseContext");
 
     char out[2048];
+    out[0] = '\0';
+    static const char *kOpenClTruncatedFallbackJson =
+        "{\"ok\":false,\"available\":false,\"passed\":false,\"error\":\"opencl_json_buffer_truncated\"}";
+
     if (!pGetPlatforms || !pGetDevices || !pCreateContext || !pCreateQueue ||
         !pCreateBuffer || !pCreateProgram || !pBuildProgram || !pCreateKernel ||
         !pSetKernelArg || !pEnqueueND || !pReadBuf || !pFinish) {
-        snprintf(out, sizeof(out),
-                 "{\"ok\":true,\"available\":false,\"passed\":false,\"library\":\"%s\",\"reason\":\"missing OpenCL 1.2 entry points\"}",
-                 loaded_lib);
-        return new_jstring_from_utf8(env, out);
+        size_t pos_err = 0u;
+        bool trunc_err = false;
+        append_snprintf_checked(
+            out, sizeof(out), &pos_err, &trunc_err,
+            "{\"ok\":true,\"available\":false,\"passed\":false,\"library\":\""
+        );
+        append_json_escaped_checked(out, sizeof(out), &pos_err, &trunc_err, loaded_lib);
+        append_snprintf_checked(
+            out, sizeof(out), &pos_err, &trunc_err,
+            "\",\"reason\":\"missing OpenCL 1.2 entry points\"}"
+        );
+        return new_jstring_from_utf8(env, trunc_err ? kOpenClTruncatedFallbackJson : out);
     }
 
     cl_platform_id plat = NULL;
     cl_uint nplat = 0;
     if (pGetPlatforms(1, &plat, &nplat) != 0 || nplat == 0 || !plat) {
-        snprintf(out, sizeof(out),
-                 "{\"ok\":true,\"available\":false,\"passed\":false,\"library\":\"%s\",\"reason\":\"no OpenCL platforms\"}",
-                 loaded_lib);
-        return new_jstring_from_utf8(env, out);
+        size_t pos_err = 0u;
+        bool trunc_err = false;
+        append_snprintf_checked(
+            out, sizeof(out), &pos_err, &trunc_err,
+            "{\"ok\":true,\"available\":false,\"passed\":false,\"library\":\""
+        );
+        append_json_escaped_checked(out, sizeof(out), &pos_err, &trunc_err, loaded_lib);
+        append_snprintf_checked(
+            out, sizeof(out), &pos_err, &trunc_err,
+            "\",\"reason\":\"no OpenCL platforms\"}"
+        );
+        return new_jstring_from_utf8(env, trunc_err ? kOpenClTruncatedFallbackJson : out);
     }
 
     char plat_name[128] = "unknown";
@@ -2789,10 +2927,18 @@ Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeRunOpenClComputeSmok
     /* Try CL_DEVICE_TYPE_GPU (1<<2 = 4), fallback CL_DEVICE_TYPE_ALL (0xFFFFFFFF) */
     if (pGetDevices(plat, 4ull, 1, &dev, &ndev) != 0 || ndev == 0 || !dev) {
         if (pGetDevices(plat, 0xFFFFFFFFull, 1, &dev, &ndev) != 0 || ndev == 0 || !dev) {
-            snprintf(out, sizeof(out),
-                     "{\"ok\":true,\"available\":false,\"passed\":false,\"library\":\"%s\",\"reason\":\"no OpenCL devices\"}",
-                     loaded_lib);
-            return new_jstring_from_utf8(env, out);
+            size_t pos_err = 0u;
+            bool trunc_err = false;
+            append_snprintf_checked(
+                out, sizeof(out), &pos_err, &trunc_err,
+                "{\"ok\":true,\"available\":false,\"passed\":false,\"library\":\""
+            );
+            append_json_escaped_checked(out, sizeof(out), &pos_err, &trunc_err, loaded_lib);
+            append_snprintf_checked(
+                out, sizeof(out), &pos_err, &trunc_err,
+                "\",\"reason\":\"no OpenCL devices\"}"
+            );
+            return new_jstring_from_utf8(env, trunc_err ? kOpenClTruncatedFallbackJson : out);
         }
     }
 
@@ -2870,34 +3016,21 @@ Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeRunOpenClComputeSmok
     if (q && pRelQueue) pRelQueue(q);
     if (ctx && pRelCtx) pRelCtx(ctx);
 
-    size_t pos = 0;
-    {
-        size_t rem = sizeof(out) - pos;
-        int n = snprintf(
-            out + pos, rem,
-            "{\"ok\":true,\"available\":true,\"passed\":%s,\"cl_err\":%d,\"elements\":%d,"
-            "\"elapsed_ms\":%.2f,\"max_abs_err\":%.6f,\"library\":\"%s\",\"platform_name\":\"",
-            passed ? "true" : "false", (int)err, (int)N_ELEMS, elapsed_ms, (double)max_err, loaded_lib
-        );
-        if (n > 0 && rem > 0) pos += ((size_t)n < rem) ? (size_t)n : (rem - 1);
-    }
-    for (const char *p = plat_name; *p && pos + 8 < sizeof(out); ++p) {
-        out[pos++] = (*p == '"' || *p == '\\') ? ' ' : *p;
-    }
-    {
-        size_t rem = sizeof(out) - pos;
-        int n = snprintf(out + pos, rem, "\",\"device_name\":\"");
-        if (n > 0 && rem > 0) pos += ((size_t)n < rem) ? (size_t)n : (rem - 1);
-    }
-    for (const char *p = dev_name; *p && pos + 8 < sizeof(out); ++p) {
-        out[pos++] = (*p == '"' || *p == '\\') ? ' ' : *p;
-    }
-    if (pos < sizeof(out)) {
-        size_t rem = sizeof(out) - pos;
-        int n = snprintf(out + pos, rem, "\"}");
-        if (n > 0 && rem > 0) pos += ((size_t)n < rem) ? (size_t)n : (rem - 1);
-    }
-    return new_jstring_from_utf8(env, out);
+    size_t pos = 0u;
+    bool truncated = false;
+    append_snprintf_checked(
+        out, sizeof(out), &pos, &truncated,
+        "{\"ok\":true,\"available\":true,\"passed\":%s,\"cl_err\":%d,\"elements\":%d,"
+        "\"elapsed_ms\":%.2f,\"max_abs_err\":%.6f,\"library\":\"",
+        passed ? "true" : "false", (int)err, (int)N_ELEMS, elapsed_ms, (double)max_err
+    );
+    append_json_escaped_checked(out, sizeof(out), &pos, &truncated, loaded_lib);
+    append_snprintf_checked(out, sizeof(out), &pos, &truncated, "\",\"platform_name\":\"");
+    append_json_escaped_checked(out, sizeof(out), &pos, &truncated, plat_name);
+    append_snprintf_checked(out, sizeof(out), &pos, &truncated, "\",\"device_name\":\"");
+    append_json_escaped_checked(out, sizeof(out), &pos, &truncated, dev_name);
+    append_snprintf_checked(out, sizeof(out), &pos, &truncated, "\"}");
+    return new_jstring_from_utf8(env, truncated ? kOpenClTruncatedFallbackJson : out);
 }
 
 JNIEXPORT void JNICALL
@@ -2912,42 +3045,6 @@ Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeDestroy(
 }
 
 /* --- Live Hardware, CPU ISA, Vulkan, NNAPI & Dynamic Library Probe --- */
-
-static void append_snprintf_clamped(char *buf, size_t cap, size_t *used, const char *fmt, ...)
-    __attribute__((format(printf, 4, 5)));
-
-static void append_snprintf_clamped(char *buf, size_t cap, size_t *used, const char *fmt, ...) {
-    if (!buf || !used || *used >= cap) {
-        return;
-    }
-    size_t rem = cap - *used;
-    if (rem <= 1) {
-        buf[cap - 1] = '\0';
-        return;
-    }
-    va_list args;
-    va_start(args, fmt);
-    int n = vsnprintf(buf + *used, rem, fmt, args);
-    va_end(args);
-    if (n > 0) {
-        *used += ((size_t)n < rem) ? (size_t)n : (rem - 1);
-    }
-}
-
-static void append_json_escaped(char *buf, size_t cap, size_t *pos, const char *s) {
-    if (!s || *pos + 2 >= cap) return;
-    for (const unsigned char *p = (const unsigned char *)s; *p && *pos + 6 < cap; ++p) {
-        if (*p == '"' || *p == '\\') {
-            buf[(*pos)++] = '\\';
-            buf[(*pos)++] = (char)*p;
-        } else if (*p >= 0x20 && *p < 0x7f) {
-            buf[(*pos)++] = (char)*p;
-        } else {
-            buf[(*pos)++] = ' ';
-        }
-    }
-    buf[*pos] = '\0';
-}
 
 /* Minimal Vulkan ABI struct definitions to query physical GPU cleanly via dlsym without headers */
 typedef int32_t SwVkResult;
@@ -3043,10 +3140,11 @@ Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeProbeRuntimeLibrarie
         "libandroid.so"
     };
     const size_t nlibs = sizeof(kLibs) / sizeof(kLibs[0]);
-    const size_t cap = 32768;
-    char *out = (char *)calloc(1, cap);
+    const size_t cap = 32768u;
+    char *out = (char *)calloc(1u, cap);
     if (!out) return NULL;
-    size_t pos = 0;
+    size_t pos = 0u;
+    bool truncated = false;
 
     long page_size = sysconf(_SC_PAGESIZE);
     unsigned long hwcap = 0;
@@ -3070,8 +3168,8 @@ Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeProbeRuntimeLibrarie
     bool has_bf16    = (hwcap2 & (1UL << 14)) != 0;
     bool has_sme     = (hwcap2 & (1UL << 23)) != 0;
 
-    append_snprintf_clamped(
-        out, cap, &pos,
+    append_snprintf_checked(
+        out, cap, &pos, &truncated,
         "{\"page_size_bytes\":%ld,\"hwcap_hex\":\"0x%lx\",\"hwcap2_hex\":\"0x%lx\","
         "\"arm64_isa\":{\"asimd\":%s,\"fp16\":%s,\"dotprod\":%s,\"fp16_fml\":%s,"
         "\"i8mm\":%s,\"bf16\":%s,\"sve\":%s,\"sve2\":%s,\"sme\":%s,"
@@ -3110,20 +3208,22 @@ Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeProbeRuntimeLibrarie
     uint32_t opencl_platforms = 0;
 
     for (size_t i = 0; i < nlibs; ++i) {
-        if (i > 0 && pos + 2 < cap) out[pos++] = ',';
+        if (i > 0) {
+            append_snprintf_checked(out, cap, &pos, &truncated, ",");
+        }
         void *already = dlopen(kLibs[i], RTLD_NOLOAD | RTLD_LOCAL);
         void *h = already ? already : dlopen(kLibs[i], RTLD_NOW | RTLD_LOCAL);
         const char *err = h ? NULL : dlerror();
 
-        append_snprintf_clamped(out, cap, &pos, "\"");
-        append_json_escaped(out, cap, &pos, kLibs[i]);
-        append_snprintf_clamped(out, cap, &pos, "\":{\"loaded\":%s", h ? "true" : "false");
+        append_snprintf_checked(out, cap, &pos, &truncated, "\"");
+        append_json_escaped_checked(out, cap, &pos, &truncated, kLibs[i]);
+        append_snprintf_checked(out, cap, &pos, &truncated, "\":{\"loaded\":%s", h ? "true" : "false");
         if (!h && err) {
-            append_snprintf_clamped(out, cap, &pos, ",\"error\":\"");
-            append_json_escaped(out, cap, &pos, err);
-            append_snprintf_clamped(out, cap, &pos, "\"");
+            append_snprintf_checked(out, cap, &pos, &truncated, ",\"error\":\"");
+            append_json_escaped_checked(out, cap, &pos, &truncated, err);
+            append_snprintf_checked(out, cap, &pos, &truncated, "\"");
         }
-        if (pos + 2 < cap) out[pos++] = '}';
+        append_snprintf_checked(out, cap, &pos, &truncated, "}");
 
         if (h && strcmp(kLibs[i], "libvulkan.so") == 0) {
             typedef SwVkResult (*FnEnumVer)(uint32_t *);
@@ -3243,8 +3343,8 @@ Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeProbeRuntimeLibrarie
         }
     }
 
-    append_snprintf_clamped(
-        out, cap, &pos,
+    append_snprintf_checked(
+        out, cap, &pos, &truncated,
         "},\"vulkan\":{\"instance_version\":\"%u.%u.%u\",\"device_api_version\":\"%u.%u.%u\","
         "\"vendor_id_hex\":\"0x%x\",\"driver_version\":%u,\"device_type\":%u,"
         "\"subgroup_size\":%u,\"device_local_vram_mb\":%llu,\"extension_count\":%u,"
@@ -3262,14 +3362,17 @@ Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeProbeRuntimeLibrarie
         vk_ext_coop_matrix ? "true" : "false",
         vk_ext_subgroup_ext ? "true" : "false"
     );
-    append_json_escaped(out, cap, &pos, vk_dev_name);
-    append_snprintf_clamped(
-        out, cap, &pos,
+    append_json_escaped_checked(out, cap, &pos, &truncated, vk_dev_name);
+    append_snprintf_checked(
+        out, cap, &pos, &truncated,
         "\"},\"nnapi_runtime_feature_level\":%lld,\"opencl_platforms\":%u}",
         (long long)nnapi_feature_level, opencl_platforms
     );
 
-    jstring res = new_jstring_from_utf8(env, out);
+    const char *final_json = truncated
+        ? "{\"ok\":false,\"error\":\"runtime_probe_json_buffer_truncated\"}"
+        : out;
+    jstring res = new_jstring_from_utf8(env, final_json);
     free(out);
     return res;
 }

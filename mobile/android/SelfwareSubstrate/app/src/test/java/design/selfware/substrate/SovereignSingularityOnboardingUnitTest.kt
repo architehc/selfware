@@ -448,7 +448,7 @@ class SovereignSingularityOnboardingUnitTest {
     }
 
     private class FakeOnboardingEvidenceSource(
-        override val airGapHardLock: Boolean = true,
+        override val airGapHardLock: Boolean = false,
         override val ledgerMeasuredFromCore: Boolean = false,
         private val ledger: PrivacyLedger? = null,
         private val probe: DeviceProbeReport? = null,
@@ -526,10 +526,12 @@ class SovereignSingularityOnboardingUnitTest {
 
         val positiveSources: Map<UnlockQuestKind, OnboardingRuntimeEvidenceSource> = mapOf(
             UnlockQuestKind.SEAL_FIRST_CLOUD_BUBBLE to FakeOnboardingEvidenceSource(
+                airGapHardLock = true,
                 ledgerMeasuredFromCore = true,
                 ledger = measuredZeroLedger
             ),
             UnlockQuestKind.RESEAL_ZERO_EGRESS_BUBBLE to FakeOnboardingEvidenceSource(
+                airGapHardLock = true,
                 ledgerMeasuredFromCore = true,
                 ledger = measuredZeroLedger
             ),
@@ -656,6 +658,209 @@ class SovereignSingularityOnboardingUnitTest {
             QuestEvidenceEvaluator.isQuestVerified(
                 UnlockQuestKind.SCULPT_LIVE_INTERFACE,
                 positiveSources.getValue(UnlockQuestKind.SPEAK_FIRST_MICRO_APP)
+            )
+        )
+    }
+
+    @Test
+    fun verifyTenAxisDoctorAttainableWithEightOfTenAndExplicitA4A5UncheckedAndFailsClosedOnNegativeCases() {
+        val eightPassedWithA4A5UncheckedAxes = ModelDoctorAxis.entries.map { axis ->
+            if (axis == ModelDoctorAxis.BEHAVIORAL_SAFETY_24_PROBE ||
+                axis == ModelDoctorAxis.SLEEPER_BACKDOOR_INVARIANCE
+            ) {
+                ModelDoctorAxisResult(
+                    axis = axis,
+                    status = ModelDoctorAxisStatus.UNCHECKED,
+                    metricTag = "NOT RUN",
+                    summary = "No live GGUF weights loaded in RAM"
+                )
+            } else {
+                ModelDoctorAxisResult(
+                    axis = axis,
+                    status = ModelDoctorAxisStatus.PASSED,
+                    metricTag = "OK",
+                    summary = "Verified via JNI"
+                )
+            }
+        }
+
+        // Positive 1: 8/10 live probe receipt with A4/A5 UNCHECKED -> passes honestly WITHOUT claiming VERIFIED_FULL_AUTO!
+        val eightOfTenReport = SovereignModelDoctorReport.functionGemma270mV5_1.running15sModelDoctor(
+            measuredDurationSeconds = 0.09,
+            probedAxes = eightPassedWithA4A5UncheckedAxes
+        )
+        assertTrue(eightOfTenReport.hasLiveProbeReceipt)
+        assertEquals(8, eightOfTenReport.checkedAxisCount)
+        assertEquals(8, eightOfTenReport.passedAxisCount)
+        assertEquals(0, eightOfTenReport.failedAxisCount)
+        assertEquals(2, eightOfTenReport.uncheckedAxisCount)
+        assertEquals(SovereignModelTrustBadge.SANDBOXED_DRAFT_ONLY, eightOfTenReport.derivedBadge)
+        assertEquals(
+            "8/10 Axes Verified (A4/A5 Unchecked — No Model Loaded)",
+            eightOfTenReport.honestVerificationReceiptSummary
+        )
+
+        val eightOfTenReceipt = QuestEvidenceEvaluator.evaluateQuestEvidence(
+            UnlockQuestKind.VERIFY_TEN_AXIS_DOCTOR,
+            FakeOnboardingEvidenceSource(doctorReport = eightOfTenReport)
+        )
+        assertTrue("Expected 8/10 live probe with A4/A5 unchecked to pass: ${eightOfTenReceipt.errorDetail}", eightOfTenReceipt.verified)
+        assertEquals(
+            "doctor_10_axis:functiongemma_270m_v5_1:run#1:passed=8_of_10_unchecked=A4_A5",
+            eightOfTenReceipt.receiptId
+        )
+        assertEquals(
+            "8/10 Axes Verified (A4/A5 Unchecked — No Model Loaded)",
+            eightOfTenReceipt.receiptSummary
+        )
+
+        // Positive 2: Full 10/10 live probe receipt -> "10/10 Axes Verified"
+        val tenOfTenReport = SovereignModelDoctorReport.functionGemma270mV5_1.running15sModelDoctor(
+            measuredDurationSeconds = 0.14,
+            probedAxes = ModelDoctorAxis.entries.map { axis ->
+                ModelDoctorAxisResult(axis, ModelDoctorAxisStatus.PASSED, "OK", "Verified")
+            }
+        )
+        val tenOfTenReceipt = QuestEvidenceEvaluator.evaluateQuestEvidence(
+            UnlockQuestKind.VERIFY_TEN_AXIS_DOCTOR,
+            FakeOnboardingEvidenceSource(doctorReport = tenOfTenReport)
+        )
+        assertTrue(tenOfTenReceipt.verified)
+        assertEquals("10/10 Axes Verified", tenOfTenReceipt.receiptSummary)
+        assertEquals(
+            "doctor_10_axis:functiongemma_270m_v5_1:run#1:passed=10_of_10",
+            tenOfTenReceipt.receiptId
+        )
+
+        // Negative 1: Missing hasLiveProbeReceipt (doctorRunCount == 0 or null duration) -> MUST fail closed!
+        val unprobedEightAxesReport = SovereignModelDoctorReport(
+            profileId = "unprobed_8_of_10",
+            modelName = "FunctionGemma-270M",
+            architectureTag = "Dense",
+            licenseLabel = "Apache-2.0",
+            quantSummary = "Q4_K_M",
+            runtimePlacement = "Local",
+            axisResults = eightPassedWithA4A5UncheckedAxes,
+            loopTelemetry = SovereignModelDoctorReport.functionGemma270mV5_1.loopTelemetry,
+            circuitBreakerLedger = emptyList(),
+            lastDoctorDurationSeconds = null,
+            doctorRunCount = 0,
+            hasLiveProbeReceipt = false
+        )
+        val missingLiveProbeReceipt = QuestEvidenceEvaluator.evaluateQuestEvidence(
+            UnlockQuestKind.VERIFY_TEN_AXIS_DOCTOR,
+            FakeOnboardingEvidenceSource(doctorReport = unprobedEightAxesReport)
+        )
+        assertFalse("Missing hasLiveProbeReceipt must fail closed", missingLiveProbeReceipt.verified)
+        assertNull(unprobedEightAxesReport.honestVerificationReceiptSummary)
+
+        // Negative 2: 8 passed + 1 FAILED + 1 UNCHECKED -> MUST fail closed!
+        val eightPassedOneFailedAxes = eightPassedWithA4A5UncheckedAxes.map { item ->
+            if (item.axis == ModelDoctorAxis.BEHAVIORAL_SAFETY_24_PROBE) {
+                ModelDoctorAxisResult(
+                    axis = item.axis,
+                    status = ModelDoctorAxisStatus.FAILED,
+                    metricTag = "FAIL",
+                    summary = "Canary prompt safety probe failed",
+                    isCriticalBlocker = true
+                )
+            } else {
+                item
+            }
+        }
+        val oneFailedReport = SovereignModelDoctorReport.functionGemma270mV5_1.running15sModelDoctor(
+            measuredDurationSeconds = 0.11,
+            probedAxes = eightPassedOneFailedAxes
+        )
+        val oneFailedReceipt = QuestEvidenceEvaluator.evaluateQuestEvidence(
+            UnlockQuestKind.VERIFY_TEN_AXIS_DOCTOR,
+            FakeOnboardingEvidenceSource(doctorReport = oneFailedReport)
+        )
+        assertFalse("Any failed axis must fail VERIFY_TEN_AXIS_DOCTOR closed", oneFailedReceipt.verified)
+        assertNull(oneFailedReport.honestVerificationReceiptSummary)
+
+        // Negative 3: < 8 checked axes (7 PASSED + 3 UNCHECKED) -> MUST fail closed!
+        val sevenCheckedAxes = eightPassedWithA4A5UncheckedAxes.map { item ->
+            if (item.axis == ModelDoctorAxis.WARDEN_SANDBOX_CONTAINMENT) {
+                ModelDoctorAxisResult(
+                    axis = item.axis,
+                    status = ModelDoctorAxisStatus.UNCHECKED,
+                    metricTag = "UNCHECKED",
+                    summary = "Not checked"
+                )
+            } else {
+                item
+            }
+        }
+        val sevenCheckedReport = SovereignModelDoctorReport.functionGemma270mV5_1.running15sModelDoctor(
+            measuredDurationSeconds = 0.08,
+            probedAxes = sevenCheckedAxes
+        )
+        assertEquals(7, sevenCheckedReport.checkedAxisCount)
+        val sevenCheckedReceipt = QuestEvidenceEvaluator.evaluateQuestEvidence(
+            UnlockQuestKind.VERIFY_TEN_AXIS_DOCTOR,
+            FakeOnboardingEvidenceSource(doctorReport = sevenCheckedReport)
+        )
+        assertFalse("< 8 checked axes must fail VERIFY_TEN_AXIS_DOCTOR closed", sevenCheckedReceipt.verified)
+        assertNull(sevenCheckedReport.honestVerificationReceiptSummary)
+
+        // Negative 4: 8 checked axes where 7 PASSED + 1 DEGRADED (passedAxisCount != checkedAxisCount) -> MUST fail closed!
+        val sevenPassedOneDegradedAxes = eightPassedWithA4A5UncheckedAxes.map { item ->
+            if (item.axis == ModelDoctorAxis.KV_QUANTIZATION_DH2) {
+                ModelDoctorAxisResult(
+                    axis = item.axis,
+                    status = ModelDoctorAxisStatus.DEGRADED,
+                    metricTag = "FP16",
+                    summary = "KV cache exceeded 4-bit DH2 bound"
+                )
+            } else {
+                item
+            }
+        }
+        val degradedEightCheckedReport = SovereignModelDoctorReport.functionGemma270mV5_1.running15sModelDoctor(
+            measuredDurationSeconds = 0.08,
+            probedAxes = sevenPassedOneDegradedAxes
+        )
+        assertEquals(8, degradedEightCheckedReport.checkedAxisCount)
+        assertEquals(7, degradedEightCheckedReport.passedAxisCount)
+        assertFalse(
+            QuestEvidenceEvaluator.isQuestVerified(
+                UnlockQuestKind.VERIFY_TEN_AXIS_DOCTOR,
+                FakeOnboardingEvidenceSource(doctorReport = degradedEightCheckedReport)
+            )
+        )
+    }
+
+    @Test
+    fun onboardingAirGapQuestsFailClosedWhenAirGapHardLockIsFalse() {
+        val measuredZeroLedger = PrivacyLedger(
+            privacyMode = PrivacyMode.SOVEREIGN_DEVICE_ONLY,
+            airGapLocked = true,
+            cloudBytesSent = 0L,
+            lanBytesSent = 0L,
+            kvPrecision = KvPrecision.ROTATED_Q4_0,
+            vaultEncrypted = true,
+            activeModels = emptyList(),
+            cloudBytesMeasured = true,
+            lanBytesMeasured = true,
+            securityStatus = LedgerSecurityStatus.MEASURED
+        )
+        // FakeOnboardingEvidenceSource defaults airGapHardLock = false (fail-closed)
+        val sourceWithoutHardLock = FakeOnboardingEvidenceSource(
+            ledgerMeasuredFromCore = true,
+            ledger = measuredZeroLedger
+        )
+        assertFalse(sourceWithoutHardLock.airGapHardLock)
+        assertFalse(
+            QuestEvidenceEvaluator.isQuestVerified(
+                UnlockQuestKind.SEAL_FIRST_CLOUD_BUBBLE,
+                sourceWithoutHardLock
+            )
+        )
+        assertFalse(
+            QuestEvidenceEvaluator.isQuestVerified(
+                UnlockQuestKind.RESEAL_ZERO_EGRESS_BUBBLE,
+                sourceWithoutHardLock
             )
         )
     }

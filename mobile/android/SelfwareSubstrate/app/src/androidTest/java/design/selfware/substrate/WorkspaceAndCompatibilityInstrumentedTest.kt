@@ -241,8 +241,15 @@ class WorkspaceAndCompatibilityInstrumentedTest {
                 assertTrue(persisted.ok)
                 assertEquals("v1 questions for clinician", persisted.contentUtf8)
 
-                // Verify wipeAllHealthRecords() + lazy re-init on mutating workspace call
-                val wipe = client2.wipeAllHealthRecords()
+                // Verify wipeAllHealthRecords() fail-closed default + authenticated wipe + lazy re-init on mutating workspace call
+                assertTrue(
+                    "Default unauthenticated wipeAllHealthRecords() must throw SecurityException",
+                    runCatching { client2.wipeAllHealthRecords() }.exceptionOrNull() is SecurityException
+                )
+                val wipe = client2.wipeAllHealthRecords(
+                    requireBiometricVerification = true,
+                    biometricVerified = true
+                )
                 assertTrue(wipe.ok)
                 assertTrue(client2.vaultWipedPendingReinit)
                 val postWipeWs = client2.createWorkspace("post_wipe_ws", "Fresh key workspace")

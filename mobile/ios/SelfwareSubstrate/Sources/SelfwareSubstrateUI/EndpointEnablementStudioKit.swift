@@ -677,7 +677,7 @@ public struct EndpointEnablementStudioState: Equatable, Hashable, Codable, Senda
     }
 
     public init(
-        airGapLocked: Bool = true,
+        airGapLocked: Bool,
         jetsamBudgetMb: Int? = nil
     ) {
         let resolvedJetsam = jetsamBudgetMb ?? EndpointEnablementEvaluator.probeDeviceJetsamMb()
@@ -1676,7 +1676,7 @@ public final class EndpointEnablementStudioViewModel: ObservableObject {
     public init(
         initialState: EndpointEnablementStudioState? = nil,
         client: SelfwareCoreClient? = nil,
-        airGapHardLock: Bool = true,
+        airGapHardLock: Bool,
         healthReceiptProvider: ((LocalInferenceRuntimeKind, String) -> LocalStackHealthReceipt?)? = nil
     ) {
         self.client = client
@@ -1777,7 +1777,7 @@ public struct EndpointEnablementStudioSheet: View {
     public init(
         initialState: EndpointEnablementStudioState? = nil,
         client: SelfwareCoreClient? = nil,
-        airGapHardLock: Bool = true,
+        airGapHardLock: Bool,
         healthReceiptProvider: ((LocalInferenceRuntimeKind, String) -> LocalStackHealthReceipt?)? = nil,
         onStateChanged: ((EndpointEnablementStudioState) -> Void)? = nil,
         onClose: (() -> Void)? = nil

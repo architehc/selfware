@@ -1587,7 +1587,7 @@ fun ModelManagerScreen(
                     color = SelfwareColors.TextMuted
                 )
                 Text(
-                    text = "Paste a QR-pinned selfware://mesh/pair?v=1&ep=https://<lan-ip>:8443&pk=<64-hex> URI from your desktop Selfware server (https:// TLS required for RFC-1918 LAN; http://127.0.0.1 or http://10.0.2.2 permitted strictly for local/emulator loopback).",
+                    text = "Paste a QR-pinned selfware://mesh/pair?v=1&ep=https://<lan-ip>:<tls-port>&pk=<64-hex>&tls_fp=<sha256> URI from your desktop Selfware server (https:// TLS required for RFC-1918 LAN; http://127.0.0.1 / http://localhost / http://[::1] permitted strictly for local loopback).",
                     style = MaterialTheme.typography.bodySmall,
                     color = SelfwareColors.TextSecondary
                 )
@@ -1596,7 +1596,7 @@ fun ModelManagerScreen(
                     onValueChange = { pairingUriInput = it },
                     placeholder = {
                         Text(
-                            "selfware://mesh/pair?v=1&ep=https://192.168.1.42:8443&pk=…",
+                            "selfware://mesh/pair?v=1&ep=https://<lan-ip>:<tls-port>&pk=…&tls_fp=…",
                             style = SelfwareTypography.MonoCode,
                             color = SelfwareColors.TextMuted
                         )

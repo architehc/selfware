@@ -7,11 +7,6 @@
 		<string>design.selfware.substrate.heartbeat.refresh</string>
 		<string>design.selfware.substrate.vault.maintenance</string>
 	</array>
-	<key>UIBackgroundModes</key>
-	<array>
-		<string>fetch</string>
-		<string>processing</string>
-	</array>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleDisplayName</key>
@@ -34,6 +29,13 @@
 	<false/>
 	<key>NFCReaderUsageDescription</key>
 	<string>Selfware Substrate reads and writes foreground NFC NDEF tags strictly on-device for local routines and air-gapped recovery shards with 0 B cloud egress.</string>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsArbitraryLoads</key>
+		<false/>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
 	<key>NSBluetoothAlwaysUsageDescription</key>
 	<string>Selfware Substrate scans and decodes allowlisted Bluetooth LE peripherals strictly on-device when explicitly granted, with 0 B cloud egress.</string>
 	<key>NSCameraUsageDescription</key>
@@ -55,6 +57,11 @@
 		<key>UIApplicationSupportsMultipleScenes</key>
 		<false/>
 	</dict>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>fetch</string>
+		<string>processing</string>
+	</array>
 	<key>UILaunchScreen</key>
 	<dict>
 		<key>UIColorName</key>

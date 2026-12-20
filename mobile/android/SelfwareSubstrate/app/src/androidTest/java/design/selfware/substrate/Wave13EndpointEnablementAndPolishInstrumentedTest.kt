@@ -230,6 +230,7 @@ class Wave13EndpointEnablementAndPolishInstrumentedTest {
                     measuredWidthDp = LocalConfiguration.current.screenWidthDp.toFloat().coerceAtLeast(320f)
                     SelfwareSubstrateTheme(darkTheme = darkMode) {
                         EndpointEnablementStudioScreen(
+                            airGapHardLock = true,
                             onClose = { closeCount++ },
                             modifier = Modifier
                                 .fillMaxSize()
@@ -417,6 +418,7 @@ class Wave13EndpointEnablementAndPolishInstrumentedTest {
                             if (activeSheet == 0) {
                                 SovereignSingularityJourneySheet(
                                     initialPreset = SovereignJourneyPreset.freshAwakenedGuest,
+                                    airGapHardLock = false,
                                     reduceMotion = true,
                                     onClose = {},
                                     modifier = Modifier
@@ -425,6 +427,7 @@ class Wave13EndpointEnablementAndPolishInstrumentedTest {
                                 )
                             } else {
                                 SovereignModelHealthSheet(
+                                    airGapHardLock = false,
                                     reduceMotion = true,
                                     onClose = {},
                                     modifier = Modifier

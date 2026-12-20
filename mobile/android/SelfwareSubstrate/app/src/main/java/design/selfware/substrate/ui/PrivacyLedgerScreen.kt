@@ -67,6 +67,7 @@ import design.selfware.substrate.bridge.KvPrecision
 import design.selfware.substrate.bridge.MascotExpressionState
 import design.selfware.substrate.bridge.MascotScreenContext
 import design.selfware.substrate.bridge.MobileThermalLevel
+import design.selfware.substrate.bridge.LedgerSecurityStatus
 import design.selfware.substrate.bridge.NetworkSocketOutcome
 import design.selfware.substrate.bridge.PersonaCopyContext
 import design.selfware.substrate.bridge.PersonaCopyOutput
@@ -117,7 +118,7 @@ internal fun resolveAuthoritativeLanByteAccounting(
     socketTelemetry: AirGapSocketTelemetry,
     hasCoreBridgeBound: Boolean
 ): AuthoritativeLanByteAccounting {
-    if (ledger.isFailClosedBlocked || !ledger.lanBytesMeasured) {
+    if (ledger.isTelemetrySchemaOrBridgeBlocked || !ledger.lanBytesMeasured) {
         return AuthoritativeLanByteAccounting(
             lanTxBytes = -1L,
             lanRxBytes = -1L,
@@ -226,15 +227,17 @@ internal fun resolvePrivacyLedgerBadge(
     }
     val effectiveLedger = (decodeState as? PrivacyDecodeState.Verified)?.ledger ?: ledger
     return when {
-        effectiveLedger.isFailClosedBlocked ->
+        effectiveLedger.isTelemetrySchemaOrBridgeBlocked ->
             AirGapBadgeState("UNKNOWN / BLOCKED", HonestStatusLevel.BLOCKED)
         effectiveLedger.cloudBytesSent != 0L ->
             AirGapBadgeState("UNEXPECTED EGRESS", HonestStatusLevel.BLOCKED)
         airGapHardLock && uidTxBytes > 0L ->
             AirGapBadgeState("OS EGRESS OBSERVED", HonestStatusLevel.BLOCKED)
-        airGapHardLock && effectiveLedger.lanBytesSent == 0L && (!ledgerMeasured || uidTxBytes < 0L) ->
+        airGapHardLock && effectiveLedger.lanBytesSent == 0L &&
+            (!ledgerMeasured || !effectiveLedger.cloudBytesMeasured || effectiveLedger.isFailClosedBlocked || uidTxBytes < 0L) ->
             AirGapBadgeState("AIR-GAP UNMEASURED", HonestStatusLevel.PARTIAL)
-        airGapHardLock && effectiveLedger.lanBytesSent == 0L && ledgerMeasured && uidTxBytes == 0L ->
+        airGapHardLock && effectiveLedger.lanBytesSent == 0L &&
+            ledgerMeasured && !effectiveLedger.isFailClosedBlocked && effectiveLedger.cloudBytesMeasured && uidTxBytes == 0L ->
             AirGapBadgeState("AIR-GAP VERIFIED", HonestStatusLevel.VERIFIED)
         sovereignLanPairingEnabled ->
             AirGapBadgeState("LOCAL LAN ONLY", HonestStatusLevel.INFO)
@@ -1482,15 +1485,20 @@ fun PrivacyLedgerScreen(
                 )
                 HonestStatusBadge(
                     label = when {
-                        isTelemetryInvalidBlocked || effectiveLedger.isFailClosedBlocked -> "UNKNOWN / BLOCKED"
-                        !ledgerMeasured || !effectiveLedger.cloudBytesMeasured -> "UNMEASURED"
-                        effectiveLedger.cloudBytesSent == 0L -> "MEASURED 0 B"
-                        else -> "EGRESS · ${formatBytes(effectiveLedger.cloudBytesSent)}"
+                        isTelemetryInvalidBlocked || effectiveLedger.isTelemetrySchemaOrBridgeBlocked -> "UNKNOWN / BLOCKED"
+                        effectiveLedger.cloudBytesSent > 0L -> "EGRESS · ${formatBytes(effectiveLedger.cloudBytesSent)}"
+                        !ledgerMeasured || !effectiveLedger.cloudBytesMeasured || effectiveLedger.isFailClosedBlocked ||
+                            effectiveLedger.securityStatus != LedgerSecurityStatus.MEASURED ||
+                            !txKnown || effectiveUidTxBytes > 0L -> "UNMEASURED"
+                        else -> "MEASURED 0 B"
                     },
                     level = when {
-                        isTelemetryInvalidBlocked || effectiveLedger.isFailClosedBlocked || effectiveLedger.cloudBytesSent > 0L ->
+                        isTelemetryInvalidBlocked || effectiveLedger.isTelemetrySchemaOrBridgeBlocked ||
+                            effectiveLedger.cloudBytesSent > 0L || effectiveUidTxBytes > 0L ->
                             HonestStatusLevel.BLOCKED
-                        !ledgerMeasured || !effectiveLedger.cloudBytesMeasured -> HonestStatusLevel.PARTIAL
+                        !ledgerMeasured || !effectiveLedger.cloudBytesMeasured || effectiveLedger.isFailClosedBlocked ||
+                            effectiveLedger.securityStatus != LedgerSecurityStatus.MEASURED ||
+                            !txKnown -> HonestStatusLevel.PARTIAL
                         else -> HonestStatusLevel.VERIFIED
                     },
                     modifier = Modifier.align(Alignment.CenterVertically)
@@ -1513,7 +1521,7 @@ fun PrivacyLedgerScreen(
                     if (devicePromptPreview.deviceModel.isNotBlank()) {
                         HonestStatusBadge(devicePromptPreview.deviceModel, HonestStatusLevel.NEUTRAL)
                     }
-                    HonestStatusBadge(devicePromptPreview.computeBackend, HonestStatusLevel.VERIFIED)
+                    HonestStatusBadge(devicePromptPreview.computeBackend, HonestStatusLevel.INFO)
                 }
                 MetricLine(
                     label = "Endpoint Counts",
@@ -1583,10 +1591,10 @@ fun PrivacyLedgerScreen(
 @Composable
 fun DeviceConditionsCard(
     snapshot: DeviceConditionSnapshot,
-    airGapHardLock: Boolean = true,
+    airGapHardLock: Boolean,
     cloudBytesSent: Long = 0L,
     lanBytesSent: Long = 0L,
-    ledgerMeasured: Boolean = true,
+    ledgerMeasured: Boolean = false,
     onRefreshConditions: (() -> Unit)? = null,
     onTriggerBiometric: (() -> Unit)? = null
 ) {

@@ -1,5 +1,238 @@
+import Foundation
 import SelfwareCoreBridge
 import SwiftUI
+
+// MARK: - Canonical OS Socket Egress Honesty Evaluator (`P0 #2`, `AGENTS.md` Rules 3 & 4)
+
+/// Authoritative fail-closed OS socket egress posture evaluator shared across all iOS surfaces.
+///
+/// **Invariant (`P0 #2`):**
+/// NEVER claim `"MEASURED 0 B"` or render a green `"MEASURED"` egress badge unless:
+/// `osSocketPosture == "measured_zero"` AND `txAccountingBasis == "measured"` AND `!ledgerDegraded`.
+/// When `osSocketPosture == "unmeasured"` (standard iOS sandbox posture), surfaces must render honest
+/// `"CORE GATE 0 B · OS SOCKET UNMEASURED"` / `"UNMEASURED (iOS Sandbox)"` with non-green `.partial` status.
+public enum SovereignOsSocketEgressEvaluator {
+    public static let coreGateUnmeasuredBadge = "CORE GATE 0 B · OS SOCKET UNMEASURED"
+    public static let unmeasuredIosSandboxBadge = "UNMEASURED (iOS Sandbox)"
+    public static let unsupportedPlatformBadge = "CORE GATE 0\u{00A0}B · UNSUPPORTED-PLATFORM (NO iOS OS-SOCKET API)"
+    public static let unsupportedPlatformFooterBadge = "CORE GATE 0\u{00A0}B · UNSUPPORTED-PLATFORM (OS SOCKET)"
+    public static let unsupportedPlatformLanFooterBadge = "LAN · UNSUPPORTED-PLATFORM (OS SOCKET)"
+    public static let unsupportedPlatformOnboardingBadge = "UNSUPPORTED-PLATFORM (OS SOCKET UNCHECKED ON iOS)"
+
+    /// Normalizes camelCase or snake_case OS socket posture identifiers (`"measuredZero"` -> `"measured_zero"`).
+    public static func normalizePosture(_ raw: String?) -> String {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty
+        else {
+            return "unmeasured"
+        }
+        let lower = trimmed.lowercased()
+        switch lower {
+        case "measured_zero", "measuredzero":
+            return "measured_zero"
+        case "unmeasured", "unmeasured_platform", "unmeasuredplatform", "none", "nil":
+            return "unmeasured"
+        case "measured_lan_or_pinned_only", "measuredlanorpinnedonly":
+            return "measured_lan_or_pinned_only"
+        case "measured_cloud_non_zero", "measuredcloudnonzero", "measured_nonzero":
+            return "measured_cloud_non_zero"
+        default:
+            return lower
+        }
+    }
+
+    /// Extracts `os_socket_posture` from an explicit override, raw JSON payload, or `PrivacyLedger` stored properties.
+    /// Defaults fail-closed to `"unmeasured"` when absent (never assumes `"measured_zero"`).
+    public static func extractOsSocketPosture(
+        from ledger: PrivacyLedger,
+        rawJsonOverride: String? = nil,
+        explicitOverride: String? = nil
+    ) -> String {
+        if let explicitOverride {
+            return normalizePosture(explicitOverride)
+        }
+        if let rawJsonOverride,
+           let data = rawJsonOverride.data(using: .utf8),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        {
+            let nested = obj["ledger"] as? [String: Any]
+            if let postureStr = (obj["os_socket_posture"] as? String)
+                ?? (nested?["os_socket_posture"] as? String)
+                ?? (obj["osSocketPosture"] as? String)
+                ?? (nested?["osSocketPosture"] as? String)
+            {
+                return normalizePosture(postureStr)
+            }
+        }
+        for child in Mirror(reflecting: ledger).children {
+            guard let label = child.label else { continue }
+            if label == "osSocketPosture" || label == "os_socket_posture" {
+                if let str = unwrapOptionalStringOrDescribable(child.value) {
+                    return normalizePosture(str)
+                }
+            }
+        }
+        return "unmeasured"
+    }
+
+    /// Extracts normalized `tx_accounting_basis` (`"measured"`, `"estimated"`, or `"unmeasured"`).
+    public static func extractTxAccountingBasis(
+        from ledger: PrivacyLedger,
+        rawJsonOverride: String? = nil,
+        explicitOverride: String? = nil
+    ) -> String {
+        if let explicitOverride {
+            let clean = explicitOverride.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return clean.isEmpty ? "unmeasured" : clean
+        }
+        if let rawJsonOverride,
+           let data = rawJsonOverride.data(using: .utf8),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        {
+            let nested = obj["ledger"] as? [String: Any]
+            if let basis = (obj["tx_accounting_basis"] as? String)
+                ?? (nested?["tx_accounting_basis"] as? String)
+                ?? (obj["txAccountingBasis"] as? String)
+                ?? (nested?["txAccountingBasis"] as? String)
+            {
+                let clean = basis.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if !clean.isEmpty {
+                    return clean
+                }
+            }
+        }
+        let basis = ledger.txAccountingBasis?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        return basis.isEmpty ? "unmeasured" : basis
+    }
+
+    /// Extracts `ledgerDegraded` from explicit override, raw JSON, or `PrivacyLedger` properties.
+    /// Any schema incompleteness or fail-closed block also marks the ledger degraded (`true`).
+    public static func extractLedgerDegraded(
+        from ledger: PrivacyLedger,
+        rawJsonOverride: String? = nil,
+        explicitOverride: Bool? = nil
+    ) -> Bool {
+        if ledger.isFailClosedBlocked || !ledger.hasCompleteCoreTelemetrySchema {
+            return true
+        }
+        if let explicitOverride {
+            return explicitOverride
+        }
+        if let rawJsonOverride,
+           let data = rawJsonOverride.data(using: .utf8),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        {
+            let nested = obj["ledger"] as? [String: Any]
+            if let deg = (obj["ledger_degraded"] as? Bool)
+                ?? (nested?["ledger_degraded"] as? Bool)
+                ?? (obj["ledgerDegraded"] as? Bool)
+                ?? (nested?["ledgerDegraded"] as? Bool)
+            {
+                return deg
+            }
+        }
+        for child in Mirror(reflecting: ledger).children {
+            guard let label = child.label else { continue }
+            if label == "ledgerDegraded" || label == "ledger_degraded" || label == "isLedgerDegraded" {
+                if let val = unwrapOptionalBool(child.value) {
+                    return val
+                }
+            }
+        }
+        return false
+    }
+
+    /// True **strictly** when `isNativeLedgerBacked`, `cloudBytesSent == 0`,
+    /// `osSocketPosture == "measured_zero"`, `txAccountingBasis == "measured"`, AND `!ledgerDegraded`.
+    public static func isStrictlyMeasuredZeroEgress(
+        ledger: PrivacyLedger,
+        isNativeLedgerBacked: Bool = true,
+        rawJsonOverride: String? = nil,
+        osSocketPostureOverride: String? = nil,
+        txAccountingBasisOverride: String? = nil,
+        ledgerDegradedOverride: Bool? = nil
+    ) -> Bool {
+        guard isNativeLedgerBacked,
+              !ledger.isFailClosedBlocked,
+              ledger.hasCompleteCoreTelemetrySchema,
+              ledger.cloudBytesMeasured,
+              ledger.cloudBytesSent == 0
+        else {
+            return false
+        }
+        let posture = extractOsSocketPosture(
+            from: ledger,
+            rawJsonOverride: rawJsonOverride,
+            explicitOverride: osSocketPostureOverride
+        )
+        let basis = extractTxAccountingBasis(
+            from: ledger,
+            rawJsonOverride: rawJsonOverride,
+            explicitOverride: txAccountingBasisOverride
+        )
+        let degraded = extractLedgerDegraded(
+            from: ledger,
+            rawJsonOverride: rawJsonOverride,
+            explicitOverride: ledgerDegradedOverride
+        )
+        return posture == "measured_zero" && basis == "measured" && !degraded
+    }
+
+    /// True when the native FFI Privacy Ledger core gate is healthy, non-degraded, and reports
+    /// `cloudBytesSent == 0`, while whole-app OS-socket measurement remains `"unmeasured"` because
+    /// iOS provides no per-UID kernel socket byte counter API (`Task 1`, `AGENTS.md` Rules 3 & 4).
+    public static func isIosOsSocketMeasurementUnsupported(
+        ledger: PrivacyLedger,
+        isNativeLedgerBacked: Bool = true,
+        rawJsonOverride: String? = nil,
+        osSocketPostureOverride: String? = nil,
+        ledgerDegradedOverride: Bool? = nil
+    ) -> Bool {
+        guard isNativeLedgerBacked,
+              !ledger.isFailClosedBlocked,
+              ledger.hasCompleteCoreTelemetrySchema,
+              ledger.cloudBytesMeasured,
+              ledger.cloudBytesSent == 0
+        else {
+            return false
+        }
+        let posture = extractOsSocketPosture(
+            from: ledger,
+            rawJsonOverride: rawJsonOverride,
+            explicitOverride: osSocketPostureOverride
+        )
+        let degraded = extractLedgerDegraded(
+            from: ledger,
+            rawJsonOverride: rawJsonOverride,
+            explicitOverride: ledgerDegradedOverride
+        )
+        return !degraded && posture == "unmeasured"
+    }
+
+    private static func unwrapOptionalStringOrDescribable(_ value: Any) -> String? {
+        if let str = value as? String {
+            return str
+        }
+        let mirror = Mirror(reflecting: value)
+        if mirror.displayStyle == .optional {
+            guard let first = mirror.children.first else { return nil }
+            return unwrapOptionalStringOrDescribable(first.value)
+        }
+        return String(describing: value)
+    }
+
+    private static func unwrapOptionalBool(_ value: Any) -> Bool? {
+        if let b = value as? Bool {
+            return b
+        }
+        let mirror = Mirror(reflecting: value)
+        if mirror.displayStyle == .optional {
+            guard let first = mirror.children.first else { return nil }
+            return unwrapOptionalBool(first.value)
+        }
+        return nil
+    }
+}
 
 /// Live sovereign Privacy Ledger & Peripherals view displaying zero-egress accounting,
 /// Air-Gap Hard Lock, SHA-256 verified active models, 4-bit `RotatedQ4_0` KV telemetry,
@@ -224,27 +457,36 @@ public struct PrivacyLedgerView: View {
     // MARK: - Phi Privacy Guardian Header
 
     private var phiPrivacyGuardianHeader: some View {
-        let coreMeasuredZero = isNativeLedgerBacked
-            && !ledger.isFailClosedBlocked
-            && ledger.cloudBytesMeasured
-            && ledger.cloudBytesSent == 0
+        let strictMeasuredZero = SovereignOsSocketEgressEvaluator.isStrictlyMeasuredZeroEgress(
+            ledger: ledger,
+            isNativeLedgerBacked: isNativeLedgerBacked,
+            rawJsonOverride: rawLedgerJsonOverride
+        )
+        let osPosture = SovereignOsSocketEgressEvaluator.extractOsSocketPosture(
+            from: ledger,
+            rawJsonOverride: rawLedgerJsonOverride
+        )
+        let isDegraded = SovereignOsSocketEgressEvaluator.extractLedgerDegraded(
+            from: ledger,
+            rawJsonOverride: rawLedgerJsonOverride
+        )
         let statusAccent: Color = {
             if ledger.isFailClosedBlocked || ledger.cloudBytesSent > 0 {
                 return SelfwarePalette.statusBlocked
             }
             if airGapHardLock {
-                return coreMeasuredZero ? SelfwarePalette.statusVerified : SelfwarePalette.statusPartial
+                return strictMeasuredZero ? SelfwarePalette.statusVerified : SelfwarePalette.statusPartial
             }
-            return SelfwarePalette.chromeAccent
+            return strictMeasuredZero ? SelfwarePalette.chromeAccent : SelfwarePalette.statusPartial
         }()
         let statusTextInk: Color = {
             if ledger.isFailClosedBlocked || ledger.cloudBytesSent > 0 {
                 return SelfwarePalette.statusBlockedInk
             }
             if airGapHardLock {
-                return coreMeasuredZero ? SelfwarePalette.statusVerifiedInk : SelfwarePalette.statusPartialInk
+                return strictMeasuredZero ? SelfwarePalette.statusVerifiedInk : SelfwarePalette.statusPartialInk
             }
-            return SelfwarePalette.chromeAccentInk
+            return strictMeasuredZero ? SelfwarePalette.chromeAccentInk : SelfwarePalette.statusPartialInk
         }()
         let headerPillText: String = {
             if ledger.isFailClosedBlocked {
@@ -253,10 +495,16 @@ public struct PrivacyLedgerView: View {
             if ledger.cloudBytesSent > 0 {
                 return "EGRESS DETECTED · \(Self.formatByteCount(ledger.cloudBytesSent))"
             }
-            if airGapHardLock {
-                return coreMeasuredZero ? "AIR-GAP · MEASURED 0 B" : "AIR-GAP · UNMEASURED"
+            if isDegraded {
+                return "LEDGER DEGRADED · \(SovereignOsSocketEgressEvaluator.unmeasuredIosSandboxBadge)"
             }
-            return coreMeasuredZero ? "LOCAL LAN · MEASURED 0 B CLOUD" : "LOCAL LAN · UNMEASURED"
+            if strictMeasuredZero {
+                return airGapHardLock ? "AIR-GAP · MEASURED 0 B" : "LOCAL LAN · MEASURED 0 B CLOUD"
+            }
+            if isNativeLedgerBacked && ledger.cloudBytesMeasured && ledger.cloudBytesSent == 0 && osPosture == "unmeasured" {
+                return SovereignOsSocketEgressEvaluator.coreGateUnmeasuredBadge
+            }
+            return SovereignOsSocketEgressEvaluator.unmeasuredIosSandboxBadge
         }()
         return HStack(spacing: 14) {
             PhiMascotView(
@@ -331,15 +579,26 @@ public struct PrivacyLedgerView: View {
         _ bytes: UInt64,
         measured: Bool,
         securityStatus: LedgerSecurityStatus,
-        isNativeLedgerBacked: Bool = false
+        isNativeLedgerBacked: Bool = false,
+        osSocketPosture: String = "unmeasured",
+        txAccountingBasis: String? = nil,
+        ledgerDegraded: Bool = false
     ) -> String {
-        guard measured, securityStatus == .measured else {
+        guard measured, securityStatus == .measured, !ledgerDegraded else {
             return "UNKNOWN / BLOCKED"
         }
         guard isNativeLedgerBacked else {
-            return "Unmeasured"
+            return SovereignOsSocketEgressEvaluator.unmeasuredIosSandboxBadge
         }
-        return "Measured: \(formatByteCount(bytes))"
+        let normPosture = SovereignOsSocketEgressEvaluator.normalizePosture(osSocketPosture)
+        let normBasis = txAccountingBasis?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "unmeasured"
+        if normPosture == "measured_zero" && normBasis == "measured" {
+            return "Measured: \(formatByteCount(bytes))"
+        }
+        if bytes == 0 && normPosture == "unmeasured" {
+            return SovereignOsSocketEgressEvaluator.coreGateUnmeasuredBadge
+        }
+        return "Core Gate: \(formatByteCount(bytes)) (\(SovereignOsSocketEgressEvaluator.unmeasuredIosSandboxBadge))"
     }
 
     public static func resolvePreflightSecurityBadge(
@@ -473,6 +732,24 @@ public struct PrivacyLedgerView: View {
             )
         }()
 
+        let strictMeasuredZero = SovereignOsSocketEgressEvaluator.isStrictlyMeasuredZeroEgress(
+            ledger: ledger,
+            isNativeLedgerBacked: isNativeLedgerBacked,
+            rawJsonOverride: rawLedgerJsonOverride
+        )
+        let osPosture = SovereignOsSocketEgressEvaluator.extractOsSocketPosture(
+            from: ledger,
+            rawJsonOverride: rawLedgerJsonOverride
+        )
+        let txBasis = SovereignOsSocketEgressEvaluator.extractTxAccountingBasis(
+            from: ledger,
+            rawJsonOverride: rawLedgerJsonOverride
+        )
+        let isDegraded = SovereignOsSocketEgressEvaluator.extractLedgerDegraded(
+            from: ledger,
+            rawJsonOverride: rawLedgerJsonOverride
+        )
+
         let cloudDisplay: String = {
             if rawLedgerJsonOverride != nil {
                 return Self.displayCloudBytesText(for: validation)
@@ -481,14 +758,20 @@ public struct PrivacyLedgerView: View {
                 ledger.cloudBytesSent,
                 measured: ledger.cloudBytesMeasured,
                 securityStatus: ledger.securityStatus,
-                isNativeLedgerBacked: isNativeLedgerBacked
+                isNativeLedgerBacked: isNativeLedgerBacked,
+                osSocketPosture: osPosture,
+                txAccountingBasis: txBasis,
+                ledgerDegraded: isDegraded
             )
         }()
         let lanDisplay = Self.formatMeasuredLedgerBytes(
             ledger.lanBytesSent,
             measured: ledger.lanBytesMeasured,
             securityStatus: ledger.securityStatus,
-            isNativeLedgerBacked: isNativeLedgerBacked
+            isNativeLedgerBacked: isNativeLedgerBacked,
+            osSocketPosture: osPosture,
+            txAccountingBasis: txBasis,
+            ledgerDegraded: isDegraded
         )
         let isZeroCloud = !failClosed && ledger.cloudBytesSent == 0
 
@@ -508,13 +791,13 @@ public struct PrivacyLedgerView: View {
                     .foregroundStyle(SelfwarePalette.textSecondary)
                 Spacer()
                 Text(cloudDisplay)
-                    .font(failClosed ? SelfwareTypography.monoBadge : SelfwareTypography.monoMetric)
+                    .font(failClosed || !strictMeasuredZero ? SelfwareTypography.monoBadge : SelfwareTypography.monoMetric)
                     .monospacedDigit()
                     .foregroundStyle(
                         failClosed
                             ? SelfwarePalette.statusBlockedInk
                             : (isZeroCloud
-                                ? (isNativeLedgerBacked ? SelfwarePalette.statusVerifiedInk : SelfwarePalette.statusPartialInk)
+                                ? (strictMeasuredZero ? SelfwarePalette.statusVerifiedInk : SelfwarePalette.statusPartialInk)
                                 : SelfwarePalette.statusBlockedInk)
                     )
                     .accessibilityIdentifier("sw.privacy.cloudBytes")
@@ -599,7 +882,7 @@ public struct PrivacyLedgerView: View {
                         .foregroundStyle(uidTxBytes == 0 ? SelfwarePalette.statusVerifiedInk : SelfwarePalette.statusBlockedInk)
                         .accessibilityIdentifier("sw.privacy.uidTxBytes")
                 } else {
-                    Text("UNMEASURED (No iOS UID API)")
+                    Text(SovereignOsSocketEgressEvaluator.unmeasuredIosSandboxBadge)
                         .font(SelfwareTypography.monoCode.weight(.semibold))
                         .foregroundStyle(SelfwarePalette.statusPartialInk)
                         .accessibilityIdentifier("sw.privacy.uidTxBytes")
@@ -772,12 +1055,27 @@ public struct PrivacyLedgerView: View {
                     .font(.caption.monospaced().weight(.semibold))
                     .foregroundStyle(SelfwarePalette.textMuted)
                 Spacer()
+                let strictMeasuredZero = SovereignOsSocketEgressEvaluator.isStrictlyMeasuredZeroEgress(
+                    ledger: ledger,
+                    isNativeLedgerBacked: isNativeLedgerBacked,
+                    rawJsonOverride: rawLedgerJsonOverride
+                )
+                let osPosture = SovereignOsSocketEgressEvaluator.extractOsSocketPosture(
+                    from: ledger,
+                    rawJsonOverride: rawLedgerJsonOverride
+                )
+                let isDegraded = SovereignOsSocketEgressEvaluator.extractLedgerDegraded(
+                    from: ledger,
+                    rawJsonOverride: rawLedgerJsonOverride
+                )
                 if ledger.isFailClosedBlocked || ledger.cloudBytesSent > 0 {
                     HonestStatusBadge("EGRESS / BLOCKED", level: .blocked)
-                } else if isNativeLedgerBacked && ledger.cloudBytesMeasured {
+                } else if strictMeasuredZero {
                     HonestStatusBadge("MEASURED 0 B", level: .verified)
+                } else if isNativeLedgerBacked && !isDegraded && ledger.cloudBytesMeasured && ledger.cloudBytesSent == 0 && osPosture == "unmeasured" {
+                    HonestStatusBadge(SovereignOsSocketEgressEvaluator.coreGateUnmeasuredBadge, level: .partial)
                 } else {
-                    HonestStatusBadge("UNMEASURED", level: .partial)
+                    HonestStatusBadge(SovereignOsSocketEgressEvaluator.unmeasuredIosSandboxBadge, level: .partial)
                 }
             }
 

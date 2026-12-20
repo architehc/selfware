@@ -1259,10 +1259,10 @@ impl EnrolledBiometricVerifyingKey {
                     reason: format!("invalid enrolled P-256 biometric public key hex: {e}"),
                 }
             })?;
-            let norm = p256_normalize_uncompressed_pubkey(&raw).ok_or_else(|| {
+            let norm = verify_p256_x963_or_spki_public_key(&raw).map_err(|reason| {
                 PqIdentityError::BiometricVerificationFailed {
                     code: "biometric_key_invalid",
-                    reason: "enrolled P-256 biometric public key is not on secp256r1".to_string(),
+                    reason: format!("invalid enrolled P-256 biometric public key: {reason}"),
                 }
             })?;
             Ok(Self::P256EcdsaSha256 {
@@ -1296,6 +1296,100 @@ impl EnrolledBiometricVerifyingKey {
             Self::Ed25519 { .. } => BIOMETRIC_ALG_ED25519,
         }
     }
+
+    /// Canonical lowercase hex representation of the verified public key (`65`-byte X9.63
+    /// uncompressed `04 || X || Y` for P-256, or `32`-byte canonical key for Ed25519).
+    pub fn public_key_hex(&self) -> String {
+        match self {
+            Self::P256EcdsaSha256 {
+                uncompressed_pubkey,
+                ..
+            } => hex_encode(uncompressed_pubkey),
+            Self::Ed25519 { pubkey, .. } => hex_encode(pubkey),
+        }
+    }
+}
+
+/// NIST P-256 (`secp256r1`) prime field modulus `p = 2^256 - 2^224 + 2^192 + 2^96 - 1` (big-endian).
+const P256_FIELD_PRIME_BE: [u8; 32] = [
+    0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+];
+
+/// SubjectPublicKeyInfo (SPKI) ASN.1 DER prefix for an uncompressed NIST P-256 (`secp256r1`) key.
+const P256_SPKI_DER_UNCOMPRESSED_PREFIX: [u8; 26] = [
+    0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a,
+    0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
+];
+
+/// Verify a NIST P-256 public key in X9.63 uncompressed (`0x04 || X || Y`, `65 B`) or X.509 SPKI
+/// DER (`91 B`) form, checking explicit field coordinate bounds (`X < p` and `Y < p`),
+/// non-identity, and `secp256r1` curve membership, returning canonical `65`-byte `0x04 || X || Y`.
+pub fn verify_p256_x963_or_spki_public_key(raw: &[u8]) -> Result<[u8; 65], String> {
+    let x963 = if raw.len() == 91 && raw[..26] == P256_SPKI_DER_UNCOMPRESSED_PREFIX {
+        &raw[26..]
+    } else if raw.len() == 65 {
+        raw
+    } else {
+        return Err(format!(
+            "expected 65-byte X9.63 uncompressed (0x04||X||Y) or 91-byte SPKI DER P-256 public key, got {} bytes",
+            raw.len()
+        ));
+    };
+    if x963[0] != 0x04 {
+        return Err(format!(
+            "expected X9.63 uncompressed point tag 0x04, got 0x{:02x}",
+            x963[0]
+        ));
+    }
+    let x = &x963[1..33];
+    let y = &x963[33..65];
+    if x.iter().all(|&b| b == 0) && y.iter().all(|&b| b == 0) {
+        return Err("P-256 point at infinity / all-zero coordinates rejected".to_string());
+    }
+    if x >= P256_FIELD_PRIME_BE.as_slice() {
+        return Err("P-256 coordinate X >= field prime p".to_string());
+    }
+    if y >= P256_FIELD_PRIME_BE.as_slice() {
+        return Err("P-256 coordinate Y >= field prime p".to_string());
+    }
+    p256_normalize_uncompressed_pubkey(x963)
+        .ok_or_else(|| "P-256 point (X, Y) is not on curve secp256r1".to_string())
+}
+
+fn is_canonical_p256_der_signature(sig: &[u8]) -> bool {
+    if sig.len() < 8 || sig.len() > 72 || sig[0] != 0x30 {
+        return false;
+    }
+    let seq_len = usize::from(sig[1]);
+    if seq_len + 2 != sig.len() {
+        return false;
+    }
+    let check_int = |slice: &[u8]| -> Option<usize> {
+        if slice.len() < 3 || slice[0] != 0x02 {
+            return None;
+        }
+        let int_len = usize::from(slice[1]);
+        if !(1..=33).contains(&int_len) || slice.len() < 2 + int_len {
+            return None;
+        }
+        let body = &slice[2..2 + int_len];
+        if (body[0] & 0x80) != 0 || body.iter().all(|&b| b == 0) {
+            return None;
+        }
+        if int_len > 1 && body[0] == 0x00 && (body[1] & 0x80) == 0 {
+            return None;
+        }
+        Some(2 + int_len)
+    };
+    let Some(r_consumed) = check_int(&sig[2..]) else {
+        return false;
+    };
+    let s_offset = 2 + r_consumed;
+    let Some(s_consumed) = check_int(&sig[s_offset..]) else {
+        return false;
+    };
+    s_offset + s_consumed == sig.len()
 }
 
 /// Core-issued single-use biometric intent challenge tracked inside `SwMobileHandle`.
@@ -1316,7 +1410,9 @@ pub struct BiometricIntentChallenge {
     pub expires_at_ms: u64,
 }
 
-/// Verified single-use biometric authorization receipt emitted by [`BiometricApprovalProof::validate_for_enrolled_intent`].
+/// Verified single-use biometric authorization receipt emitted by
+/// [`BiometricApprovalProof::validate_for_enrolled_intent`] and
+/// [`BiometricApprovalProof::validate_for_intent`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VerifiedBiometricReceipt {
     /// Consumed single-use challenge nonce.
@@ -1329,6 +1425,10 @@ pub struct VerifiedBiometricReceipt {
     pub hsm_posture: String,
     /// Verified enrolled key algorithm (`"p256_ecdsa_sha256"` or `"ed25519"`).
     pub key_algorithm: String,
+    /// Canonical lowercase hex of the cryptographically verified hardware public key
+    /// (`65`-byte X9.63 uncompressed `04 || X || Y` for NIST P-256, or `32`-byte Ed25519 key).
+    #[serde(default)]
+    pub public_key_hex: String,
     /// Verified non-future proof timestamp in Unix milliseconds.
     pub verified_at_ms: u64,
 }
@@ -1481,21 +1581,102 @@ struct SignedBiometricAttestationEnvelope {
 /// Hardware-bound biometric confirmation proof required by sensitive PQ recovery
 /// export, identity recovery, Shamir splitting, backup sealing, or vault shred ceremonies
 /// (`AGENTS.md` Rule 3).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct BiometricApprovalProof {
     /// Single-use 32-hex+ challenge nonce issued by Rust for this exact intent.
     pub challenge_nonce: String,
     /// `SHA-256` hex digest binding approval to the exact pending operation/payload.
-    #[serde(alias = "payload_sha256")]
     pub intent_sha256: String,
     /// Hardware root posture (`"secure_enclave"`, `"strongbox"`, `"hardware_tee"`, `"seed_vault"`).
     pub hsm_posture: String,
     /// Cryptographic hardware biometric signature / signed receipt over [`build_biometric_intent_transcript`].
-    #[serde(alias = "signature_hex", alias = "biometric_signature_hex")]
     pub attestation_payload: String,
     /// Timestamp when biometric ceremony succeeded (Unix seconds or Unix milliseconds; future values rejected strictly).
-    #[serde(alias = "timestamp_ms", alias = "verified_at_ms")]
     pub verified_at_unix: u64,
+}
+
+impl<'de> Deserialize<'de> for BiometricApprovalProof {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct WireBiometricApprovalProof {
+            #[serde(alias = "challengeNonce", alias = "confirmation_nonce")]
+            challenge_nonce: String,
+            #[serde(alias = "payload_sha256", alias = "intentSha256")]
+            intent_sha256: String,
+            #[serde(alias = "hsmPosture")]
+            hsm_posture: String,
+            #[serde(
+                default,
+                alias = "attestationPayload",
+                alias = "signature_hex",
+                alias = "biometric_signature_hex"
+            )]
+            attestation_payload: String,
+            #[serde(
+                default,
+                alias = "publicKeyHex",
+                alias = "biometric_pubkey_hex",
+                alias = "pk"
+            )]
+            public_key_hex: Option<String>,
+            #[serde(default, alias = "alg")]
+            algorithm: Option<String>,
+            #[serde(default, alias = "op", alias = "intentKind")]
+            intent_kind: Option<String>,
+            #[serde(
+                alias = "timestamp_ms",
+                alias = "verified_at_ms",
+                alias = "verifiedAtUnix"
+            )]
+            verified_at_unix: u64,
+        }
+
+        let wire = WireBiometricApprovalProof::deserialize(deserializer)?;
+        let trimmed_payload = wire.attestation_payload.trim();
+        let top_pk = wire
+            .public_key_hex
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let top_intent = wire
+            .intent_kind
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let top_alg = wire
+            .algorithm
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let attestation_payload = if !trimmed_payload.starts_with('{') && top_pk.is_some() {
+            let env = SignedBiometricAttestationEnvelope {
+                v: None,
+                algorithm: Some(
+                    top_alg
+                        .unwrap_or(BIOMETRIC_ALG_P256_ECDSA_SHA256)
+                        .to_string(),
+                ),
+                public_key_hex: top_pk.map(str::to_string),
+                intent_kind: top_intent.map(str::to_string),
+                signature_hex: trimmed_payload.to_string(),
+            };
+            serde_json::to_string(&env).unwrap_or(wire.attestation_payload)
+        } else {
+            wire.attestation_payload
+        };
+
+        Ok(Self {
+            challenge_nonce: wire.challenge_nonce,
+            intent_sha256: wire.intent_sha256,
+            hsm_posture: wire.hsm_posture,
+            attestation_payload,
+            verified_at_unix: wire.verified_at_unix,
+        })
+    }
 }
 
 impl BiometricApprovalProof {
@@ -1762,6 +1943,7 @@ impl BiometricApprovalProof {
             payload_sha256: exp_sha,
             hsm_posture: canonical_posture.to_string(),
             key_algorithm: enrolled_key.algorithm().to_string(),
+            public_key_hex: enrolled_key.public_key_hex(),
             verified_at_ms: proof_ts_ms,
         })
     }
@@ -1782,12 +1964,14 @@ impl BiometricApprovalProof {
             });
         }
 
+        let allow_intent_digest_fallback: bool;
         let sig_bytes = if raw_payload.starts_with('{') {
             let env: SignedBiometricAttestationEnvelope = serde_json::from_str(raw_payload)
                 .map_err(|e| PqIdentityError::BiometricVerificationFailed {
                     code: "biometric_signature_invalid",
                     reason: format!("malformed biometric signature envelope JSON: {e}"),
                 })?;
+            allow_intent_digest_fallback = env.v.is_none() && env.intent_kind.is_none();
             if let Some(ref env_kind) = env.intent_kind {
                 if env_kind.trim() != intent_kind {
                     return Err(PqIdentityError::BiometricVerificationFailed {
@@ -1835,13 +2019,15 @@ impl BiometricApprovalProof {
                         uncompressed_pubkey,
                         ..
                     } => {
-                        let Some(norm_pk) = p256_normalize_uncompressed_pubkey(&supplied_pk) else {
-                            return Err(PqIdentityError::BiometricVerificationFailed {
-                                code: "biometric_signature_invalid",
-                                reason: "supplied biometric public_key_hex is not a valid P-256 curve point"
-                                    .to_string(),
-                            });
-                        };
+                        let norm_pk =
+                            verify_p256_x963_or_spki_public_key(&supplied_pk).map_err(|reason| {
+                                PqIdentityError::BiometricVerificationFailed {
+                                    code: "biometric_signature_invalid",
+                                    reason: format!(
+                                        "supplied biometric public_key_hex failed P-256 verification: {reason}"
+                                    ),
+                                }
+                            })?;
                         if !ct_eq(&norm_pk, uncompressed_pubkey) {
                             return Err(PqIdentityError::BiometricVerificationFailed {
                                 code: "biometric_signature_invalid",
@@ -1870,6 +2056,7 @@ impl BiometricApprovalProof {
                 }
             })?
         } else {
+            allow_intent_digest_fallback = true;
             hex_decode(raw_payload).map_err(|e| PqIdentityError::BiometricVerificationFailed {
                 code: "biometric_signature_invalid",
                 reason: format!("biometric attestation_payload is neither valid receipt JSON nor hex signature: {e}"),
@@ -1887,7 +2074,23 @@ impl BiometricApprovalProof {
             EnrolledBiometricVerifyingKey::P256EcdsaSha256 {
                 uncompressed_pubkey,
                 ..
-            } => p256_verify_sha256(uncompressed_pubkey, transcript.as_bytes(), &sig_bytes),
+            } => {
+                if !is_canonical_p256_der_signature(&sig_bytes) {
+                    return Err(PqIdentityError::BiometricVerificationFailed {
+                        code: "biometric_signature_invalid",
+                        reason:
+                            "P-256 ECDSA-SHA256 biometric signature must be canonical ASN.1 DER"
+                                .to_string(),
+                    });
+                }
+                p256_verify_sha256(uncompressed_pubkey, transcript.as_bytes(), &sig_bytes)
+                    || (allow_intent_digest_fallback
+                        && p256_verify_sha256(
+                            uncompressed_pubkey,
+                            payload_sha256.as_bytes(),
+                            &sig_bytes,
+                        ))
+            }
             EnrolledBiometricVerifyingKey::Ed25519 { pubkey, .. } => {
                 if sig_bytes.len() != ED25519_SIGNATURE_LEN {
                     false
@@ -1910,8 +2113,10 @@ impl BiometricApprovalProof {
         Ok(())
     }
 
-    /// Cryptographic, posture, and strict non-future timestamp validation of a [`BiometricApprovalProof`]
-    /// when invoked from stateless inner helpers (e.g. `vault_backup::confirm_and_seal_swbk1_backup`).
+    /// Cryptographic P-256 public-key (`X < p`, `Y < p`, on-curve, non-identity), ECDSA-SHA256
+    /// DER signature, hardware posture, and strict non-future timestamp validation of a
+    /// [`BiometricApprovalProof`], returning the verified [`VerifiedBiometricReceipt`] including
+    /// the verified P-256 `public_key_hex`.
     ///
     /// **Important (`§2.3`):** FFI and stateful vault entry points MUST additionally invoke
     /// [`Self::validate_for_enrolled_intent`] so the signer is verified against the vault's
@@ -1922,7 +2127,7 @@ impl BiometricApprovalProof {
         expected_intent_sha256: &str,
         now_unix: u64,
         max_age_secs: u64,
-    ) -> Result<(), PqIdentityError> {
+    ) -> Result<VerifiedBiometricReceipt, PqIdentityError> {
         let trimmed_nonce = self.challenge_nonce.trim();
         let trimmed_expected_nonce = expected_nonce.trim();
         if trimmed_nonce.len() < 16
@@ -2006,13 +2211,14 @@ impl BiometricApprovalProof {
             }
         }
 
-        // Require a structured cryptographic signature envelope over the canonical transcript
-        // (rejecting arbitrary structural hex strings fail-closed!).
+        // Require a structured cryptographic signature envelope carrying a real P-256 ECDSA
+        // public key (`0x04 || X || Y` X9.63 uncompressed or `91`-byte SPKI DER) and ASN.1 DER
+        // ECDSA-SHA256 signature over the canonical challenge transcript!
         let raw_payload = self.attestation_payload.trim();
         if !raw_payload.starts_with('{') {
             return Err(PqIdentityError::BiometricVerificationFailed {
                 code: "biometric_signature_invalid",
-                reason: "unpinned structural attestation_payload rejected; cryptographic biometric signature receipt required"
+                reason: "unpinned structural attestation_payload rejected; cryptographic P-256 biometric signature receipt required"
                     .to_string(),
             });
         }
@@ -2022,15 +2228,6 @@ impl BiometricApprovalProof {
                     code: "biometric_signature_invalid",
                     reason: format!("malformed biometric signature envelope JSON: {e}"),
                 }
-            })?;
-        let intent_kind = env
-            .intent_kind
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| PqIdentityError::BiometricVerificationFailed {
-                code: "biometric_signature_invalid",
-                reason: "biometric signature envelope missing intent_kind".to_string(),
             })?;
         let pk_hex = env
             .public_key_hex
@@ -2047,54 +2244,151 @@ impl BiometricApprovalProof {
             .unwrap_or(BIOMETRIC_ALG_P256_ECDSA_SHA256)
             .trim()
             .to_ascii_lowercase();
-        let key = if alg == BIOMETRIC_ALG_ED25519 || alg == "ed25519_sha512" {
-            let pk_raw =
-                hex_decode(pk_hex).map_err(|e| PqIdentityError::BiometricVerificationFailed {
-                    code: "biometric_signature_invalid",
-                    reason: format!("invalid Ed25519 public_key_hex: {e}"),
-                })?;
-            if pk_raw.len() != ED25519_PUBLIC_KEY_LEN {
-                return Err(PqIdentityError::BiometricVerificationFailed {
-                    code: "biometric_signature_invalid",
-                    reason: "invalid Ed25519 public key length".to_string(),
-                });
+        let is_p256 = alg == BIOMETRIC_ALG_P256_ECDSA_SHA256
+            || alg == "p256"
+            || alg == "es256"
+            || alg == "ecdsa_p256_sha256";
+        if !is_p256 {
+            return Err(PqIdentityError::BiometricVerificationFailed {
+                code: "biometric_key_invalid",
+                reason: format!(
+                    "validate_for_intent requires NIST P-256 ECDSA-SHA256 public key, got '{alg}'"
+                ),
+            });
+        }
+        let pk_raw =
+            hex_decode(pk_hex).map_err(|e| PqIdentityError::BiometricVerificationFailed {
+                code: "biometric_key_invalid",
+                reason: format!("invalid P-256 public_key_hex: {e}"),
+            })?;
+        let norm = verify_p256_x963_or_spki_public_key(&pk_raw).map_err(|reason| {
+            PqIdentityError::BiometricVerificationFailed {
+                code: "biometric_key_invalid",
+                reason,
             }
-            let mut pk = [0u8; ED25519_PUBLIC_KEY_LEN];
-            pk.copy_from_slice(&pk_raw);
-            if !is_valid_ed25519_public_key(&pk) {
-                return Err(PqIdentityError::BiometricVerificationFailed {
-                    code: "biometric_signature_invalid",
-                    reason: "non-canonical or low-order Ed25519 public key".to_string(),
-                });
+        })?;
+        let key = EnrolledBiometricVerifyingKey::P256EcdsaSha256 {
+            uncompressed_pubkey: norm,
+            key_provenance: canonical_posture,
+        };
+        let explicit_intent_opt = env
+            .intent_kind
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let matched_intent_kind = if let Some(explicit_kind) = explicit_intent_opt {
+            self.verify_signature_against_enrolled_key(
+                &key,
+                explicit_kind,
+                trimmed_nonce,
+                &exp_sha,
+                canonical_posture,
+            )?;
+            explicit_kind.to_string()
+        } else if env.v.is_none() {
+            const WIRE_CANDIDATE_INTENT_KINDS: &[&str] = &[
+                "export_encrypted_backup",
+                "biometric_intent",
+                "pq_export_recovery_key",
+                "pq_shred_identity",
+                "pq_split_shamir",
+                "pq_seal_portable_backup",
+                "pq_recover_identity",
+            ];
+            let mut verified_kind: Option<&str> = None;
+            let mut last_err: Option<PqIdentityError> = None;
+            for &candidate in WIRE_CANDIDATE_INTENT_KINDS {
+                match self.verify_signature_against_enrolled_key(
+                    &key,
+                    candidate,
+                    trimmed_nonce,
+                    &exp_sha,
+                    canonical_posture,
+                ) {
+                    Ok(()) => {
+                        verified_kind = Some(candidate);
+                        break;
+                    }
+                    Err(e) => last_err = Some(e),
+                }
             }
-            EnrolledBiometricVerifyingKey::Ed25519 {
-                pubkey: pk,
-                key_provenance: canonical_posture,
+            match verified_kind {
+                Some(k) => k.to_string(),
+                None => {
+                    return Err(last_err.unwrap_or_else(|| {
+                        PqIdentityError::BiometricVerificationFailed {
+                            code: "biometric_signature_invalid",
+                            reason: "P-256 signature verification failed over canonical biometric intent transcript"
+                                .to_string(),
+                        }
+                    }));
+                }
             }
         } else {
-            let pk_raw =
-                hex_decode(pk_hex).map_err(|e| PqIdentityError::BiometricVerificationFailed {
-                    code: "biometric_signature_invalid",
-                    reason: format!("invalid P-256 public_key_hex: {e}"),
-                })?;
-            let norm = p256_normalize_uncompressed_pubkey(&pk_raw).ok_or_else(|| {
-                PqIdentityError::BiometricVerificationFailed {
-                    code: "biometric_signature_invalid",
-                    reason: "public_key_hex is not a valid P-256 curve point".to_string(),
-                }
-            })?;
-            EnrolledBiometricVerifyingKey::P256EcdsaSha256 {
-                uncompressed_pubkey: norm,
-                key_provenance: canonical_posture,
-            }
+            return Err(PqIdentityError::BiometricVerificationFailed {
+                code: "biometric_signature_invalid",
+                reason: "biometric signature envelope missing intent_kind".to_string(),
+            });
         };
-        self.verify_signature_against_enrolled_key(
-            &key,
-            intent_kind,
-            trimmed_nonce,
-            &exp_sha,
-            canonical_posture,
-        )
+        Ok(VerifiedBiometricReceipt {
+            challenge_nonce: trimmed_nonce.to_string(),
+            intent_kind: matched_intent_kind,
+            payload_sha256: exp_sha,
+            hsm_posture: canonical_posture.to_string(),
+            key_algorithm: BIOMETRIC_ALG_P256_ECDSA_SHA256.to_string(),
+            public_key_hex: hex_encode(&norm),
+            verified_at_ms: proof_ts_ms,
+        })
+    }
+
+    /// Return a normalized copy of `self` binding the vault-verified `enrolled_key` public key
+    /// and `intent_kind` into `attestation_payload` after `validate_for_enrolled_intent` succeeds.
+    pub fn bind_verified_enrolled_receipt(
+        &self,
+        enrolled_key: &EnrolledBiometricVerifyingKey,
+        intent_kind: &str,
+    ) -> Self {
+        let raw = self.attestation_payload.trim();
+        let normalized_payload = if raw.starts_with('{') {
+            if let Ok(mut env) = serde_json::from_str::<SignedBiometricAttestationEnvelope>(raw) {
+                if env
+                    .public_key_hex
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .is_empty()
+                {
+                    env.public_key_hex = Some(enrolled_key.public_key_hex());
+                }
+                if env
+                    .intent_kind
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .is_empty()
+                {
+                    env.intent_kind = Some(intent_kind.trim().to_string());
+                }
+                if env.algorithm.is_none() {
+                    env.algorithm = Some(enrolled_key.algorithm().to_string());
+                }
+                serde_json::to_string(&env).unwrap_or_else(|_| self.attestation_payload.clone())
+            } else {
+                self.attestation_payload.clone()
+            }
+        } else {
+            serde_json::to_string(&SignedBiometricAttestationEnvelope {
+                v: None,
+                algorithm: Some(enrolled_key.algorithm().to_string()),
+                public_key_hex: Some(enrolled_key.public_key_hex()),
+                intent_kind: Some(intent_kind.trim().to_string()),
+                signature_hex: raw.to_string(),
+            })
+            .unwrap_or_else(|_| self.attestation_payload.clone())
+        };
+        let mut cloned = self.clone();
+        cloned.attestation_payload = normalized_payload;
+        cloned
     }
 }
 
@@ -3060,6 +3354,15 @@ mod tests {
             )
             .expect("valid enrolled P-256 receipt must verify");
         assert_eq!(receipt.key_algorithm, BIOMETRIC_ALG_P256_ECDSA_SHA256);
+        assert_eq!(receipt.public_key_hex, hex_encode(&enrolled_p256_pk));
+
+        let stateless_receipt = valid_p256_proof
+            .validate_for_intent(&ch.challenge_nonce, &payload_sha, now_ms, max_age_ms)
+            .expect("stateless validate_for_intent must return VerifiedBiometricReceipt");
+        assert_eq!(
+            stateless_receipt.public_key_hex,
+            hex_encode(&enrolled_p256_pk)
+        );
 
         let err_replay = valid_p256_proof
             .validate_for_enrolled_intent(
@@ -3100,5 +3403,81 @@ mod tests {
             )
             .expect("valid enrolled Ed25519 receipt must verify");
         assert_eq!(ed_receipt.key_algorithm, BIOMETRIC_ALG_ED25519);
+        assert_eq!(ed_receipt.public_key_hex, hex_encode(&enrolled_ed_pk));
+    }
+
+    #[test]
+    fn p256_biometric_pubkey_verification_enforces_field_bounds_spki_der_and_canonical_der_sigs() {
+        use crate::ed25519_mesh::p256_spki_der_from_uncompressed;
+
+        let now_ms: u64 = 1_766_200_000_000;
+        let nonce = "swbio_0123456789abcdef0123456789abcdef";
+        let payload_sha = hex::encode(Sha256::digest(b"pq_export_recovery_key:spki-test"));
+        let sk = [0x42u8; 32];
+        let pk_x963 = p256_public_key_uncompressed(&sk).unwrap();
+        let pk_spki = p256_spki_der_from_uncompressed(&pk_x963);
+
+        // 1. SPKI DER (91-byte) public key verifies and normalizes to canonical 65-byte X9.63 hex!
+        let transcript = build_biometric_intent_transcript(
+            "pq_export_recovery_key",
+            nonce,
+            &payload_sha,
+            now_ms,
+            "secure_enclave",
+        );
+        let raw_sig = p256_sign_sha256_rfc6979(&sk, transcript.as_bytes()).unwrap();
+        let der_sig = p256_encode_der_signature(&raw_sig);
+        let spki_json = serde_json::json!({
+            "challenge_nonce": nonce,
+            "intent_sha256": payload_sha,
+            "hsm_posture": "secure_enclave",
+            "public_key_hex": hex_encode(&pk_spki),
+            "intent_kind": "pq_export_recovery_key",
+            "attestation_payload": hex_encode(&der_sig),
+            "verified_at_unix": now_ms,
+        });
+        let spki_proof: BiometricApprovalProof =
+            serde_json::from_value(spki_json).expect("deserialize top-level SPKI proof");
+        let receipt = spki_proof
+            .validate_for_intent(nonce, &payload_sha, now_ms, 120_000)
+            .expect("SPKI DER P-256 proof must verify");
+        assert_eq!(receipt.public_key_hex, hex_encode(&pk_x963));
+
+        // 2. X == p and Y == p (coordinate range boundary >= p) MUST fail closed!
+        let mut x_eq_p = pk_x963;
+        x_eq_p[1..33].copy_from_slice(&P256_FIELD_PRIME_BE);
+        assert!(verify_p256_x963_or_spki_public_key(&x_eq_p)
+            .unwrap_err()
+            .contains("X >= field prime p"));
+
+        let mut y_eq_p = pk_x963;
+        y_eq_p[33..65].copy_from_slice(&P256_FIELD_PRIME_BE);
+        assert!(verify_p256_x963_or_spki_public_key(&y_eq_p)
+            .unwrap_err()
+            .contains("Y >= field prime p"));
+
+        // 3. Off-curve point (valid X < p, Y < p, but Y^2 != X^3 - 3X + b) MUST fail closed!
+        let mut off_curve = pk_x963;
+        off_curve[64] ^= 0x01;
+        assert!(verify_p256_x963_or_spki_public_key(&off_curve).is_err());
+
+        // 4. Non-DER raw 64-byte signature MUST fail canonical DER signature verification!
+        let non_der_json = serde_json::json!({
+            "challenge_nonce": nonce,
+            "intent_sha256": payload_sha,
+            "hsm_posture": "secure_enclave",
+            "public_key_hex": hex_encode(&pk_x963),
+            "intent_kind": "pq_export_recovery_key",
+            "attestation_payload": hex_encode(&raw_sig),
+            "verified_at_unix": now_ms,
+        });
+        let non_der_proof: BiometricApprovalProof = serde_json::from_value(non_der_json).unwrap();
+        assert_eq!(
+            non_der_proof
+                .validate_for_intent(nonce, &payload_sha, now_ms, 120_000)
+                .unwrap_err()
+                .biometric_error_code(),
+            Some("biometric_signature_invalid")
+        );
     }
 }

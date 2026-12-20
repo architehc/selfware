@@ -47,11 +47,13 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import android.os.Looper
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -77,6 +79,10 @@ import design.selfware.substrate.bridge.KvPrecision
 import design.selfware.substrate.bridge.LedgerSecurityStatus
 import design.selfware.substrate.bridge.PrivacyLedger
 import design.selfware.substrate.bridge.SelfwareSubstrateClient
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URI
@@ -484,12 +490,12 @@ data class MultimodelMixLayerRow(
 
 @Immutable
 data class EndpointEnablementStudioState(
-    val airGapHardLock: Boolean = true,
+    val airGapHardLock: Boolean = false,
     val hasMeasuredZeroEgressReceipt: Boolean = false,
     val activeDomainLoraBadge: String = EndpointEnablementConstants.ACTIVE_DOMAIN_LORA_BADGE,
     val scanCount: Int = 0,
     val endpoints: List<DiscoveredEndpointEntry> = EndpointEnablementEvaluator.buildEndpointCatalog(
-        airGapHardLock = true,
+        airGapHardLock = airGapHardLock,
         openRouterUnlocked = false,
         spawnedRuntime = null,
         spawnedCheckpoint = null
@@ -501,6 +507,7 @@ data class EndpointEnablementStudioState(
     val kvQuantLockLabel: String = EndpointEnablementConstants.KV_CACHE_QUANT_LOCK_LABEL,
     val kvFourBitConfirmed: Boolean = false,
     val stackHealthStatus: LocalStackHealthStatus = LocalStackHealthStatus.STOPPED,
+    val lastVerifiedSpawnReceipt: LocalStackHealthReceipt? = null,
     val stackSummary: String = "CONFIGURED (UNVERIFIED) · Target 127.0.0.1:8787 with 4-bit TurboQuant/GSQ KV policy (not yet probed)",
     val hybridConsentGranted: Boolean = false,
     val zdrDataCollectionDeny: Boolean = true,
@@ -508,11 +515,19 @@ data class EndpointEnablementStudioState(
     val l3PiiRedactionEnabled: Boolean = true,
     val openRouterUnlocked: Boolean = false,
     val openRouterBrokerVerified: Boolean = false,
-    val openRouterRefusalCode: String? = EndpointEnablementConstants.OPENROUTER_AIRGAP_REFUSAL,
+    val openRouterRefusalCode: String? = if (airGapHardLock) {
+        EndpointEnablementConstants.OPENROUTER_AIRGAP_REFUSAL
+    } else {
+        null
+    },
     val openRouterCatalog: List<OpenRouterCatalogModel> = emptyList(),
-    val openRouterSummary: String = "${EndpointEnablementConstants.OPENROUTER_AIRGAP_REFUSAL} · Air-Gap Hard Lock configured (unprobed)",
+    val openRouterSummary: String = if (airGapHardLock) {
+        "${EndpointEnablementConstants.OPENROUTER_AIRGAP_REFUSAL} · Air-Gap Hard Lock configured (unprobed)"
+    } else {
+        "HYBRID AIRLOCK · OpenRouter ZDR locked pending 4-gate authorization"
+    },
     val roleBindings: List<WorkloadRoleBinding> = EndpointEnablementEvaluator.deriveRoleBindings(
-        airGapHardLock = true,
+        airGapHardLock = airGapHardLock,
         openRouterUnlocked = false,
         selectedRuntime = LocalStackRuntime.IN_PROCESS_RUST,
         selectedCheckpoint = QuantizedCheckpointProfile.NANBEIGE_3B_QAT_HAWQ,
@@ -529,7 +544,7 @@ data class EndpointEnablementStudioState(
     val routingStatusBadgeLabel: String = "${EndpointEnablementConstants.CONFIGURED_UNVERIFIED_BADGE} · 0 SECRETS",
     val routingSummary: String = "CONFIGURED (UNVERIFIED) · Zero-plaintext-secret selfware.toml draft preview · EE5 Vault L3 pinned local",
     val failoverChain: List<String> = EndpointEnablementEvaluator.deriveFourHopFailoverChain(
-        airGapHardLock = true,
+        airGapHardLock = airGapHardLock,
         openRouterUnlocked = false,
         selectedRuntime = LocalStackRuntime.IN_PROCESS_RUST,
         selectedCheckpoint = QuantizedCheckpointProfile.NANBEIGE_3B_QAT_HAWQ
@@ -578,6 +593,14 @@ data class EndpointEnablementStudioState(
 
     val undoDepth: Int
         get() = configUndoStack.size
+
+    fun retainedValidSpawnReceipt(): LocalStackHealthReceipt? =
+        lastVerifiedSpawnReceipt?.takeIf {
+            stackHealthStatus == LocalStackHealthStatus.HEALTH_READY &&
+                kvFourBitConfirmed &&
+                it.isValidNonErrorReceipt &&
+                it.port == selectedRuntime.defaultPort
+        }
 }
 
 object EndpointEnablementEvaluator {
@@ -705,7 +728,7 @@ object EndpointEnablementEvaluator {
      * an explicit non-error `/health` JSON payload (`Mobile P1 #8`). NEVER defaults to `true`.
      */
     fun isFourBitKvConfirmed(ledger: PrivacyLedger?, healthResponseBody: String? = null): Boolean {
-        if (ledger != null && !ledger.isFailClosedBlocked && ledger.kvPrecision in confirmedFourBitKvPrecisions) {
+        if (ledger != null && !ledger.isTelemetrySchemaOrBridgeBlocked && ledger.kvPrecision in confirmedFourBitKvPrecisions) {
             return true
         }
         val trimmed = healthResponseBody?.trim()?.takeIf { it.startsWith("{") } ?: return false
@@ -730,15 +753,46 @@ object EndpointEnablementEvaluator {
     }
 
     /**
-     * Performs a real loopback HTTP `GET http://127.0.0.1:<port>/health` probe (`Mobile P1 #8`).
-     * Enforces strict `127.0.0.1` loopback bind and disables HTTP redirects so zero WAN/LAN requests can occur.
+     * Default Android UI main-thread detector (`M1`). On Android device/emulator,
+     * `Looper.getMainLooper()?.thread === Thread.currentThread()` returns `true` on the Compose UI thread.
+     * Injectable via [mainThreadDetector] or [withMainThreadDetector] so JVM JUnit tests can enforce
+     * strict off-main `Dispatchers.IO` execution without swallowing `NetworkOnMainThreadException`.
+     */
+    val defaultMainThreadDetector: () -> Boolean = {
+        runCatching { Looper.getMainLooper()?.thread === Thread.currentThread() }.getOrDefault(false)
+    }
+
+    @Volatile
+    var mainThreadDetector: () -> Boolean = defaultMainThreadDetector
+
+    inline fun <T> withMainThreadDetector(
+        noinline detector: () -> Boolean,
+        block: () -> T
+    ): T {
+        val previous = mainThreadDetector
+        mainThreadDetector = detector
+        return try {
+            block()
+        } finally {
+            mainThreadDetector = previous
+        }
+    }
+
+    /**
+     * Performs a real loopback HTTP `GET http://127.0.0.1:<port>/health` probe (`Mobile P1 #8`, `M1`).
+     * Enforces strict `127.0.0.1` loopback bind, disables HTTP redirects so zero WAN/LAN requests can occur,
+     * and fails loudly with [IllegalStateException] if invoked on the UI main thread (`check(!isMainThread())`).
      */
     fun probeLoopbackHttpHealth(
         bindHost: String,
         port: Int,
         connectTimeoutMs: Int = 750,
-        readTimeoutMs: Int = 750
+        readTimeoutMs: Int = 750,
+        isMainThread: () -> Boolean = mainThreadDetector
     ): LoopbackHttpHealthProbeResult {
+        check(!isMainThread()) {
+            "NetworkOnMainThread guard (M1): blocking probeLoopbackHttpHealth must execute off the Android UI main thread on Dispatchers.IO"
+        }
         if (!validateSpawnerLoopbackBind(bindHost) || port !in 1..65535) {
             return LoopbackHttpHealthProbeResult(
                 httpStatusCode = 0,
@@ -783,6 +837,27 @@ object EndpointEnablementEvaluator {
         } finally {
             conn?.disconnect()
         }
+    }
+
+    /**
+     * Off-main coroutine `/health` probe (`M1`): executes strictly on [ioDispatcher] (`Dispatchers.IO`)
+     * so Compose UI handlers never trigger `NetworkOnMainThreadException`.
+     */
+    suspend fun probeEndpointHealthAsync(
+        bindHost: String,
+        port: Int,
+        connectTimeoutMs: Int = 750,
+        readTimeoutMs: Int = 750,
+        ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+        isMainThread: () -> Boolean = mainThreadDetector
+    ): LoopbackHttpHealthProbeResult = withContext(ioDispatcher) {
+        probeLoopbackHttpHealth(
+            bindHost = bindHost,
+            port = port,
+            connectTimeoutMs = connectTimeoutMs,
+            readTimeoutMs = readTimeoutMs,
+            isMainThread = isMainThread
+        )
     }
 
     fun probeLoopbackEndpointObservation(entry: DiscoveredEndpointEntry): EndpointProbeObservation? {
@@ -945,7 +1020,8 @@ object EndpointEnablementEvaluator {
         endpointProber: ((DiscoveredEndpointEntry) -> EndpointProbeObservation?)? = null,
         measuredLedger: PrivacyLedger? = null
     ): EndpointEnablementStudioState {
-        val stackReady = current.stackHealthStatus == LocalStackHealthStatus.HEALTH_READY && current.kvFourBitConfirmed
+        val activeSpawnReceipt = current.retainedValidSpawnReceipt()
+        val stackReady = activeSpawnReceipt != null
         val activeRuntime = current.selectedRuntime.takeIf { stackReady }
         val activeCheckpoint = current.selectedCheckpoint.takeIf { stackReady }
         val observations = linkedMapOf<String, EndpointProbeObservation>()
@@ -959,19 +1035,6 @@ object EndpointEnablementEvaluator {
                     observations[entry.wireId] = obs
                 }
             }
-        }
-        val activeSpawnReceipt = if (stackReady) {
-            LocalStackHealthReceipt(
-                verified = true,
-                bindHost = current.stackBindHost,
-                port = current.selectedRuntime.defaultPort,
-                httpStatusCode = 200,
-                measuredLatencyMs = 0.0,
-                kvFourBitConfirmed = true,
-                receiptSource = "retained_spawn_receipt"
-            )
-        } else {
-            null
         }
         val refreshed = buildEndpointCatalog(
             airGapHardLock = current.airGapHardLock,
@@ -999,6 +1062,20 @@ object EndpointEnablementEvaluator {
         )
     }
 
+    suspend fun scanEndpointsAsync(
+        current: EndpointEnablementStudioState,
+        client: SelfwareSubstrateClient? = null,
+        ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+        endpointProber: (DiscoveredEndpointEntry) -> EndpointProbeObservation? = ::probeLoopbackEndpointObservation
+    ): EndpointEnablementStudioState = withContext(ioDispatcher) {
+        val liveLedger = client?.let { runCatching { it.privacyLedger() }.getOrNull() }
+        scanEndpoints(
+            current = current,
+            endpointProber = endpointProber,
+            measuredLedger = liveLedger
+        )
+    }
+
     fun setAirGapHardLock(
         current: EndpointEnablementStudioState,
         airGapLocked: Boolean,
@@ -1022,20 +1099,8 @@ object EndpointEnablementEvaluator {
         } else {
             "CONFIGURED (UNVERIFIED) · Hybrid Airlock armed · Verify data_collection=\"deny\" + StrongBox + L3 Redaction, then probe ZDR Broker"
         }
-        val stackReady = current.stackHealthStatus == LocalStackHealthStatus.HEALTH_READY && current.kvFourBitConfirmed
-        val activeSpawnReceipt = if (stackReady) {
-            LocalStackHealthReceipt(
-                verified = true,
-                bindHost = current.stackBindHost,
-                port = current.selectedRuntime.defaultPort,
-                httpStatusCode = 200,
-                measuredLatencyMs = 0.0,
-                kvFourBitConfirmed = true,
-                receiptSource = "retained_spawn_receipt"
-            )
-        } else {
-            null
-        }
+        val activeSpawnReceipt = current.retainedValidSpawnReceipt()
+        val stackReady = activeSpawnReceipt != null
         val bindings = deriveRoleBindings(
             airGapHardLock = airGapLocked,
             openRouterUnlocked = nextUnlocked,
@@ -1092,6 +1157,7 @@ object EndpointEnablementEvaluator {
             selectedRuntime = runtime,
             kvFourBitConfirmed = false,
             stackHealthStatus = if (stackReady) LocalStackHealthStatus.STOPPED else current.stackHealthStatus,
+            lastVerifiedSpawnReceipt = null,
             stackSummary = summary,
             endpoints = buildEndpointCatalog(
                 airGapHardLock = current.airGapHardLock,
@@ -1129,6 +1195,7 @@ object EndpointEnablementEvaluator {
             selectedCheckpoint = checkpoint,
             kvFourBitConfirmed = false,
             stackHealthStatus = if (stackReady) LocalStackHealthStatus.STOPPED else current.stackHealthStatus,
+            lastVerifiedSpawnReceipt = null,
             stackSummary = "CONFIGURED (UNVERIFIED) · Selected ${checkpoint.displayName} (${checkpoint.residentRamMiB} MiB · ${checkpoint.quantTag})",
             endpoints = buildEndpointCatalog(
                 airGapHardLock = current.airGapHardLock,
@@ -1175,7 +1242,7 @@ object EndpointEnablementEvaluator {
         val port = runtime.defaultPort
         val httpProbe = httpProber.probe(EndpointEnablementConstants.STRICT_LOOPBACK_HOST, port)
         val ledger = ledgerOverride ?: client?.let { runCatching { it.privacyLedger() }.getOrNull() }
-        if (ledger != null && ledger.isFailClosedBlocked) {
+        if (ledger != null && ledger.isTelemetrySchemaOrBridgeBlocked) {
             return LocalStackHealthReceipt(
                 verified = false,
                 bindHost = EndpointEnablementConstants.STRICT_LOOPBACK_HOST,
@@ -1235,6 +1302,29 @@ object EndpointEnablementEvaluator {
         )
     }
 
+    suspend fun probeLiveLocalStackHealthAsync(
+        runtime: LocalStackRuntime,
+        bindHost: String = EndpointEnablementConstants.STRICT_LOOPBACK_HOST,
+        client: SelfwareSubstrateClient?,
+        ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+        isMainThread: () -> Boolean = mainThreadDetector,
+        ledgerOverride: PrivacyLedger? = null
+    ): LocalStackHealthReceipt? = withContext(ioDispatcher) {
+        probeLiveLocalStackHealth(
+            runtime = runtime,
+            bindHost = bindHost,
+            client = client,
+            httpProber = LoopbackHttpHealthProber { host, port ->
+                probeLoopbackHttpHealth(
+                    bindHost = host,
+                    port = port,
+                    isMainThread = isMainThread
+                )
+            },
+            ledgerOverride = ledgerOverride
+        )
+    }
+
     fun spawnLocalStack(
         current: EndpointEnablementStudioState,
         requestedBindHost: String = current.stackBindHost,
@@ -1245,6 +1335,7 @@ object EndpointEnablementEvaluator {
             return current.copy(
                 kvFourBitConfirmed = false,
                 stackHealthStatus = LocalStackHealthStatus.REFUSED_GUARD,
+                lastVerifiedSpawnReceipt = null,
                 stackSummary = "${EndpointEnablementConstants.SPAWNER_NON_LOOPBACK_REFUSAL} · Host '$requestedBindHost' rejected; EE3 requires 127.0.0.1 loopback",
                 cloudEgressBytes = current.cloudEgressBytes
             )
@@ -1253,6 +1344,7 @@ object EndpointEnablementEvaluator {
             return current.copy(
                 kvFourBitConfirmed = false,
                 stackHealthStatus = LocalStackHealthStatus.REFUSED_GUARD,
+                lastVerifiedSpawnReceipt = null,
                 stackSummary = "REFUSED[spawner_ram_admission_exceeded] · Needs ${current.selectedCheckpoint.residentRamMiB} MiB > ${current.ramBudgetMiB} MiB budget",
                 cloudEgressBytes = current.cloudEgressBytes
             )
@@ -1281,6 +1373,7 @@ object EndpointEnablementEvaluator {
                 stackBindHost = EndpointEnablementConstants.STRICT_LOOPBACK_HOST,
                 kvFourBitConfirmed = false,
                 stackHealthStatus = LocalStackHealthStatus.UNVERIFIED_NO_RECEIPT,
+                lastVerifiedSpawnReceipt = null,
                 stackSummary = "UNVERIFIED[missing_health_receipt] · ${current.selectedRuntime.displayName} on 127.0.0.1:$port not marked READY ($reason)",
                 endpoints = unspawnedEndpoints,
                 roleBindings = deriveRoleBindings(
@@ -1306,6 +1399,7 @@ object EndpointEnablementEvaluator {
             stackBindHost = EndpointEnablementConstants.STRICT_LOOPBACK_HOST,
             kvFourBitConfirmed = true,
             stackHealthStatus = LocalStackHealthStatus.HEALTH_READY,
+            lastVerifiedSpawnReceipt = healthReceipt,
             stackSummary = "/health ${healthReceipt.httpStatusCode} OK on 127.0.0.1:$port · ${current.selectedRuntime.displayName} + ${current.selectedCheckpoint.displayName} (${current.selectedCheckpoint.residentRamMiB} MiB$pleNote · ${current.kvQuantLockLabel} confirmed · receipt=${healthReceipt.receiptSource} · ${String.format(Locale.US, "%.2f", healthReceipt.measuredLatencyMs)} ms)",
             endpoints = updatedEndpoints,
             roleBindings = deriveRoleBindings(
@@ -1348,6 +1442,7 @@ object EndpointEnablementEvaluator {
         return current.copy(
             kvFourBitConfirmed = false,
             stackHealthStatus = LocalStackHealthStatus.STOPPED,
+            lastVerifiedSpawnReceipt = null,
             stackSummary = summary,
             endpoints = updatedEndpoints,
             roleBindings = deriveRoleBindings(
@@ -1383,20 +1478,8 @@ object EndpointEnablementEvaluator {
             !l3PiiRedactionEnabled -> EndpointEnablementConstants.OPENROUTER_L3_REDACTION_REFUSAL
             else -> null
         }
-        val stackReady = current.stackHealthStatus == LocalStackHealthStatus.HEALTH_READY && current.kvFourBitConfirmed
-        val activeSpawnReceipt = if (stackReady) {
-            LocalStackHealthReceipt(
-                verified = true,
-                bindHost = current.stackBindHost,
-                port = current.selectedRuntime.defaultPort,
-                httpStatusCode = 200,
-                measuredLatencyMs = 0.0,
-                kvFourBitConfirmed = true,
-                receiptSource = "retained_spawn_receipt"
-            )
-        } else {
-            null
-        }
+        val activeSpawnReceipt = current.retainedValidSpawnReceipt()
+        val stackReady = activeSpawnReceipt != null
         return current.copy(
             hybridConsentGranted = hybridConsentGranted,
             zdrDataCollectionDeny = zdrDataCollectionDeny,
@@ -1464,20 +1547,8 @@ object EndpointEnablementEvaluator {
                 cloudEgressBytes = current.cloudEgressBytes
             )
         }
-        val stackReady = current.stackHealthStatus == LocalStackHealthStatus.HEALTH_READY && current.kvFourBitConfirmed
-        val activeSpawnReceipt = if (stackReady) {
-            LocalStackHealthReceipt(
-                verified = true,
-                bindHost = current.stackBindHost,
-                port = current.selectedRuntime.defaultPort,
-                httpStatusCode = 200,
-                measuredLatencyMs = 0.0,
-                kvFourBitConfirmed = true,
-                receiptSource = "retained_spawn_receipt"
-            )
-        } else {
-            null
-        }
+        val activeSpawnReceipt = current.retainedValidSpawnReceipt()
+        val stackReady = activeSpawnReceipt != null
         val validBrokerReceipt = brokerReceipt?.takeIf { it.isValid }
         val brokerVerified = validBrokerReceipt != null
         val summary = if (brokerVerified) {
@@ -1806,6 +1877,17 @@ object EndpointEnablementEvaluator {
         }.getOrNull()
     }
 
+    suspend fun probeLiveMultimodelMixReceiptAsync(
+        client: SelfwareSubstrateClient?,
+        airGapHardLock: Boolean,
+        ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+    ): MultimodelMixRuntimeReceipt? = withContext(ioDispatcher) {
+        probeLiveMultimodelMixReceipt(
+            client = client,
+            airGapHardLock = airGapHardLock
+        )
+    }
+
     fun verifyLocalMultimodelMix(
         current: EndpointEnablementStudioState,
         quarantinedSlotRequested: Boolean = false,
@@ -1990,7 +2072,8 @@ fun EndpointEnablementLauncherCard(
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun EndpointEnablementStudioScreen(
-    initialState: EndpointEnablementStudioState = EndpointEnablementStudioState(),
+    airGapHardLock: Boolean,
+    initialState: EndpointEnablementStudioState = EndpointEnablementStudioState(airGapHardLock = airGapHardLock),
     client: SelfwareSubstrateClient? = null,
     healthReceiptProvider: ((LocalStackRuntime, String) -> LocalStackHealthReceipt?)? = null,
     reduceMotion: Boolean = false,
@@ -2000,6 +2083,8 @@ fun EndpointEnablementStudioScreen(
     modifier: Modifier = Modifier
 ) {
     var state by remember(initialState) { mutableStateOf(initialState) }
+    var isProbeInFlight by remember(initialState) { mutableStateOf(false) }
+    val coroutineScope = rememberCoroutineScope()
     val density = LocalDensity.current
     val haptic = LocalHapticFeedback.current
 
@@ -2008,16 +2093,109 @@ fun EndpointEnablementStudioScreen(
         onStateChanged?.invoke(next)
     }
 
-    fun readLiveLedger(): PrivacyLedger? =
+    suspend fun readLiveLedgerAsync(): PrivacyLedger? = withContext(Dispatchers.IO) {
         client?.let { runCatching { it.privacyLedger() }.getOrNull() }
+    }
 
-    fun resolveHealthReceipt(current: EndpointEnablementStudioState): LocalStackHealthReceipt? =
-        healthReceiptProvider?.invoke(current.selectedRuntime, current.stackBindHost)
-            ?: EndpointEnablementEvaluator.probeLiveLocalStackHealth(
+    suspend fun resolveHealthReceiptAsync(current: EndpointEnablementStudioState): LocalStackHealthReceipt? =
+        if (healthReceiptProvider != null) {
+            withContext(Dispatchers.IO) {
+                healthReceiptProvider.invoke(current.selectedRuntime, current.stackBindHost)
+            }
+        } else {
+            EndpointEnablementEvaluator.probeLiveLocalStackHealthAsync(
                 runtime = current.selectedRuntime,
                 bindHost = current.stackBindHost,
-                client = client
+                client = client,
+                ioDispatcher = Dispatchers.IO
             )
+        }
+
+    fun launchOffMainToggleAirGap() {
+        if (isProbeInFlight) return
+        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+        val snapshot = state
+        isProbeInFlight = true
+        coroutineScope.launch {
+            try {
+                val liveLedger = readLiveLedgerAsync()
+                commit(
+                    EndpointEnablementEvaluator.setAirGapHardLock(
+                        current = snapshot,
+                        airGapLocked = !snapshot.airGapHardLock,
+                        measuredLedger = liveLedger
+                    )
+                )
+            } finally {
+                isProbeInFlight = false
+            }
+        }
+    }
+
+    fun launchOffMainScanEndpoints() {
+        if (isProbeInFlight) return
+        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        val snapshot = state
+        isProbeInFlight = true
+        coroutineScope.launch {
+            try {
+                val next = EndpointEnablementEvaluator.scanEndpointsAsync(
+                    current = snapshot,
+                    client = client,
+                    ioDispatcher = Dispatchers.IO
+                )
+                commit(next)
+            } finally {
+                isProbeInFlight = false
+            }
+        }
+    }
+
+    fun launchOffMainSpawnStack() {
+        if (isProbeInFlight) return
+        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+        val snapshot = state
+        isProbeInFlight = true
+        coroutineScope.launch {
+            try {
+                val healthReceipt = resolveHealthReceiptAsync(snapshot)
+                val liveLedger = readLiveLedgerAsync()
+                commit(
+                    EndpointEnablementEvaluator.spawnLocalStack(
+                        current = snapshot,
+                        healthReceipt = healthReceipt,
+                        measuredLedger = liveLedger
+                    )
+                )
+            } finally {
+                isProbeInFlight = false
+            }
+        }
+    }
+
+    fun launchOffMainVerifyMix() {
+        if (isProbeInFlight) return
+        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+        val snapshot = state
+        isProbeInFlight = true
+        coroutineScope.launch {
+            try {
+                val mixReceipt = EndpointEnablementEvaluator.probeLiveMultimodelMixReceiptAsync(
+                    client = client,
+                    airGapHardLock = snapshot.airGapHardLock,
+                    ioDispatcher = Dispatchers.IO
+                )
+                commit(
+                    EndpointEnablementEvaluator.verifyLocalMultimodelMix(
+                        current = snapshot,
+                        runtimeReceipt = mixReceipt
+                    )
+                )
+            } finally {
+                isProbeInFlight = false
+            }
+        }
+    }
 
     Surface(
         color = SelfwareColors.Canvas,
@@ -2039,16 +2217,8 @@ fun EndpointEnablementStudioScreen(
             Column(modifier = Modifier.fillMaxSize()) {
                 EndpointEnablementHeaderBanner(
                     state = state,
-                    onToggleAirGap = {
-                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                        commit(
-                            EndpointEnablementEvaluator.setAirGapHardLock(
-                                current = state,
-                                airGapLocked = !state.airGapHardLock,
-                                measuredLedger = readLiveLedger()
-                            )
-                        )
-                    },
+                    isProbeInFlight = isProbeInFlight,
+                    onToggleAirGap = ::launchOffMainToggleAirGap,
                     onClose = { onClose?.invoke() }
                 )
 
@@ -2070,35 +2240,21 @@ fun EndpointEnablementStudioScreen(
                         ) {
                             EndpointRadarCard(
                                 state = state,
-                                onScanEndpoints = {
-                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    commit(
-                                        EndpointEnablementEvaluator.scanEndpoints(
-                                            current = state,
-                                            endpointProber = EndpointEnablementEvaluator::probeLoopbackEndpointObservation,
-                                            measuredLedger = readLiveLedger()
-                                        )
-                                    )
-                                },
+                                isProbeInFlight = isProbeInFlight,
+                                onScanEndpoints = ::launchOffMainScanEndpoints,
                                 modifier = Modifier.weight(1f)
                             )
                             LocalInferenceSpawnerCard(
                                 state = state,
+                                isProbeInFlight = isProbeInFlight,
                                 onSelectRuntime = { commit(EndpointEnablementEvaluator.selectRuntime(state, it)) },
                                 onSelectCheckpoint = { commit(EndpointEnablementEvaluator.selectCheckpoint(state, it)) },
-                                onSpawnStack = {
-                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    commit(
-                                        EndpointEnablementEvaluator.spawnLocalStack(
-                                            current = state,
-                                            healthReceipt = resolveHealthReceipt(state),
-                                            measuredLedger = readLiveLedger()
-                                        )
-                                    )
-                                },
+                                onSpawnStack = ::launchOffMainSpawnStack,
                                 onStopStack = {
-                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    commit(EndpointEnablementEvaluator.stopLocalStack(state))
+                                    if (!isProbeInFlight) {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        commit(EndpointEnablementEvaluator.stopLocalStack(state))
+                                    }
                                 },
                                 modifier = Modifier.weight(1f)
                             )
@@ -2163,50 +2319,26 @@ fun EndpointEnablementStudioScreen(
                         }
                         LocalMultimodelMixVerifierCard(
                             state = state,
-                            onVerifyMix = {
-                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                commit(
-                                    EndpointEnablementEvaluator.verifyLocalMultimodelMix(
-                                        current = state,
-                                        runtimeReceipt = EndpointEnablementEvaluator.probeLiveMultimodelMixReceipt(
-                                            client = client,
-                                            airGapHardLock = state.airGapHardLock
-                                        )
-                                    )
-                                )
-                            }
+                            isProbeInFlight = isProbeInFlight,
+                            onVerifyMix = ::launchOffMainVerifyMix
                         )
                     } else {
                         EndpointRadarCard(
                             state = state,
-                            onScanEndpoints = {
-                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                commit(
-                                    EndpointEnablementEvaluator.scanEndpoints(
-                                        current = state,
-                                        endpointProber = EndpointEnablementEvaluator::probeLoopbackEndpointObservation,
-                                        measuredLedger = readLiveLedger()
-                                    )
-                                )
-                            }
+                            isProbeInFlight = isProbeInFlight,
+                            onScanEndpoints = ::launchOffMainScanEndpoints
                         )
                         LocalInferenceSpawnerCard(
                             state = state,
+                            isProbeInFlight = isProbeInFlight,
                             onSelectRuntime = { commit(EndpointEnablementEvaluator.selectRuntime(state, it)) },
                             onSelectCheckpoint = { commit(EndpointEnablementEvaluator.selectCheckpoint(state, it)) },
-                            onSpawnStack = {
-                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                commit(
-                                    EndpointEnablementEvaluator.spawnLocalStack(
-                                        current = state,
-                                        healthReceipt = resolveHealthReceipt(state),
-                                        measuredLedger = readLiveLedger()
-                                    )
-                                )
-                            },
+                            onSpawnStack = ::launchOffMainSpawnStack,
                             onStopStack = {
-                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                commit(EndpointEnablementEvaluator.stopLocalStack(state))
+                                if (!isProbeInFlight) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    commit(EndpointEnablementEvaluator.stopLocalStack(state))
+                                }
                             }
                         )
                         OpenRouterZdrAirlockCard(
@@ -2261,18 +2393,8 @@ fun EndpointEnablementStudioScreen(
                         )
                         LocalMultimodelMixVerifierCard(
                             state = state,
-                            onVerifyMix = {
-                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                commit(
-                                    EndpointEnablementEvaluator.verifyLocalMultimodelMix(
-                                        current = state,
-                                        runtimeReceipt = EndpointEnablementEvaluator.probeLiveMultimodelMixReceipt(
-                                            client = client,
-                                            airGapHardLock = state.airGapHardLock
-                                        )
-                                    )
-                                )
-                            }
+                            isProbeInFlight = isProbeInFlight,
+                            onVerifyMix = ::launchOffMainVerifyMix
                         )
                     }
                 }
@@ -2285,6 +2407,7 @@ fun EndpointEnablementStudioScreen(
 @Composable
 private fun EndpointEnablementHeaderBanner(
     state: EndpointEnablementStudioState,
+    isProbeInFlight: Boolean = false,
     onToggleAirGap: () -> Unit,
     onClose: () -> Unit
 ) {
@@ -2362,6 +2485,7 @@ private fun EndpointEnablementHeaderBanner(
             val airGapMeasuredVerified = state.airGapHardLock && state.hasMeasuredZeroEgressReceipt && state.cloudEgressBytes == 0L
             OutlinedButton(
                 onClick = onToggleAirGap,
+                enabled = !isProbeInFlight,
                 shape = RoundedCornerShape(10.dp),
                 border = BorderStroke(
                     1.2.dp,
@@ -2411,6 +2535,7 @@ private fun EndpointEnablementHeaderBanner(
 @Composable
 private fun EndpointRadarCard(
     state: EndpointEnablementStudioState,
+    isProbeInFlight: Boolean = false,
     onScanEndpoints: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -2481,6 +2606,7 @@ private fun EndpointRadarCard(
 
             Button(
                 onClick = onScanEndpoints,
+                enabled = !isProbeInFlight,
                 colors = ButtonDefaults.buttonColors(
                     containerColor = FrontierAaaTokens.CobaltFill,
                     contentColor = FrontierAaaTokens.InkWhite
@@ -2493,7 +2619,7 @@ private fun EndpointRadarCard(
                     .testTag("enablement_scan_endpoints_btn")
             ) {
                 Text(
-                    text = "Scan Local / LAN / ZDR Endpoints",
+                    text = if (isProbeInFlight) "Probing Endpoints..." else "Scan Local / LAN / ZDR Endpoints",
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Bold,
                     maxLines = 1,
@@ -2562,6 +2688,7 @@ private fun EndpointRadarRow(
 @Composable
 private fun LocalInferenceSpawnerCard(
     state: EndpointEnablementStudioState,
+    isProbeInFlight: Boolean = false,
     onSelectRuntime: (LocalStackRuntime) -> Unit,
     onSelectCheckpoint: (QuantizedCheckpointProfile) -> Unit,
     onSpawnStack: () -> Unit,
@@ -2776,6 +2903,7 @@ private fun LocalInferenceSpawnerCard(
             ) {
                 Button(
                     onClick = onSpawnStack,
+                    enabled = !isProbeInFlight,
                     colors = ButtonDefaults.buttonColors(
                         containerColor = FrontierAaaTokens.EmeraldFill,
                         contentColor = FrontierAaaTokens.InkWhite
@@ -2787,7 +2915,7 @@ private fun LocalInferenceSpawnerCard(
                         .testTag("enablement_spawn_stack_btn")
                 ) {
                     Text(
-                        text = "Spawn Local Stack",
+                        text = if (isProbeInFlight) "Probing /health..." else "Spawn Local Stack",
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Bold,
                         maxLines = 1,
@@ -2796,6 +2924,7 @@ private fun LocalInferenceSpawnerCard(
                 }
                 OutlinedButton(
                     onClick = onStopStack,
+                    enabled = !isProbeInFlight,
                     shape = RoundedCornerShape(10.dp),
                     border = BorderStroke(1.2.dp, stopBorderColor),
                     colors = ButtonDefaults.outlinedButtonColors(
@@ -3289,6 +3418,7 @@ private fun WorkloadRoutingAndTomlCard(
 @Composable
 private fun LocalMultimodelMixVerifierCard(
     state: EndpointEnablementStudioState,
+    isProbeInFlight: Boolean = false,
     onVerifyMix: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -3426,6 +3556,7 @@ private fun LocalMultimodelMixVerifierCard(
 
             Button(
                 onClick = onVerifyMix,
+                enabled = !isProbeInFlight,
                 colors = ButtonDefaults.buttonColors(
                     containerColor = FrontierAaaTokens.EmeraldFill,
                     contentColor = FrontierAaaTokens.InkWhite
@@ -3438,7 +3569,7 @@ private fun LocalMultimodelMixVerifierCard(
                     .testTag("enablement_verify_multimodel_mix_btn")
             ) {
                 Text(
-                    text = "Verify 6-Model Local Mix (0 B)",
+                    text = if (isProbeInFlight) "Probing Local Mix..." else "Verify 6-Model Local Mix (0 B)",
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Bold,
                     maxLines = 1,

@@ -383,8 +383,9 @@ final class SovereignFlowyLoadingTests: XCTestCase {
                 .failure(NSError(domain: "test", code: 1, userInfo: [NSLocalizedDescriptionKey: "unprobed"]))
             }
         )
-        // Unprobed coordinator (isNativeLedgerBacked == false) must report Unmeasured, never Measured 0 B
+        // Unprobed coordinator (isNativeLedgerBacked == false) starts fail-closed UNKNOWN / BLOCKED, never Measured 0 B
         XCTAssertFalse(coordinator.isNativeLedgerBacked)
+        XCTAssertTrue(coordinator.ledger.isFailClosedBlocked)
         XCTAssertFalse(coordinator.isMeasuredZeroEgressActive)
         let unprobedFooter = SubstrateAppCoordinator.resolvePrivacyFooterTelemetry(
             airGapHardLock: true,
@@ -392,9 +393,9 @@ final class SovereignFlowyLoadingTests: XCTestCase {
             ledger: coordinator.ledger,
             activeTransferCount: 0
         )
-        XCTAssertEqual(unprobedFooter.badgeLabel, "AIR-GAP · UNMEASURED")
-        XCTAssertEqual(unprobedFooter.badgeLevel, .partial)
-        XCTAssertTrue(unprobedFooter.detailText.contains("CORE: Unmeasured"))
+        XCTAssertEqual(unprobedFooter.badgeLabel, "UNKNOWN / BLOCKED")
+        XCTAssertEqual(unprobedFooter.badgeLevel, .blocked)
+        XCTAssertTrue(unprobedFooter.detailText.contains("CORE: UNKNOWN / BLOCKED"))
 
         XCTAssertEqual(
             PrivacyLedgerView.formatMeasuredLedgerBytes(
@@ -403,7 +404,7 @@ final class SovereignFlowyLoadingTests: XCTestCase {
                 securityStatus: .measured,
                 isNativeLedgerBacked: false
             ),
-            "Unmeasured"
+            SovereignOsSocketEgressEvaluator.unmeasuredIosSandboxBadge
         )
         XCTAssertEqual(
             PrivacyLedgerView.formatMeasuredLedgerBytes(
@@ -412,13 +413,59 @@ final class SovereignFlowyLoadingTests: XCTestCase {
                 securityStatus: .measured,
                 isNativeLedgerBacked: true
             ),
+            SovereignOsSocketEgressEvaluator.coreGateUnmeasuredBadge
+        )
+        XCTAssertEqual(
+            PrivacyLedgerView.formatMeasuredLedgerBytes(
+                0,
+                measured: true,
+                securityStatus: .measured,
+                isNativeLedgerBacked: true,
+                osSocketPosture: "measured_zero",
+                txAccountingBasis: "measured",
+                ledgerDegraded: false
+            ),
             "Measured: 0 B"
         )
 
+        let coreOnlyUnmeasuredLedger = PrivacyLedger(
+            privacyMode: .sovereignDeviceOnly,
+            airGapLocked: true,
+            cloudBytesSent: 0,
+            lanBytesSent: 0,
+            cloudBytesMeasured: true,
+            lanBytesMeasured: true,
+            securityStatus: .measured,
+            activeModels: [],
+            txAccountingBasis: "unmeasured",
+            osSocketPosture: "unmeasured"
+        )
+        let unsupportedPlatformFooter = SubstrateAppCoordinator.resolvePrivacyFooterTelemetry(
+            airGapHardLock: true,
+            isNativeLedgerBacked: true,
+            ledger: coreOnlyUnmeasuredLedger,
+            activeTransferCount: 0
+        )
+        XCTAssertEqual(unsupportedPlatformFooter.badgeLabel, "CORE GATE 0\u{00A0}B · UNSUPPORTED-PLATFORM (OS SOCKET)")
+        XCTAssertEqual(unsupportedPlatformFooter.badgeLevel, .partial)
+
+        let strictlyMeasuredZeroLedger = PrivacyLedger(
+            privacyMode: .sovereignDeviceOnly,
+            airGapLocked: true,
+            cloudBytesSent: 0,
+            lanBytesSent: 0,
+            cloudBytesMeasured: true,
+            lanBytesMeasured: true,
+            securityStatus: .measured,
+            activeModels: [],
+            txAccountingBasis: "measured",
+            osSocketPosture: "measured_zero",
+            ledgerDegraded: false
+        )
         let measuredFooter = SubstrateAppCoordinator.resolvePrivacyFooterTelemetry(
             airGapHardLock: true,
             isNativeLedgerBacked: true,
-            ledger: coordinator.ledger,
+            ledger: strictlyMeasuredZeroLedger,
             activeTransferCount: 0
         )
         XCTAssertEqual(measuredFooter.badgeLabel, "AIR-GAP · MEASURED 0\u{00A0}B")

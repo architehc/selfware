@@ -113,6 +113,8 @@ pub struct EvolveServer {
     approval_broker: Arc<crate::safety::jit_access::PendingApprovalBroker>,
     engine_panel_state: Arc<AsyncMutex<engine_panel::EnginePanelState>>,
     bound_port: Arc<std::sync::atomic::AtomicU16>,
+    bound_mesh_tls_port: Arc<std::sync::atomic::AtomicU16>,
+    mesh_tls_bind_addr: Option<std::net::SocketAddr>,
 }
 
 impl EvolveServer {
@@ -258,6 +260,8 @@ impl EvolveServer {
             approval_broker,
             engine_panel_state: Arc::new(AsyncMutex::new(engine_panel_state)),
             bound_port: Arc::new(std::sync::atomic::AtomicU16::new(0)),
+            bound_mesh_tls_port: Arc::new(std::sync::atomic::AtomicU16::new(0)),
+            mesh_tls_bind_addr: None,
         };
         let initial_envelope = server.rebuild_envelope()?;
         if matches!(server.requested_mode()?, RequestedMode::Fixed(_)) {
@@ -376,6 +380,22 @@ impl EvolveServer {
     }
 }
 
+fn format_mesh_https_ip_endpoint(ip: std::net::IpAddr, port: u16) -> String {
+    let effective_ip = match ip {
+        std::net::IpAddr::V4(v4) if v4.is_unspecified() => {
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+        }
+        std::net::IpAddr::V6(v6) if v6.is_unspecified() => {
+            std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+        }
+        other => other,
+    };
+    match effective_ip {
+        std::net::IpAddr::V4(v4) => format!("https://{v4}:{port}"),
+        std::net::IpAddr::V6(v6) => format!("https://[{v6}]:{port}"),
+    }
+}
+
 fn active_workspace_approval_brokers_registry() -> &'static std::sync::Mutex<
     HashMap<PathBuf, std::sync::Weak<crate::safety::jit_access::PendingApprovalBroker>>,
 > {
@@ -429,6 +449,185 @@ impl EvolveServer {
     /// Enable or disable private LAN / USB mesh endpoints and surface isolation on this server.
     pub fn set_lan_mesh_enabled(&self, enabled: bool) {
         self.mesh_hub.set_lan_mesh_enabled(enabled);
+    }
+
+    /// Configure an explicit bind `SocketAddr` for the dedicated `tokio-rustls` pinned-HTTPS
+    /// Device Mesh listener (`MC1`). Defaults to `SELFWARE_MESH_TLS_ADDR` or `127.0.0.1:0`.
+    pub fn with_mesh_tls_bind_addr(mut self, addr: std::net::SocketAddr) -> Self {
+        self.mesh_tls_bind_addr = Some(addr);
+        self
+    }
+
+    /// Return the live port bound by this server's dedicated `tokio-rustls` pinned-HTTPS
+    /// Device Mesh listener (`0` when not currently serving).
+    pub fn bound_mesh_tls_port(&self) -> u16 {
+        self.bound_mesh_tls_port
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Return the active `https://<host>:<bound_mesh_tls_port>` base URL when the dedicated
+    /// `tokio-rustls` pinned-HTTPS Device Mesh listener is bound (`bound_mesh_tls_port > 0`).
+    pub fn mesh_tls_endpoint(&self) -> Option<String> {
+        let port = self.bound_mesh_tls_port();
+        if port == 0 {
+            return None;
+        }
+        if let Some(active) = self.mesh_hub.active_tls_endpoint() {
+            return Some(active);
+        }
+        let fallback_ip = self
+            .mesh_tls_bind_addr
+            .map(|a| a.ip())
+            .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+        Some(format_mesh_https_ip_endpoint(fallback_ip, port))
+    }
+
+    /// Persist `<project_root>/.selfware/mesh_hub_identity.json` and
+    /// `<project_root>/.selfware/mesh_lan_tls_identity.json` (`0600`, `O_NOFOLLOW`, `nlink == 1`),
+    /// enable LAN mesh when `advertise_host` is a private-LAN IP/host, and return the QR-ready
+    /// [`device_mesh::MeshBootstrap`] embedding `&tls_fp=<64-hex>` (`MC1`).
+    pub fn enable_persisted_mesh_tls_pairing(
+        &self,
+        advertise_host: Option<&str>,
+    ) -> Result<device_mesh::MeshBootstrap> {
+        let tls_port = match self.bound_mesh_tls_port() {
+            0 => self
+                .mesh_tls_bind_addr
+                .map(|a| a.port())
+                .filter(|&p| p > 0)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "EvolveServer pinned HTTPS mesh listener is not bound yet (bound_mesh_tls_port == 0)"
+                    )
+                })?,
+            bound => bound,
+        };
+
+        let (https_ep, san_ips, enable_lan) = match advertise_host
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw_host) => {
+                if raw_host.contains('/')
+                    || raw_host.contains('?')
+                    || raw_host.contains('#')
+                    || raw_host.contains('@')
+                    || raw_host
+                        .chars()
+                        .any(|c| c.is_whitespace() || c.is_control())
+                {
+                    anyhow::bail!(
+                        "advertise_host '{raw_host}' must be a bare IP literal or sovereign LAN hostname without path, query, or userinfo"
+                    );
+                }
+                let unbracketed = raw_host.trim_matches(|c| c == '[' || c == ']');
+                if let Ok(ip) = unbracketed.parse::<std::net::IpAddr>() {
+                    if !device_mesh::is_allowed_mesh_peer_ip(ip) {
+                        anyhow::bail!(
+                            "advertise_host IP '{ip}' is outside sovereign loopback/RFC1918/Tailscale-CGNAT/ULA mesh boundary"
+                        );
+                    }
+                    let is_lan = !device_mesh::is_loopback_peer_ip(ip);
+                    (
+                        format_mesh_https_ip_endpoint(ip, tls_port),
+                        vec![ip],
+                        is_lan,
+                    )
+                } else {
+                    let candidate = format!("https://{raw_host}:{tls_port}");
+                    let parsed = url::Url::parse(&candidate)
+                        .map_err(|e| anyhow::anyhow!("invalid advertise_host '{raw_host}': {e}"))?;
+                    if parsed.port() != Some(tls_port) || parsed.path() != "/" {
+                        anyhow::bail!(
+                            "advertise_host '{raw_host}' must not embed an overriding port or path"
+                        );
+                    }
+                    let tier =
+                        crate::boot::endpoint_scout::classify_endpoint_privacy_tier(&candidate);
+                    match tier {
+                        crate::boot::endpoint_scout::PrivacyTier::SovereignLoopback => {
+                            (candidate, Vec::new(), false)
+                        }
+                        crate::boot::endpoint_scout::PrivacyTier::PrivateLanCompute => {
+                            (candidate, Vec::new(), true)
+                        }
+                        other => {
+                            anyhow::bail!(
+                                "advertise_host '{raw_host}' classified as non-sovereign tier {other:?}; refusing cloud/public mesh pairing URI"
+                            );
+                        }
+                    }
+                }
+            }
+            None => {
+                let ep = self
+                    .mesh_tls_endpoint()
+                    .unwrap_or_else(|| format!("https://127.0.0.1:{tls_port}"));
+                let ips = device_mesh::parse_endpoint_san_ips(&ep);
+                let is_lan = ips.iter().any(|&ip| {
+                    !device_mesh::is_loopback_peer_ip(ip)
+                        && device_mesh::is_allowed_mesh_peer_ip(ip)
+                });
+                (ep, ips, is_lan)
+            }
+        };
+
+        if enable_lan {
+            self.set_lan_mesh_enabled(true);
+        }
+
+        self.mesh_hub
+            .persist_identity_to_workspace()
+            .map_err(|e| anyhow::anyhow!("failed persisting sovereign mesh hub identity: {e}"))?;
+        self.mesh_hub
+            .load_or_create_pinned_lan_tls_identity(&san_ips)
+            .map_err(|e| {
+                anyhow::anyhow!("failed persisting sovereign mesh LAN TLS identity: {e}")
+            })?;
+
+        Ok(self.mesh_hub.bootstrap_for_endpoint(&https_ep))
+    }
+
+    fn resolve_mesh_tls_bind_addr(&self) -> Result<std::net::SocketAddr> {
+        let addr = if let Some(explicit) = self.mesh_tls_bind_addr {
+            explicit
+        } else if let Ok(raw_env) = std::env::var("SELFWARE_MESH_TLS_ADDR") {
+            let trimmed = raw_env.trim();
+            if trimmed.is_empty() {
+                std::net::SocketAddr::from(([127, 0, 0, 1], 0))
+            } else {
+                trimmed.parse::<std::net::SocketAddr>().map_err(|e| {
+                    anyhow::anyhow!(
+                        "invalid SELFWARE_MESH_TLS_ADDR '{trimmed}' (expected <ip>:<port>): {e}"
+                    )
+                })?
+            }
+        } else {
+            std::net::SocketAddr::from(([127, 0, 0, 1], 0))
+        };
+
+        let ip = addr.ip();
+        if ip.is_unspecified() {
+            if !self.mesh_hub.is_lan_mesh_enabled() {
+                anyhow::bail!(
+                    "refusing wildcard mesh TLS bind address '{addr}' while LAN mesh is disabled"
+                );
+            }
+        } else if device_mesh::is_loopback_peer_ip(ip) {
+            // Loopback unicast is always permitted.
+        } else if device_mesh::is_allowed_mesh_peer_ip(ip) {
+            if !self.mesh_hub.is_lan_mesh_enabled() {
+                anyhow::bail!(
+                    "refusing non-loopback LAN mesh TLS bind address '{addr}' while LAN mesh is disabled"
+                );
+            }
+        } else {
+            anyhow::bail!(
+                "mesh TLS bind IP '{ip}' is outside sovereign loopback/RFC1918/Tailscale-CGNAT/ULA boundary"
+            );
+        }
+
+        Ok(addr)
     }
 
     /// The apply-run registry. Exposed so tests can stage runs directly
@@ -583,8 +782,26 @@ impl EvolveServer {
         port: u16,
         shutdown: impl std::future::Future<Output = ()> + Send + 'static,
     ) -> Result<()> {
+        let mesh_bind_addr = self.resolve_mesh_tls_bind_addr()?;
         let address = format!("127.0.0.1:{port}");
         let listener = TcpListener::bind(&address).await?;
+        let mesh_tls_listener = TcpListener::bind(mesh_bind_addr).await?;
+        let mesh_local_addr = mesh_tls_listener.local_addr()?;
+        let mesh_tls_bound = mesh_local_addr.port();
+        let mut san_ips = Vec::new();
+        if !mesh_local_addr.ip().is_unspecified() {
+            san_ips.push(mesh_local_addr.ip());
+        }
+        let tls_identity = self
+            .mesh_hub
+            .runtime_or_persisted_pinned_lan_tls_identity(&san_ips)
+            .map_err(|e| {
+                anyhow::anyhow!("failed initializing mesh pinned LAN TLS identity: {e}")
+            })?;
+        let _ = device_mesh::DeviceMeshHub::build_pinned_lan_tls_acceptor(&tls_identity)
+            .map_err(|e| anyhow::anyhow!("failed building mesh pinned LAN TLS acceptor: {e}"))?;
+        let mesh_https_url = format_mesh_https_ip_endpoint(mesh_local_addr.ip(), mesh_tls_bound);
+
         // The bound port is this session's for as long as it serves; listed
         // by `selfware resources`, released once the listener is dropped.
         let registry = crate::resources::ResourceRegistry::global();
@@ -619,6 +836,40 @@ impl EvolveServer {
                 None
             }
         };
+
+        let mesh_tls_entry = match registry.register_owned(
+            crate::resources::NewResource::new(
+                crate::resources::ResourceKind::Port,
+                crate::resources::ResourceHandle::Port {
+                    port: mesh_tls_bound,
+                },
+                format!("evolve mesh {mesh_https_url}"),
+            )
+            .keep(true),
+            crate::resources::context::session_owner(),
+            None,
+        ) {
+            Ok(id) => Some(id),
+            Err(err) => {
+                tracing::warn!(error = %err, "Failed to persist evolve mesh TLS port resource");
+                None
+            }
+        };
+        self.mesh_hub
+            .set_active_tls_endpoint(Some(mesh_https_url.clone()));
+        let mesh_hub_runner = Arc::clone(&self.mesh_hub);
+        let mesh_tls_runner_id = tls_identity.clone();
+        let mesh_tls_task = tokio::spawn(async move {
+            if let Err(err) = mesh_hub_runner
+                .serve_pinned_https_on_listener(mesh_tls_listener, &mesh_tls_runner_id)
+                .await
+            {
+                tracing::warn!(error = %err, "Evolve mesh pinned HTTPS listener terminated");
+            }
+        });
+        self.bound_mesh_tls_port
+            .store(mesh_tls_bound, std::sync::atomic::Ordering::Release);
+
         let served = axum::serve(
             listener,
             self.router()
@@ -626,6 +877,15 @@ impl EvolveServer {
         )
         .with_graceful_shutdown(shutdown)
         .await;
+
+        mesh_tls_task.abort();
+        let _ = mesh_tls_task.await;
+        self.mesh_hub.set_active_tls_endpoint(None);
+        self.bound_mesh_tls_port
+            .store(0, std::sync::atomic::Ordering::Release);
+        if let Some(mesh_entry) = &mesh_tls_entry {
+            registry.release(mesh_entry, "mesh TLS listener closed");
+        }
         // `serve` consumed and dropped the listener: the port is closed.
         if let Some(entry) = &entry {
             registry.release(entry, "listener closed");
@@ -6078,5 +6338,449 @@ mod window_overflow_and_packing_tests {
                 "cookie POST with Origin={bad_origin} Sec-Fetch-Site={bad_sec_site} must be rejected 403"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn mc1_evolve_server_pinned_https_listener_persists_tls_identity_embeds_qr_pin_and_pairs_end_to_end(
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        #[derive(Debug)]
+        struct MobileQrCertPinVerifier {
+            expected_cert_sha256: [u8; 32],
+            provider: Arc<rustls::crypto::CryptoProvider>,
+        }
+
+        impl rustls::client::danger::ServerCertVerifier for MobileQrCertPinVerifier {
+            fn verify_server_cert(
+                &self,
+                end_entity: &rustls_pki_types::CertificateDer<'_>,
+                _intermediates: &[rustls_pki_types::CertificateDer<'_>],
+                _server_name: &rustls_pki_types::ServerName<'_>,
+                _ocsp_response: &[u8],
+                now: rustls_pki_types::UnixTime,
+            ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error>
+            {
+                let parsed =
+                    device_mesh::parse_x509_der_certificate(end_entity.as_ref()).map_err(|_| {
+                        rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding)
+                    })?;
+                let now_s = now.as_secs() as i64;
+                if now_s < parsed.not_before_unix_s {
+                    return Err(rustls::Error::InvalidCertificate(
+                        rustls::CertificateError::NotValidYet,
+                    ));
+                }
+                if now_s > parsed.not_after_unix_s {
+                    return Err(rustls::Error::InvalidCertificate(
+                        rustls::CertificateError::Expired,
+                    ));
+                }
+                let actual_cert_sha = device_mesh::sha256_bytes(end_entity.as_ref());
+                if !device_mesh::ct_eq(&actual_cert_sha, &self.expected_cert_sha256) {
+                    return Err(rustls::Error::InvalidCertificate(
+                        rustls::CertificateError::UnknownIssuer,
+                    ));
+                }
+                Ok(rustls::client::danger::ServerCertVerified::assertion())
+            }
+
+            fn verify_tls12_signature(
+                &self,
+                message: &[u8],
+                cert: &rustls_pki_types::CertificateDer<'_>,
+                dss: &rustls::DigitallySignedStruct,
+            ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error>
+            {
+                rustls::crypto::verify_tls12_signature(
+                    message,
+                    cert,
+                    dss,
+                    &self.provider.signature_verification_algorithms,
+                )
+            }
+
+            fn verify_tls13_signature(
+                &self,
+                message: &[u8],
+                cert: &rustls_pki_types::CertificateDer<'_>,
+                dss: &rustls::DigitallySignedStruct,
+            ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error>
+            {
+                rustls::crypto::verify_tls13_signature(
+                    message,
+                    cert,
+                    dss,
+                    &self.provider.signature_verification_algorithms,
+                )
+            }
+
+            fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+                self.provider
+                    .signature_verification_algorithms
+                    .supported_schemes()
+            }
+        }
+
+        fn build_qr_pinned_connector(expected_cert_sha256: [u8; 32]) -> tokio_rustls::TlsConnector {
+            let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+            let mut cfg = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+                .with_safe_default_protocol_versions()
+                .expect("rustls safe default protocol versions")
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(MobileQrCertPinVerifier {
+                    expected_cert_sha256,
+                    provider,
+                }))
+                .with_no_client_auth();
+            cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+            tokio_rustls::TlsConnector::from(Arc::new(cfg))
+        }
+
+        // 1. Clean tempdir project root -> start `EvolveServer` with ephemeral HTTP + pinned-HTTPS listeners.
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("src")).expect("mkdir src");
+        let server = EvolveServer::for_project(Graph::default(), dir.path()).expect("for_project");
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let server_bg = server.clone();
+        let server_task = tokio::spawn(async move {
+            server_bg
+                .start_with_shutdown(0, async move {
+                    let _ = shutdown_rx.await;
+                })
+                .await
+        });
+
+        let tls_port = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let p = server.bound_mesh_tls_port();
+                if p > 0 {
+                    break p;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("EvolveServer must bind ephemeral mesh TLS port within 5s");
+
+        // 2. Clean-repo startup must NOT create `.selfware/` unsolicited.
+        assert!(
+            !dir.path().join(".selfware").exists(),
+            "clean-repo EvolveServer boot must not create unsolicited .selfware directory"
+        );
+        let https_ep = server
+            .mesh_tls_endpoint()
+            .expect("mesh_tls_endpoint must be Some while running");
+        assert_eq!(https_ep, format!("https://127.0.0.1:{tls_port}"));
+
+        // Enable persisted mesh TLS pairing on the running server and verify CLI pairing bundle parity.
+        let bootstrap = server
+            .enable_persisted_mesh_tls_pairing(None)
+            .expect("enable_persisted_mesh_tls_pairing");
+        assert_eq!(bootstrap.endpoint, https_ep);
+        let server_qr_uri = bootstrap.pairing_uri();
+
+        let cli_bundle = crate::cli::mobile_cmd::build_sovereign_mesh_pairing_bundle_for_project(
+            dir.path(),
+            Some(&https_ep),
+            true,
+        )
+        .expect("CLI build_sovereign_mesh_pairing_bundle_for_project");
+        assert_eq!(cli_bundle["ok"], json!(true));
+        assert_eq!(cli_bundle["endpoint"], json!(https_ep));
+        assert_eq!(
+            cli_bundle["pairing_uri"].as_str(),
+            Some(server_qr_uri.as_str()),
+            "CLI pairing_uri and running EvolveServer pairing_uri must match 1:1"
+        );
+        let ascii_qr = cli_bundle["ascii_qr"]
+            .as_str()
+            .expect("ascii_qr must render cleanly");
+        assert!(ascii_qr.contains('█'));
+        assert!(ascii_qr.lines().count() >= 25);
+
+        let tls_id_file = dir
+            .path()
+            .join(".selfware")
+            .join(device_mesh::MESH_LAN_TLS_IDENTITY_FILENAME);
+        assert!(
+            tls_id_file.exists(),
+            "mesh_lan_tls_identity.json must exist on disk"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let meta =
+                std::fs::symlink_metadata(&tls_id_file).expect("stat mesh_lan_tls_identity.json");
+            assert_eq!(meta.mode() & 0o777, 0o600);
+            assert_eq!(meta.nlink(), 1);
+        }
+
+        // Parse `ep`, `pk`, `sec`, `fp`, and `tls_fp` strictly from the QR pairing URI.
+        let parsed_qr = url::Url::parse(server_qr_uri.as_str()).expect("parse QR pairing URI");
+        let qr_params: HashMap<String, String> = parsed_qr.query_pairs().into_owned().collect();
+        let qr_ep = qr_params.get("ep").expect("QR ep").clone();
+        let qr_pk_hex = qr_params.get("pk").expect("QR pk").clone();
+        let qr_sec_hex = qr_params.get("sec").expect("QR sec").clone();
+        let qr_fp_hex = qr_params.get("fp").expect("QR fp").clone();
+        let qr_tls_fp_hex = qr_params.get("tls_fp").expect("QR tls_fp").clone();
+        assert_eq!(qr_ep, https_ep);
+        assert_eq!(qr_tls_fp_hex.len(), 64);
+
+        let disk_tls_json: Value =
+            serde_json::from_slice(&std::fs::read(&tls_id_file).expect("read tls json"))
+                .expect("parse tls json");
+        assert_eq!(
+            disk_tls_json["cert_sha256_hex"].as_str(),
+            Some(qr_tls_fp_hex.as_str())
+        );
+        assert_eq!(
+            cli_bundle["tls_cert_sha256_hex"].as_str(),
+            Some(qr_tls_fp_hex.as_str())
+        );
+
+        let qr_desktop_pk = device_mesh::hex_decode_exact::<32>(&qr_pk_hex).expect("decode QR pk");
+        assert_eq!(
+            device_mesh::ed25519_fingerprint_hex(&qr_desktop_pk),
+            qr_fp_hex
+        );
+        let qr_secret = device_mesh::hex_decode_exact::<32>(&qr_sec_hex).expect("decode QR sec");
+        let qr_tls_pin =
+            device_mesh::hex_decode_exact::<32>(&qr_tls_fp_hex).expect("decode QR tls_fp");
+
+        let parsed_ep = url::Url::parse(&qr_ep).expect("parse ep URL");
+        let connect_addr = std::net::SocketAddr::new(
+            parsed_ep
+                .host_str()
+                .expect("ep host")
+                .parse::<std::net::IpAddr>()
+                .expect("ep IP"),
+            parsed_ep.port().expect("ep port"),
+        );
+        let sni = rustls_pki_types::ServerName::from(connect_addr.ip());
+
+        // 3a. Wrong `tls_fp` pin MUST reject the TLS 1.3 handshake fail-closed!
+        let mut wrong_pin = qr_tls_pin;
+        wrong_pin[0] ^= 0xff;
+        let wrong_connector = build_qr_pinned_connector(wrong_pin);
+        let tcp_wrong = tokio::net::TcpStream::connect(connect_addr)
+            .await
+            .expect("TCP connect for wrong pin check");
+        assert!(
+            wrong_connector
+                .connect(sni.clone(), tcp_wrong)
+                .await
+                .is_err(),
+            "mismatched QR tls_fp pin must reject TLS handshake fail-closed"
+        );
+
+        // 3b. Real QR `tls_fp` pin connects cleanly and verifies signed `GET /api/mesh/health`.
+        let pinned_connector = build_qr_pinned_connector(qr_tls_pin);
+        let tcp_health = tokio::net::TcpStream::connect(connect_addr)
+            .await
+            .expect("TCP connect for /api/mesh/health");
+        let mut tls_health = pinned_connector
+            .connect(sni.clone(), tcp_health)
+            .await
+            .expect("QR-pinned TLS handshake must succeed");
+        let health_req = format!(
+            "GET /api/mesh/health HTTP/1.1\r\nHost: 127.0.0.1:{tls_port}\r\nConnection: close\r\n\r\n"
+        );
+        tls_health
+            .write_all(health_req.as_bytes())
+            .await
+            .expect("write /api/mesh/health");
+        let mut raw_health = Vec::new();
+        tls_health
+            .read_to_end(&mut raw_health)
+            .await
+            .expect("read /api/mesh/health");
+        let health_text = String::from_utf8_lossy(&raw_health);
+        assert!(
+            health_text.starts_with("HTTP/1.1 200"),
+            "expected 200 OK from /api/mesh/health, got: {health_text}"
+        );
+        let (_, health_body_str) = health_text
+            .split_once("\r\n\r\n")
+            .expect("split HTTP headers/body");
+        let health_json: Value =
+            serde_json::from_str(health_body_str.trim()).expect("parse health JSON");
+        assert_eq!(health_json["ok"], json!(true));
+        assert_eq!(health_json["tls_pinned"], json!(true));
+        assert_eq!(
+            health_json["tls_cert_sha256_hex"].as_str(),
+            Some(qr_tls_fp_hex.as_str())
+        );
+        assert_eq!(
+            health_json["desktop_public_key_hex"].as_str(),
+            Some(qr_pk_hex.as_str())
+        );
+        let health_ts = health_json["timestamp_ms"]
+            .as_u64()
+            .expect("health timestamp_ms");
+        let health_hub_id = health_json["hub_id"].as_str().expect("health hub_id");
+        let health_tx = device_mesh::build_mesh_health_transcript(
+            health_hub_id,
+            true,
+            Some(&qr_tls_fp_hex),
+            health_ts,
+        );
+        let health_sig = device_mesh::hex_decode_exact::<64>(
+            health_json["desktop_signature_hex"]
+                .as_str()
+                .expect("health desktop_signature_hex"),
+        )
+        .expect("decode health sig");
+        assert!(
+            device_mesh::ed25519_verify(&qr_desktop_pk, health_tx.as_bytes(), &health_sig),
+            "desktop Ed25519 signature on /api/mesh/health must verify against QR pk"
+        );
+
+        // 3c. Execute full `POST /api/mesh/pair` handshake over pinned HTTPS using ONLY QR URI params.
+        let mobile_seed = [0x5au8; 32];
+        let mobile_pk = device_mesh::ed25519_public_key(&mobile_seed);
+        let mobile_pk_hex = hex::encode(mobile_pk);
+        let pair_ts_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_millis() as u64;
+        let totp_code =
+            device_mesh::totp_6digit(&qr_secret, pair_ts_ms, device_mesh::DEFAULT_TOTP_STEP_SECS);
+        let pair_tx = device_mesh::build_pair_transcript(
+            "seeker-mc1-tls",
+            &mobile_pk_hex,
+            &totp_code,
+            pair_ts_ms,
+        );
+        let hmac_bytes = device_mesh::hmac_sha256(&qr_secret, pair_tx.as_bytes());
+        let mobile_sig = device_mesh::ed25519_sign(&mobile_seed, pair_tx.as_bytes());
+        let pair_req_body = serde_json::to_vec(&json!({
+            "device_id": "seeker-mc1-tls",
+            "device_name": "Solana Seeker MC1",
+            "platform": "seeker",
+            "device_public_key_hex": mobile_pk_hex,
+            "totp_code": totp_code,
+            "timestamp_ms": pair_ts_ms,
+            "hmac_hex": hex::encode(hmac_bytes),
+            "device_signature_hex": hex::encode(mobile_sig),
+        }))
+        .expect("serialize pair JSON");
+
+        let tcp_pair = tokio::net::TcpStream::connect(connect_addr)
+            .await
+            .expect("TCP connect for /api/mesh/pair");
+        let mut tls_pair = pinned_connector
+            .connect(sni, tcp_pair)
+            .await
+            .expect("QR-pinned TLS handshake for /api/mesh/pair");
+        let pair_http_req = format!(
+            "POST /api/mesh/pair HTTP/1.1\r\nHost: 127.0.0.1:{tls_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            pair_req_body.len()
+        );
+        tls_pair
+            .write_all(pair_http_req.as_bytes())
+            .await
+            .expect("write pair headers");
+        tls_pair
+            .write_all(&pair_req_body)
+            .await
+            .expect("write pair JSON body");
+        let mut raw_pair = Vec::new();
+        tls_pair
+            .read_to_end(&mut raw_pair)
+            .await
+            .expect("read /api/mesh/pair response");
+        let pair_text = String::from_utf8_lossy(&raw_pair);
+        assert!(
+            pair_text.starts_with("HTTP/1.1 200"),
+            "expected 200 OK from /api/mesh/pair, got: {pair_text}"
+        );
+        let (_, pair_body_str) = pair_text
+            .split_once("\r\n\r\n")
+            .expect("split pair HTTP headers/body");
+        let pair_json: Value =
+            serde_json::from_str(pair_body_str.trim()).expect("parse pair response JSON");
+        assert_eq!(pair_json["status"], json!("paired"));
+        assert_eq!(pair_json["device_id"], json!("seeker-mc1-tls"));
+        assert_eq!(pair_json["cloud_bytes_sent"], json!(0));
+        assert_eq!(
+            pair_json["desktop_public_key_hex"].as_str(),
+            Some(qr_pk_hex.as_str())
+        );
+        assert_eq!(
+            pair_json["desktop_fingerprint_hex"].as_str(),
+            Some(qr_fp_hex.as_str())
+        );
+
+        let ack_tx =
+            device_mesh::build_paired_ack_transcript("seeker-mc1-tls", &mobile_pk_hex, pair_ts_ms);
+        let ack_sig = device_mesh::hex_decode_exact::<64>(
+            pair_json["desktop_signature_hex"]
+                .as_str()
+                .expect("pair desktop_signature_hex"),
+        )
+        .expect("decode pair ack sig");
+        assert!(
+            device_mesh::ed25519_verify(&qr_desktop_pk, ack_tx.as_bytes(), &ack_sig),
+            "desktop Ed25519 pair-ack signature must verify against QR-pinned desktop public key"
+        );
+        assert_eq!(server.mesh_hub().list_paired_devices().len(), 1);
+
+        // Trigger graceful shutdown and confirm mesh TLS port and active endpoint clear cleanly.
+        let _ = shutdown_tx.send(());
+        let served = tokio::time::timeout(std::time::Duration::from_secs(5), server_task)
+            .await
+            .expect("server_task join within 5s")
+            .expect("server_task join")
+            .map_err(|e| format!("server error: {e}"));
+        assert_eq!(served, Ok(()));
+        assert_eq!(server.bound_mesh_tls_port(), 0);
+        assert!(server.mesh_tls_endpoint().is_none());
+    }
+
+    #[tokio::test]
+    async fn mc1_mesh_tls_bind_addr_and_advertise_host_reject_non_sovereign_targets() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("src")).expect("mkdir src");
+
+        // 1. Public internet bind IP (`8.8.8.8:8443`) must fail closed before binding.
+        let bad_public = EvolveServer::for_project(Graph::default(), dir.path())
+            .expect("for_project")
+            .with_mesh_tls_bind_addr("8.8.8.8:8443".parse().unwrap());
+        assert!(bad_public.start_with_shutdown(0, async {}).await.is_err());
+
+        // 2. Wildcard `0.0.0.0:0` must fail closed when LAN mesh is disabled.
+        let bad_wildcard = EvolveServer::for_project(Graph::default(), dir.path())
+            .expect("for_project")
+            .with_mesh_tls_bind_addr("0.0.0.0:0".parse().unwrap());
+        bad_wildcard.set_lan_mesh_enabled(false);
+        assert!(bad_wildcard.start_with_shutdown(0, async {}).await.is_err());
+
+        // 3. Valid `with_mesh_tls_bind_addr("127.0.0.1:8443")` rejects cloud/IMDS `advertise_host` and accepts private LAN IP.
+        let srv = EvolveServer::for_project(Graph::default(), dir.path())
+            .expect("for_project")
+            .with_mesh_tls_bind_addr("127.0.0.1:18443".parse().unwrap());
+        srv.set_lan_mesh_enabled(false);
+        assert!(srv
+            .enable_persisted_mesh_tls_pairing(Some("8.8.8.8"))
+            .is_err());
+        assert!(srv
+            .enable_persisted_mesh_tls_pairing(Some("169.254.169.254"))
+            .is_err());
+        assert!(srv
+            .enable_persisted_mesh_tls_pairing(Some("api.openai.com"))
+            .is_err());
+
+        let lan_boot = srv
+            .enable_persisted_mesh_tls_pairing(Some("192.168.1.42"))
+            .expect("private LAN advertise_host");
+        assert!(srv.mesh_hub().is_lan_mesh_enabled());
+        assert_eq!(lan_boot.endpoint, "https://192.168.1.42:18443");
+        assert!(lan_boot.pairing_uri().contains("&tls_fp="));
     }
 }

@@ -503,8 +503,8 @@ pub use privacy::{
     AirGapPolicyController, AirGapQuiescenceReceipt, AirlockFinding, AirlockFindingCode,
     AirlockShareReport, AirlockShareRequest, EgressPurpose, EndpointPrivacyTier,
     MedGemmaProfileMetadata, NetworkSocketOutcome, OsSocketEgressState, OsSocketMeasurementState,
-    PinnedModelArtifact, PinnedOnnxQuartetFile, PrivacyError, PrivacyLedger, PrivacyMode,
-    ScopedAirGapTransferGuard, StrictPrivacyClassification, StrictPrivacyMetric,
+    OsSocketPosture, PinnedModelArtifact, PinnedOnnxQuartetFile, PrivacyError, PrivacyLedger,
+    PrivacyMode, ScopedAirGapTransferGuard, StrictPrivacyClassification, StrictPrivacyMetric,
     StrictPrivacySnapshot, TxAccountingBasis, VerifiedModelBadge, ALL_PERIPHERAL_INTERFACES,
     FOREGROUND_ONLY_INTERFACES, FUNCTIONGEMMA_BUNDLED_MODEL_ID, FUNCTIONGEMMA_ONNX_GQA_MODEL_ID,
     HAI_DEF_NON_DIAGNOSTIC_DISCLAIMER, INKLING_2_MINI_PINNED_MODEL_ID, MEDGEMMA_E4B_IQ2_M_MODEL_ID,
@@ -1491,49 +1491,82 @@ mod tests {
         };
         assert!(!handle.is_null(), "sw_mobile_init must succeed");
 
-        // 2. Probe device capabilities & verify exact deterministic KV tier for the probed profile
-        //    plus deterministic 4 GB and 16 GB fixture profiles (no `A || B` tautology).
+        // 2. Probe device capabilities & verify pinned concrete KV precision and RAM tier plans
+        //    across live C-ABI handle profiles and 4 GiB / 6 GiB / 8 GiB / 16 GiB fixtures (`M9`).
         let probe = take_c_json(unsafe { ffi::sw_mobile_probe_device_json(handle) });
         assert_eq!(probe["ok"], true);
+        assert_eq!(probe["plan"]["router_model_id"], TIER1_ROUTER_MODEL_ID);
+        assert_eq!(probe["lifecycle"]["last_event"], "foreground");
         let probed_profile: MobileDeviceProfile =
             serde_json::from_value(probe["profile"].clone()).expect("probe device profile");
-        let exact_expected_kv = if !probed_profile.ram_measured
-            || probed_profile.total_ram_mb <= 6_144
-            || probed_profile.available_ram_mb < 3_584
-            || probed_profile.low_power_mode
-            || matches!(
-                probed_profile.thermal_state,
-                ThermalState::Serious | ThermalState::Critical
-            ) {
+
+        unsafe {
+            ffi::sw_mobile_seed_device_profile_for_test(
+                handle,
+                2_200,
+                true,
+                ThermalState::Nominal,
+                true,
+            );
+        }
+        let seeded_constrained_probe =
+            take_c_json(unsafe { ffi::sw_mobile_probe_device_json(handle) });
+        assert_eq!(
+            seeded_constrained_probe["plan"]["kv_precision"],
             "TurboQuantK3V2"
-        } else {
-            "RotatedQ4_0"
-        };
-        assert_eq!(probe["plan"]["kv_precision"], exact_expected_kv);
+        );
+        if probed_profile.total_ram_mb > 6_144 && !probed_profile.low_power_mode {
+            unsafe {
+                ffi::sw_mobile_seed_device_profile_for_test(
+                    handle,
+                    4_608,
+                    true,
+                    ThermalState::Nominal,
+                    true,
+                );
+            }
+            let seeded_standard_probe =
+                take_c_json(unsafe { ffi::sw_mobile_probe_device_json(handle) });
+            assert_eq!(seeded_standard_probe["plan"]["kv_precision"], "RotatedQ4_0");
+        }
+        assert_eq!(unsafe { ffi::sw_mobile_on_lifecycle_event(handle, 0) }, 0);
 
         let mut constrained_4gb_fixture = probed_profile.clone();
         constrained_4gb_fixture.total_ram_mb = 4_096;
         constrained_4gb_fixture.available_ram_mb = 2_200;
         constrained_4gb_fixture.ram_measured = true;
         constrained_4gb_fixture.low_power_mode = false;
+        constrained_4gb_fixture.low_power_measured = true;
         constrained_4gb_fixture.thermal_state = ThermalState::Nominal;
-        assert_eq!(
-            plan_mobile_runtime(&constrained_4gb_fixture).kv_precision,
-            "TurboQuantK3V2"
-        );
+        constrained_4gb_fixture.thermal_measured = true;
+        let plan_4gb = plan_mobile_runtime(&constrained_4gb_fixture);
+        assert_eq!(plan_4gb.recommended_tier, ModelTier::Tier1RouterOnly);
+        assert_eq!(plan_4gb.kv_precision, "TurboQuantK3V2");
+        assert_eq!(plan_4gb.max_context_tokens, 4_096);
 
-        let mut flagship_16gb_fixture = probed_profile;
+        let mut boundary_6gb_fixture = constrained_4gb_fixture.clone();
+        boundary_6gb_fixture.total_ram_mb = 6_144;
+        boundary_6gb_fixture.available_ram_mb = 3_800;
+        let plan_6gb = plan_mobile_runtime(&boundary_6gb_fixture);
+        assert_eq!(plan_6gb.recommended_tier, ModelTier::Tier2Builder1Gb);
+        assert_eq!(plan_6gb.kv_precision, "TurboQuantK3V2");
+        assert_eq!(plan_6gb.max_context_tokens, 8_192);
+
+        let mut standard_8gb_fixture = constrained_4gb_fixture.clone();
+        standard_8gb_fixture.total_ram_mb = 8_192;
+        standard_8gb_fixture.available_ram_mb = 4_608;
+        let plan_8gb = plan_mobile_runtime(&standard_8gb_fixture);
+        assert_eq!(plan_8gb.recommended_tier, ModelTier::Tier2Builder1Gb);
+        assert_eq!(plan_8gb.kv_precision, "RotatedQ4_0");
+        assert_eq!(plan_8gb.max_context_tokens, 32_768);
+
+        let mut flagship_16gb_fixture = standard_8gb_fixture;
         flagship_16gb_fixture.total_ram_mb = 16_384;
         flagship_16gb_fixture.available_ram_mb = 10_240;
-        flagship_16gb_fixture.ram_measured = true;
-        flagship_16gb_fixture.low_power_mode = false;
-        flagship_16gb_fixture.thermal_state = ThermalState::Nominal;
-        assert_eq!(
-            plan_mobile_runtime(&flagship_16gb_fixture).kv_precision,
-            "RotatedQ4_0"
-        );
-        assert_eq!(probe["plan"]["router_model_id"], TIER1_ROUTER_MODEL_ID);
-        assert_eq!(probe["lifecycle"]["last_event"], "foreground");
+        let plan_16gb = plan_mobile_runtime(&flagship_16gb_fixture);
+        assert_eq!(plan_16gb.recommended_tier, ModelTier::Tier2BuilderSlq1_6Gb);
+        assert_eq!(plan_16gb.kv_precision, "RotatedQ4_0");
+        assert_eq!(plan_16gb.max_context_tokens, 65_536);
 
         // 3. Check privacy ledger starts strictly air-gapped with 0 cloud bytes.
         let ledger = take_c_json(unsafe { ffi::sw_mobile_privacy_ledger_json(handle) });
@@ -9292,6 +9325,7 @@ mod tests {
             MeshApprovalToctouMode::Closure,
             true,
             false,
+            true,
             true,
             true,
             1_234_567_890_555,

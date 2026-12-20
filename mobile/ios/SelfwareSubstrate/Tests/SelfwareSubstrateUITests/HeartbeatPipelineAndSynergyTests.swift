@@ -1,4 +1,5 @@
 import CoreGraphics
+import CryptoKit
 import Foundation
 @testable import SelfwareCoreBridge
 @testable import SelfwareSubstrateUI
@@ -124,11 +125,35 @@ final class HeartbeatPipelineAndSynergyTests: XCTestCase {
         XCTAssertEqual(taintedL1.llmTokensUsed, 0)
         XCTAssertFalse(taintedL1.mutatedLocalState)
 
+        let validSepKey = P256.Signing.PrivateKey()
+        let validReceipt = try! VerifiedHeartbeatBiometricReceipt.signWithP256(
+            privateKey: validSepKey,
+            blueprintId: VerifiedHeartbeatBiometricReceipt.defaultBlueprintId,
+            challengeNonce: "swbio_0123456789abcdef0123456789abcdef",
+            timestampMs: 1_770_000_000_000,
+            provenance: AppleBiometricGateService.secureEnclavePosture
+        )
+
+        // Boolean `liveHumanBiometricApproved == true` WITHOUT a valid P-256 VerifiedHeartbeatBiometricReceipt MUST fail closed!
+        let fakeBoolOnlyL3 = SovereignHeartbeatEvaluator.evaluate(
+            SovereignHeartbeatContext(
+                inActiveHours: true, thermalState: 0, batteryPct: 90, pluggedIn: false,
+                prefilterDeltaDetected: true, taintPresent: false,
+                requestedLevel: .l3IrreversibleOrValue, liveHumanBiometricApproved: true,
+                verifiedBiometricReceipt: nil, llmTokenCap: 256
+            )
+        )
+        XCTAssertEqual(fakeBoolOnlyL3.outcome, .blockedAutonomousL3)
+        XCTAssertTrue(fakeBoolOnlyL3.isHardBlocked)
+        XCTAssertFalse(fakeBoolOnlyL3.executedL3)
+        XCTAssertFalse(fakeBoolOnlyL3.mutatedLocalState)
+
         let taintedL3Bio = SovereignHeartbeatEvaluator.evaluate(
             SovereignHeartbeatContext(
                 inActiveHours: true, thermalState: 0, batteryPct: 90, pluggedIn: false,
                 prefilterDeltaDetected: true, taintPresent: true,
-                requestedLevel: .l3IrreversibleOrValue, liveHumanBiometricApproved: true, llmTokenCap: 256
+                requestedLevel: .l3IrreversibleOrValue, liveHumanBiometricApproved: false,
+                verifiedBiometricReceipt: validReceipt, llmTokenCap: 256
             )
         )
         XCTAssertEqual(taintedL3Bio.outcome, .blockedTaintInjection)
@@ -173,7 +198,8 @@ final class HeartbeatPipelineAndSynergyTests: XCTestCase {
             SovereignHeartbeatContext(
                 inActiveHours: true, thermalState: 0, batteryPct: 90, pluggedIn: false,
                 prefilterDeltaDetected: true, taintPresent: false,
-                requestedLevel: .l3IrreversibleOrValue, liveHumanBiometricApproved: true, llmTokenCap: 256
+                requestedLevel: .l3IrreversibleOrValue, liveHumanBiometricApproved: false,
+                verifiedBiometricReceipt: validReceipt, llmTokenCap: 256
             )
         )
         XCTAssertEqual(liveBioL3.outcome, .executedLocalZeroEgress)
@@ -578,8 +604,231 @@ final class HeartbeatPipelineAndSynergyTests: XCTestCase {
                     )
                 }
             }
-            window.contentView = nil
+            window.orderOut(nil)
             #endif
         }
+    }
+
+    func testM2FakeLiveBiometricToggleRemovedAndP256HardwareReceiptAndP03SepPosturesEnforced() throws {
+        // 1. Source audit: fake UI toggle (`hb_toggle_live_biometric` / `"YES (Live Biometric)"`) is permanently deleted
+        let thisFileURL = URL(fileURLWithPath: #filePath)
+        let sourceURL = thisFileURL
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/SelfwareSubstrateUI/HeartbeatPipelineAndSynergyView.swift")
+        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+        XCTAssertFalse(source.contains("hb_toggle_live_biometric"), "Fake biometric toggle ID must be deleted")
+        XCTAssertFalse(source.contains("liveHumanBiometricApproved.toggle()"), "No UI toggle may flip liveHumanBiometricApproved")
+        XCTAssertFalse(source.contains("YES (Live Biometric)"), "Fake 'YES (Live Biometric)' label must be deleted")
+        XCTAssertTrue(source.contains("YES (Hardware Biometric Receipt)"))
+        XCTAssertTrue(source.contains("NO (Hardware Biometric Required)"))
+
+        // 2. Canonical P-256 hardware biometric receipt verification & negative tamper rejection (`selfware-heartbeat-l3:v1:{blueprint_id}:{nonce}:{timestamp_ms}`)
+        let sepKey = P256.Signing.PrivateKey()
+        let otherKey = P256.Signing.PrivateKey()
+        let nonce = "swbio_aabbccddeeff00112233445566778899"
+        let tsMs: UInt64 = 1_770_500_000_000
+        let valid = try VerifiedHeartbeatBiometricReceipt.signWithP256(
+            privateKey: sepKey,
+            blueprintId: "vault_shred_l3",
+            challengeNonce: nonce,
+            timestampMs: tsMs,
+            provenance: "secure_enclave"
+        )
+        XCTAssertEqual(
+            VerifiedHeartbeatBiometricReceipt.canonicalTranscript(
+                blueprintId: "vault_shred_l3",
+                challengeNonce: nonce,
+                timestampMs: tsMs
+            ),
+            "selfware-heartbeat-l3:v1:vault_shred_l3:\(nonce):\(tsMs)"
+        )
+        XCTAssertTrue(valid.verify(expectedBlueprintId: "vault_shred_l3", nowMs: tsMs + 5_000))
+        XCTAssertFalse(valid.verify(expectedBlueprintId: "different_blueprint", nowMs: tsMs + 5_000))
+        XCTAssertFalse(valid.verify(expectedBlueprintId: "vault_shred_l3", nowMs: tsMs - 1), "Future timestamp must fail closed")
+        XCTAssertFalse(valid.verify(expectedBlueprintId: "vault_shred_l3", nowMs: tsMs + 600_000), "Expired receipt must fail closed")
+
+        // Simulator / software ephemeral unattested provenance MUST fail closed (`false`)
+        for unattested in [
+            AppleBiometricGateService.simulatorUnattestedPosture,
+            AppleBiometricGateService.softwareUnattestedPosture,
+            "ios_simulator_virtual_keychain",
+            "software_ephemeral_p256_fallback",
+        ] {
+            let unattestedReceipt = try VerifiedHeartbeatBiometricReceipt.signWithP256(
+                privateKey: sepKey,
+                blueprintId: "vault_shred_l3",
+                challengeNonce: nonce,
+                timestampMs: tsMs,
+                provenance: unattested
+            )
+            XCTAssertFalse(unattestedReceipt.verify(expectedBlueprintId: "vault_shred_l3"), "Posture '\(unattested)' must fail closed")
+            let ctx = SovereignHeartbeatContext(
+                inActiveHours: true, thermalState: 0, batteryPct: 90, pluggedIn: false,
+                prefilterDeltaDetected: true, taintPresent: false,
+                requestedLevel: .l3IrreversibleOrValue,
+                liveHumanBiometricApproved: true,
+                blueprintId: "vault_shred_l3",
+                verifiedBiometricReceipt: unattestedReceipt,
+                llmTokenCap: 256
+            )
+            let verdict = SovereignHeartbeatEvaluator.evaluate(ctx)
+            XCTAssertEqual(verdict.outcome, .blockedAutonomousL3)
+            XCTAssertFalse(verdict.executedL3)
+        }
+
+        // Wrong P-256 public key MUST fail closed
+        let forgedKeyReceipt = VerifiedHeartbeatBiometricReceipt(
+            blueprintId: valid.blueprintId,
+            challengeNonce: valid.challengeNonce,
+            timestampMs: valid.timestampMs,
+            signatureDerHex: valid.signatureDerHex,
+            publicKeyX963Hex: otherKey.publicKey.x963Representation.map { String(format: "%02x", $0) }.joined(),
+            provenance: "secure_enclave"
+        )
+        XCTAssertFalse(forgedKeyReceipt.verify(expectedBlueprintId: "vault_shred_l3"))
+
+        // 3. P0 #3: AppleBiometricGateService SEP `.biometryCurrentSet`/`.userPresence` flags & honest non-SEP postures
+        let simPosture = AppleBiometricGateService.resolvePosture(isSimulator: true, secureEnclaveAvailable: true)
+        XCTAssertEqual(simPosture.posture, "ios_simulator_ephemeral_unattested")
+        XCTAssertFalse(simPosture.isHardwareBacked)
+
+        let swPosture = AppleBiometricGateService.resolvePosture(isSimulator: false, secureEnclaveAvailable: false)
+        XCTAssertEqual(swPosture.posture, "software_ephemeral_unattested")
+        XCTAssertFalse(swPosture.isHardwareBacked)
+
+        let sepPosture = AppleBiometricGateService.resolvePosture(isSimulator: false, secureEnclaveAvailable: true)
+        XCTAssertEqual(sepPosture.posture, "secure_enclave")
+        XCTAssertTrue(sepPosture.isHardwareBacked)
+
+        let bioFlags = AppleBiometricGateService.resolveSepAccessControlFlags(biometryCurrentSetHardwareSupported: true)
+        XCTAssertTrue(bioFlags.contains(.privateKeyUsage))
+        XCTAssertTrue(bioFlags.contains(.biometryCurrentSet))
+        XCTAssertFalse(bioFlags.contains(.userPresence))
+
+        let fallbackFlags = AppleBiometricGateService.resolveSepAccessControlFlags(biometryCurrentSetHardwareSupported: false)
+        XCTAssertTrue(fallbackFlags.contains(.privateKeyUsage))
+        XCTAssertTrue(fallbackFlags.contains(.userPresence))
+
+        // Canonical PQ critical-intent challenge signing & verification
+        let challenge = PqBiometricIntentChallenge(
+            intentKind: "pq_export_recovery_key",
+            challengeNonce: "swbio_11223344556677889900aabbccddeeff",
+            payloadSha256: String(repeating: "ab", count: 32),
+            issuedAtMs: tsMs
+        )
+        let pqProof = try AppleBiometricGateService.signCriticalIntentChallengeWithP256(
+            privateKey: sepKey,
+            challenge: challenge,
+            hsmPosture: "secure_enclave",
+            timestampMs: tsMs + 10
+        )
+        XCTAssertNoThrow(try AppleBiometricGateService.verifyHardwareBiometricProofOrThrow(pqProof))
+
+        let nonSepPqProof = try AppleBiometricGateService.signCriticalIntentChallengeWithP256(
+            privateKey: sepKey,
+            challenge: challenge,
+            hsmPosture: "software_ephemeral_unattested",
+            timestampMs: tsMs + 10
+        )
+        XCTAssertThrowsError(try AppleBiometricGateService.verifyHardwareBiometricProofOrThrow(nonSepPqProof))
+    }
+
+    @MainActor
+    func testMakePqWalletActionsEnforcesTwoStepHardwareBiometricCeremonyAndBlocksUnattestedProofs() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("sw-pq-2step-\(UUID().uuidString)", isDirectory: true)
+        let modelsDir = root.appendingPathComponent("models", isDirectory: true)
+        let vaultDir = root.appendingPathComponent("vault", isDirectory: true)
+        try fm.createDirectory(at: modelsDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: vaultDir, withIntermediateDirectories: true)
+        let keychain = SelfwareKeychainVaultKey(
+            service: "design.selfware.test.pq2step.\(UUID().uuidString)",
+            account: "vault-key"
+        )
+        defer {
+            _ = keychain.deleteAllHardwareKeys()
+            try? fm.removeItem(at: root)
+        }
+
+        let client = try SelfwareCoreClient(
+            modelsDirectory: modelsDir,
+            vaultDirectory: vaultDir,
+            keychain: keychain,
+            privacyMode: .sovereignDeviceOnly,
+            maxContext: 4096,
+            kvPrecision: .q4_0
+        )
+        // Disable default software test signer so any unauthenticated call fails closed!
+        client.biometricProofSigner = nil
+
+        let sepKey = P256.Signing.PrivateKey()
+        _ = try client.enrollBiometricP256Key(
+            privateKey: sepKey,
+            deviceId: "ios-sep-test",
+            platform: "ios",
+            hsmPosture: AppleBiometricGateService.secureEnclavePosture,
+            installAsClientSigner: false
+        )
+
+        let coordinator = SubstrateAppCoordinator(
+            client: client,
+            modelsDirectory: modelsDir,
+            vaultDirectory: vaultDir
+        )
+        let actions = coordinator.makePqWalletActions(
+            challengeSigner: { challenge in
+                try AppleBiometricGateService.signCriticalIntentChallengeWithP256(
+                    privateKey: sepKey,
+                    challenge: challenge,
+                    hsmPosture: AppleBiometricGateService.secureEnclavePosture
+                )
+            }
+        )
+
+        let initialId = try actions.onLoadIdentity()
+        XCTAssertFalse(initialId.recovery_fingerprint_hex.isEmpty)
+
+        // 1. Unattested simulator/software `uiProof` MUST be rejected fail-closed before touching FFI
+        let unattestedUiProof = try AppleBiometricGateService.signCriticalIntentChallengeWithP256(
+            privateKey: sepKey,
+            challenge: PqBiometricIntentChallenge(
+                intentKind: "pq_export_recovery_key",
+                challengeNonce: "swbio_unattested_0000111122223333",
+                payloadSha256: String(repeating: "cd", count: 32)
+            ),
+            hsmPosture: AppleBiometricGateService.simulatorUnattestedPosture
+        )
+        do {
+            _ = try actions.onExportRecoveryKey(unattestedUiProof)
+            XCTFail("Unattested simulator posture must fail closed on PQ recovery key export")
+        } catch {
+            XCTAssertFalse(error.localizedDescription.contains("swpq1"))
+        }
+
+        // 2. Valid hardware-signed `uiProof` + 2-step `challenge -> signCriticalIntentChallengeWithP256 -> confirm -> export/split/reconstruct/shred` succeeds
+        let validUiProof = try AppleBiometricGateService.signCriticalIntentChallengeWithP256(
+            privateKey: sepKey,
+            challenge: PqBiometricIntentChallenge(
+                intentKind: "pq_export_recovery_key",
+                challengeNonce: "swbio_valid_ui_00001111222233334444",
+                payloadSha256: String(repeating: "ef", count: 32)
+            ),
+            hsmPosture: AppleBiometricGateService.secureEnclavePosture
+        )
+        let exported = try actions.onExportRecoveryKey(validUiProof)
+        XCTAssertTrue(exported.recovery_key_swpq1.hasPrefix("swpq1"))
+        XCTAssertEqual(exported.recovery_fingerprint_hex, initialId.recovery_fingerprint_hex)
+
+        let kit = try actions.onSplitShamirShares(2, 3, validUiProof)
+        XCTAssertEqual(kit.sharesBech32m.count, 3)
+
+        let reconstructed = try actions.onReconstructShamirShares(Array(kit.sharesBech32m.prefix(2)), validUiProof)
+        XCTAssertEqual(reconstructed.recovery_fingerprint_hex, initialId.recovery_fingerprint_hex)
+
+        let shredded = try actions.onShredIdentity(validUiProof)
+        XCTAssertTrue(shredded.ok)
+        XCTAssertTrue(shredded.ram_zeroized)
     }
 }

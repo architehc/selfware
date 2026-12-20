@@ -2344,6 +2344,9 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
             airGapLocked: false,
             cloudBytesSent: 0,
             lanBytesSent: 1_024,
+            cloudBytesMeasured: true,
+            lanBytesMeasured: true,
+            securityStatus: .measured,
             egressBlocks: 3,
             activeModels: []
         )

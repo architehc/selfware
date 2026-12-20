@@ -166,6 +166,9 @@ private final class FencedOperationStubClient: SelfwareSubstrateManaging, @unche
                     airGapLocked: true,
                     cloudBytesSent: 0,
                     lanBytesSent: 0,
+                    cloudBytesMeasured: true,
+                    lanBytesMeasured: true,
+                    securityStatus: .measured,
                     activeModels: [],
                     txAccountingBasis: "measured"
                 )
@@ -252,6 +255,9 @@ private final class FencedOperationStubClient: SelfwareSubstrateManaging, @unche
             airGapLocked: true,
             cloudBytesSent: 0,
             lanBytesSent: 0,
+            cloudBytesMeasured: true,
+            lanBytesMeasured: true,
+            securityStatus: .measured,
             activeModels: [],
             txAccountingBasis: "measured"
         )
@@ -317,6 +323,7 @@ private final class FencedOperationStubClient: SelfwareSubstrateManaging, @unche
 final class ShardB7SecurityAndLifecycleRemediationTests: XCTestCase {
 
     private func makeSandboxCoreClient(
+        privacyMode: PrivacyMode = .sovereignDeviceOnly,
         kvPrecision: KvPrecision = .rotatedQ4_0
     ) throws -> (client: SelfwareCoreClient, root: URL) {
         let fm = FileManager.default
@@ -333,7 +340,7 @@ final class ShardB7SecurityAndLifecycleRemediationTests: XCTestCase {
             modelsDirectory: modelsDir,
             vaultDirectory: vaultDir,
             keychain: keychain,
-            privacyMode: .sovereignDeviceOnly,
+            privacyMode: privacyMode,
             maxContext: 4096,
             kvPrecision: kvPrecision
         )
@@ -443,6 +450,23 @@ final class ShardB7SecurityAndLifecycleRemediationTests: XCTestCase {
             diffOrPreview: preview
         )
 
+        // Invalid `toctou_mode` ("git_tree_sha256" or unknown mode) MUST be rejected fail-closed without defaulting (`P1 #4` / `M3`)
+        let invalidModeCard = MobilePendingApproval(
+            approvalId: "appr_bad_mode_01",
+            toolName: "file_edit",
+            riskLabel: "[writes workspace]",
+            summary: "Invalid legacy toctou_mode",
+            diffOrPreview: preview,
+            payloadSha256: payloadSha,
+            biometricChallengeNonce: nonce,
+            createdAtMs: nowMs - 2_000,
+            expiresAtMs: nowMs + 180_000,
+            toctouMode: "git_tree_sha256",
+            isLocalPreview: false
+        )
+        XCTAssertFalse(invalidModeCard.hasValidLiveWireFields)
+        XCTAssertThrowsError(try invalidModeCard.signedByDesktopHub(hubId: hubId, desktopPrivateKey: desktopKey))
+
         let unsignedCard = MobilePendingApproval(
             approvalId: "appr_v1_99",
             toolName: "file_edit",
@@ -453,7 +477,7 @@ final class ShardB7SecurityAndLifecycleRemediationTests: XCTestCase {
             biometricChallengeNonce: nonce,
             createdAtMs: nowMs - 2_000,
             expiresAtMs: nowMs + 180_000,
-            toctouMode: "git_tree_sha256",
+            toctouMode: "workspace_files",
             isLocalPreview: false
         )
 
@@ -479,6 +503,21 @@ final class ShardB7SecurityAndLifecycleRemediationTests: XCTestCase {
         )
         XCTAssertNoThrow(
             try signedPoll.verifyDesktopSignatures(
+                expectedDesktopPublicKeyHex: desktopPubHex,
+                expectedDeviceId: deviceId,
+                requestTimestampMs: nowMs,
+                expectedHubId: hubId
+            )
+        )
+
+        // Stripping envelope signature fields from `/api/mesh/approvals` MUST fail closed by default (`requireEnvelopeSignature == true`, `P1 #4`)
+        let strippedEnvelopePoll = try MeshApprovalsPollEnvelope(
+            approvals: [signedCard],
+            count: 1,
+            cloudBytesSent: 0
+        )
+        XCTAssertThrowsError(
+            try strippedEnvelopePoll.verifyDesktopSignatures(
                 expectedDesktopPublicKeyHex: desktopPubHex,
                 expectedDeviceId: deviceId,
                 requestTimestampMs: nowMs,
@@ -548,16 +587,56 @@ final class ShardB7SecurityAndLifecycleRemediationTests: XCTestCase {
             )
         )
 
+        // P1 #4 / ed25519_mesh.rs:1166: "deny" WITHOUT verified hardware biometric attestation MUST fail closed!
+        let unattestedDenyAck = try MeshDecideAckEnvelope(
+            status: "decided",
+            approvalId: signedCard.approvalId,
+            decision: "reject",
+            permissionAnswer: "deny",
+            payloadSha256: payloadSha,
+            toctouMode: "workspace_files",
+            toctouVerified: true,
+            workspaceToctouVerified: true,
+            closureToctouVerified: false,
+            biometricKeySignatureValid: false,
+            hardwareAttestationVerified: false,
+            biometricVerified: false,
+            decidedAtUnixMs: commitMs,
+            cloudBytesSent: 0
+        ).signedByDesktopHub(
+            hubId: hubId,
+            deviceId: deviceId,
+            biometricChallengeNonce: nonce,
+            serverCommitTimestampMs: commitMs,
+            desktopPrivateKey: desktopKey
+        )
+        XCTAssertThrowsError(
+            try unattestedDenyAck.verifyForCommit(
+                expectedApproval: signedCard,
+                requestedDecision: "deny",
+                expectedDesktopPublicKeyHex: desktopPubHex,
+                expectedDeviceId: deviceId,
+                expectedHubId: hubId,
+                nowUnixMs: commitMs
+            )
+        ) { err in
+            XCTAssertEqual(err as? MeshProtocolError, .hardwareAttestationUnverified)
+        }
+
+        // Hardware-attested "deny" with 6-boolean desktop_toctou_signature_hex succeeds
         let signedDenyAck = try MeshDecideAckEnvelope(
             status: "decided",
             approvalId: signedCard.approvalId,
             decision: "reject",
             permissionAnswer: "deny",
             payloadSha256: payloadSha,
+            toctouMode: "workspace_files",
             toctouVerified: true,
-            biometricKeySignatureValid: false,
-            hardwareAttestationVerified: false,
-            biometricVerified: false,
+            workspaceToctouVerified: true,
+            closureToctouVerified: false,
+            biometricKeySignatureValid: true,
+            hardwareAttestationVerified: true,
+            biometricVerified: true,
             decidedAtUnixMs: commitMs,
             cloudBytesSent: 0
         ).signedByDesktopHub(
@@ -617,7 +696,7 @@ final class ShardB7SecurityAndLifecycleRemediationTests: XCTestCase {
         XCTAssertTrue(policy.airGapHardLockBlockedForLan)
 
         let hfUrl = URL(string: "https://huggingface.co/unsloth/gemma-3-270m-it-GGUF/resolve/main/gemma-3-270m-it-Q4_K_M.gguf")!
-        let lanUrl = URL(string: "http://192.168.1.42:7777/api/mesh/approvals")!
+        let lanUrl = URL(string: "https://192.168.1.42:7777/api/mesh/approvals")!
         let dummySession = URLSession(configuration: .ephemeral)
         defer { dummySession.invalidateAndCancel() }
         let hfTask = dummySession.dataTask(with: hfUrl)
@@ -816,38 +895,96 @@ final class ShardB7SecurityAndLifecycleRemediationTests: XCTestCase {
             )
         )
 
-        // B. Mobile P1 #5: HealthDiagnosticsViewModel.hasMeasuredEgressReceipt checks real `txAccountingBasis == "measured"`
-        let unmeasuredHealthVm = HealthDiagnosticsViewModel(
-            client: client,
-            privacyLedgerProvider: {
-                PrivacyLedger(
-                    privacyMode: .sovereignDeviceOnly,
-                    airGapLocked: true,
-                    cloudBytesSent: 0,
-                    lanBytesSent: 0,
-                    activeModels: [],
-                    txAccountingBasis: "estimated"
-                )
-            }
+        // B. P0 #2 + Task 5: Fresh client & default PrivacyLedger.init are fail-closed (`cloudBytesMeasured == false`, `lanBytesMeasured == false`, `securityStatus == .unknownBlocked`, `os_socket_posture == "unmeasured"`) — NEVER fail-open measured!
+        let defaultFallbackLedger = PrivacyLedger(
+            privacyMode: .sovereignDeviceOnly,
+            airGapLocked: true,
+            cloudBytesSent: 0,
+            lanBytesSent: 0,
+            activeModels: []
         )
-        unmeasuredHealthVm.refreshCapabilityAndRecords()
-        XCTAssertNotNil(unmeasuredHealthVm.capability, "capability is loaded")
+        XCTAssertFalse(defaultFallbackLedger.cloudBytesMeasured)
+        XCTAssertFalse(defaultFallbackLedger.lanBytesMeasured)
+        XCTAssertEqual(defaultFallbackLedger.securityStatus, .unknownBlocked)
+        XCTAssertTrue(defaultFallbackLedger.isFailClosedBlocked)
+        XCTAssertEqual(defaultFallbackLedger.txAccountingBasis, "unmeasured")
+        XCTAssertEqual(defaultFallbackLedger.osSocketPosture, "unmeasured")
+        XCTAssertFalse(defaultFallbackLedger.hasMeasuredTxProvenance)
+        XCTAssertFalse(defaultFallbackLedger.wholeAppZeroEgressVerified)
+        XCTAssertFalse(defaultFallbackLedger.hasVerifiedMeasuredZeroCloudEgress)
+
+        for nonMeasuredBasis in ["unmeasured", "estimated", "estimated_headers_measured_body"] {
+            let nonMeasuredLedger = PrivacyLedger(
+                privacyMode: .sovereignDeviceOnly,
+                airGapLocked: true,
+                cloudBytesSent: 0,
+                lanBytesSent: 0,
+                cloudBytesMeasured: true,
+                lanBytesMeasured: true,
+                securityStatus: .measured,
+                activeModels: [],
+                txAccountingBasis: nonMeasuredBasis,
+                osSocketPosture: "measured_zero"
+            )
+            XCTAssertFalse(
+                nonMeasuredLedger.hasMeasuredTxProvenance,
+                "Basis '\(nonMeasuredBasis)' MUST NEVER report hasMeasuredTxProvenance == true"
+            )
+            XCTAssertFalse(nonMeasuredLedger.wholeAppZeroEgressVerified)
+            let nonMeasuredVm = HealthDiagnosticsViewModel(
+                client: client,
+                privacyLedgerProvider: { nonMeasuredLedger }
+            )
+            nonMeasuredVm.refreshCapabilityAndRecords()
+            XCTAssertFalse(
+                nonMeasuredVm.hasMeasuredEgressReceipt,
+                "Basis '\(nonMeasuredBasis)' MUST NEVER claim MEASURED 0 B receipt"
+            )
+        }
+
+        let freshFfiLedger = try client.privacyLedger()
+        XCTAssertEqual(freshFfiLedger.osSocketPosture, "unmeasured")
         XCTAssertFalse(
-            unmeasuredHealthVm.hasMeasuredEgressReceipt,
-            "capability != nil with estimated txAccountingBasis MUST remain UNMEASURED (false)"
+            freshFfiLedger.hasMeasuredTxProvenance,
+            "Fresh iOS client where os_socket_posture is 'unmeasured' MUST report hasMeasuredTxProvenance == false"
+        )
+        XCTAssertFalse(freshFfiLedger.wholeAppZeroEgressVerified)
+
+        let freshHealthVm = HealthDiagnosticsViewModel(client: client)
+        freshHealthVm.refreshCapabilityAndRecords()
+        XCTAssertNotNil(freshHealthVm.capability, "capability is loaded")
+        XCTAssertFalse(
+            freshHealthVm.hasMeasuredEgressReceipt,
+            "Fresh iOS client without OS socket measurement MUST report hasMeasuredEgressReceipt == false"
         )
 
-        let measuredHealthVm = HealthDiagnosticsViewModel(client: client)
-        measuredHealthVm.refreshCapabilityAndRecords()
-        XCTAssertTrue(measuredHealthVm.hasMeasuredEgressReceipt)
-        measuredHealthVm.cryptographicPanicWipe()
+        // Positive control: ONLY when `osSocketPosture == "measured_zero"` (or `"measured_active"`), `txAccountingBasis == "measured"`, AND `!ledgerDegraded`
+        let osMeasuredZeroLedger = PrivacyLedger(
+            privacyMode: .sovereignDeviceOnly,
+            airGapLocked: true,
+            cloudBytesSent: 0,
+            lanBytesSent: 0,
+            cloudBytesMeasured: true,
+            lanBytesMeasured: true,
+            securityStatus: .measured,
+            activeModels: [],
+            txAccountingBasis: "measured",
+            osSocketPosture: "measured_zero",
+            ledgerDegraded: false
+        )
+        XCTAssertTrue(osMeasuredZeroLedger.hasMeasuredTxProvenance)
+        XCTAssertTrue(osMeasuredZeroLedger.wholeAppZeroEgressVerified)
+        XCTAssertFalse(osMeasuredZeroLedger.withLedgerDegraded(true).hasMeasuredTxProvenance)
+        XCTAssertFalse(osMeasuredZeroLedger.withLedgerDegraded(true).wholeAppZeroEgressVerified)
+
+        freshHealthVm.cryptographicPanicWipe()
         XCTAssertTrue(
             SelfwareVoiceOverAnnouncer.recentAnnouncementsSnapshot().contains {
                 $0.lowercased().contains("panic wipe")
             }
         )
 
-        // C. Mobile P1 #6: Every one of the 14 `UnlockQuestKind` cases fails closed when unperformed (`probeDevice() != nil` never unlocks!)
+        // C. Mobile P1 #6 + P0 #2: Every one of the 14 `UnlockQuestKind` cases (zero exemptions!) fails closed on a fresh empty vault
         XCTAssertNotNil(try? client.probeDevice())
         for kind in UnlockQuestKind.allCases {
             XCTAssertFalse(
@@ -860,8 +997,7 @@ final class ShardB7SecurityAndLifecycleRemediationTests: XCTestCase {
                 "Unperformed quest '\(kind.rawValue)' MUST fail closed despite probeDevice() != nil"
             )
         }
-        // Even with `isNativeLedgerBacked: true` & `airGapHardLock: true` on an empty vault, all 12 non-bubble quests fail closed:
-        for kind in UnlockQuestKind.allCases where kind != .sealFirstCloudBubble && kind != .resealZeroEgressBubble {
+        for kind in UnlockQuestKind.allCases {
             XCTAssertFalse(
                 FirstBreathEvidenceEvaluator.verifyLiveQuestEvidence(
                     for: kind,
@@ -869,7 +1005,7 @@ final class ShardB7SecurityAndLifecycleRemediationTests: XCTestCase {
                     airGapHardLock: true,
                     isNativeLedgerBacked: true
                 ),
-                "Quest '\(kind.rawValue)' MUST fail closed until its specific domain receipt exists"
+                "Quest '\(kind.rawValue)' MUST fail closed on fresh unmeasured vault until earned"
             )
         }
 
@@ -1019,5 +1155,1040 @@ final class ShardB7SecurityAndLifecycleRemediationTests: XCTestCase {
         )
         let validImport = await installer.importLocalGgufDocument(from: validGgufFile, for: validCatalog)
         XCTAssertEqual(validImport, .installed(sha256Hex: validSha, matchesExpected: true))
+    }
+
+    // MARK: - 7. v0.9.23 P0 #1: Unified `tx_accounting_basis`, Split Header/Body Bytes & Non-Swallowing `recordNetworkOutcome` Degradation
+
+    @MainActor
+    func testV0923_P0_1_UnifiedTxAccountingBasisSplitBytesAndNonSwallowingRecordNetworkOutcomeDegradation() async throws {
+        // 1. Blocked pre-connect -> "unmeasured" with 0 header / 0 body bytes
+        let blockedPreConnect = NetworkSocketOutcome(
+            purpose: "mesh_poll",
+            url: "https://192.168.1.42:8443/api/mesh/approvals",
+            method: "GET",
+            txBytes: 0,
+            rxBytes: 0,
+            blocked: true,
+            blockReason: "air_gap_hard_locked",
+            hardLocked: true
+        )
+        XCTAssertEqual(blockedPreConnect.txAccountingBasis, "unmeasured")
+        XCTAssertEqual(blockedPreConnect.estimatedHeaderTxBytes, 0)
+        XCTAssertEqual(blockedPreConnect.measuredBodyTxBytes, 0)
+
+        // 2. Header-only GET (`measuredBodyTxBytes == 0`) -> "estimated"
+        var getReq = URLRequest(url: URL(string: "https://192.168.1.42:8443/api/mesh/approvals")!)
+        getReq.httpMethod = "GET"
+        getReq.setValue("application/json", forHTTPHeaderField: "Accept")
+        let estGetHdr = AirGapNetworkController.estimateHttpHeaderAndLineTxBytes(for: getReq)
+        XCTAssertGreaterThan(estGetHdr, 0)
+        let headerOnlyGetOutcome = NetworkSocketOutcome(
+            purpose: "mesh_poll",
+            url: "https://192.168.1.42:8443/api/mesh/approvals",
+            method: "GET",
+            statusCode: 200,
+            txBytes: estGetHdr,
+            rxBytes: 128,
+            estimatedHeaderTxBytes: estGetHdr,
+            measuredBodyTxBytes: 0
+        )
+        XCTAssertEqual(headerOnlyGetOutcome.txAccountingBasis, "estimated")
+        XCTAssertEqual(headerOnlyGetOutcome.estimatedHeaderTxBytes, estGetHdr)
+        XCTAssertEqual(headerOnlyGetOutcome.measuredBodyTxBytes, 0)
+
+        // 3. LAN HTTPS POST with body -> "estimated_headers_measured_body" with exact split
+        let bodyBytes = Data(#"{"decision":"once"}"#.utf8)
+        var postReq = URLRequest(url: URL(string: "https://192.168.1.42:8443/api/mesh/approvals/appr_01/decide")!)
+        postReq.httpMethod = "POST"
+        postReq.httpBody = bodyBytes
+        let estPostHdr = AirGapNetworkController.estimateHttpHeaderAndLineTxBytes(for: postReq)
+        let totalPostTx = AirGapNetworkController.estimateHttpRequestTxBytes(for: postReq)
+        XCTAssertEqual(totalPostTx, estPostHdr + UInt64(bodyBytes.count))
+        let postBodyOutcome = NetworkSocketOutcome(
+            purpose: "mesh_decide",
+            url: postReq.url!.absoluteString,
+            method: "POST",
+            statusCode: 200,
+            txBytes: totalPostTx,
+            rxBytes: 256,
+            estimatedHeaderTxBytes: estPostHdr,
+            measuredBodyTxBytes: UInt64(bodyBytes.count)
+        )
+        XCTAssertEqual(postBodyOutcome.txAccountingBasis, "estimated_headers_measured_body")
+        XCTAssertEqual(postBodyOutcome.estimatedHeaderTxBytes, estPostHdr)
+        XCTAssertEqual(postBodyOutcome.measuredBodyTxBytes, UInt64(bodyBytes.count))
+
+        // 4a. In SovereignDeviceOnly mode, unauthorized LAN egress outcome MUST NOT be swallowed with `try?` — it propagates error & flips `isPrivacyLedgerDegraded = true`
+        let (airgappedClient, airgappedRoot) = try makeSandboxCoreClient(privacyMode: .sovereignDeviceOnly)
+        defer {
+            airgappedClient.destroy()
+            try? FileManager.default.removeItem(at: airgappedRoot)
+        }
+        XCTAssertFalse(airgappedClient.isPrivacyLedgerDegraded)
+        XCTAssertThrowsError(try airgappedClient.recordNetworkOutcome(headerOnlyGetOutcome))
+        XCTAssertTrue(airgappedClient.isPrivacyLedgerDegraded)
+
+        // 4b. In AllowPrivateLanPairing mode (with policy controller unlocked for LAN), valid `"estimated"` outcome succeeds cleanly, while serde/FFI failure flips degraded flags!
+        let (client, root) = try makeSandboxCoreClient(privacyMode: .allowPrivateLanPairing)
+        defer {
+            client.destroy()
+            try? FileManager.default.removeItem(at: root)
+        }
+        XCTAssertFalse(client.isPrivacyLedgerDegraded)
+
+        let updated = try client.recordNetworkOutcome(headerOnlyGetOutcome)
+        XCTAssertNotNil(updated)
+        XCTAssertFalse(client.isPrivacyLedgerDegraded)
+        XCTAssertFalse(updated?.hasMeasuredTxProvenance ?? true)
+
+        let net = AirGapNetworkController(initiallyHardLocked: false, nativeClient: client)
+        let store = ControlPlaneStore(arguments: [], networkController: net, client: client)
+        XCTAssertFalse(net.isPrivacyLedgerDegraded)
+        XCTAssertFalse(store.ledgerDegraded)
+
+        // Bogus `tx_accounting_basis` fails serde in `sw_mobile_record_network_outcome` -> propagates typed error & flips degraded flags!
+        let invalidOutcome = NetworkSocketOutcome(
+            purpose: "mesh_poll",
+            url: "https://192.168.1.42:8443/api/mesh/approvals",
+            method: "GET",
+            statusCode: 200,
+            txBytes: 64,
+            rxBytes: 32,
+            txAccountingBasis: "bogus_invalid_basis_xyz"
+        )
+        XCTAssertThrowsError(try net.recordOutcome(invalidOutcome))
+        XCTAssertTrue(client.isPrivacyLedgerDegraded)
+        XCTAssertTrue(net.isPrivacyLedgerDegraded)
+        XCTAssertTrue(store.ledgerDegraded)
+        let degradedLedger = try client.privacyLedger()
+        XCTAssertTrue(degradedLedger.ledgerDegraded)
+        XCTAssertFalse(degradedLedger.hasMeasuredTxProvenance)
+    }
+
+    // MARK: - 8. v0.9.23 P0 #3: Challenge -> P-256 Biometric Proof -> Confirm / Inline Proof & Fail-Closed `.biometricProofRequired`
+
+    func testV0923_P0_3_PqBiometricChallengeP256SignConfirmAndFailClosedWhenUnsigned() throws {
+        let (client, root) = try makeSandboxCoreClient()
+        defer {
+            client.destroy()
+            try? FileManager.default.removeItem(at: root)
+        }
+
+        let initialId = try client.getOrCreatePqIdentity()
+        XCTAssertTrue(initialId.ok)
+
+        // 1. Clearing `biometricProofSigner` MUST fail closed with typed `SelfwareCoreError.biometricProofRequired` on ALL sensitive PQ & backup ops!
+        client.biometricProofSigner = nil
+        XCTAssertThrowsError(try client.exportPqRecoveryKey()) { err in
+            XCTAssertEqual(err as? SelfwareCoreError, .biometricProofRequired)
+        }
+        XCTAssertThrowsError(try client.splitPqShamirShares(thresholdM: 2, totalN: 3)) { err in
+            XCTAssertEqual(err as? SelfwareCoreError, .biometricProofRequired)
+        }
+        XCTAssertThrowsError(try client.shredPqIdentity(alsoDeletePlatformKeys: false)) { err in
+            XCTAssertEqual(err as? SelfwareCoreError, .biometricProofRequired)
+        }
+        let backupReq = #"{"scope":"all","include_preferences":true,"destination":"local_vault_exports","archive_id":"swbk_v0923_b7"}"#
+        XCTAssertThrowsError(try client.confirmExportEncryptedBackupJson(requestJson: backupReq)) { err in
+            XCTAssertEqual(err as? SelfwareCoreError, .biometricProofRequired)
+        }
+        XCTAssertFalse(
+            FileManager.default.fileExists(
+                atPath: client.vaultDirectory.appendingPathComponent("exports/swbk_v0923_b7.swbk1.json").path
+            ),
+            "No backup archive may be written when biometric proof is missing"
+        )
+
+        // 2. Enroll attested P-256 biometric key; verify wrong P-256 key signer fails closed
+        let enrolledKey = P256.Signing.PrivateKey()
+        let wrongKey = P256.Signing.PrivateKey()
+        let validSigner = try client.enrollBiometricP256Key(privateKey: enrolledKey)
+        client.biometricProofSigner = { intentKind, challengeNonce, payloadSha256, timestampMs in
+            try BiometricIntentProofPayload.signWithP256(
+                privateKey: wrongKey,
+                intentKind: intentKind,
+                challengeNonce: challengeNonce,
+                payloadSha256: payloadSha256,
+                timestampMs: timestampMs
+            )
+        }
+        XCTAssertThrowsError(try client.exportPqRecoveryKey())
+
+        // 3. Install enrolled P-256 signer -> full `challenge -> P-256 sign -> confirm / inline proof` succeeds across export, Shamir, backup, shred, recover, and reconstruct!
+        client.biometricProofSigner = validSigner
+        let exported = try client.exportPqRecoveryKey()
+        XCTAssertTrue(exported.recovery_key_swpq1.hasPrefix("swpq1"))
+        XCTAssertEqual(exported.recovery_fingerprint_hex, initialId.identity.recovery_fingerprint_hex)
+
+        let shamirKit = try client.splitPqShamirShares(thresholdM: 2, totalN: 3)
+        XCTAssertEqual(shamirKit.sharesBech32m.count, 3)
+
+        let backupOut = try client.confirmExportEncryptedBackupJson(requestJson: backupReq)
+        XCTAssertTrue(backupOut.contains("\"ok\":true") || backupOut.contains("\"ok\": true"))
+        XCTAssertTrue(
+            FileManager.default.fileExists(
+                atPath: client.vaultDirectory.appendingPathComponent("exports/swbk_v0923_b7.swbk1.json").path
+            )
+        )
+
+        let shredReceipt = try client.shredPqIdentity(alsoDeletePlatformKeys: false)
+        XCTAssertTrue(shredReceipt.ok)
+
+        // Recover without signer after shred -> fails closed with `.biometricProofRequired`
+        client.biometricProofSigner = nil
+        XCTAssertThrowsError(try client.recoverPqIdentity(swpq1Key: exported.recovery_key_swpq1)) { err in
+            XCTAssertEqual(err as? SelfwareCoreError, .biometricProofRequired)
+        }
+        XCTAssertThrowsError(
+            try client.reconstructPqFromShamirShares(Array(shamirKit.sharesBech32m.prefix(2)), persistToVault: true)
+        ) { err in
+            XCTAssertEqual(err as? SelfwareCoreError, .biometricProofRequired)
+        }
+
+        // Restore valid signer -> inline biometric_proof recovers and reconstructs identity identically!
+        client.biometricProofSigner = validSigner
+        let recovered = try client.recoverPqIdentity(swpq1Key: exported.recovery_key_swpq1)
+        XCTAssertEqual(recovered.recovery_fingerprint_hex, initialId.identity.recovery_fingerprint_hex)
+
+        _ = try client.shredPqIdentity(alsoDeletePlatformKeys: false)
+        let reconstructed = try client.reconstructPqFromShamirShares(
+            Array(shamirKit.sharesBech32m.prefix(2)),
+            persistToVault: true
+        )
+        XCTAssertEqual(reconstructed.recovery_fingerprint_hex, initialId.identity.recovery_fingerprint_hex)
+    }
+
+    // MARK: - 9. v0.9.23 P1 #4 + M3: 6-Boolean `desktop_toctou_signature_hex`, Pre-UI FFI `/decide` Gate & Desktop Golden Vectors
+
+    @MainActor
+    func testV0923_P1_4_And_M3_SixBooleanToctouTranscriptFfiDecideGateAndDesktopGoldenVectors() async throws {
+        let desktopKey = Curve25519.Signing.PrivateKey()
+        let desktopPubHex = MeshHexCodec.encodeHex(desktopKey.publicKey.rawRepresentation)
+        let hubId = "hub-golden-0923"
+        let approvalId = "appr_m3_01"
+        let deviceId = "ios-selfware-mobile"
+        let nonce = "0123456789abcdef0123456789abcdef"
+        let preview = "--- a/src/lib.rs\n+++ b/src/lib.rs"
+        let digest = MobilePendingApproval.computeCanonicalPayloadSha256(toolName: "file_edit", diffOrPreview: preview)
+        let commitTs: UInt64 = 1_770_800_000_000
+
+        // 1. Exact locked 6-boolean canonical TOCTOU transcript (`M3`)
+        let tx = MeshProtocolSchemas.buildApprovalDecideAckToctouTranscript(
+            hubId: hubId,
+            approvalId: approvalId,
+            deviceId: deviceId,
+            decision: "approve_once",
+            payloadSha256: digest.uppercased(),
+            biometricChallengeNonce: nonce.uppercased(),
+            toctouMode: "workspace_files",
+            toctouVerified: true,
+            workspaceToctouVerified: true,
+            closureToctouVerified: false,
+            biometricVerified: true,
+            hardwareAttestationVerified: true,
+            serverCommitTimestampMs: commitTs
+        )
+        XCTAssertEqual(
+            tx,
+            "selfware-mesh-approval-decide-ack-toctou:v1:\(hubId):\(approvalId):\(deviceId):once:\(digest):\(nonce):workspace_files:true:true:false:true:true:\(commitTs)"
+        )
+
+        let card = try MobilePendingApproval(
+            approvalId: approvalId,
+            toolName: "file_edit",
+            riskLabel: "[writes workspace]",
+            summary: "Patch src/lib.rs",
+            diffOrPreview: preview,
+            payloadSha256: digest,
+            biometricChallengeNonce: nonce,
+            createdAtMs: commitTs - 5_000,
+            expiresAtMs: commitTs + 120_000,
+            toctouMode: "workspace_files",
+            isLocalPreview: false
+        ).signedByDesktopHub(hubId: hubId, desktopPrivateKey: desktopKey)
+
+        let validAck = try MeshDecideAckEnvelope(
+            status: "decided",
+            approvalId: approvalId,
+            decision: "once",
+            permissionAnswer: "once",
+            payloadSha256: digest,
+            toctouMode: "workspace_files",
+            toctouVerified: true,
+            workspaceToctouVerified: true,
+            closureToctouVerified: false,
+            biometricKeySignatureValid: true,
+            hardwareAttestationVerified: true,
+            biometricVerified: true,
+            decidedAtUnixMs: commitTs,
+            cloudBytesSent: 0
+        ).signedByDesktopHub(
+            hubId: hubId,
+            deviceId: deviceId,
+            biometricChallengeNonce: nonce,
+            serverCommitTimestampMs: commitTs,
+            desktopPrivateKey: desktopKey
+        )
+        XCTAssertNotNil(validAck.desktopToctouSignatureHex)
+        XCTAssertNoThrow(
+            try validAck.verifyForCommit(
+                expectedApproval: card,
+                requestedDecision: "once",
+                expectedDesktopPublicKeyHex: desktopPubHex,
+                expectedDeviceId: deviceId,
+                expectedHubId: hubId,
+                nowUnixMs: commitTs
+            )
+        )
+
+        // Stripping `desktop_toctou_signature_hex` MUST fail closed!
+        let ackData = try JSONEncoder().encode(validAck)
+        var ackJson = try XCTUnwrap(JSONSerialization.jsonObject(with: ackData) as? [String: Any])
+        ackJson.removeValue(forKey: "desktop_toctou_signature_hex")
+        let strippedToctouAck = try JSONDecoder().decode(
+            MeshDecideAckEnvelope.self,
+            from: JSONSerialization.data(withJSONObject: ackJson)
+        )
+        XCTAssertThrowsError(
+            try strippedToctouAck.verifyForCommit(
+                expectedApproval: card,
+                requestedDecision: "once",
+                expectedDesktopPublicKeyHex: desktopPubHex,
+                expectedDeviceId: deviceId,
+                expectedHubId: hubId,
+                nowUnixMs: commitTs
+            )
+        )
+
+        // Reject `"git_tree_sha256"` in `/decide` JSON decode fail-closed
+        var badModeJson = try XCTUnwrap(JSONSerialization.jsonObject(with: ackData) as? [String: Any])
+        badModeJson["toctou_mode"] = "git_tree_sha256"
+        XCTAssertThrowsError(
+            try JSONDecoder().decode(
+                MeshDecideAckEnvelope.self,
+                from: JSONSerialization.data(withJSONObject: badModeJson)
+            )
+        )
+
+        // 2. Real FFI `sw_mobile_record_network_outcome` rejects `/decide` without an active paired session BEFORE UI state mutates
+        let (client, root) = try makeSandboxCoreClient()
+        defer {
+            client.destroy()
+            try? FileManager.default.removeItem(at: root)
+        }
+        let rawAckStr = try XCTUnwrap(String(data: ackData, encoding: .utf8))
+        let unpairedDecideOutcome = NetworkSocketOutcome(
+            purpose: "mesh_decide",
+            url: "https://192.168.1.42:8443/api/mesh/approvals/\(approvalId)/decide",
+            method: "POST",
+            statusCode: 200,
+            txBytes: 320,
+            rxBytes: UInt64(ackData.count),
+            estimatedHeaderTxBytes: 180,
+            measuredBodyTxBytes: 140,
+            txAccountingBasis: NetworkSocketOutcome.estimatedHeadersMeasuredBodyBasis,
+            deviceId: deviceId,
+            decideResponseJson: rawAckStr,
+            expectedApprovalId: approvalId,
+            expectedDecision: "once",
+            expectedPayloadSha256: digest
+        )
+        XCTAssertThrowsError(try client.recordNetworkOutcome(unpairedDecideOutcome))
+        XCTAssertTrue(client.isPrivacyLedgerDegraded)
+
+        // 3. Consume `/Users/ivo/selfware/tests/fixtures/desktop_mesh_conformance_vectors_v0923.json` dynamically from `#filePath` (MUST exist — NEVER silently skip!)
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent() // SelfwareSubstrateUITests
+            .deletingLastPathComponent() // Tests
+            .deletingLastPathComponent() // SelfwareSubstrate
+            .deletingLastPathComponent() // ios
+            .deletingLastPathComponent() // mobile
+            .deletingLastPathComponent() // repo root
+        let fixtureURL = repoRoot.appendingPathComponent("tests/fixtures/desktop_mesh_conformance_vectors_v0923.json")
+        XCTAssertTrue(
+            FileManager.default.fileExists(atPath: fixtureURL.path),
+            "Shared desktop conformance vector fixture MUST exist at \(fixtureURL.path)"
+        )
+
+        let fixtureData = try Data(contentsOf: fixtureURL)
+        let rootObj = try XCTUnwrap(JSONSerialization.jsonObject(with: fixtureData) as? [String: Any])
+        let fixtureDesktopPk = try XCTUnwrap(rootObj["desktop_public_key_hex"] as? String)
+        let fixtureHubId = try XCTUnwrap(rootObj["hub_id"] as? String)
+        let fixtureDeviceId = try XCTUnwrap(rootObj["device_id"] as? String)
+        let referenceNowMs = try XCTUnwrap(
+            (rootObj["reference_now_ms"] as? UInt64)
+                ?? (rootObj["reference_now_ms"] as? NSNumber)?.uint64Value
+        )
+
+        var verifiedPositiveCount = 0
+        var verifiedNegativeCount = 0
+
+        // Positive 1: `approval_card_v1`
+        let cardObj = try XCTUnwrap(rootObj["approval_card_v1"] as? [String: Any])
+        let cardBytes = try JSONSerialization.data(withJSONObject: cardObj)
+        let cardV1 = try JSONDecoder().decode(MobilePendingApproval.self, from: cardBytes)
+        _ = try cardV1.verifyDesktopSignature(
+            expectedDesktopPublicKeyHex: fixtureDesktopPk,
+            expectedHubId: fixtureHubId
+        )
+        verifiedPositiveCount += 1
+
+        // Positive 2: `approvals_list_v1`
+        let pollObj = try XCTUnwrap(rootObj["approvals_list_v1"] as? [String: Any])
+        let pollReqTs = try XCTUnwrap(
+            (pollObj["request_timestamp_ms"] as? UInt64)
+                ?? (pollObj["request_timestamp_ms"] as? NSNumber)?.uint64Value
+        )
+        let pollBytes = try JSONSerialization.data(withJSONObject: pollObj)
+        let decodedPoll = try JSONDecoder().decode(MeshApprovalsPollEnvelope.self, from: pollBytes)
+        try decodedPoll.verifyDesktopSignatures(
+            expectedDesktopPublicKeyHex: fixtureDesktopPk,
+            expectedDeviceId: fixtureDeviceId,
+            requestTimestampMs: pollReqTs,
+            expectedHubId: fixtureHubId,
+            requireEnvelopeSignature: true
+        )
+        verifiedPositiveCount += 1
+
+        // Positive 3: `decide_ack_once_workspace` (matches `approval_card_v1`)
+        let ackOnceWsObj = try XCTUnwrap(rootObj["decide_ack_once_workspace"] as? [String: Any])
+        let ackOnceWs = try JSONDecoder().decode(
+            MeshDecideAckEnvelope.self,
+            from: try JSONSerialization.data(withJSONObject: ackOnceWsObj)
+        )
+        try ackOnceWs.verifyForCommit(
+            expectedApproval: cardV1,
+            requestedDecision: "once",
+            expectedDesktopPublicKeyHex: fixtureDesktopPk,
+            expectedDeviceId: fixtureDeviceId,
+            expectedHubId: fixtureHubId,
+            nowUnixMs: referenceNowMs
+        )
+        verifiedPositiveCount += 1
+
+        // Positive 4: `decide_ack_once_closure`
+        let ackOnceClosureObj = try XCTUnwrap(rootObj["decide_ack_once_closure"] as? [String: Any])
+        let ackOnceClosure = try JSONDecoder().decode(
+            MeshDecideAckEnvelope.self,
+            from: try JSONSerialization.data(withJSONObject: ackOnceClosureObj)
+        )
+        let expectedClosureCard = MobilePendingApproval(
+            approvalId: ackOnceClosure.approvalId,
+            toolName: "shell_exec",
+            riskLabel: "[executes command]",
+            summary: "Golden closure conformance vector",
+            diffOrPreview: "cargo test --lib",
+            payloadSha256: ackOnceClosure.payloadSha256,
+            biometricChallengeNonce: try XCTUnwrap(ackOnceClosure.biometricChallengeNonce),
+            createdAtMs: cardV1.createdAtUnixMs,
+            expiresAtMs: cardV1.expiresAtUnixMs,
+            toctouMode: try XCTUnwrap(ackOnceClosure.toctouMode),
+            hubId: fixtureHubId,
+            desktopPublicKeyHex: fixtureDesktopPk
+        )
+        try ackOnceClosure.verifyForCommit(
+            expectedApproval: expectedClosureCard,
+            requestedDecision: "once",
+            expectedDesktopPublicKeyHex: fixtureDesktopPk,
+            expectedDeviceId: fixtureDeviceId,
+            expectedHubId: fixtureHubId,
+            nowUnixMs: referenceNowMs
+        )
+        verifiedPositiveCount += 1
+
+        // Positive 5: `decide_ack_deny`
+        let ackDenyObj = try XCTUnwrap(rootObj["decide_ack_deny"] as? [String: Any])
+        let ackDeny = try JSONDecoder().decode(
+            MeshDecideAckEnvelope.self,
+            from: try JSONSerialization.data(withJSONObject: ackDenyObj)
+        )
+        let expectedDenyCard = MobilePendingApproval(
+            approvalId: ackDeny.approvalId,
+            toolName: "file_edit",
+            riskLabel: "[writes workspace]",
+            summary: "Golden deny conformance vector",
+            diffOrPreview: "Edit src/lib.rs",
+            payloadSha256: ackDeny.payloadSha256,
+            biometricChallengeNonce: try XCTUnwrap(ackDeny.biometricChallengeNonce),
+            createdAtMs: cardV1.createdAtUnixMs,
+            expiresAtMs: cardV1.expiresAtUnixMs,
+            toctouMode: try XCTUnwrap(ackDeny.toctouMode),
+            hubId: fixtureHubId,
+            desktopPublicKeyHex: fixtureDesktopPk
+        )
+        try ackDeny.verifyForCommit(
+            expectedApproval: expectedDenyCard,
+            requestedDecision: "deny",
+            expectedDesktopPublicKeyHex: fixtureDesktopPk,
+            expectedDeviceId: fixtureDeviceId,
+            expectedHubId: fixtureHubId,
+            nowUnixMs: referenceNowMs
+        )
+        verifiedPositiveCount += 1
+
+        // Negative cases (`negative_cases`): ALL 4 MUST fail closed!
+        let negativeCases = try XCTUnwrap(rootObj["negative_cases"] as? [String: Any])
+
+        // Negative 1: `invalid_toctou_mode_git_tree_sha256`
+        let negInvalidModeBytes = try JSONSerialization.data(
+            withJSONObject: try XCTUnwrap(negativeCases["invalid_toctou_mode_git_tree_sha256"] as? [String: Any])
+        )
+        XCTAssertThrowsError(try {
+            let decoded = try JSONDecoder().decode(MeshDecideAckEnvelope.self, from: negInvalidModeBytes)
+            try decoded.verifyForCommit(
+                expectedApproval: cardV1,
+                requestedDecision: "once",
+                expectedDesktopPublicKeyHex: fixtureDesktopPk,
+                expectedDeviceId: fixtureDeviceId,
+                expectedHubId: fixtureHubId,
+                nowUnixMs: referenceNowMs
+            )
+        }())
+        verifiedNegativeCount += 1
+
+        // Negative 2: `stripped_poll_envelope_signature`
+        let negStrippedPollObj = try XCTUnwrap(negativeCases["stripped_poll_envelope_signature"] as? [String: Any])
+        let negStrippedPollTs = try XCTUnwrap(
+            (negStrippedPollObj["request_timestamp_ms"] as? UInt64)
+                ?? (negStrippedPollObj["request_timestamp_ms"] as? NSNumber)?.uint64Value
+        )
+        let negStrippedPollBytes = try JSONSerialization.data(withJSONObject: negStrippedPollObj)
+        XCTAssertThrowsError(try {
+            let decoded = try JSONDecoder().decode(MeshApprovalsPollEnvelope.self, from: negStrippedPollBytes)
+            try decoded.verifyDesktopSignatures(
+                expectedDesktopPublicKeyHex: fixtureDesktopPk,
+                expectedDeviceId: fixtureDeviceId,
+                requestTimestampMs: negStrippedPollTs,
+                expectedHubId: fixtureHubId,
+                requireEnvelopeSignature: true
+            )
+        }())
+        verifiedNegativeCount += 1
+
+        // Negative 3: `stripped_toctou_signature`
+        let negStrippedToctouBytes = try JSONSerialization.data(
+            withJSONObject: try XCTUnwrap(negativeCases["stripped_toctou_signature"] as? [String: Any])
+        )
+        XCTAssertThrowsError(try {
+            let decoded = try JSONDecoder().decode(MeshDecideAckEnvelope.self, from: negStrippedToctouBytes)
+            try decoded.verifyForCommit(
+                expectedApproval: cardV1,
+                requestedDecision: "once",
+                expectedDesktopPublicKeyHex: fixtureDesktopPk,
+                expectedDeviceId: fixtureDeviceId,
+                expectedHubId: fixtureHubId,
+                nowUnixMs: referenceNowMs
+            )
+        }())
+        verifiedNegativeCount += 1
+
+        // Negative 4: `tampered_hardware_attestation_verified`
+        let negTamperedHwBytes = try JSONSerialization.data(
+            withJSONObject: try XCTUnwrap(negativeCases["tampered_hardware_attestation_verified"] as? [String: Any])
+        )
+        XCTAssertThrowsError(try {
+            let decoded = try JSONDecoder().decode(MeshDecideAckEnvelope.self, from: negTamperedHwBytes)
+            try decoded.verifyForCommit(
+                expectedApproval: cardV1,
+                requestedDecision: "once",
+                expectedDesktopPublicKeyHex: fixtureDesktopPk,
+                expectedDeviceId: fixtureDeviceId,
+                expectedHubId: fixtureHubId,
+                nowUnixMs: referenceNowMs
+            )
+        }())
+        verifiedNegativeCount += 1
+
+        XCTAssertEqual(verifiedPositiveCount, 5, "All 5 positive golden conformance vectors MUST be verified")
+        XCTAssertEqual(verifiedNegativeCount, 4, "All 4 negative golden conformance vectors MUST fail closed")
+    }
+
+    // MARK: - 10. v0.9.23 M4 + P1/P2 #5: LAN `https://` Pinned Self-Signed TLS, Loopback `http://`, `Info.plist` ATS & `deploy_iphone_x.sh` iOS 17.0
+
+    func testV0923_M4_LanHttpsPinnedTlsLoopbackAllowanceInfoPlistAtsAndDeployScriptIos17() throws {
+        let net = AirGapNetworkController(
+            initiallyHardLocked: false,
+            dnsResolver: { host in
+                switch host {
+                case "localhost":
+                    return ["127.0.0.1"]
+                case "spoofed-localhost.local":
+                    return ["192.168.1.42"]
+                default:
+                    return ["192.168.1.42"]
+                }
+            }
+        )
+
+        // 1. Plain `http://` on non-loopback LAN IPs and `.local` / `.ts.net` MUST be rejected fail-closed!
+        for rejectedHttp in [
+            "http://192.168.1.42:7777/api/mesh/approvals",
+            "http://10.0.0.12:8080/api/mesh/pair",
+            "http://172.16.4.9:8080/api/mesh/approvals",
+            "http://workstation.local:7777/api/mesh/approvals",
+            "http://[fd12:3456:789a::1]:7777/api/mesh/approvals",
+        ] {
+            XCTAssertThrowsError(try net.resolveAndPinMeshUrl(URL(string: rejectedHttp)!)) { err in
+                if case .insecureCleartextLanUrl = (err as? AirGapNetworkError) {} else {
+                    XCTFail("Expected .insecureCleartextLanUrl for \(rejectedHttp), got \(err)")
+                }
+            }
+        }
+
+        // 2. `https://` on LAN and `http://` strictly on `127.0.0.1`, `::1`, `localhost` loopback succeed!
+        let httpsIp = try net.resolveAndPinMeshUrl(URL(string: "https://192.168.1.42:8443/api/mesh/approvals")!)
+        XCTAssertEqual(httpsIp.pinnedUrl.scheme, "https")
+        XCTAssertEqual(httpsIp.resolvedIp, "192.168.1.42")
+
+        let httpsMdns = try net.resolveAndPinMeshUrl(URL(string: "https://workstation.local:8443/api/mesh/approvals")!)
+        XCTAssertEqual(httpsMdns.pinnedUrl.host, "workstation.local")
+        XCTAssertEqual(httpsMdns.resolvedIp, "192.168.1.42")
+
+        let loopV4 = try net.resolveAndPinMeshUrl(URL(string: "http://127.0.0.1:7777/api/mesh/approvals")!)
+        XCTAssertEqual(loopV4.resolvedIp, "127.0.0.1")
+        let loopV6 = try net.resolveAndPinMeshUrl(URL(string: "http://[::1]:7777/api/mesh/approvals")!)
+        XCTAssertEqual(loopV6.resolvedIp, "::1")
+        let loopLocalhost = try net.resolveAndPinMeshUrl(URL(string: "http://localhost:7777/api/mesh/approvals")!)
+        XCTAssertEqual(loopLocalhost.resolvedIp, "127.0.0.1")
+
+        // 3. Pinned self-signed X.509 certificate / SPKI SHA-256 (`PinnedLanTlsIdentity` / `&tls_fp=`) succeeds when pinned and rejects MITM!
+        let desktopTlsCertDer = try Self.makeSelfSignedP256CertificateDer(commonName: "selfware-desktop-lan")
+        let mitmTlsCertDer = try Self.makeSelfSignedP256CertificateDer(commonName: "evil-lan-mitm")
+        let desktopSecCert = try XCTUnwrap(SecCertificateCreateWithData(nil, desktopTlsCertDer as CFData))
+        let mitmSecCert = try XCTUnwrap(SecCertificateCreateWithData(nil, mitmTlsCertDer as CFData))
+
+        let certPinHex = MeshHexCodec.sha256Hex(desktopTlsCertDer)
+        let spkiDer = try XCTUnwrap(AirGapNetworkController.extractX509SubjectPublicKeyInfoDer(from: desktopTlsCertDer))
+        let spkiPinHex = MeshHexCodec.sha256Hex(spkiDer)
+
+        var desktopTrustOpt: SecTrust?
+        XCTAssertEqual(
+            SecTrustCreateWithCertificates([desktopSecCert] as CFArray, SecPolicyCreateBasicX509(), &desktopTrustOpt),
+            errSecSuccess
+        )
+        let desktopTrust = try XCTUnwrap(desktopTrustOpt)
+
+        // Unpinned self-signed LAN certificate MUST fail closed
+        XCTAssertFalse(
+            AirGapNetworkController.evaluatePinnedLanServerTrust(
+                desktopTrust,
+                expectedHost: "192.168.1.42",
+                pinnedTlsSha256Hex: nil
+            )
+        )
+        // Exact cert DER SHA-256 pin (`&tls_fp=`) succeeds
+        XCTAssertTrue(
+            AirGapNetworkController.evaluatePinnedLanServerTrust(
+                desktopTrust,
+                expectedHost: "192.168.1.42",
+                pinnedTlsSha256Hex: certPinHex
+            )
+        )
+        // Exact SPKI DER SHA-256 pin (`&tls_fp=`) succeeds
+        XCTAssertTrue(
+            AirGapNetworkController.evaluatePinnedLanServerTrust(
+                desktopTrust,
+                expectedHost: "192.168.1.42",
+                pinnedTlsSha256Hex: spkiPinHex
+            )
+        )
+
+        // MITM self-signed certificate against Desktop's `tls_fp` MUST fail closed!
+        var mitmTrustOpt: SecTrust?
+        XCTAssertEqual(
+            SecTrustCreateWithCertificates([mitmSecCert] as CFArray, SecPolicyCreateBasicX509(), &mitmTrustOpt),
+            errSecSuccess
+        )
+        let mitmTrust = try XCTUnwrap(mitmTrustOpt)
+        XCTAssertFalse(
+            AirGapNetworkController.evaluatePinnedLanServerTrust(
+                mitmTrust,
+                expectedHost: "192.168.1.42",
+                pinnedTlsSha256Hex: certPinHex
+            )
+        )
+        XCTAssertFalse(
+            AirGapNetworkController.evaluatePinnedLanServerTrust(
+                mitmTrust,
+                expectedHost: "192.168.1.42",
+                pinnedTlsSha256Hex: spkiPinHex
+            )
+        )
+
+        // `&tls_fp=` extraction from pairing URI
+        let sampleUri = "selfware://mesh/pair?v=1&ep=https%3A%2F%2F192.168.1.42%3A8443&pk=\(String(repeating: "ab", count: 32))&tls_fp=\(certPinHex)"
+        XCTAssertEqual(MeshParsedPairingUri.extractTlsFingerprintFromUri(sampleUri), certPinHex)
+
+        // 4. Verify `Info.plist` ATS `NSAllowsLocalNetworking == true` & `deploy_iphone_x.sh` iOS 17.0 deployment target
+        let iosRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let infoPlistURL = iosRoot.appendingPathComponent("SelfwareSubstrateApp/Info.plist")
+        let plistData = try Data(contentsOf: infoPlistURL)
+        let plistDict = try XCTUnwrap(
+            PropertyListSerialization.propertyList(from: plistData, options: [], format: nil) as? [String: Any]
+        )
+        let atsDict = try XCTUnwrap(plistDict["NSAppTransportSecurity"] as? [String: Any])
+        XCTAssertEqual(atsDict["NSAllowsLocalNetworking"] as? Bool, true)
+
+        let deployScriptURL = iosRoot.appendingPathComponent("deploy_iphone_x.sh")
+        let deployText = try String(contentsOf: deployScriptURL, encoding: .utf8)
+        let targetLines = deployText
+            .split(separator: "\n")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { $0.contains("IPHONEOS_DEPLOYMENT_TARGET=") }
+        XCTAssertFalse(targetLines.isEmpty)
+        for line in targetLines {
+            XCTAssertTrue(line.contains("IPHONEOS_DEPLOYMENT_TARGET=17.0"), "Unexpected deployment target line: \(line)")
+        }
+    }
+
+    // MARK: - 11. v0.9.23 M6: `ffi_panic_caught` Distinct From `mutex_poisoned`
+
+    func testV0923_M6_FfiPanicCaughtDistinctFromMutexPoisoned() {
+        let panicByCode = #"{"ok":false,"error_code":"ffi_panic_caught","error":"internal panic caught at FFI boundary"}"#
+        XCTAssertThrowsError(
+            try SelfwareSubstrateClient.mapFfiErrorIfPresent(panicByCode, operation: "sw_mobile_probe_device_json")
+        ) { err in
+            XCTAssertEqual(
+                err as? SelfwareCoreError,
+                .ffiPanicCaught(operation: "sw_mobile_probe_device_json", detail: "internal panic caught at FFI boundary")
+            )
+            XCTAssertNotEqual(err as? SelfwareCoreError, .mutexPoisoned(operation: "sw_mobile_probe_device_json"))
+        }
+
+        let panicByErrorField = #"{"ok":false,"error":"ffi_panic_caught","detail":"slice index starts at 5 but ends at 2"}"#
+        XCTAssertThrowsError(
+            try SelfwareSubstrateClient.mapFfiErrorIfPresent(panicByErrorField, operation: "sw_mobile_record_network_outcome")
+        ) { err in
+            XCTAssertEqual(
+                err as? SelfwareCoreError,
+                .ffiPanicCaught(operation: "sw_mobile_record_network_outcome", detail: "slice index starts at 5 but ends at 2")
+            )
+        }
+
+        let poisonedJson = #"{"ok":false,"error_code":"mutex_poisoned","error":"mutex_poisoned: runtime state lock poisoned"}"#
+        XCTAssertThrowsError(
+            try SelfwareSubstrateClient.mapFfiErrorIfPresent(poisonedJson, operation: "sw_mobile_privacy_ledger_json")
+        ) { err in
+            XCTAssertEqual(
+                err as? SelfwareCoreError,
+                .mutexPoisoned(operation: "sw_mobile_privacy_ledger_json")
+            )
+        }
+    }
+
+    // MARK: - Minimal ASN.1 DER Self-Signed P-256 X.509 v3 Certificate Builder for `PinnedLanTlsIdentity` Tests
+
+    private static func derEncodeLength(_ length: Int) -> [UInt8] {
+        if length < 0x80 {
+            return [UInt8(length)]
+        }
+        var bytes: [UInt8] = []
+        var rem = length
+        while rem > 0 {
+            bytes.insert(UInt8(rem & 0xFF), at: 0)
+            rem >>= 8
+        }
+        return [0x80 | UInt8(bytes.count)] + bytes
+    }
+
+    private static func derTlv(tag: UInt8, content: [UInt8]) -> [UInt8] {
+        [tag] + derEncodeLength(content.count) + content
+    }
+
+    private static func makeSelfSignedP256CertificateDer(commonName: String) throws -> Data {
+        let key = P256.Signing.PrivateKey()
+        let versionExplicit = derTlv(tag: 0xA0, content: [0x02, 0x01, 0x02]) // v3 (2)
+        var serialRaw = [UInt8](repeating: 0, count: 16)
+        for i in 0..<16 {
+            serialRaw[i] = UInt8.random(in: 1...127)
+        }
+        let serialTlv = derTlv(tag: 0x02, content: serialRaw)
+        // ecdsa-with-SHA256 OID 1.2.840.10045.4.3.2
+        let sigAlgTlv: [UInt8] = [0x30, 0x0A, 0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02]
+        let cnBytes = Array(commonName.utf8)
+        let cnAttrTypeAndVal = derTlv(
+            tag: 0x30,
+            content: [0x06, 0x03, 0x55, 0x04, 0x03] + derTlv(tag: 0x0C, content: cnBytes)
+        )
+        let nameTlv = derTlv(tag: 0x30, content: derTlv(tag: 0x31, content: cnAttrTypeAndVal))
+        let notBefore = derTlv(tag: 0x17, content: Array("250101000000Z".utf8))
+        let notAfter = derTlv(tag: 0x17, content: Array("350101000000Z".utf8))
+        let validityTlv = derTlv(tag: 0x30, content: notBefore + notAfter)
+        let spkiBytes = Array(key.publicKey.derRepresentation)
+
+        let tbsBytes = derTlv(
+            tag: 0x30,
+            content: versionExplicit + serialTlv + sigAlgTlv + nameTlv + validityTlv + nameTlv + spkiBytes
+        )
+        let sigDer = Array(try key.signature(for: Data(tbsBytes)).derRepresentation)
+        let sigBitString = derTlv(tag: 0x03, content: [0x00] + sigDer)
+        let certBytes = derTlv(tag: 0x30, content: tbsBytes + sigAlgTlv + sigBitString)
+        return Data(certBytes)
+    }
+
+    // MARK: - 11. v0.9.23 Task 1 (P0): iOS Platform-Unsupported OS-Socket Posture & Non-Deadlocking First-Breath Progression
+
+    @MainActor
+    func testIosOsSocketRequiredOnboardingQuestsArePlatformUnsupportedAndFailIfReachableWithoutRealMeasurement() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("sw-task1-os-socket-\(UUID().uuidString)", isDirectory: true)
+        let modelsDir = root.appendingPathComponent("models", isDirectory: true)
+        let vaultDir = root.appendingPathComponent("vault", isDirectory: true)
+        try fm.createDirectory(at: modelsDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: vaultDir, withIntermediateDirectories: true)
+        let keychain = SelfwareKeychainVaultKey(
+            service: "design.selfware.test.task1.\(UUID().uuidString)",
+            account: "vault-key"
+        )
+        defer {
+            _ = keychain.deleteAllHardwareKeys()
+            try? fm.removeItem(at: root)
+        }
+
+        let client = try SelfwareCoreClient(
+            modelsDirectory: modelsDir,
+            vaultDirectory: vaultDir,
+            keychain: keychain,
+            privacyMode: .sovereignDeviceOnly,
+            maxContext: 4096,
+            kvPrecision: .q4_0
+        )
+        defer { client.destroy() }
+
+        let ledger = try client.privacyLedger()
+        XCTAssertEqual(ledger.osSocketPosture, "unmeasured", "iOS lacks per-UID kernel socket counters; posture MUST stay unmeasured")
+        XCTAssertFalse(
+            SovereignOsSocketEgressEvaluator.isStrictlyMeasuredZeroEgress(
+                ledger: ledger,
+                isNativeLedgerBacked: true
+            ),
+            "Real iOS client without OS-socket counter witness MUST NEVER report strictly measured zero egress"
+        )
+        XCTAssertTrue(
+            SovereignOsSocketEgressEvaluator.isIosOsSocketMeasurementUnsupported(
+                ledger: ledger,
+                isNativeLedgerBacked: true
+            )
+        )
+
+        // 1. `.sealYourBubble` MUST return `verified == false` and `platformUnsupported == true` (fail immediately if reachable without real measurement!)
+        let sealBubbleStep = FirstBreathEvidenceEvaluator.verifyLiveStepEvidence(
+            for: .sealYourBubble,
+            client: client,
+            airGapHardLock: true,
+            isNativeLedgerBacked: true
+        )
+        XCTAssertFalse(
+            sealBubbleStep.verified,
+            "FATAL HONESTY VIOLATION: .sealYourBubble became verified without a real OS-socket measured_zero witness!"
+        )
+        XCTAssertFalse(sealBubbleStep.isCompleted)
+        XCTAssertFalse(sealBubbleStep.isValid(for: .sealYourBubble))
+        XCTAssertTrue(sealBubbleStep.platformUnsupported)
+        XCTAssertEqual(sealBubbleStep.statusLabel, "UNSUPPORTED_PLATFORM")
+        XCTAssertEqual(sealBubbleStep.evidenceKind, "unsupported_platform_os_socket")
+
+        // 2. `.sealFirstCloudBubble` and `.resealZeroEgressBubble` MUST return `verified == false` and `platformUnsupported == true`
+        for osSocketQuest in [UnlockQuestKind.sealFirstCloudBubble, UnlockQuestKind.resealZeroEgressBubble] {
+            let receipt = FirstBreathEvidenceEvaluator.evaluateLiveQuestEvidence(
+                for: osSocketQuest,
+                client: client,
+                airGapHardLock: true,
+                isNativeLedgerBacked: true
+            )
+            XCTAssertFalse(
+                receipt.verified,
+                "FATAL HONESTY VIOLATION: \(osSocketQuest.wireId) became verified without a real OS-socket measured_zero witness!"
+            )
+            XCTAssertFalse(receipt.isCompleted)
+            XCTAssertTrue(receipt.platformUnsupported)
+            XCTAssertEqual(receipt.statusLabel, "UNSUPPORTED_PLATFORM")
+            XCTAssertEqual(receipt.evidenceKind, "unsupported_platform_os_socket")
+            XCTAssertFalse(
+                FirstBreathEvidenceEvaluator.verifyLiveQuestEvidence(
+                    for: osSocketQuest,
+                    client: client,
+                    airGapHardLock: true,
+                    isNativeLedgerBacked: true
+                )
+            )
+        }
+
+        // 3. Footer badge surfaces `UNSUPPORTED-PLATFORM` with non-green `badgeLevel != .verified`
+        let footerLocked = SubstrateAppCoordinator.resolvePrivacyFooterTelemetry(
+            airGapHardLock: true,
+            isNativeLedgerBacked: true,
+            ledger: ledger,
+            activeTransferCount: 0
+        )
+        XCTAssertTrue(footerLocked.badgeLabel.contains("UNSUPPORTED-PLATFORM"))
+        XCTAssertNotEqual(footerLocked.badgeLevel, .verified)
+        XCTAssertEqual(footerLocked.badgeLevel, .partial)
+        XCTAssertTrue(
+            footerLocked.detailText.contains("CORE GATE: 0 B · OS SOCKET: UNSUPPORTED_PLATFORM (iOS lacks per-UID kernel socket counters)")
+        )
+
+        let footerLan = SubstrateAppCoordinator.resolvePrivacyFooterTelemetry(
+            airGapHardLock: false,
+            isNativeLedgerBacked: true,
+            ledger: ledger,
+            activeTransferCount: 0
+        )
+        XCTAssertEqual(footerLan.badgeLabel, "LAN · UNSUPPORTED-PLATFORM (OS SOCKET)")
+        XCTAssertNotEqual(footerLan.badgeLevel, .verified)
+
+        // 4. First-Breath progression advances past `.sealYourBubble` (`unsupportedPlatform`) without deadlocking `.speakYourFirstApp` and `.stampYourFoxWaxSeal`, while keeping `zeroCloudBubbleSealed == false`!
+        _ = try client.buildOrEditMicroApp(appId: "", voiceInstruction: "Build a calm reading timer") { _ in true }
+        let speakStep = FirstBreathEvidenceEvaluator.verifyLiveStepEvidence(
+            for: .speakYourFirstApp,
+            client: client,
+            airGapHardLock: true,
+            isNativeLedgerBacked: true
+        )
+        XCTAssertTrue(speakStep.verified)
+        XCTAssertFalse(speakStep.platformUnsupported)
+
+        let sealPqStep = FirstBreathEvidenceEvaluator.verifyLiveStepEvidence(
+            for: .stampYourFoxWaxSeal,
+            client: client,
+            airGapHardLock: true,
+            isNativeLedgerBacked: true
+        )
+        XCTAssertTrue(sealPqStep.verified)
+        XCTAssertFalse(sealPqStep.platformUnsupported)
+
+        var flow = FirstBreathOnboardingState.initial
+        flow = flow.completingCurrentStep(with: sealBubbleStep)
+        XCTAssertEqual(flow.outcome(for: .sealYourBubble), .unsupportedPlatform)
+        XCTAssertFalse(flow.isStepVerifiedCompleted(.sealYourBubble))
+        XCTAssertTrue(flow.isStepPlatformUnsupported(.sealYourBubble))
+        XCTAssertEqual(flow.activeStep, .speakYourFirstApp, "Unsupported-platform step 1 MUST NOT deadlock step 2!")
+
+        flow = flow.completingCurrentStep(with: speakStep)
+        XCTAssertTrue(flow.isStepVerifiedCompleted(.speakYourFirstApp))
+        XCTAssertEqual(flow.activeStep, .stampYourFoxWaxSeal)
+
+        flow = flow.completingCurrentStep(with: sealPqStep)
+        XCTAssertTrue(flow.isStepVerifiedCompleted(.stampYourFoxWaxSeal))
+        XCTAssertTrue(flow.isFlowFinished)
+        XCTAssertEqual(flow.completedCount, 2)
+        XCTAssertEqual(flow.unsupportedCount, 1)
+
+        let projected = flow.applying(to: SovereigntyMilestones())
+        XCTAssertFalse(projected.zeroCloudBubbleSealed, "Platform-unsupported OS-socket step MUST NEVER fabricate zeroCloudBubbleSealed!")
+        XCTAssertTrue(projected.firstMicroAppSpoken)
+        XCTAssertTrue(projected.pqIdentitySealed)
+    }
+
+    // MARK: - 12. v0.9.23 Task 5 (P1/P2): Explicit `airGapHardLock: false` Cannot Obtain Verified AIR-GAP Evidence
+
+    @MainActor
+    func testEvaluatorsAndViewsWithAirGapHardLockFalseCannotObtainVerifiedAirGapEvidence() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("sw-task5-hardlock-\(UUID().uuidString)", isDirectory: true)
+        let modelsDir = root.appendingPathComponent("models", isDirectory: true)
+        let vaultDir = root.appendingPathComponent("vault", isDirectory: true)
+        try fm.createDirectory(at: modelsDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: vaultDir, withIntermediateDirectories: true)
+        let keychain = SelfwareKeychainVaultKey(
+            service: "design.selfware.test.task5.\(UUID().uuidString)",
+            account: "vault-key"
+        )
+        defer {
+            _ = keychain.deleteAllHardwareKeys()
+            try? fm.removeItem(at: root)
+        }
+
+        let client = try SelfwareCoreClient(
+            modelsDirectory: modelsDir,
+            vaultDirectory: vaultDir,
+            keychain: keychain,
+            privacyMode: .sovereignDeviceOnly,
+            maxContext: 4096,
+            kvPrecision: .q4_0
+        )
+        defer { client.destroy() }
+
+        // 1. Onboarding evaluator & sheet with `airGapHardLock: false` MUST NOT obtain verified AIR-GAP / 0 B bubble evidence, even if OS socket override is `measured_zero`!
+        let stepUnlocked = FirstBreathEvidenceEvaluator.verifyLiveStepEvidence(
+            for: .sealYourBubble,
+            client: client,
+            airGapHardLock: false,
+            isNativeLedgerBacked: true,
+            osSocketPostureOverride: "measured_zero",
+            txAccountingBasisOverride: "measured",
+            ledgerDegradedOverride: false
+        )
+        XCTAssertFalse(stepUnlocked.verified)
+        XCTAssertFalse(stepUnlocked.isValid(for: .sealYourBubble))
+        XCTAssertFalse(
+            FirstBreathEvidenceEvaluator.verifyLiveQuestEvidence(
+                for: .sealFirstCloudBubble,
+                client: client,
+                airGapHardLock: false,
+                isNativeLedgerBacked: true,
+                osSocketPostureOverride: "measured_zero",
+                txAccountingBasisOverride: "measured",
+                ledgerDegradedOverride: false
+            )
+        )
+        let onboardingSheetUnlocked = SovereignSingularityJourneySheet(
+            initialPreset: .freshAwakenedGuest,
+            client: client,
+            airGapHardLock: false,
+            isNativeLedgerBacked: true
+        )
+        XCTAssertFalse(onboardingSheetUnlocked.airGapHardLock)
+        XCTAssertFalse(onboardingSheetUnlocked.verifyQuestReceipt(.sealFirstCloudBubble))
+
+        // 2. HealthDiagnosticsView & ViewModel with `airGapHardLock: false` MUST NOT obtain `"AIR-GAP"` or `.verified` badge
+        let measuredLedger = PrivacyLedger(
+            privacyMode: .sovereignDeviceOnly,
+            airGapLocked: true,
+            cloudBytesSent: 0,
+            lanBytesSent: 0,
+            cloudBytesMeasured: true,
+            lanBytesMeasured: true,
+            securityStatus: .measured,
+            activeModels: [],
+            txAccountingBasis: "measured",
+            osSocketPosture: "measured_zero",
+            ledgerDegraded: false
+        )
+        let healthVm = HealthDiagnosticsViewModel(client: client)
+        healthVm.setPrivacyLedgerForTesting(
+            measuredLedger,
+            osSocketPosture: "measured_zero",
+            txAccountingBasis: "measured",
+            ledgerDegraded: false
+        )
+        let unlockedHealthBadge = healthVm.resolveHeaderEgressBadge(airGapHardLock: false)
+        XCTAssertNotEqual(unlockedHealthBadge.level, .verified)
+        XCTAssertFalse(unlockedHealthBadge.label.contains("AIR-GAP"))
+        let unlockedHealthView = HealthDiagnosticsView(client: client, airGapHardLock: false)
+        XCTAssertFalse(unlockedHealthView.airGapHardLock)
+
+        // 3. EndpointEnablementStudioViewModel / Sheet / State & InvisibleForcesAndCoachView with `airGapHardLock: false`
+        let endpointVmUnlocked = EndpointEnablementStudioViewModel(airGapHardLock: false)
+        XCTAssertFalse(endpointVmUnlocked.state.airGapLocked)
+        XCTAssertFalse(endpointVmUnlocked.state.postureBadgeLabel.contains("AIR-GAP"))
+        let endpointSheetUnlocked = EndpointEnablementStudioSheet(airGapHardLock: false)
+        let endpointRenderer = ImageRenderer(content: endpointSheetUnlocked.frame(width: 375, height: 640))
+        XCTAssertNotNil(endpointRenderer.cgImage)
+
+        let coachUnlocked = InvisibleForcesAndCoachView(client: nil, airGapHardLock: false)
+        XCTAssertFalse(coachUnlocked.airGapHardLock)
+        let unlockedPay = InvisibleForcesDeviceConditionsBridge.evaluateAirGappedPaymentIntent(
+            amountCents: 1200,
+            currency: "USD",
+            merchantLabel: "Local Cafe",
+            airGapLocked: false
+        )
+        XCTAssertFalse(unlockedPay.remoteSettlementBlocked)
+        XCTAssertNotEqual(unlockedPay.refusalCode, "AIRGAP_PAYMENT_INTENT_LOCAL_ONLY")
     }
 }

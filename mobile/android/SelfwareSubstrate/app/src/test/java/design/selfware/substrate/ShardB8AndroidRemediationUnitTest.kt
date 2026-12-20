@@ -399,7 +399,7 @@ class ShardB8AndroidRemediationUnitTest {
         val preview = "$ cargo test --lib"
         val payloadSha = SovereignLanChannelValidator.computeApprovalPayloadSha256(toolName, preview)
         val nonce = "A1B2C3D4E5F60718293A4B5C6D7E8F90"
-        val toctouMode = "strict"
+        val toctouMode = "workspace_files"
         val createdAtMs = 1_765_000_000_000L
         val expiresAtMs = 1_765_000_300_000L
         val reqTsMs = 1_765_000_010_000L
@@ -509,6 +509,8 @@ class ShardB8AndroidRemediationUnitTest {
             { it.put("risk_label", "[benign]") },
             { it.put("summary", "Tampered summary") },
             { it.put("diff_or_preview", "rm -rf /") },
+            { it.put("toctou_mode", "strict") },
+            { it.put("toctou_mode", "git_tree_sha256") },
             { it.put("toctou_mode", "relaxed") },
             { it.put("created_at_ms", createdAtMs + 1L) },
             { it.put("expires_at_ms", expiresAtMs + 60_000L) },
@@ -524,6 +526,47 @@ class ShardB8AndroidRemediationUnitTest {
                     expectedRequestTimestampMs = reqTsMs
                 )
             }
+        }
+        // Even a Desktop-signed card with non-canonical toctou_mode="strict" MUST fail closed!
+        val signedStrictTx = MeshWireValidator.buildApprovalCardTranscriptV1(
+            hubId = hubId,
+            approvalId = approvalId,
+            toolName = toolName,
+            riskLabel = riskLabel,
+            summary = summary,
+            diffOrPreview = preview,
+            payloadSha256 = payloadSha,
+            biometricChallengeNonce = nonce,
+            toctouMode = "strict",
+            createdAtMs = createdAtMs,
+            expiresAtMs = expiresAtMs
+        )
+        val signedStrictTxSha = MeshWireValidator.sha256Hex(signedStrictTx.toByteArray(StandardCharsets.UTF_8))
+        val signedStrictSigHex = ed25519SignUtf8Hex(desktopKp, signedStrictTx)
+        val signedStrictListTx = MeshWireValidator.buildPollApprovalsListTranscriptV1(
+            hubId = hubId,
+            deviceId = deviceId,
+            requestTimestampMs = reqTsMs,
+            cardsDigestSha256 = MeshWireValidator.computeApprovalCardsDigestSha256(listOf(signedStrictTxSha))
+        )
+        val signedStrictListSigHex = ed25519SignUtf8Hex(desktopKp, signedStrictListTx)
+        assertThrows(SecurityException::class.java) {
+            SelfwareJsonParser.parseMeshPollApprovalsEnvelope(
+                json = buildPollJson(
+                    mutateCard = {
+                        it.put("toctou_mode", "strict")
+                        it.put("card_transcript_sha256", signedStrictTxSha)
+                        it.put("desktop_signature_hex", signedStrictSigHex)
+                    },
+                    mutateEnvelope = {
+                        it.put("approvals_transcript_sha256", MeshWireValidator.sha256Hex(signedStrictListTx.toByteArray(StandardCharsets.UTF_8)))
+                        it.put("desktop_signature_hex", signedStrictListSigHex)
+                    }
+                ),
+                expectedDesktopPubkeyHex = desktopPkHex,
+                expectedDeviceId = deviceId,
+                expectedRequestTimestampMs = reqTsMs
+            )
         }
         // Envelope timestamp / device_id replay mismatch -> rejected fail-closed
         assertThrows(SecurityException::class.java) {
@@ -565,6 +608,22 @@ class ShardB8AndroidRemediationUnitTest {
             )
             val ackTxSha = MeshWireValidator.sha256Hex(ackTx.toByteArray(StandardCharsets.UTF_8))
             val ackSigHex = ed25519SignUtf8Hex(desktopKp, ackTx)
+            val toctouTx = MeshWireValidator.buildApprovalDecideAckToctouTranscript(
+                hubId = hubId,
+                approvalId = approvalId,
+                deviceId = deviceId,
+                decision = wireDecision,
+                payloadSha256 = payloadSha,
+                biometricChallengeNonce = nonce,
+                toctouMode = "workspace_files",
+                toctouVerified = true,
+                workspaceToctouVerified = true,
+                closureToctouVerified = false,
+                biometricVerified = true,
+                hardwareAttestationVerified = true,
+                serverCommitTimestampMs = commitTsMs
+            )
+            val toctouSigHex = ed25519SignUtf8Hex(desktopKp, toctouTx)
 
             fun buildAckJson(mutate: (JSONObject) -> Unit = {}): String {
                 val obj = JSONObject()
@@ -579,7 +638,11 @@ class ShardB8AndroidRemediationUnitTest {
                     .put("desktop_public_key_hex", desktopPkHex)
                     .put("ack_transcript_sha256", ackTxSha)
                     .put("desktop_signature_hex", ackSigHex)
+                    .put("desktop_toctou_signature_hex", toctouSigHex)
+                    .put("toctou_mode", "workspace_files")
                     .put("toctou_verified", true)
+                    .put("workspace_toctou_verified", true)
+                    .put("closure_toctou_verified", false)
                     .put("biometric_key_signature_valid", true)
                     .put("hardware_attestation_verified", true)
                     .put("biometric_verified", true)
@@ -609,7 +672,9 @@ class ShardB8AndroidRemediationUnitTest {
                 { it.put("server_commit_timestamp_ms", commitTsMs + 1L) },
                 { it.put("decided_by_device_id", "other-device") },
                 { it.put("biometric_challenge_nonce", "0".repeat(32)) },
-                { it.remove("desktop_signature_hex") }
+                { it.remove("desktop_signature_hex") },
+                { it.remove("desktop_toctou_signature_hex") },
+                { it.put("toctou_mode", "strict") }
             )) {
                 assertThrows(SecurityException::class.java) {
                     SelfwareJsonParser.parseAndVerifyMeshDecideAckEnvelope(
@@ -819,7 +884,11 @@ class ShardB8AndroidRemediationUnitTest {
             MainActivity.isMeasuredZeroCloudEgress(
                 airGapHardLock = true,
                 ledgerMeasuredFromCore = true,
-                ledger = unmeasuredLedger.copy(cloudBytesMeasured = true, lanBytesMeasured = true)
+                ledger = unmeasuredLedger.copy(
+                    cloudBytesMeasured = true,
+                    lanBytesMeasured = true,
+                    securityStatus = design.selfware.substrate.bridge.LedgerSecurityStatus.MEASURED
+                )
             )
         )
 
@@ -899,6 +968,8 @@ class ShardB8AndroidRemediationUnitTest {
         assertTrue("Manifest must declare BLUETOOTH_CONNECT", manifestXml.contains("android.permission.BLUETOOTH_CONNECT"))
 
         val netSecXml = File(moduleRoot, "res/xml/network_security_config.xml").readText(StandardCharsets.UTF_8)
+        assertEquals(setOf("127.0.0.1", "localhost", "::1"), DeviceMeshHubClient.PERMITTED_CLEARTEXT_LOOPBACK_HOSTS)
+        assertFalse("network_security_config.xml must NOT permit cleartext 10.0.2.2", netSecXml.contains(">10.0.2.2</domain>"))
         for (loopbackHost in DeviceMeshHubClient.PERMITTED_CLEARTEXT_LOOPBACK_HOSTS) {
             assertTrue(
                 "network_security_config.xml must align loopback host '$loopbackHost' with DeviceMeshHubClient",

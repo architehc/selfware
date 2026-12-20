@@ -742,7 +742,7 @@ public enum InvisibleForcesDeviceConditionsBridge {
         amountCents: Int,
         currency: String,
         merchantLabel: String,
-        airGapLocked: Bool = true
+        airGapLocked: Bool
     ) -> OfflinePaymentIntentGuardResult {
         let formatted = String(format: "%.2f", Double(max(0, amountCents)) / 100.0)
         let cleanCurrency = currency.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()

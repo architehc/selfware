@@ -91,7 +91,7 @@ pub(crate) struct VaultCoordinator {
     mu: Mutex<TxLockState>,
     cv: Condvar,
     active_key_epoch: AtomicU64,
-    active_key_tag: Mutex<Option<[u8; 32]>>,
+    active_key_tag: Mutex<Option<Zeroizing<[u8; 32]>>>,
 }
 
 impl VaultCoordinator {
@@ -115,6 +115,9 @@ impl VaultCoordinator {
                 .active_key_tag
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            if let Some(ref mut prev) = *slot {
+                (**prev).zeroize();
+            }
             *slot = Some(tag);
         }
         self.active_key_epoch
@@ -128,6 +131,9 @@ impl VaultCoordinator {
                 .active_key_tag
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            if let Some(ref mut prev) = *slot {
+                (**prev).zeroize();
+            }
             *slot = Some(tag);
         }
         self.active_key_epoch.store(1, Ordering::Release);
@@ -139,14 +145,20 @@ impl VaultCoordinator {
                 .active_key_tag
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            if let Some(ref mut prev) = *slot {
+                (**prev).zeroize();
+            }
             *slot = None;
         }
         self.active_key_epoch.store(0, Ordering::Release);
     }
 }
 
-fn compute_key_epoch_tag(key: &[u8; 32]) -> [u8; 32] {
-    crate::ed25519_mesh::hmac_sha256(key, b"selfware-mobile:vault-epoch-key-tag:v1")
+fn compute_key_epoch_tag(key: &[u8; 32]) -> Zeroizing<[u8; 32]> {
+    Zeroizing::new(crate::ed25519_mesh::hmac_sha256(
+        key,
+        b"selfware-mobile:vault-epoch-key-tag:v1",
+    ))
 }
 
 fn canonical_coordinator_key(root_dir: &Path) -> PathBuf {
@@ -605,8 +617,10 @@ pub fn hkdf_expand_sha256(prk: &[u8; 32], info: &[u8]) -> Zeroizing<[u8; 32]> {
 impl EncryptedVault {
     /// Open or initialize an encrypted vault at `root_dir` using a 32-byte device key
     /// supplied by iOS Secure Enclave / Android StrongBox Keystore.
-    pub fn open(root_dir: impl AsRef<Path>, key: [u8; 32]) -> Result<Self, VaultError> {
-        Self::open_with_zeroizing_key(root_dir, Zeroizing::new(key))
+    pub fn open(root_dir: impl AsRef<Path>, mut key: [u8; 32]) -> Result<Self, VaultError> {
+        let z_key = Zeroizing::new(key);
+        key.zeroize();
+        Self::open_with_zeroizing_key(root_dir, z_key)
     }
 
     /// Open or initialize an encrypted vault with an already-wrapped [`Zeroizing`] key.
@@ -683,6 +697,22 @@ impl EncryptedVault {
         &self.key
     }
 
+    /// Create an ephemeral sibling handle sharing the same coordinator, key epoch, and
+    /// `Zeroizing<[u8; 32]>` key so lock-free neural inference operations can read/append
+    /// confined vault records without holding the outer runtime state mutex.
+    pub(crate) fn try_clone_same_epoch(&self) -> Result<Self, VaultError> {
+        if self.is_key_zeroized() {
+            return Err(VaultError::WeakKey);
+        }
+        let cloned_key = Zeroizing::new(*self.key);
+        Ok(Self {
+            root_dir: self.root_dir.clone(),
+            key: cloned_key,
+            handle_key_epoch: AtomicU64::new(self.key_epoch()),
+            coordinator: Arc::clone(&self.coordinator),
+        })
+    }
+
     pub(crate) fn replace_vault_key_after_rotation(
         &mut self,
         new_key: Zeroizing<[u8; 32]>,
@@ -695,8 +725,9 @@ impl EncryptedVault {
         self.coordinator.advance_key_epoch(new_epoch, &new_key);
         self.handle_key_epoch
             .store(new_epoch.max(1), Ordering::Release);
-        (*self.key).zeroize();
-        self.key = new_key;
+        let mut old_key = std::mem::replace(&mut self.key, new_key);
+        (*old_key).zeroize();
+        drop(old_key);
         Ok(())
     }
 
@@ -712,7 +743,9 @@ impl EncryptedVault {
         ensure_private_dir_confined(&self.root_dir, &self.root_dir.join("apps"))?;
         self.coordinator.reset_after_wipe(&new_key);
         self.handle_key_epoch.store(1, Ordering::Release);
-        self.key = new_key;
+        let mut old_key = std::mem::replace(&mut self.key, new_key);
+        (*old_key).zeroize();
+        drop(old_key);
         Ok(())
     }
 
@@ -1121,7 +1154,8 @@ impl EncryptedVault {
                         .active_key_tag
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .is_some_and(|t| !crate::ed25519_mesh::ct_eq(&t, &my_tag));
+                        .as_ref()
+                        .is_some_and(|t| !crate::ed25519_mesh::ct_eq(&t[..], &my_tag[..]));
                     let key_check_failed =
                         verify_vault_key_check_confined(&self.root_dir, &self.key) == Some(false);
                     if active_epoch > handle_epoch.max(1) || tag_mismatch || key_check_failed {
@@ -1137,11 +1171,12 @@ impl EncryptedVault {
         }
 
         let my_tag = compute_key_epoch_tag(&self.key);
-        let tag_opt = *self
+        let tag_opt = self
             .coordinator
             .active_key_tag
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         if active_epoch == 0 {
             let init_ep = handle_epoch.max(1);
             self.coordinator.advance_key_epoch(init_ep, &self.key);
@@ -1156,7 +1191,7 @@ impl EncryptedVault {
             });
         }
         if let Some(active_tag) = tag_opt {
-            if !crate::ed25519_mesh::ct_eq(&active_tag, &my_tag) {
+            if !crate::ed25519_mesh::ct_eq(&active_tag[..], &my_tag[..]) {
                 return Err(VaultError::StaleKeyEpoch {
                     handle_epoch,
                     active_epoch,
@@ -2939,26 +2974,26 @@ fn build_aad(app_id: &str, artifact_kind: &str) -> String {
     format!("selfware-mobile:v1:{app_id}:{artifact_kind}")
 }
 
-fn compute_vault_key_check_mac(key: &[u8; 32], salt: &[u8; 16]) -> [u8; 32] {
-    let mut msg = [0u8; 29 + 16];
+fn compute_vault_key_check_mac(key: &[u8; 32], salt: &[u8; 16]) -> Zeroizing<[u8; 32]> {
+    let mut msg = Zeroizing::new([0u8; 29 + 16]);
     msg[..29].copy_from_slice(b"selfware-mobile:key-check:v1:");
     msg[29..].copy_from_slice(salt);
-    crate::ed25519_mesh::hmac_sha256(key, &msg)
+    Zeroizing::new(crate::ed25519_mesh::hmac_sha256(key, &*msg))
 }
 
 pub(crate) fn write_vault_key_check_confined(
     root_dir: &Path,
     key: &[u8; 32],
 ) -> Result<(), VaultError> {
-    let mut salt = [0u8; 16];
-    rand::rng().fill_bytes(&mut salt);
+    let mut salt = Zeroizing::new([0u8; 16]);
+    rand::rng().fill_bytes(&mut *salt);
     let mac = compute_vault_key_check_mac(key, &salt);
-    let mut buf = [0u8; VAULT_KEY_CHECK_LEN];
+    let mut buf = Zeroizing::new([0u8; VAULT_KEY_CHECK_LEN]);
     buf[..4].copy_from_slice(VAULT_KEY_CHECK_MAGIC);
     buf[4] = VAULT_KEY_CHECK_VERSION;
-    buf[5..21].copy_from_slice(&salt);
-    buf[21..53].copy_from_slice(&mac);
-    atomic_write_file_confined(root_dir, &root_dir.join(VAULT_KEY_CHECK_FILENAME), &buf)
+    buf[5..21].copy_from_slice(&*salt);
+    buf[21..53].copy_from_slice(&*mac);
+    atomic_write_file_confined(root_dir, &root_dir.join(VAULT_KEY_CHECK_FILENAME), &*buf)
 }
 
 /// Returns `Some(true)` if `.vault_key_check` exists with valid `SWKC\x01` framing and authenticates `key`,
@@ -2968,17 +3003,17 @@ pub(crate) fn verify_vault_key_check_confined(root_dir: &Path, key: &[u8; 32]) -
     if !confined_path_exists(root_dir, &path).ok()? {
         return None;
     }
-    let bytes = read_regular_file_confined(root_dir, &path).ok()?;
+    let bytes = Zeroizing::new(read_regular_file_confined(root_dir, &path).ok()?);
     if bytes.len() != VAULT_KEY_CHECK_LEN
         || &bytes[..4] != VAULT_KEY_CHECK_MAGIC
         || bytes[4] != VAULT_KEY_CHECK_VERSION
     {
         return None;
     }
-    let mut salt = [0u8; 16];
+    let mut salt = Zeroizing::new([0u8; 16]);
     salt.copy_from_slice(&bytes[5..21]);
     let expected = compute_vault_key_check_mac(key, &salt);
-    Some(crate::ed25519_mesh::ct_eq(&expected, &bytes[21..53]))
+    Some(crate::ed25519_mesh::ct_eq(&*expected, &bytes[21..53]))
 }
 
 fn vault_dir_has_any_encrypted_state(root_dir: &Path) -> bool {
@@ -3035,13 +3070,14 @@ fn resolve_initial_handle_key_epoch(
             {
                 let cipher = Aes256Gcm::new(key.into());
                 let nonce = Nonce::from_slice(&raw[5..5 + NONCE_LEN]);
-                if let Ok(plain) = cipher.decrypt(
+                if let Ok(raw_plain) = cipher.decrypt(
                     nonce,
                     Payload {
                         msg: &raw[5 + NONCE_LEN..],
                         aad: crate::migrations::VAULT_MANIFEST_AAD.as_bytes(),
                     },
                 ) {
+                    let plain = Zeroizing::new(raw_plain);
                     if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&plain) {
                         if let Some(ep) = val.get("key_epoch").and_then(serde_json::Value::as_u64) {
                             let ep = ep.max(1);
@@ -3058,7 +3094,8 @@ fn resolve_initial_handle_key_epoch(
                         .active_key_tag
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .is_some_and(|t| !crate::ed25519_mesh::ct_eq(&t, &my_tag));
+                        .as_ref()
+                        .is_some_and(|t| !crate::ed25519_mesh::ct_eq(&**t, &*my_tag));
                     let key_check_failed =
                         verify_vault_key_check_confined(root_dir, key) == Some(false);
                     if coordinator.current_epoch() > 1 || coord_tag_mismatch || key_check_failed {
@@ -3083,7 +3120,8 @@ fn resolve_initial_handle_key_epoch(
         .active_key_tag
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .is_none_or(|t| crate::ed25519_mesh::ct_eq(&t, &my_tag));
+        .as_ref()
+        .is_none_or(|t| crate::ed25519_mesh::ct_eq(&**t, &*my_tag));
     if tag_matches {
         cur_epoch
     } else {
@@ -5324,5 +5362,41 @@ mod tests {
 
         // Active rotated handle still reads and writes cleanly under `new_key` (zero old-key pollution!).
         assert_eq!(handle_rotating.load_bundle("epoch_app").unwrap().version, 1);
+    }
+
+    #[test]
+    fn key_rotation_zeroizes_old_and_intermediate_key_buffers_across_all_exit_paths() {
+        let tmp = VaultTempDir::new("rotation_zeroize_exit_paths");
+        let old_key = EncryptedVault::generate_device_key();
+        let old_key_snapshot = *old_key;
+        let mut vault = EncryptedVault::open_with_zeroizing_key(&tmp.0, old_key).expect("open");
+
+        // Error exit path: weak/example key must fail closed without corrupting active key or epoch.
+        let weak_err = vault.replace_vault_key_after_rotation(Zeroizing::new([0u8; 32]), 2);
+        assert!(matches!(weak_err, Err(VaultError::WeakKey)));
+        assert_eq!(vault.vault_key_bytes(), &old_key_snapshot);
+        assert_eq!(vault.key_epoch(), 1);
+
+        // Success exit path: rotating key zeroizes old key tag & replaces handle key cleanly.
+        let next_key = EncryptedVault::generate_device_key();
+        let next_key_snapshot = *next_key;
+        let receipt = vault.rotate_vault_key(next_key).expect("rotate vault key");
+        assert!(receipt.rotated);
+        assert!(receipt.old_key_zeroized);
+        assert_eq!(vault.vault_key_bytes(), &next_key_snapshot);
+        assert_ne!(vault.vault_key_bytes(), &old_key_snapshot);
+        assert_eq!(
+            verify_vault_key_check_confined(&tmp.0, &old_key_snapshot),
+            Some(false)
+        );
+        assert_eq!(
+            verify_vault_key_check_confined(&tmp.0, &next_key_snapshot),
+            Some(true)
+        );
+
+        // Cryptographic wipe clears and zeroizes coordinator tag & handle key.
+        let wipe = vault.cryptographic_wipe_all().expect("wipe");
+        assert!(wipe.key_zeroized);
+        assert!(vault.is_key_zeroized());
     }
 }

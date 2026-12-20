@@ -31,26 +31,36 @@ class PersonaBridgeTest {
     }
 
     @Test
-    fun jniSafeFallbacksSucceedWithoutNativeLibraryLoaded() {
-        assertFalse(SelfwareCoreJni.isLoaded)
+    fun personaBridgeHostJniAndJvmFallbackTwinRenderConsistentProfilesAndCopy() {
+        if (SelfwareCoreJni.isHostJniRequired()) {
+            assertTrue("Expected Host-JNI loaded when selfware.require.host.jni=true", SelfwareCoreJni.isLoaded)
+        }
 
         val profiles = SelfwareCoreJni.listPersonasOrFallback()
         assertEquals(3, profiles.size)
         assertEquals(listOf(PersonaId.ELAINE_FOX, PersonaId.NEON, PersonaId.SABLE), profiles.map { it.id })
 
+        val copyCtx = PersonaCopyContext(
+            screen = MascotScreenContext.PRIVACY,
+            state = MascotExpressionState.SUCCESS,
+            userTranscript = "Switch to violet dark theme"
+        )
         val out = SelfwareCoreJni.renderPersonaCopyOrFallback(
             handle = 0L,
-            context = PersonaCopyContext(
-                screen = MascotScreenContext.PRIVACY,
-                state = MascotExpressionState.SUCCESS,
-                userTranscript = "Switch to violet dark theme"
-            ),
+            context = copyCtx,
             activePersona = PersonaId.NEON
         )
         assertEquals(PersonaId.NEON, out.personaId)
         assertEquals("#10B981", out.accentLightHex)
         assertEquals("#34D399", out.accentDarkHex)
         assertTrue(out.voiceAck.lowercase().contains("restyling"))
+
+        // Also verify pure-Kotlin JvmFallbackTwin directly for 1:1 parity
+        val fallbackOut = SelfwarePersonaFallback.renderCopy(copyCtx, PersonaId.NEON)
+        assertEquals(PersonaId.NEON, fallbackOut.personaId)
+        assertEquals("#10B981", fallbackOut.accentLightHex)
+        assertEquals("#34D399", fallbackOut.accentDarkHex)
+        assertTrue(fallbackOut.voiceAck.lowercase().contains("restyling"))
     }
 
     @Test

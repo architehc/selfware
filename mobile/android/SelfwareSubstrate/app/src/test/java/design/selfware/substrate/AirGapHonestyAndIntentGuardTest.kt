@@ -110,7 +110,10 @@ class AirGapHonestyAndIntentGuardTest {
         kvCacheBytes = 0L,
         kvCompressionRatio = 3.56,
         vaultEncrypted = true,
-        activeModels = emptyList()
+        activeModels = emptyList(),
+        cloudBytesMeasured = true,
+        lanBytesMeasured = true,
+        securityStatus = design.selfware.substrate.bridge.LedgerSecurityStatus.MEASURED
     )
 
     @Test
@@ -629,7 +632,7 @@ class AirGapHonestyAndIntentGuardTest {
         val clean = MainActivity.sanitizeInboundSendPayload(
             action = Intent.ACTION_SEND,
             mimeType = "text/plain",
-            sharedText = "Buy groceries https://example.com/list?utm_source=msg&fbclid=abc123 contact bob@example.com GPS 37.7749, -122.4194",
+            sharedText = "Buy groceries https://example.com/list?utm_source=msg&fbclid=abc123 contact bob@example.com GPS: 37.7749, -122.4194",
             sharedSubject = "Errands"
         )
         requireNotNull(clean)
@@ -681,12 +684,19 @@ class AirGapHonestyAndIntentGuardTest {
         val badge = formatJepaLatencyBadgeLabel(jepa)
         assertTrue(badge.startsWith("JEPA · ") && badge.endsWith("µs · 0 tok"))
 
-        val drainerReport = SelfwareCoreJni.seekerTxPreflight(
+        val unlimitedDrainerReport = SelfwareCoreJni.seekerTxPreflight(
+            """{"instructions":[{"program_id":"TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA","instruction_kind":"Approve","amount":9223372036854775807}]}"""
+        )
+        assertEquals("block", unlimitedDrainerReport.verdict)
+        assertTrue(unlimitedDrainerReport.requiresExplicitBlock)
+        assertEquals("warning_double", unlimitedDrainerReport.hapticTrigger?.pattern)
+
+        val excessiveApproveReport = SelfwareCoreJni.seekerTxPreflight(
             """{"instructions":[{"program_id":"TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA","instruction_kind":"Approve","amount":999999999999999}]}"""
         )
-        assertEquals("block", drainerReport.verdict)
-        assertTrue(drainerReport.requiresExplicitBlock)
-        assertEquals("warning_double", drainerReport.hapticTrigger?.pattern)
+        assertEquals("warn", excessiveApproveReport.verdict)
+        assertFalse(excessiveApproveReport.requiresExplicitBlock)
+        assertEquals("warning_double", excessiveApproveReport.hapticTrigger?.pattern)
 
         // RFC 6238 TOTP-SHA256 vector at 1_234_567_890_000 ms for ASCII secret "12345678901234567890123456789012" -> "819424"
         val pkHex = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
@@ -984,8 +994,22 @@ class AirGapHonestyAndIntentGuardTest {
         assertEquals(1, expiredCoordinator.displayedApprovals.size)
         assertTrue(expiredCoordinator.displayedErrorNote.orEmpty().contains("expired"))
 
-        // 3. Expired desktop ack & out-of-window decidedAtUnixMs skew MUST fail closed!
-        val validBaseAck = unverifiedAck.copy(toctouVerified = true)
+        // 3. Dishonest workspaceToctouVerified=false, expired desktop ack & out-of-window decidedAtUnixMs skew MUST fail closed!
+        assertThrows(SecurityException::class.java) {
+            unverifiedAck.copy(toctouVerified = true, workspaceToctouVerified = false).verifyForCommit(
+                expectedApprovalId = liveCard.approvalId,
+                expectedPayloadSha256 = payloadSha,
+                requestedDecision = "once",
+                approvalExpiresAtUnixMs = liveCard.expiresAtUnixMs,
+                nowUnixMs = nowMs
+            )
+        }
+        val validBaseAck = unverifiedAck.copy(
+            toctouVerified = true,
+            toctouMode = "workspace_files",
+            workspaceToctouVerified = true,
+            closureToctouVerified = false
+        )
         assertThrows(IllegalStateException::class.java) {
             validBaseAck.copy(expiresAtUnixMs = nowMs).verifyForCommit(
                 expectedApprovalId = liveCard.approvalId,

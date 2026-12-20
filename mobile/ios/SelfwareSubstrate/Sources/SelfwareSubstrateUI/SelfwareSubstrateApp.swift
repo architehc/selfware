@@ -1061,7 +1061,8 @@ public final class SubstrateAppCoordinator: ObservableObject {
             || isAppBuildingOrMigrating
     }
 
-    /// True strictly when a live native ledger receipt is active, fail-closed clean, and measured at `0 B` cloud egress (`IO-7`).
+    /// True strictly when a live native ledger receipt is active, fail-closed clean, and measured at `0 B`
+    /// with `osSocketPosture == "measured_zero"`, `txAccountingBasis == "measured"`, and `!ledgerDegraded` (`P0 #2`).
     public var isMeasuredZeroEgressActive: Bool {
         Self.isMeasuredZeroCloudEgress(
             airGapHardLock: airGapHardLock,
@@ -1073,26 +1074,33 @@ public final class SubstrateAppCoordinator: ObservableObject {
     nonisolated public static func isMeasuredZeroCloudEgress(
         airGapHardLock: Bool,
         isNativeLedgerBacked: Bool,
-        ledger: PrivacyLedger
+        ledger: PrivacyLedger,
+        osSocketPostureOverride: String? = nil,
+        ledgerDegradedOverride: Bool? = nil
     ) -> Bool {
         airGapHardLock
-            && isNativeLedgerBacked
-            && !ledger.isFailClosedBlocked
-            && ledger.cloudBytesMeasured
-            && ledger.cloudBytesSent == 0
+            && SovereignOsSocketEgressEvaluator.isStrictlyMeasuredZeroEgress(
+                ledger: ledger,
+                isNativeLedgerBacked: isNativeLedgerBacked,
+                osSocketPostureOverride: osSocketPostureOverride,
+                ledgerDegradedOverride: ledgerDegradedOverride
+            )
     }
 
     nonisolated public static func resolvePrivacyFooterTelemetry(
         airGapHardLock: Bool,
         isNativeLedgerBacked: Bool,
         ledger: PrivacyLedger,
-        activeTransferCount: Int
+        activeTransferCount: Int,
+        osSocketPostureOverride: String? = nil,
+        txAccountingBasisOverride: String? = nil,
+        ledgerDegradedOverride: Bool? = nil
     ) -> (badgeLabel: String, badgeLevel: HonestStatusBadge.Level, detailText: String) {
         if ledger.isFailClosedBlocked {
             return (
                 badgeLabel: "UNKNOWN / BLOCKED",
                 badgeLevel: .blocked,
-                detailText: "CORE: UNKNOWN / BLOCKED · active_transfers=\(activeTransferCount) · OS UID: UNMEASURED (No iOS UID API)"
+                detailText: "CORE: UNKNOWN / BLOCKED · active_transfers=\(activeTransferCount) · OS SOCKET: \(SovereignOsSocketEgressEvaluator.unmeasuredIosSandboxBadge)"
             )
         }
         if isNativeLedgerBacked && ledger.cloudBytesMeasured && ledger.cloudBytesSent > 0 {
@@ -1100,20 +1108,56 @@ public final class SubstrateAppCoordinator: ObservableObject {
             return (
                 badgeLabel: "EGRESS · \(formatted)",
                 badgeLevel: .blocked,
-                detailText: "CORE: Measured \(formatted) · active_transfers=\(activeTransferCount) · OS UID: UNMEASURED (No iOS UID API)"
+                detailText: "CORE: \(formatted) · active_transfers=\(activeTransferCount) · OS SOCKET: \(SovereignOsSocketEgressEvaluator.unmeasuredIosSandboxBadge)"
             )
         }
-        if !isNativeLedgerBacked || !ledger.cloudBytesMeasured {
+        let strictMeasuredZero = SovereignOsSocketEgressEvaluator.isStrictlyMeasuredZeroEgress(
+            ledger: ledger,
+            isNativeLedgerBacked: isNativeLedgerBacked,
+            osSocketPostureOverride: osSocketPostureOverride,
+            txAccountingBasisOverride: txAccountingBasisOverride,
+            ledgerDegradedOverride: ledgerDegradedOverride
+        )
+        let osPosture = SovereignOsSocketEgressEvaluator.extractOsSocketPosture(
+            from: ledger,
+            explicitOverride: osSocketPostureOverride
+        )
+        let isDegraded = SovereignOsSocketEgressEvaluator.extractLedgerDegraded(
+            from: ledger,
+            explicitOverride: ledgerDegradedOverride
+        )
+        if strictMeasuredZero {
             return (
-                badgeLabel: airGapHardLock ? "AIR-GAP · UNMEASURED" : "LAN · UNMEASURED",
+                badgeLabel: airGapHardLock ? "AIR-GAP · MEASURED 0\u{00A0}B" : "LAN WINDOW · MEASURED 0\u{00A0}B",
+                badgeLevel: airGapHardLock ? .verified : .info,
+                detailText: "CORE: Measured 0 B · active_transfers=\(activeTransferCount) · OS SOCKET: MEASURED 0 B"
+            )
+        }
+        if isDegraded {
+            return (
+                badgeLabel: "LEDGER DEGRADED · UNMEASURED",
                 badgeLevel: .partial,
-                detailText: "CORE: Unmeasured · active_transfers=\(activeTransferCount) · OS UID: UNMEASURED (No iOS UID API)"
+                detailText: "CORE: Degraded · active_transfers=\(activeTransferCount) · OS SOCKET: \(SovereignOsSocketEgressEvaluator.unmeasuredIosSandboxBadge)"
+            )
+        }
+        if SovereignOsSocketEgressEvaluator.isIosOsSocketMeasurementUnsupported(
+            ledger: ledger,
+            isNativeLedgerBacked: isNativeLedgerBacked,
+            osSocketPostureOverride: osSocketPostureOverride,
+            ledgerDegradedOverride: ledgerDegradedOverride
+        ) && osPosture == "unmeasured" {
+            return (
+                badgeLabel: airGapHardLock
+                    ? SovereignOsSocketEgressEvaluator.unsupportedPlatformFooterBadge
+                    : SovereignOsSocketEgressEvaluator.unsupportedPlatformLanFooterBadge,
+                badgeLevel: airGapHardLock ? .partial : .info,
+                detailText: "CORE GATE: 0 B · OS SOCKET: UNSUPPORTED_PLATFORM (iOS lacks per-UID kernel socket counters) · active_transfers=\(activeTransferCount)"
             )
         }
         return (
-            badgeLabel: airGapHardLock ? "AIR-GAP · MEASURED 0\u{00A0}B" : "LAN WINDOW · MEASURED 0\u{00A0}B",
-            badgeLevel: airGapHardLock ? .verified : .info,
-            detailText: "CORE: Measured 0 B · active_transfers=\(activeTransferCount) · OS UID: UNMEASURED (No iOS UID API)"
+            badgeLabel: SovereignOsSocketEgressEvaluator.unmeasuredIosSandboxBadge,
+            badgeLevel: .partial,
+            detailText: "CORE: Unmeasured · active_transfers=\(activeTransferCount) · OS SOCKET: \(SovereignOsSocketEgressEvaluator.unmeasuredIosSandboxBadge)"
         )
     }
 
@@ -1665,9 +1709,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
             burnConfidantOnLifecycleEvent()
             morphPrompt = ""
             typedInstruction = ""
-            Task.detached(priority: .high) {
-                activeClient?.onLifecycleEvent(.background, thermalLevel: currentThermal)
-            }
+            activeClient?.onLifecycleEvent(.background, thermalLevel: currentThermal)
         }
     }
 
@@ -1681,9 +1723,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
         burnConfidantOnLifecycleEvent()
         morphPrompt = ""
         typedInstruction = ""
-        Task.detached(priority: .high) {
-            activeClient?.onLifecycleEvent(.memoryWarning, thermalLevel: currentThermal)
-        }
+        activeClient?.onLifecycleEvent(.memoryWarning, thermalLevel: currentThermal)
         statusMessage = "iOS memory warning received; cancelled active generation and notified Rust core to trim GPU KV cache."
     }
 
@@ -2416,8 +2456,11 @@ public final class SubstrateAppCoordinator: ObservableObject {
         }
     }
 
-    /// Constructs real Rust FFI callbacks for `PqSovereignWalletView`.
-    public func makePqWalletActions() -> PqSovereignWalletActions {
+    /// Constructs real Rust FFI callbacks for `PqSovereignWalletView` enforcing verified hardware
+    /// Secure Enclave biometric proof + 2-step `challenge -> BiometricGateService P-256 sign -> confirmBiometricIntent -> export/split/reconstruct/shred` (`P0 #3`).
+    public func makePqWalletActions(
+        challengeSigner: (@Sendable (PqBiometricIntentChallenge) throws -> BiometricApprovalProofModel)? = nil
+    ) -> PqSovereignWalletActions {
         let coreClient = healthCoreClient
         let setPqBusy: @Sendable (Bool, String?) -> Void = { [weak self] busy, detail in
             Task { @MainActor [weak self] in
@@ -2432,32 +2475,55 @@ public final class SubstrateAppCoordinator: ObservableObject {
                 }
                 return try coreClient.getOrCreatePqIdentity().identity
             },
-            onExportRecoveryKey: { _ in
+            onExportRecoveryKey: { uiProof in
                 guard let coreClient else {
                     throw SelfwareCoreError.backendError("Native Rust substrate client unavailable.")
                 }
                 setPqBusy(true, "Sealing ML-DSA-65 recovery kit export inside local enclave...")
                 defer { setPqBusy(false, nil) }
-                return try coreClient.exportPqRecoveryKey()
+                return try AppleBiometricGateService.executeTwoStepPqFfiOperation(
+                    coreClient: coreClient,
+                    intentKind: "pq_export_recovery_key",
+                    uiProof: uiProof,
+                    challengeSigner: challengeSigner
+                ) { coreSigner in
+                    try coreClient.exportPqRecoveryKey(biometricProofSigner: coreSigner)
+                }
             },
-            onSplitShamirShares: { m, n, _ in
+            onSplitShamirShares: { m, n, uiProof in
                 guard let coreClient else {
                     throw SelfwareCoreError.backendError("Native Rust substrate client unavailable.")
                 }
                 setPqBusy(true, "Sealing \(m)-of-\(n) Shamir PQ recovery shares locally...")
                 defer { setPqBusy(false, nil) }
-                return try coreClient.splitPqShamirShares(thresholdM: m, totalN: n)
+                return try AppleBiometricGateService.executeTwoStepPqFfiOperation(
+                    coreClient: coreClient,
+                    intentKind: "pq_split_shamir",
+                    uiProof: uiProof,
+                    challengeSigner: challengeSigner
+                ) { coreSigner in
+                    try coreClient.splitPqShamirShares(
+                        thresholdM: m,
+                        totalN: n,
+                        biometricProofSigner: coreSigner
+                    )
+                }
             },
             onDecodeShamirShare: { share in
                 try SelfwareSubstrateClient.decodePqShamirShare(share)
             },
-            onReconstructShamirShares: { shares, _ in
+            onReconstructShamirShares: { shares, uiProof in
                 guard let coreClient else {
                     throw SelfwareCoreError.backendError("Native Rust substrate client unavailable.")
                 }
                 setPqBusy(true, "Reconstructing & verifying ML-DSA-65 identity from Shamir shares...")
                 defer { setPqBusy(false, nil) }
-                return try coreClient.reconstructPqFromShamirShares(shares, persistToVault: true)
+                return try AppleBiometricGateService.executeTwoStepPqShamirReconstruct(
+                    coreClient: coreClient,
+                    shares: shares,
+                    uiProof: uiProof,
+                    challengeSigner: challengeSigner
+                )
             },
             onApprovePreparedIntent: { intent, proof in
                 guard let coreClient else {
@@ -2465,6 +2531,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
                 }
                 setPqBusy(true, "Attesting prepared PQ intent '\(intent.op)' via hardware enclave...")
                 defer { setPqBusy(false, nil) }
+                try AppleBiometricGateService.verifyHardwareBiometricProofOrThrow(proof)
                 if let nonce = intent.confirmationNonce, nonce.hasPrefix("swbio_") {
                     let res = try coreClient.confirmBiometricIntent(
                         nonce: nonce,
@@ -2513,13 +2580,23 @@ public final class SubstrateAppCoordinator: ObservableObject {
                     cloudEgressBytes: 0
                 )
             },
-            onShredIdentity: { _ in
+            onShredIdentity: { uiProof in
                 guard let coreClient else {
                     throw SelfwareCoreError.backendError("Native Rust substrate client unavailable.")
                 }
                 setPqBusy(true, "Cryptographically shredding PQ identity & enclave keys...")
                 defer { setPqBusy(false, nil) }
-                return try coreClient.shredPqIdentity(alsoDeletePlatformKeys: true)
+                return try AppleBiometricGateService.executeTwoStepPqFfiOperation(
+                    coreClient: coreClient,
+                    intentKind: "pq_shred_identity",
+                    uiProof: uiProof,
+                    challengeSigner: challengeSigner
+                ) { coreSigner in
+                    try coreClient.shredPqIdentity(
+                        alsoDeletePlatformKeys: true,
+                        biometricProofSigner: coreSigner
+                    )
+                }
             }
         )
     }
@@ -3607,7 +3684,7 @@ public struct SubstrateThumbStudioCapsule: View {
 
     public init(
         isExpanded: Binding<Bool>,
-        airGapLocked: Bool = true,
+        airGapLocked: Bool,
         calmMode: Bool = false,
         onOpenStudio: @escaping (SubstrateModalSheet) -> Void
     ) {
@@ -4603,8 +4680,9 @@ public struct SubstrateRootView: View {
                 client: liveClient,
                 airGapHardLock: liveHardLock,
                 isNativeLedgerBacked: liveNativeBacked,
-                questEvidenceVerifier: { kind in
-                    FirstBreathEvidenceEvaluator.verifyLiveQuestEvidence(
+                latestModelDoctorReport: liveDoctorReport,
+                questReceiptVerifier: { kind in
+                    FirstBreathEvidenceEvaluator.evaluateLiveQuestEvidence(
                         for: kind,
                         client: liveClient,
                         airGapHardLock: liveHardLock,

@@ -56,7 +56,7 @@ Describe a tracker, timer, checklist, budget log, or private journal with your v
 
 HOW IT WORKS
 • Speak or Type to Morph: Tap the Voice Morph Orb and say what you need — for example, "Become a private migraine tracker," "Become a Pomodoro focus timer," or "Become an encrypted expense log."
-• 25 Pre-Compiled Native SwiftUI Widgets: Every micro-app renders with native 120 Hz SwiftUI components (cards, metrics, line and bar charts, sliders, checklists, timers, forms, numeric steppers, segmented controls, date pickers, search bars, responsive grids, and multi-tab layouts).
+• 27 Pre-Compiled Native SwiftUI Widgets: Every micro-app renders with native 120 Hz SwiftUI components (cards, metrics, line and bar charts, sliders, checklists, timers, forms, numeric steppers, segmented controls, date pickers, search bars, suggestion chips, kanban boards, flashcard decks, responsive grids, and multi-tab layouts).
 • Safe Local Workflows & Guardrails: Micro-apps run a closed set of 9 strictly local actions (add, update, toggle, increment, delete, summarize, speak locally, set state, and export local CSV/JSON/Markdown files) protected by deterministic validation rules.
 • One-Tap Atomic Rollback: Every edit saves an immutable encrypted snapshot first. If you change your mind after morphing a layout, revert cleanly in one tap.
 
@@ -82,7 +82,7 @@ OPEN & HONEST
 ### What's New in This Version (Release Notes)
 ```text
 Initial release of Selfware for iOS:
-• Voice-guided declarative micro-app creation across 25 native SwiftUI widgets
+• Voice-guided declarative micro-app creation across 27 native SwiftUI widgets
 • Local AES-256-GCM encrypted vault with Keychain-isolated keys and one-tap atomic version rollback
 • Live Sovereign Privacy Ledger with Air-Gap Hard Lock (0 B cloud egress)
 • Built-in Model Manager with SHA-256 verified on-device GGUF installs and 4-bit RotatedQ4_0 KV memory budgeting
@@ -99,21 +99,23 @@ Initial release of Selfware for iOS:
 | **Voice / Audio Data** | Not Collected | `VoiceGuideEngine.swift` enforces `requiresOnDeviceRecognition = true` on `SFSpeechRecognizer`; audio never leaves the device. |
 | **User Content (Micro-Apps, Journals, Expenses, Health Logs)** | Not Collected | Encrypted locally in `<Application Support>/SelfwareSubstrate/vault` via AES-256-GCM with `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`, `kSecAttrSynchronizable = false`, and `isExcludedFromBackup = true`. |
 | **Identifiers / Device ID / Diagnostics** | Not Collected | Zero IDFA/IDFV telemetry, zero crash uploaders. `PeripheralAuditEntry` stores only zero-PII structural codes in bounded local RAM. |
+| **Optional Sovereign LAN Workstation Pairing** | Not Data Collection by Developer | Disabled by default under Air-Gap Hard Lock. When explicitly enabled by the user, iOS connects strictly to user-paired local LAN endpoints over `https://` TLS 1.3 (`tokio-rustls` `PinnedLanTlsIdentity` on Desktop) verified via `URLSessionDelegate` X.509 certificate/SPKI SHA-256 pinning (`NSAllowsArbitraryLoads = false`, `NSAllowsLocalNetworking = true`), with cleartext `http://` restricted strictly to local `127.0.0.1` / `::1` / `localhost` loopback. |
 | **Optional User-Initiated Model Downloads** | Not Data Collection by Developer | Disabled by default under Air-Gap Hard Lock. If the user manually turns off Air-Gap Hard Lock and taps Download in Model Manager, `LocalModelInstaller` performs an ephemeral (`URLSessionConfiguration.ephemeral`) HTTPS GET to public Hugging Face GGUF URLs with zero account cookies, zero user identifiers, and streaming SHA-256 digest verification. |
 
 ---
 
 ## 4. Export Compliance (`ITSAppUsesNonExemptEncryption`)
 
-Selfware uses encryption in two specific, standard ways:
-1. **Apple OS Frameworks (`CryptoKit` SHA-256 & `Security.framework` Keychain):** SHA-256 integrity hashing of GGUF model weights and Keychain storage of the 32-byte device master key (standard OS cryptography; exempt).
-2. **Pure-Rust `aes-gcm` (`Aes256Gcm`) in `crates/selfware-mobile/src/vault.rs`:** Standard FIPS-197 / NIST SP 800-38D AES-256-GCM authenticated encryption used **solely** to protect local on-device micro-app vault files (`bundle.enc`, `data.enc`, `snapshots/v*.enc`) at rest.
+Selfware's iOS binary (`SelfwareCore.xcframework` + `SelfwareSubstrateApp`, aligned 1:1 with [`mobile/README.md`](../../README.md) §4.2) uses standard, published NIST cryptographic algorithms strictly for local on-device data-at-rest protection, model integrity verification, hardware biometric/post-quantum authentication, and pinned local LAN transport:
+1. **Apple OS Frameworks (`CryptoKit` & `Security.framework` Keychain / Secure Enclave):** SHA-256 integrity hashing of GGUF model weights, Keychain storage of the 32-byte device master key (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`, `kSecAttrSynchronizable = false`), Secure Enclave NIST P-256 (`secp256r1`) ECDSA biometric receipts, and `URLSession` TLS 1.3 transport (standard OS cryptography; exempt).
+2. **NIST FIPS 197 / SP 800-38D `AES-256-GCM` (`aes-gcm` in `crates/selfware-mobile/src/vault.rs`):** Authenticated encryption used solely to protect local on-device micro-app vault files (`bundle.enc`, `data.enc`, `snapshots/v*.enc`) at rest.
+3. **NIST FIPS 203 `ML-KEM-768` & NIST FIPS 204 `ML-DSA-65` (`crates/selfware-mobile/src/pq_identity.rs`):** Standard post-quantum key encapsulation (SAS LAN mesh session establishment) and digital signatures (`swpoh1` local identity seals and offline workspace commit chains), alongside Ed25519 / HMAC-SHA256 mesh transcript authentication.
 
 ### Action Required Before Final Submission
-Because `aes-gcm` is statically linked inside `SelfwareCore.xcframework` (non-OS cryptographic code), verify **one** of the following compliance paths before setting `<key>ITSAppUsesNonExemptEncryption</key><false/>` in `Info.plist`:
-- **Path A (Open-Source Publicly Available Notification — 15 CFR § 742.15(b)):** Because `selfware` is MIT-licensed open-source software publicly hosted at `https://github.com/architehc/selfware`, send the one-time BIS/NSA public source-code URL notification email (`crypt@bis.doc.gov` and `enc@nsa.gov`) per 15 CFR § 742.15(b). Publicly available open-source encryption software notified under § 742.15(b) is not subject to EAR (mass-market/exempt under Apple's questionnaire).
-- **Path B (Data Protection Exemption / Standard Encryption):** In App Store Connect's Export Compliance workflow, answer **Yes** to "Uses encryption", then select the exemption for **standard encryption algorithms solely for protecting stored local data / authentication** (or, if preferred for future builds, delegate vault AEAD on iOS to Apple `CryptoKit.AES.GCM` so 100% of encryption calls use Apple's OS implementation directly).
-- **France Encryption Import Declaration:** If distributing in France while linking non-OS `aes-gcm`, confirm whether ANSSI declaration applies or migrate the iOS vault cipher backend to Apple `CryptoKit.AES.GCM`.
+Because pure-Rust NIST FIPS 197 `AES-256-GCM`, FIPS 203 `ML-KEM-768`, and FIPS 204 `ML-DSA-65` are statically linked inside `SelfwareCore.xcframework` (non-OS cryptographic code), verify **one** of the following compliance paths before setting `<key>ITSAppUsesNonExemptEncryption</key><false/>` in `Info.plist`:
+- **Path A (Open-Source Publicly Available Notification — 15 CFR § 742.15(b)):** Because `selfware` is MIT-licensed open-source software publicly hosted at `https://github.com/architehc/selfware`, send the one-time BIS/NSA public source-code URL notification email (`crypt@bis.doc.gov` and `enc@nsa.gov`) per **15 CFR § 742.15(b)**. Publicly available open-source encryption software notified under 15 CFR § 742.15(b) is not subject to EAR (exempt under Apple's questionnaire).
+- **Path B (Standard Encryption / Data Protection & Authentication Questionnaire):** In App Store Connect's Export Compliance workflow, declare standard published NIST cryptography (`AES-256-GCM`, `ML-KEM-768`, `ML-DSA-65`) used for local data protection, authentication, and pinned local workstation pairing per Apple's Export Compliance documentation.
+- **France Encryption Import Declaration:** If distributing in France while linking non-OS `AES-256-GCM` / `ML-KEM-768` / `ML-DSA-65`, confirm whether ANSSI declaration applies.
 
 ---
 
@@ -127,7 +129,7 @@ Selfware requires no sign-in, no account, and no internet connection. Every feat
 
 2. Strict Compliance with App Review Guideline 2.5.2 (No Downloaded or Interpreted Executable Code):
 Selfware allows users to create personal "micro-apps" via voice or text, but micro-apps are 100% declarative JSON data bundles—never executable code:
-• Closed Native Widget Catalog: Every micro-app UI is decoded into a closed Rust/Swift enum of 25 pre-compiled native SwiftUI widgets (VStack, HStack, Grid, Card, Text, Markdown, Metric, LineChart, List, Table, Form, TextInput, Toggle, Button, Timer, VoicePromptButton, TabGroup, Slider, ProgressBar, BarChart, Checklist, NumberInput, SegmentedControl, DatePicker, SearchBar) bounded to max tree depth 12 and max 256 nodes.
+• Closed Native Widget Catalog: Every micro-app UI is decoded into a closed Rust/Swift enum of 27 pre-compiled native SwiftUI widgets (VStack, HStack, Grid, Card, Text, Markdown, Metric, LineChart, List, Table, Form, TextInput, Toggle, Button, Timer, VoicePromptButton, TabGroup, Slider, ProgressBar, BarChart, Checklist, NumberInput, SegmentedControl, DatePicker, SearchBar, SuggestionChips, KanbanBoard, FlashcardDeck) bounded by strict recursion depth and node-count ceilings.
 • Closed Local Workflow Actions: Every interaction dispatches to a closed set of 9 strictly local data operations (AppendRecord, UpdateRecord, DeleteRecord, ToggleRecordField, IncrementField, SetStateValue, ComputeSummary, SpeakText, ExportLocalFile) validated against deterministic guardrails (field length, numeric ranges, max collection size, ForbidNetworkEgress, RequireLocalStorageOnly).
 • Zero Scripts, Zero WebViews, Zero JIT: The app binary contains zero WKWebView instances, zero JavaScriptCore / JS engines, zero eval/JIT compilers, and zero dynamic library loading. The built-in validator (crates/selfware-mobile/src/micro_app.rs::check_safe_text) actively rejects any <script>, <iframe>, javascript:, eval(, fetch(, shell command, or external URL payloads.
 • Optional GGUF Files Are Inert Data Weights: In the Models tab, users may optionally download open-weight GGUF model files (FunctionGemma 270M and LFM3-1.7B GSQ-RCO) over HTTPS when Air-Gap Hard Lock is toggled off. These files are pure numerical tensor weights (not executable binaries or scripts) and are verified against hardcoded SHA-256 digests before loading into the pre-compiled Metal/CPU inference engine bundled in the app.

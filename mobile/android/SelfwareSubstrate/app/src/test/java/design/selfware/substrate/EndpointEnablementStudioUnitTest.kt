@@ -17,6 +17,10 @@ import design.selfware.substrate.ui.LocalStackHealthStatus
 import design.selfware.substrate.ui.LocalStackRuntime
 import design.selfware.substrate.ui.LoopbackHttpHealthProbeResult
 import design.selfware.substrate.ui.MultimodelMixRuntimeReceipt
+import design.selfware.substrate.ui.AndroidBiometricAvailability
+import design.selfware.substrate.ui.BiometricGateAuthenticating
+import design.selfware.substrate.ui.BiometricGateResult
+import design.selfware.substrate.ui.OnDiskGgufInspection
 import design.selfware.substrate.ui.OpenRouterBrokerReceipt
 import design.selfware.substrate.ui.QuantizedCheckpointProfile
 import design.selfware.substrate.ui.SelfwarePalette
@@ -24,17 +28,29 @@ import design.selfware.substrate.ui.SovereignJourneyPreset
 import design.selfware.substrate.ui.SovereigntyMilestones
 import design.selfware.substrate.ui.TomlPersistenceReceipt
 import design.selfware.substrate.ui.WorkloadRoutingRole
+import design.selfware.substrate.ui.executeFailClosedHealthVaultWipe
 import design.selfware.substrate.ui.resolveDualRingColors
 import design.selfware.substrate.ui.resolveOnboardingUndoBorderColor
 import design.selfware.substrate.ui.resolveOnboardingUndoLabelColor
 import design.selfware.substrate.ui.wcagContrastRatio
+import java.io.File
 import java.net.InetAddress
 import java.net.ServerSocket
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.file.Files
+import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -59,7 +75,7 @@ class EndpointEnablementStudioUnitTest {
 
     @Test
     fun defaultStateBootsInZeroCloudAirGapWithDomainLoraAndSixTierRadar() {
-        val state = EndpointEnablementStudioState()
+        val state = EndpointEnablementStudioState(airGapHardLock = true)
         assertTrue(state.airGapHardLock)
         // Rule 2 & Rule 3 contract update (§4.3 & Mobile P1 #8): Air-Gap boolean alone MUST NOT render VERIFIED;
         // default unprobed state renders AIRGAP_CONFIGURED_UNPROBED_BADGE at HonestStatusLevel.INFO.
@@ -181,7 +197,7 @@ class EndpointEnablementStudioUnitTest {
         assertEquals(5, LocalStackRuntime.entries.size)
         assertEquals(4, QuantizedCheckpointProfile.entries.size)
 
-        var state = EndpointEnablementStudioState()
+        var state = EndpointEnablementStudioState(airGapHardLock = true)
         state = EndpointEnablementEvaluator.selectRuntime(state, LocalStackRuntime.LLAMA_SERVER)
         state = EndpointEnablementEvaluator.selectCheckpoint(state, QuantizedCheckpointProfile.OURO_1_4B_LOOPED)
         assertEquals(LocalStackRuntime.LLAMA_SERVER, state.selectedRuntime)
@@ -307,7 +323,7 @@ class EndpointEnablementStudioUnitTest {
 
     @Test
     fun ee2OpenRouterZdrAirlockFailsClosedUnderAirGapAndRequiresAllFourSecurityGates() {
-        var state = EndpointEnablementStudioState()
+        var state = EndpointEnablementStudioState(airGapHardLock = true)
         assertEquals(EndpointEnablementConstants.OPENROUTER_AIRGAP_REFUSAL, state.openRouterRefusalCode)
         assertFalse(state.openRouterUnlocked)
 
@@ -383,7 +399,7 @@ class EndpointEnablementStudioUnitTest {
         assertTrue(EndpointEnablementEvaluator.containsPlaintextSecret("api_key = \"sk-or-v1-secret123456789\""))
         assertTrue(EndpointEnablementEvaluator.containsPlaintextSecret("Authorization: Bearer abcdef0123456789"))
 
-        var state = EndpointEnablementStudioState()
+        var state = EndpointEnablementStudioState(airGapHardLock = true)
         val initialToml = state.tomlPreview
         assertFalse(EndpointEnablementEvaluator.containsPlaintextSecret(initialToml))
 
@@ -526,7 +542,7 @@ class EndpointEnablementStudioUnitTest {
 
     @Test
     fun section5LocalMultimodelMixAnd16LoraSoupVerifierChecksCoResidencyQuarantineAndFailClosedGuards() {
-        val initial = EndpointEnablementStudioState()
+        val initial = EndpointEnablementStudioState(airGapHardLock = true)
         assertFalse(initial.multimodelMixVerified)
         assertEquals(5, initial.multimodelMixLayers.size)
         val titles = initial.multimodelMixLayers.map { it.title }
@@ -638,6 +654,243 @@ class EndpointEnablementStudioUnitTest {
         assertEquals(
             EndpointEnablementConstants.INSUFFICIENT_MIX_RAM_REFUSAL,
             oomBlocked.multimodelMixStatusBadgeLabel
+        )
+    }
+
+    @Test
+    fun m1OffMainHealthProbeRejectsMainThreadCallsRunsOnDispatchersIoAndReachesHealthReady() {
+        val simulatedMainThread = Thread.currentThread()
+
+        EndpointEnablementEvaluator.withMainThreadDetector({ Thread.currentThread() === simulatedMainThread }) {
+            // 1. Accidental blocking probe on the main thread MUST fail loudly instead of swallowing NetworkOnMainThreadException
+            val mainGuardErr = assertThrows(IllegalStateException::class.java) {
+                EndpointEnablementEvaluator.probeLoopbackHttpHealth("127.0.0.1", 8787)
+            }
+            assertTrue(mainGuardErr.message.orEmpty().contains("NetworkOnMainThread guard (M1)"))
+
+            // 2. Real ephemeral loopback ServerSocket returning HTTP/1.1 200 OK {"status":"ok"}
+            var closedEphemeralPort = 0
+            ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { server ->
+                val port = server.localPort
+                closedEphemeralPort = port
+                val responder = thread(start = true, name = "m1-ephemeral-health-server") {
+                    server.accept().use { sock ->
+                        // Consume request line so socket closes cleanly on macOS/Linux
+                        val reader = sock.getInputStream().bufferedReader(Charsets.UTF_8)
+                        reader.readLine()
+                        val out = sock.getOutputStream()
+                        val body = "{\"status\":\"ok\"}"
+                        val resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n$body"
+                        out.write(resp.toByteArray(Charsets.UTF_8))
+                        out.flush()
+                    }
+                }
+
+                val observedProbeThread = AtomicReference<Thread?>(null)
+                val probeResult = runBlocking {
+                    withContext(Dispatchers.IO) {
+                        observedProbeThread.set(Thread.currentThread())
+                        EndpointEnablementEvaluator.probeEndpointHealthAsync(
+                            bindHost = "127.0.0.1",
+                            port = port,
+                            ioDispatcher = Dispatchers.IO
+                        )
+                    }
+                }
+                responder.join(1500)
+
+                assertNotNull(observedProbeThread.get())
+                assertNotEquals(
+                    "Probe must execute on a non-main Dispatchers.IO worker thread",
+                    simulatedMainThread,
+                    observedProbeThread.get()
+                )
+                assertEquals(200, probeResult.httpStatusCode)
+                assertNull(probeResult.errorDetail)
+                assertEquals("{\"status\":\"ok\"}", probeResult.responseBody.trim())
+
+                // Combine real HTTP 200 probe result with measured 4-bit KV ledger to reach HEALTH_READY cleanly
+                val runtime = LocalStackRuntime.IN_PROCESS_RUST
+                val liveReceipt = EndpointEnablementEvaluator.probeLiveLocalStackHealth(
+                    runtime = runtime,
+                    bindHost = "127.0.0.1",
+                    client = null,
+                    httpProber = { _, _ -> probeResult },
+                    ledgerOverride = measuredZeroByteLedger(kvPrecision = KvPrecision.GSQ_Q4_0)
+                )
+                assertNotNull(liveReceipt)
+                assertTrue(liveReceipt!!.isValidNonErrorReceipt)
+
+                val spawnedReady = EndpointEnablementEvaluator.spawnLocalStack(
+                    current = EndpointEnablementStudioState(airGapHardLock = true, selectedRuntime = runtime),
+                    healthReceipt = liveReceipt,
+                    measuredLedger = measuredZeroByteLedger(kvPrecision = KvPrecision.GSQ_Q4_0)
+                )
+                assertEquals(LocalStackHealthStatus.HEALTH_READY, spawnedReady.stackHealthStatus)
+                assertTrue(spawnedReady.kvFourBitConfirmed)
+                assertEquals(liveReceipt, spawnedReady.lastVerifiedSpawnReceipt)
+
+                // Forged HEALTH_READY state without a real retained spawn receipt must NOT synthesize fake HTTP 200
+                val forgedWithoutReceipt = spawnedReady.copy(lastVerifiedSpawnReceipt = null)
+                val rescanned = EndpointEnablementEvaluator.scanEndpoints(forgedWithoutReceipt)
+                assertFalse(
+                    rescanned.endpoints.first { it.wireId == "in_process_rust_8787" }.reachableInCurrentMode
+                )
+            }
+
+            // 3. Connection refusal on closed port yields honest UNVERIFIED_NO_RECEIPT + error detail
+            val refusedProbe = runBlocking {
+                EndpointEnablementEvaluator.probeEndpointHealthAsync(
+                    bindHost = "127.0.0.1",
+                    port = closedEphemeralPort,
+                    connectTimeoutMs = 300,
+                    readTimeoutMs = 300,
+                    ioDispatcher = Dispatchers.IO
+                )
+            }
+            assertEquals(0, refusedProbe.httpStatusCode)
+            assertFalse(refusedProbe.errorDetail.isNullOrBlank())
+
+            val refusedReceipt = EndpointEnablementEvaluator.probeLiveLocalStackHealth(
+                runtime = LocalStackRuntime.IN_PROCESS_RUST,
+                bindHost = "127.0.0.1",
+                client = null,
+                httpProber = { _, _ -> refusedProbe },
+                ledgerOverride = measuredZeroByteLedger(kvPrecision = KvPrecision.GSQ_Q4_0)
+            )
+            assertNotNull(refusedReceipt)
+            assertFalse(refusedReceipt!!.isValidNonErrorReceipt)
+
+            val refusedSpawn = EndpointEnablementEvaluator.spawnLocalStack(
+                current = EndpointEnablementStudioState(airGapHardLock = true, selectedRuntime = LocalStackRuntime.IN_PROCESS_RUST),
+                healthReceipt = refusedReceipt,
+                measuredLedger = measuredZeroByteLedger(kvPrecision = KvPrecision.GSQ_Q4_0)
+            )
+            assertEquals(LocalStackHealthStatus.UNVERIFIED_NO_RECEIPT, refusedSpawn.stackHealthStatus)
+            assertFalse(refusedSpawn.kvFourBitConfirmed)
+            assertNull(refusedSpawn.lastVerifiedSpawnReceipt)
+            assertTrue(refusedSpawn.stackSummary.contains("UNVERIFIED[missing_health_receipt]"))
+        }
+    }
+
+    @Test
+    fun m8FailClosedWipeNullGateGgufMagicAndManifestLoopbackContracts() {
+        // 1. M8: Null biometricGate MUST refuse wipe fail-closed instead of bypassing authentication
+        val nullGateWipe = runBlocking {
+            executeFailClosedHealthVaultWipe(activeClient = null, biometricGate = null)
+        }.getOrThrow()
+        assertFalse(nullGateWipe.ok)
+        assertFalse(nullGateWipe.biometricVerified)
+        assertEquals(0, nullGateWipe.filesWiped)
+        assertTrue(nullGateWipe.error.orEmpty().contains("Wipe Blocked"))
+
+        // Cancelled / failed biometricGate also refuses fail-closed
+        val cancelledGate = object : BiometricGateAuthenticating {
+            override fun probeAvailability(): AndroidBiometricAvailability = AndroidBiometricAvailability.READY
+            override fun hardwarePostureLabel(): String = "test_strongbox_p256"
+            override suspend fun authenticate(
+                nonce: String,
+                intentSummary: String,
+                title: String,
+                subtitle: String
+            ): BiometricGateResult = BiometricGateResult.Cancelled("User tapped cancel")
+        }
+        val cancelledWipe = runBlocking {
+            executeFailClosedHealthVaultWipe(activeClient = null, biometricGate = cancelledGate)
+        }.getOrThrow()
+        assertFalse(cancelledWipe.ok)
+        assertFalse(cancelledWipe.biometricVerified)
+        assertTrue(cancelledWipe.error.orEmpty().contains("User tapped cancel"))
+
+        // 2. P0 #2 & P1/P2 #5: OnDiskGgufInspection verifies real 4-byte GGUF magic (0x46554747 v2/v3) + 64-hex SHA-256
+        val tempDir = Files.createTempDirectory("sw_gguf_inspect_test").toFile()
+        try {
+            val validGgufBytes = ByteBuffer.allocate(32).order(ByteOrder.LITTLE_ENDIAN).apply {
+                putInt(0x46554747) // 'G','G','U','F' LE
+                putInt(3)          // GGUF v3
+                putLong(0L)
+                putLong(0L)
+                putLong(0x0102030405060708L)
+            }.array()
+            val expectedSha = MessageDigest.getInstance("SHA-256")
+                .digest(validGgufBytes)
+                .joinToString("") { b -> "%02x".format(b) }
+
+            val validFile = File(tempDir, "router-v5.gguf").apply { writeBytes(validGgufBytes) }
+            val okInspect = OnDiskGgufInspection.inspect(validFile, expectedSha256Hex = expectedSha)
+            assertTrue(okInspect.validGgufMagic)
+            assertEquals(3, okInspect.ggufVersion)
+            assertTrue(okInspect.sha256MatchesExpected)
+            assertTrue(okInspect.isVerifiedGgufPayload)
+
+            // Wrong expected SHA-256 fails closed
+            val badShaInspect = OnDiskGgufInspection.inspect(validFile, expectedSha256Hex = "0".repeat(64))
+            assertFalse(badShaInspect.sha256MatchesExpected)
+            assertFalse(badShaInspect.isVerifiedGgufPayload)
+
+            // A file ending in ".gguf" containing pickle / non-GGUF bytes MUST fail magic check
+            val fakeSuffixFile = File(tempDir, "spoofed_pickle.gguf").apply {
+                writeBytes(byteArrayOf(0x80.toByte(), 0x04, 0x95.toByte(), 0x10, 0x00, 0x00, 0x00, 0x00, 0x01, 0x02))
+            }
+            val fakeInspect = OnDiskGgufInspection.inspect(fakeSuffixFile)
+            assertFalse(fakeInspect.validGgufMagic)
+            assertFalse(fakeInspect.isVerifiedGgufPayload)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+
+        // 3. Manifest API 29-30 BLE & M4 loopback-only cleartext network_security_config.xml
+        val moduleMain = listOf(
+            File("src/main"),
+            File("app/src/main"),
+            File("mobile/android/SelfwareSubstrate/app/src/main")
+        ).firstOrNull { File(it, "AndroidManifest.xml").isFile }
+        assertNotNull("Expected Android app/src/main directory", moduleMain)
+        val manifestXml = File(moduleMain!!, "AndroidManifest.xml").readText(Charsets.UTF_8)
+        assertTrue(manifestXml.contains("android.permission.BLUETOOTH\" android:maxSdkVersion=\"30\""))
+        assertTrue(manifestXml.contains("android.permission.BLUETOOTH_ADMIN\" android:maxSdkVersion=\"30\""))
+        assertTrue(manifestXml.contains("android.permission.BLUETOOTH_SCAN"))
+        assertTrue(manifestXml.contains("neverForLocation"))
+        assertTrue(manifestXml.contains("android.permission.BLUETOOTH_CONNECT"))
+        assertFalse(manifestXml.contains("android.permission.ACCESS_FINE_LOCATION"))
+        assertFalse(manifestXml.contains("android.permission.ACCESS_COARSE_LOCATION"))
+
+        val netSecXml = File(moduleMain, "res/xml/network_security_config.xml").readText(Charsets.UTF_8)
+        assertTrue(netSecXml.contains("cleartextTrafficPermitted=\"false\""))
+        assertTrue(netSecXml.contains(">127.0.0.1</domain>"))
+        assertTrue(netSecXml.contains(">localhost</domain>"))
+        assertTrue(netSecXml.contains(">::1</domain>"))
+        assertFalse(
+            "M4 restricts cleartext strictly to 127.0.0.1, localhost, ::1 (no 10.0.2.2 domain)",
+            netSecXml.contains(">10.0.2.2</domain>")
+        )
+    }
+
+    @Test
+    fun omittingAirGapHardLockDefaultsFailClosedToFalseAndCannotEarnAirGapVerifiedEvidence() {
+        val unprobedDefaultState = EndpointEnablementStudioState()
+        assertFalse(
+            "EndpointEnablementStudioState() without explicit airGapHardLock must default fail-closed to false",
+            unprobedDefaultState.airGapHardLock
+        )
+        assertFalse(unprobedDefaultState.hasMeasuredZeroEgressReceipt)
+        assertFalse(
+            EndpointEnablementEvaluator.isMeasuredZeroEgressLedger(
+                ledger = measuredZeroByteLedger(),
+                airGapHardLock = unprobedDefaultState.airGapHardLock
+            )
+        )
+
+        val scannedWithoutHardLock = EndpointEnablementEvaluator.scanEndpoints(
+            current = unprobedDefaultState,
+            measuredLedger = measuredZeroByteLedger()
+        )
+        assertFalse(
+            "Scanning with airGapHardLock = false must NEVER earn hasMeasuredZeroEgressReceipt",
+            scannedWithoutHardLock.hasMeasuredZeroEgressReceipt
+        )
+        assertFalse(
+            scannedWithoutHardLock.postureHonestLevel == HonestStatusLevel.VERIFIED
         )
     }
 }

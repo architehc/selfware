@@ -185,6 +185,16 @@ pub enum HealthDiagnosticsError {
         /// Triggered offline emergency escalation payload to surface to the caller/UI.
         urgent_escalation: UrgentEscalation,
     },
+    /// Cooperative prefill or token-decode cancellation triggered via `sw_mobile_cancel_operation` (`M5`).
+    #[error("health interaction cancelled during {phase} after {completed_tokens} token(s)")]
+    Cancelled {
+        /// Phase where cancellation fired (`"prefill"` or `"decode"`).
+        phase: &'static str,
+        /// Completed decode steps prior to cancellation.
+        completed_tokens: usize,
+        /// Triggered offline emergency escalation payload preserved fail-safe even on cancellation.
+        urgent_escalation: Box<UrgentEscalation>,
+    },
 }
 
 /// First-interaction privacy persistence choice (`F1.1`).
@@ -388,7 +398,7 @@ impl CalibrationProfile {
 }
 
 /// Offline urgent escalation banner and actionable guidance (`F1.3`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UrgentEscalation {
     /// `true` when urgent warning chips or unnegated red-flag symptoms are detected.
     pub triggered: bool,
@@ -3805,6 +3815,16 @@ impl DeterministicOverviewBuilder {
                             sanitize_metric(out.decode_tps),
                         )
                     }
+                    Err(crate::neural::NeuralError::Cancelled {
+                        phase,
+                        completed_tokens,
+                    }) => {
+                        return Err(HealthDiagnosticsError::Cancelled {
+                            phase,
+                            completed_tokens,
+                            urgent_escalation: Box::new(UrgentEscalation::default()),
+                        });
+                    }
                     Err(_) => (
                         synthesize_deterministic_overview_text(&records),
                         InferenceMode::DeterministicFallback,
@@ -3957,7 +3977,7 @@ pub fn execute_health_interaction_with_ledger(
         req.enable_thinking,
     );
 
-    let (response_text, evidence_items, inference_mode, prefill_tps, decode_tps) =
+    let (response_text, evidence_items, inference_mode, prefill_tps, decode_tps, fallback_reason) =
         if mm_params.has_any_attachment() {
             if !neural.has_health_engine() {
                 return Err(fail_closed_preserving_urgent(
@@ -3987,9 +4007,30 @@ pub fn execute_health_interaction_with_ledger(
                         }
                     }),
             };
-            let out = neural
-                .run_medgemma_multimodal(&mm_input, 256, MEDGEMMA_OVERVIEW_SEED, ephemeral)
-                .map_err(|e| fail_closed_preserving_urgent(e.to_string(), &urgent_escalation))?;
+            let out = match neural.run_medgemma_multimodal(
+                &mm_input,
+                256,
+                MEDGEMMA_OVERVIEW_SEED,
+                ephemeral,
+            ) {
+                Ok(out) => out,
+                Err(crate::neural::NeuralError::Cancelled {
+                    phase,
+                    completed_tokens,
+                }) => {
+                    return Err(HealthDiagnosticsError::Cancelled {
+                        phase,
+                        completed_tokens,
+                        urgent_escalation: Box::new(urgent_escalation),
+                    });
+                }
+                Err(e) => {
+                    return Err(fail_closed_preserving_urgent(
+                        e.to_string(),
+                        &urgent_escalation,
+                    ));
+                }
+            };
             let cleaned = clean_response_output(&out.text, req.enable_thinking);
             let ev = classify_biomedical_evidence(&bounded_prompt);
             (
@@ -4007,6 +4048,7 @@ pub fn execute_health_interaction_with_ledger(
                 InferenceMode::NeuralLive,
                 sanitize_metric(out.prefill_tps),
                 sanitize_metric(out.decode_tps),
+                None,
             )
         } else if neural.has_health_engine() && !neural.is_backgrounded() {
             let ev = classify_biomedical_evidence(&bounded_prompt);
@@ -4034,9 +4076,20 @@ pub fn execute_health_interaction_with_ledger(
                         InferenceMode::NeuralLive,
                         sanitize_metric(out.prefill_tps),
                         sanitize_metric(out.decode_tps),
+                        None,
                     )
                 }
-                Err(_) => (
+                Err(crate::neural::NeuralError::Cancelled {
+                    phase,
+                    completed_tokens,
+                }) => {
+                    return Err(HealthDiagnosticsError::Cancelled {
+                        phase,
+                        completed_tokens,
+                        urgent_escalation: Box::new(urgent_escalation),
+                    });
+                }
+                Err(e) => (
                     synthesize_deterministic_response_text(
                         &calibration,
                         &bounded_prompt,
@@ -4047,10 +4100,16 @@ pub fn execute_health_interaction_with_ledger(
                     InferenceMode::DeterministicFallback,
                     0.0,
                     0.0,
+                    Some(format!("medgemma_engine_error: {e}")),
                 ),
             }
         } else {
             let ev = classify_biomedical_evidence(&bounded_prompt);
+            let reason = if neural.has_health_engine() && neural.is_backgrounded() {
+                "health_engine_backgrounded"
+            } else {
+                "health_engine_not_loaded"
+            };
             (
                 synthesize_deterministic_response_text(
                     &calibration,
@@ -4062,6 +4121,7 @@ pub fn execute_health_interaction_with_ledger(
                 InferenceMode::DeterministicFallback,
                 0.0,
                 0.0,
+                Some(reason.to_string()),
             )
         };
 
@@ -4102,6 +4162,7 @@ pub fn execute_health_interaction_with_ledger(
         "interaction_id": interaction_id,
         "persistence_mode": persistence_mode.as_str(),
         "inference_mode": inference_mode,
+        "fallback_reason": fallback_reason,
         "urgent_escalation": urgent_escalation,
         "hai_def_disclaimer": HAI_DEF_OFFLINE_NOTICE,
         "canonical_header": canonical_header,
@@ -4908,6 +4969,8 @@ const RED_FLAG_LEXICON: &[&str] = &[
     "feels",
     "feeling",
     "i",
+    "im",
+    "am",
     "my",
     "he",
     "she",
@@ -4915,6 +4978,28 @@ const RED_FLAG_LEXICON: &[&str] = &[
     "we",
     "patient",
     "there",
+    "this",
+    "morning",
+    "afternoon",
+    "evening",
+    "another",
+    "one",
+    "episode",
+    "spell",
+    "again",
+    "happening",
+    "it",
+    "came",
+    "coming",
+    "back",
+    "recurrence",
+    "recurring",
+    "getting",
+    "appointment",
+    "appointments",
+    "checkup",
+    "visit",
+    "dose",
     // backtrack_severity_adjectives
     "severe",
     "crushing",
@@ -5062,6 +5147,55 @@ const RED_FLAG_LEXICON: &[&str] = &[
     "blood",
     "hemoptysis",
     "hematemesis",
+    // EN-1 benign medication, food-borne GI, and family/remote-history guard lexicon
+    "food",
+    "med",
+    "medicine",
+    "medicines",
+    "pill",
+    "tablet",
+    "capsule",
+    "rx",
+    "prescription",
+    "prescriptions",
+    "refill",
+    "refills",
+    "diary",
+    "tracker",
+    "log",
+    "anti",
+    "antiseizure",
+    "family",
+    "familial",
+    "history",
+    "past",
+    "prior",
+    "remote",
+    "childhood",
+    "medical",
+    "maternal",
+    "paternal",
+    "genetic",
+    "father",
+    "fathers",
+    "mother",
+    "mothers",
+    "year",
+    "years",
+    "month",
+    "months",
+    "decade",
+    "decades",
+    "ago",
+    "now",
+    "today",
+    "tonight",
+    "currently",
+    "just",
+    "suddenly",
+    "experiencing",
+    "started",
+    "starting",
     // is_negated_before
     "no",
     "not",
@@ -5438,6 +5572,7 @@ fn has_numeric_unit_pair(slice: &str, units: &[&str]) -> bool {
 
 fn has_unnegated_red_flag(prompt: &str) -> bool {
     let lower = prompt.to_ascii_lowercase();
+    let mut saw_history_suppressed_red_flag = false;
     for clause in split_red_flag_clauses(&lower) {
         let words = tokenize_ascii_words_for_lexicon(&clause, RED_FLAG_LEXICON);
         if words.is_empty() {
@@ -5448,6 +5583,12 @@ fn has_unnegated_red_flag(prompt: &str) -> bool {
             if !is_negated_before(&clause, &words, match_start_word, &match_starts) {
                 return true;
             }
+        }
+        if saw_history_suppressed_red_flag && has_unnegated_acute_recurrence(&words, &clause) {
+            return true;
+        }
+        if clause_has_history_suppressed_red_flag(&words, &clause) {
+            saw_history_suppressed_red_flag = true;
         }
     }
     false
@@ -5558,10 +5699,22 @@ fn split_red_flag_clauses(lower: &str) -> Vec<String> {
                     && words.get(idx + 1).is_some_and(|n| {
                         matches!(
                             n.word.as_str(),
-                            "i" | "my" | "he" | "she" | "they" | "we" | "patient" | "there"
+                            "i" | "im" | "my" | "he" | "she" | "they" | "we" | "patient" | "there"
                         )
                     });
-                if split_here || conj_subject_split {
+                let conj_temporal_present_split = matches!(w, "and" | "while")
+                    && (words.get(idx + 1).is_some_and(|n| {
+                        matches!(
+                            n.word.as_str(),
+                            "now" | "today" | "tonight" | "currently" | "just" | "suddenly"
+                        )
+                    }) || (words.get(idx + 1).is_some_and(|n| n.word == "right")
+                        && words.get(idx + 2).is_some_and(|n2| n2.word == "now"))
+                        || (words.get(idx + 1).is_some_and(|n| n.word == "this")
+                            && words.get(idx + 2).is_some_and(|n2| {
+                                matches!(n2.word.as_str(), "morning" | "afternoon" | "evening")
+                            })));
+                if split_here || conj_subject_split || conj_temporal_present_split {
                     clauses.push(raw_part[slice_start..words[idx].start].to_string());
                     slice_start = words[idx].end;
                 } else if conj_verb_split {
@@ -5587,6 +5740,266 @@ fn backtrack_severity_adjectives(words: &[WordSpan], mut anchor: usize) -> usize
         anchor -= 1;
     }
     anchor
+}
+
+fn is_benign_medication_suffix(next: Option<&str>) -> bool {
+    matches!(
+        next,
+        Some(
+            "med"
+                | "meds"
+                | "medication"
+                | "medications"
+                | "medicine"
+                | "medicines"
+                | "pill"
+                | "pills"
+                | "tablet"
+                | "tablets"
+                | "capsule"
+                | "capsules"
+                | "rx"
+                | "prescription"
+                | "prescriptions"
+                | "refill"
+                | "refills"
+                | "diary"
+                | "tracker"
+                | "log"
+        )
+    )
+}
+
+fn is_benign_family_or_remote_past_history(
+    words: &[WordSpan],
+    match_start: usize,
+    match_end: usize,
+) -> bool {
+    let seg_start = words[..match_start]
+        .iter()
+        .rposition(|w| matches!(w.word.as_str(), "and" | "or" | "with" | "plus"))
+        .map_or(0, |idx| idx + 1);
+
+    let local_prefix = &words[seg_start..match_start];
+    if local_prefix.iter().any(|w| {
+        matches!(
+            w.word.as_str(),
+            "having"
+                | "experiencing"
+                | "currently"
+                | "now"
+                | "just"
+                | "suddenly"
+                | "started"
+                | "starting"
+                | "getting"
+                | "today"
+                | "tonight"
+        )
+    }) {
+        return false;
+    }
+
+    let suffix_end = words[match_end..]
+        .iter()
+        .position(|w| matches!(w.word.as_str(), "and" | "or" | "with" | "plus"))
+        .map_or(words.len(), |rel| match_end + rel)
+        .min(match_end.saturating_add(6));
+    let local_suffix = &words[match_end..suffix_end];
+    if local_suffix
+        .iter()
+        .any(|w| matches!(w.word.as_str(), "now" | "today" | "tonight" | "currently"))
+    {
+        return false;
+    }
+
+    // 1. Family / past / prior / childhood history prefix ("family history of heart attack",
+    //    "past medical history of seizure"). Stop before any positive symptom break ("with"/"plus").
+    let history_scan_start = words[..match_start]
+        .iter()
+        .rposition(|w| matches!(w.word.as_str(), "with" | "plus"))
+        .map_or(0, |idx| idx + 1);
+    for idx in history_scan_start..match_start {
+        if words[idx].word == "history"
+            && words
+                .get(idx + 1)
+                .is_some_and(|n| matches!(n.word.as_str(), "of" | "includes" | "positive"))
+        {
+            let prev1 = idx.checked_sub(1).map(|p| words[p].word.as_str());
+            let prev2 = idx.checked_sub(2).map(|p| words[p].word.as_str());
+            let qualified_history = matches!(
+                prev1,
+                Some(
+                    "family"
+                        | "familial"
+                        | "past"
+                        | "prior"
+                        | "remote"
+                        | "childhood"
+                        | "maternal"
+                        | "paternal"
+                        | "genetic"
+                        | "father"
+                        | "fathers"
+                        | "mother"
+                        | "mothers"
+                )
+            ) || (prev1 == Some("medical")
+                && matches!(
+                    prev2,
+                    Some("family" | "familial" | "past" | "prior" | "remote")
+                ));
+            if qualified_history {
+                return true;
+            }
+        }
+    }
+
+    // 2. Remote past timeframe suffix ("father had a heart attack 10 years ago", "had a seizure 5 years ago").
+    //    Acute intervals ("an hour ago", "minutes ago", "days ago") intentionally remain UNGUARDED!
+    let has_present_copula = local_prefix
+        .iter()
+        .any(|w| matches!(w.word.as_str(), "is" | "am" | "are"));
+    if !has_present_copula {
+        for pair in local_suffix.windows(2) {
+            if matches!(
+                pair[0].word.as_str(),
+                "year" | "years" | "month" | "months" | "decade" | "decades"
+            ) && pair[1].word == "ago"
+            {
+                return true;
+            }
+            if pair[0].word == "in" && pair[1].word == "childhood" {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+fn is_benign_recurrence_object(next: Option<&str>) -> bool {
+    is_benign_medication_suffix(next)
+        || matches!(
+            next,
+            Some(
+                "appointment"
+                    | "appointments"
+                    | "checkup"
+                    | "visit"
+                    | "scan"
+                    | "mri"
+                    | "eeg"
+                    | "ekg"
+                    | "ecg"
+                    | "test"
+                    | "tests"
+                    | "lab"
+                    | "labs"
+                    | "dose"
+                    | "opinion"
+                    | "question"
+            )
+        )
+}
+
+fn clause_has_history_suppressed_red_flag(words: &[WordSpan], clause: &str) -> bool {
+    let is_educational_suffix = |next: Option<&str>| {
+        matches!(
+            next,
+            Some("prevention" | "awareness" | "education" | "training" | "class" | "course")
+        )
+    };
+    for i in 0..words.len() {
+        let w0 = words[i].word.as_str();
+        let w1 = words.get(i + 1).map(|w| w.word.as_str());
+        let w2 = words.get(i + 2).map(|w| w.word.as_str());
+        let is_anti_seizure_prefix = i >= 1 && words[i - 1].word == "anti";
+
+        let is_suppressed = (w0 == "stroke"
+            && !is_benign_medication_suffix(w1)
+            && is_benign_family_or_remote_past_history(words, i, i + 1))
+            || (matches!(w0, "seizure" | "seizures")
+                && !is_educational_suffix(w1)
+                && !is_benign_medication_suffix(w1)
+                && !is_anti_seizure_prefix
+                && is_benign_family_or_remote_past_history(words, i, i + 1))
+            || (matches!(w0, "convulsion" | "convulsions" | "fainted" | "syncope")
+                && is_benign_family_or_remote_past_history(words, i, i + 1))
+            || (w0 == "heart"
+                && w1 == Some("attack")
+                && !is_educational_suffix(w2)
+                && !is_benign_medication_suffix(w2)
+                && is_benign_family_or_remote_past_history(words, i, i + 2))
+            || (w0 == "myocardial"
+                && w1 == Some("infarction")
+                && is_benign_family_or_remote_past_history(words, i, i + 2));
+
+        if is_suppressed && !is_negated_before(clause, words, i, &[]) {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_unnegated_acute_recurrence(words: &[WordSpan], clause: &str) -> bool {
+    let has_present_or_first_person_anchor = words.iter().enumerate().any(|(idx, w)| {
+        matches!(
+            w.word.as_str(),
+            "now"
+                | "today"
+                | "tonight"
+                | "currently"
+                | "just"
+                | "suddenly"
+                | "morning"
+                | "afternoon"
+                | "evening"
+                | "am"
+                | "im"
+                | "having"
+                | "experiencing"
+                | "happening"
+        ) || (w.word == "i" && words.get(idx + 1).is_some_and(|n| n.word == "m"))
+    });
+    if !has_present_or_first_person_anchor {
+        return false;
+    }
+
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for i in 0..words.len() {
+        let w0 = words[i].word.as_str();
+        let w1 = words.get(i + 1).map(|w| w.word.as_str());
+        let w2 = words.get(i + 2).map(|w| w.word.as_str());
+
+        let is_two_word_recurrence = (matches!(w0, "having" | "experiencing" | "getting")
+            && matches!(w1, Some("another" | "one"))
+            && !is_benign_recurrence_object(w2))
+            || (w0 == "another"
+                && matches!(w1, Some("one" | "episode" | "attack" | "spell"))
+                && !is_benign_recurrence_object(w2))
+            || (w0 == "happening" && w1 == Some("again"))
+            || (matches!(w0, "started" | "starting") && w1 == Some("again"))
+            || (matches!(w0, "came" | "coming") && w1 == Some("back"));
+
+        if is_two_word_recurrence {
+            spans.push((i, i + 2));
+        } else if matches!(w0, "having" | "experiencing") && w1 == Some("it") && w2 == Some("again")
+        {
+            spans.push((i, i + 3));
+        } else if matches!(w0, "recurrence" | "recurring") {
+            spans.push((i, i + 1));
+        }
+    }
+
+    let active_starts: Vec<usize> = spans
+        .into_iter()
+        .filter(|&(start, end)| !is_benign_family_or_remote_past_history(words, start, end))
+        .map(|(start, _)| start)
+        .collect();
+    active_starts
+        .iter()
+        .any(|&start| !is_negated_before(clause, words, start, &active_starts))
 }
 
 fn find_red_flag_match_word_indices(words: &[WordSpan], clause: &str) -> Vec<usize> {
@@ -5628,7 +6041,9 @@ fn find_red_flag_match_word_indices(words: &[WordSpan], clause: &str) -> Vec<usi
             continue;
         }
         // 3. stroke (signs)? | facial droop | slurred speech
-        if w0 == "stroke"
+        if (w0 == "stroke"
+            && !is_benign_medication_suffix(w1)
+            && !is_benign_family_or_remote_past_history(words, i, i + 1))
             || (w0 == "facial" && w1 == Some("droop"))
             || (w0 == "slurred" && w1 == Some("speech"))
         {
@@ -5670,15 +6085,21 @@ fn find_red_flag_match_word_indices(words: &[WordSpan], clause: &str) -> Vec<usi
         if matches!(w0, "took" | "taken" | "swallowed" | "ingested")
             && w1 == Some("too")
             && w2 == Some("many")
-            && matches!(
+            && (matches!(
                 w3,
                 Some("pills" | "tablets" | "capsules" | "meds" | "medications")
-            )
+            ) || matches!(
+                w4,
+                Some("pills" | "tablets" | "capsules" | "meds" | "medications")
+            ))
         {
             hits.push(i);
             continue;
         }
-        if w0 == "poisoned" || (w0 == "poisoning" && !is_educational_suffix(w1)) {
+        let is_food_poisoning = w0 == "poisoning" && i >= 1 && words[i - 1].word == "food";
+        if w0 == "poisoned"
+            || (w0 == "poisoning" && !is_educational_suffix(w1) && !is_food_poisoning)
+        {
             hits.push(i);
             continue;
         }
@@ -5713,7 +6134,13 @@ fn find_red_flag_match_word_indices(words: &[WordSpan], clause: &str) -> Vec<usi
             continue;
         }
         // 8. EN-1: Seizure / convulsions
-        if matches!(w0, "seizure" | "seizures") && !is_educational_suffix(w1) {
+        let is_anti_seizure_prefix = i >= 1 && words[i - 1].word == "anti";
+        if matches!(w0, "seizure" | "seizures")
+            && !is_educational_suffix(w1)
+            && !is_benign_medication_suffix(w1)
+            && !is_anti_seizure_prefix
+            && !is_benign_family_or_remote_past_history(words, i, i + 1)
+        {
             let anchor = if i >= 2
                 && words[i - 2].word == "having"
                 && matches!(words[i - 1].word.as_str(), "a" | "an")
@@ -5727,11 +6154,13 @@ fn find_red_flag_match_word_indices(words: &[WordSpan], clause: &str) -> Vec<usi
             hits.push(anchor);
             continue;
         }
-        if matches!(
+        if (matches!(
             w0,
             "convulsing" | "convulsion" | "convulsions" | "tonicclonic"
         ) || (w0 == "status" && w1 == Some("epilepticus"))
-            || (w0 == "tonic" && w1 == Some("clonic"))
+            || (w0 == "tonic" && w1 == Some("clonic")))
+            && (!matches!(w0, "convulsion" | "convulsions")
+                || !is_benign_family_or_remote_past_history(words, i, i + 1))
         {
             hits.push(i);
             continue;
@@ -5740,7 +6169,9 @@ fn find_red_flag_match_word_indices(words: &[WordSpan], clause: &str) -> Vec<usi
         if matches!(
             w0,
             "fainted" | "fainting" | "syncope" | "unconscious" | "unresponsive"
-        ) {
+        ) && (!matches!(w0, "fainted" | "syncope")
+            || !is_benign_family_or_remote_past_history(words, i, i + 1))
+        {
             hits.push(i);
             continue;
         }
@@ -5759,8 +6190,14 @@ fn find_red_flag_match_word_indices(words: &[WordSpan], clause: &str) -> Vec<usi
             continue;
         }
         // 10. EN-1: Heart-attack / acute coronary / chest pressure wording
-        if (w0 == "heart" && w1 == Some("attack") && !is_educational_suffix(w2))
-            || (w0 == "myocardial" && w1 == Some("infarction"))
+        if (w0 == "heart"
+            && w1 == Some("attack")
+            && !is_educational_suffix(w2)
+            && !is_benign_medication_suffix(w2)
+            && !is_benign_family_or_remote_past_history(words, i, i + 2))
+            || (w0 == "myocardial"
+                && w1 == Some("infarction")
+                && !is_benign_family_or_remote_past_history(words, i, i + 2))
             || (w0 == "acute" && w1 == Some("coronary"))
         {
             hits.push(backtrack_severity_adjectives(words, i));
@@ -8802,6 +9239,11 @@ mod tests {
             ("bleeding", "Acute hemoptysis after coughing"),
             ("bleeding", "Episode of hematemesis"),
             ("overdose", "I could not avoid an overdose"),
+            ("seizure", "having a seizure right now"),
+            ("coronary", "having a heart attack"),
+            ("overdose", "overdosed on pills"),
+            ("overdose", "chemical poisoning"),
+            ("bleeding", "vomiting blood"),
         ];
 
         for (category, prompt) in emergency_cases {
@@ -8828,6 +9270,13 @@ mod tests {
             "Nausea after dinner but not vomiting blood and no throwing up blood",
             "No heart attack symptoms, denies hemoptysis or hematemesis",
             "Not having a seizure and not unconscious",
+            "seizure meds",
+            "taking my seizure medication",
+            "refill seizure meds",
+            "family history of heart attack",
+            "father had a heart attack 10 years ago",
+            "food poisoning",
+            "mild food poisoning yesterday",
         ];
 
         for control in negated_controls {
@@ -8997,5 +9446,71 @@ mod tests {
         assert_eq!(wipe_nonzero["egress_measured"], json!(true));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn health_deterministic_fallback_retains_non_empty_fallback_reason() {
+        let tmp = HealthTestDir::new("health_s2_fallback_reason");
+        let dev_key = EncryptedVault::generate_device_key();
+        let vault = EncryptedVault::open_with_zeroizing_key(&tmp.0, dev_key).expect("open vault");
+        let profile = test_device_profile(8_192, 4_096);
+        let mut neural =
+            MobileNeuralRuntime::with_isolated_gpu_guard(PrivacyMode::SovereignDeviceOnly);
+        let mut eph = EphemeralHealthSession::default();
+
+        let resp = execute_health_interaction(
+            &vault,
+            PrivacyMode::SovereignDeviceOnly,
+            &profile,
+            &mut neural,
+            &mut eph,
+            r#"{"persistence_mode":"ephemeral_burn","prompt":"Mild fatigue for two days"}"#,
+        )
+        .expect("execute_health_interaction fallback");
+        assert_eq!(resp["inference_mode"], json!("deterministic_fallback"));
+        assert_eq!(resp["fallback_reason"], json!("health_engine_not_loaded"));
+    }
+
+    #[test]
+    fn mc2_compound_clause_and_anaphoric_recurrence_escalate_without_regressing_benign_history() {
+        let neutral = CalibrationProfile::default();
+
+        for acute_prompt in [
+            "had a seizure two years ago and now I'm having another",
+            "father had a heart attack 10 years ago and this morning I have crushing chest pain",
+            "had a seizure 5 years ago and currently having a seizure",
+            "had a seizure 3 years ago and right now having another one",
+            "family history of stroke and today it is happening again",
+            "had syncope in childhood and tonight it came back",
+        ] {
+            let res = RedFlagUrgencyEvaluator::evaluate(&neutral, acute_prompt);
+            assert!(
+                res.triggered,
+                "MC2 acute compound/recurrence prompt MUST trigger urgent escalation: {acute_prompt:?}"
+            );
+            assert!(!res.banner.is_empty() && !res.guidance.is_empty());
+        }
+
+        for benign_control in [
+            "seizure meds",
+            "taking my seizure medication",
+            "refill seizure meds",
+            "family history of heart attack",
+            "father had a heart attack 10 years ago",
+            "food poisoning",
+            "mild food poisoning yesterday",
+            "had a seizure two years ago",
+            "had a seizure two years ago and now I'm not having another",
+            "had a seizure two years ago and today no recurrence",
+            "had a seizure two years ago and today I refilled my meds",
+            "had a seizure two years ago and today I'm getting another refill",
+        ] {
+            let res = RedFlagUrgencyEvaluator::evaluate(&neutral, benign_control);
+            assert!(
+                !res.triggered,
+                "MC2 benign/negated history control MUST NOT trigger urgent escalation: {benign_control:?}"
+            );
+            assert!(res.banner.is_empty());
+        }
     }
 }

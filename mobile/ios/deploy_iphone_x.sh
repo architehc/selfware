@@ -243,7 +243,7 @@ EOF
 print_device_instructions() {
     cat >&2 <<'EOF'
 
-How to connect and pair your physical iPhone (iPhone X / iOS 16+):
+How to connect and pair your physical iPhone (iOS 17.0+):
   1. Connect the iPhone directly via USB (Lightning / USB-C) and unlock it.
   2. Tap 'Trust This Computer' on the iPhone when prompted and enter passcode.
   3. Enable Developer Mode on iPhone:

@@ -237,7 +237,7 @@ public extension SelfwareSubstrateClient {
         let raw = try invokeStringOperation("sw_mobile_pq_identity_get_or_create_json") { h in
             sw_mobile_pq_identity_get_or_create_json(h)
         }
-        try checkFfiError(raw)
+        try checkFfiError(raw, operation: "sw_mobile_pq_identity_get_or_create_json")
         return try decode(
             PqIdentityGetOrCreateResult.self,
             from: raw,
@@ -246,11 +246,20 @@ public extension SelfwareSubstrateClient {
     }
 
     /// Export the offline user-held BIP-350 Bech32m recovery key (`swpq1...`, `0 B` cloud escrow).
-    func exportPqRecoveryKey() throws -> PqRecoveryKeyExportResult {
-        let raw = try invokeStringOperation("sw_mobile_pq_export_recovery_key_json") { h in
-            sw_mobile_pq_export_recovery_key_json(h)
+    /// Executes the full `challenge -> P-256 sign -> confirm -> export` ceremony (`P0 #3`),
+    /// failing closed with `SelfwareCoreError.biometricProofRequired` when no valid signer is available.
+    func exportPqRecoveryKey(
+        biometricProofSigner: BiometricProofSigner? = nil
+    ) throws -> PqRecoveryKeyExportResult {
+        let raw = try executeBiometricGatedConfirmAndRetry(
+            operation: "sw_mobile_pq_export_recovery_key_json",
+            defaultIntentKind: "pq_export_recovery_key",
+            signerOverride: biometricProofSigner
+        ) {
+            try invokeStringOperation("sw_mobile_pq_export_recovery_key_json") { h in
+                sw_mobile_pq_export_recovery_key_json(h)
+            }
         }
-        try checkFfiError(raw)
         return try decode(
             PqRecoveryKeyExportResult.self,
             from: raw,
@@ -268,25 +277,60 @@ public extension SelfwareSubstrateClient {
         guard let data = raw.data(using: .utf8) else {
             throw SelfwareCoreError.decodingFailed(operation: "sw_mobile_pq_verify_recovery_key_json", detail: "UTF-8")
         }
-        if let errObj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           (errObj["ok"] as? Bool) == false
-        {
-            throw SelfwareCoreError.backendError((errObj["error"] as? String) ?? "Invalid swpq1 recovery key")
-        }
+        try SelfwareSubstrateClient.mapFfiErrorIfPresent(raw, operation: "sw_mobile_pq_verify_recovery_key_json")
         return try JSONDecoder().decode(PqVerifyRecoveryEnvelope.self, from: data).verification
     }
 
-    /// Deterministically recover the sovereign FIPS 203/204 identity from an offline `swpq1...` key.
-    func recoverPqIdentity(swpq1Key: String) throws -> PqDeviceIdentityPublicModel {
-        let raw = try invokeStringOperation("sw_mobile_pq_recover_identity_json") { h in
+    /// Deterministically recover the sovereign FIPS 203/204 identity from an offline `swpq1...` key (`P0 #3`).
+    /// Executes `challenge -> P-256 sign -> inline biometric_proof` recovery, failing closed with `.biometricProofRequired` when unsigned.
+    func recoverPqIdentity(
+        swpq1Key: String,
+        biometricProofSigner: BiometricProofSigner? = nil
+    ) throws -> PqDeviceIdentityPublicModel {
+        let firstRaw = try invokeStringOperation("sw_mobile_pq_recover_identity_json") { h in
             swpq1Key.withCString { cKey in
                 sw_mobile_pq_recover_identity_json(h, cKey)
             }
         }
-        try checkFfiError(raw)
+        let finalRaw: String
+        if let challenge = Self.extractBiometricChallengeIfRequired(from: firstRaw) {
+            guard let signer = biometricProofSigner ?? self.biometricProofSigner else {
+                throw SelfwareCoreError.biometricProofRequired
+            }
+            let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
+            let resolvedKind = challenge.intentKind.isEmpty ? "pq_recover_identity" : challenge.intentKind
+            let proofPayload = try signer(resolvedKind, challenge.challengeNonce, challenge.payloadSha256, nowMs)
+            let proofData = try JSONEncoder().encode(proofPayload)
+            guard let proofObj = try? JSONSerialization.jsonObject(with: proofData) else {
+                throw SelfwareCoreError.decodingFailed(
+                    operation: "sw_mobile_pq_recover_identity_json",
+                    detail: "Unable to encode BiometricIntentProofPayload"
+                )
+            }
+            let inlineObj: [String: Any] = [
+                "swpq_key": swpq1Key,
+                "biometric_proof": proofObj,
+            ]
+            let inlineData = try JSONSerialization.data(withJSONObject: inlineObj, options: [])
+            guard let inlineJson = String(data: inlineData, encoding: .utf8) else {
+                throw SelfwareCoreError.decodingFailed(
+                    operation: "sw_mobile_pq_recover_identity_json",
+                    detail: "UTF-8 serialization failed"
+                )
+            }
+            finalRaw = try invokeStringOperation("sw_mobile_pq_recover_identity_json") { h in
+                inlineJson.withCString { cInline in
+                    sw_mobile_pq_recover_identity_json(h, cInline)
+                }
+            }
+            try checkFfiError(finalRaw, operation: "sw_mobile_pq_recover_identity_json")
+        } else {
+            try checkFfiError(firstRaw, operation: "sw_mobile_pq_recover_identity_json")
+            finalRaw = firstRaw
+        }
         return try decode(
             PqRecoverEnvelope.self,
-            from: raw,
+            from: finalRaw,
             operation: "sw_mobile_pq_recover_identity_json"
         ).identity
     }
@@ -300,7 +344,7 @@ public extension SelfwareSubstrateClient {
                 }
             }
         }
-        try checkFfiError(raw)
+        try checkFfiError(raw, operation: "sw_mobile_pq_sign_challenge_json")
         return try decode(
             PqSignEnvelope.self,
             from: raw,
@@ -329,24 +373,29 @@ public extension SelfwareSubstrateClient {
         guard let data = raw.data(using: .utf8) else {
             throw SelfwareCoreError.decodingFailed(operation: "sw_mobile_pq_verify_signature_json", detail: "UTF-8")
         }
-        if let errObj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           (errObj["ok"] as? Bool) == false
-        {
-            throw SelfwareCoreError.backendError((errObj["error"] as? String) ?? "PQ verification error")
-        }
+        try SelfwareSubstrateClient.mapFfiErrorIfPresent(raw, operation: "sw_mobile_pq_verify_signature_json")
         return try JSONDecoder().decode(PqVerifySigEnvelope.self, from: data).valid
     }
 
     /// Seal a UTF-8 backup into a portable `SWMV` v2 (`ML-KEM-768` + `AES-256-GCM` + `ML-DSA-65`) envelope.
-    func sealPqPortableBackup(plaintext: String, aadLabel: String = "vault-snapshot") throws -> PqPortableBackupEnvelopeModel {
-        let raw = try invokeStringOperation("sw_mobile_pq_seal_backup_json") { h in
-            plaintext.withCString { cPlain in
-                aadLabel.withCString { cAad in
-                    sw_mobile_pq_seal_backup_json(h, cPlain, cAad)
+    func sealPqPortableBackup(
+        plaintext: String,
+        aadLabel: String = "vault-snapshot",
+        biometricProofSigner: BiometricProofSigner? = nil
+    ) throws -> PqPortableBackupEnvelopeModel {
+        let raw = try executeBiometricGatedConfirmAndRetry(
+            operation: "sw_mobile_pq_seal_backup_json",
+            defaultIntentKind: "pq_seal_backup",
+            signerOverride: biometricProofSigner
+        ) {
+            try invokeStringOperation("sw_mobile_pq_seal_backup_json") { h in
+                plaintext.withCString { cPlain in
+                    aadLabel.withCString { cAad in
+                        sw_mobile_pq_seal_backup_json(h, cPlain, cAad)
+                    }
                 }
             }
         }
-        try checkFfiError(raw)
         return try decode(
             PqSealBackupEnvelope.self,
             from: raw,
@@ -365,7 +414,7 @@ public extension SelfwareSubstrateClient {
                 sw_mobile_pq_open_backup_json(h, cEnv)
             }
         }
-        try checkFfiError(raw)
+        try checkFfiError(raw, operation: "sw_mobile_pq_open_backup_json")
         return try decode(
             PqOpenBackupEnvelope.self,
             from: raw,
@@ -373,12 +422,21 @@ public extension SelfwareSubstrateClient {
         ).plaintext_utf8
     }
 
-    /// 1-tap cryptographic shred of the local PQ identity root, Social Airlock, and optional Keychain slots.
-    func shredPqIdentity(alsoDeletePlatformKeys: Bool = false) throws -> PqKeyShredReceiptModel {
-        let raw = try invokeStringOperation("sw_mobile_pq_shred_identity_json") { h in
-            sw_mobile_pq_shred_identity_json(h)
+    /// 1-tap cryptographic shred of the local PQ identity root, Social Airlock, and optional Keychain slots (`P0 #3`).
+    /// Executes `challenge -> P-256 sign -> confirm -> shred`, failing closed with `.biometricProofRequired` when unsigned.
+    func shredPqIdentity(
+        alsoDeletePlatformKeys: Bool = false,
+        biometricProofSigner: BiometricProofSigner? = nil
+    ) throws -> PqKeyShredReceiptModel {
+        let raw = try executeBiometricGatedConfirmAndRetry(
+            operation: "sw_mobile_pq_shred_identity_json",
+            defaultIntentKind: "pq_shred_identity",
+            signerOverride: biometricProofSigner
+        ) {
+            try invokeStringOperation("sw_mobile_pq_shred_identity_json") { h in
+                sw_mobile_pq_shred_identity_json(h)
+            }
         }
-        try checkFfiError(raw)
         let receipt = try decode(
             PqShredEnvelope.self,
             from: raw,
@@ -391,9 +449,17 @@ public extension SelfwareSubstrateClient {
     }
 
     /// Split the device's 256-bit `R_pq` sovereign identity into `M`-of-`N` `swpqs1...` Bech32m
-    /// `GF(256)` Shamir shares (`2 <= M <= N <= 7`, `0 B` cloud egress).
-    func splitPqShamirShares(thresholdM: UInt8, totalN: UInt8) throws -> ShamirRecoveryKitModel {
-        let raw = try splitPqShamirSharesJson(thresholdM: thresholdM, totalN: totalN)
+    /// `GF(256)` Shamir shares (`2 <= M <= N <= 7`, `0 B` cloud egress, `P0 #3`).
+    func splitPqShamirShares(
+        thresholdM: UInt8,
+        totalN: UInt8,
+        biometricProofSigner: BiometricProofSigner? = nil
+    ) throws -> ShamirRecoveryKitModel {
+        let raw = try splitPqShamirSharesJson(
+            thresholdM: thresholdM,
+            totalN: totalN,
+            biometricProofSigner: biometricProofSigner
+        )
         let envelope = try decode(
             PqSplitShamirEnvelope.self,
             from: raw,
@@ -415,19 +481,16 @@ public extension SelfwareSubstrateClient {
         guard let data = raw.data(using: .utf8) else {
             throw SelfwareCoreError.decodingFailed(operation: "sw_mobile_pq_decode_shamir_share_json", detail: "UTF-8")
         }
-        if let errObj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           (errObj["ok"] as? Bool) == false
-        {
-            throw SelfwareCoreError.backendError((errObj["error"] as? String) ?? "Invalid swpqs1 Shamir share")
-        }
+        try SelfwareSubstrateClient.mapFfiErrorIfPresent(raw, operation: "sw_mobile_pq_decode_shamir_share_json")
         return try JSONDecoder().decode(PqDecodeShamirShareEnvelope.self, from: data).share
     }
 
     /// Reconstruct the device's sovereign NIST FIPS 203/204 Post-Quantum identity from `>= M` valid
-    /// `swpqs1...` Shamir shares and optionally seal it into the encrypted vault (`0 B` cloud egress).
+    /// `swpqs1...` Shamir shares and optionally seal it into the encrypted vault (`0 B` cloud egress, `P0 #3`).
     func reconstructPqFromShamirShares(
         _ shares: [String],
-        persistToVault: Bool = true
+        persistToVault: Bool = true,
+        biometricProofSigner: BiometricProofSigner? = nil
     ) throws -> PqDeviceIdentityPublicModel {
         let encoded = try JSONEncoder().encode(shares)
         guard let sharesJson = String(data: encoded, encoding: .utf8) else {
@@ -435,7 +498,8 @@ public extension SelfwareSubstrateClient {
         }
         let raw = try reconstructPqFromShamirSharesJson(
             sharesJsonArray: sharesJson,
-            persistToVault: persistToVault
+            persistToVault: persistToVault,
+            biometricProofSigner: biometricProofSigner
         )
         return try decode(
             PqReconstructShamirEnvelope.self,

@@ -74,6 +74,7 @@ import design.selfware.substrate.bridge.SelfwareSubstrateClient
 import design.selfware.substrate.bridge.WorkspaceListReport
 import design.selfware.substrate.bridge.WorkspacePqChainVerificationModel
 import org.json.JSONObject
+import java.io.File
 import java.util.Locale
 import kotlin.math.max
 import kotlin.math.min
@@ -421,10 +422,19 @@ data class FirstBreathStepEvidenceReceipt(
 }
 
 object FirstBreathEvidenceEvaluator {
+    /**
+     * Honest receipt summary for `UnlockQuestKind.VERIFY_TEN_AXIS_DOCTOR` (`Task 3`, `AGENTS.md` Rule 3):
+     * - `"10/10 Axes Verified"` strictly when all 10 axes passed live measurement.
+     * - `"8/10 Axes Verified (A4/A5 Unchecked — No Model Loaded)"` when 8/10 passed and only A4/A5 remain `UNCHECKED`.
+     * - `null` (fail-closed) when `!hasLiveProbeReceipt`, `doctorRunCount <= 0`, `failedAxisCount > 0`, or `checkedAxisCount < 8`.
+     */
+    fun modelDoctorVerificationReceiptSummary(report: SovereignModelDoctorReport?): String? =
+        report?.honestVerificationReceiptSummary
+
     fun verifyLiveStepEvidence(
         step: FirstBreathOnboardingStep,
         client: SelfwareSubstrateClient?,
-        airGapHardLock: Boolean = true,
+        airGapHardLock: Boolean,
         ledgerMeasuredFromCore: Boolean = false
     ): FirstBreathStepEvidenceReceipt {
         if (client == null) {
@@ -995,7 +1005,7 @@ object NextBestUnlockRecommender {
             quests += NextBestUnlockQuest(
                 kind = UnlockQuestKind.VERIFY_TEN_AXIS_DOCTOR,
                 title = "Run 15s Local Model Doctor",
-                rawGuidanceText = "Verify all 10 local safety, quantization, and thermal bounds on CPU with zero network calls.",
+                rawGuidanceText = "Verify >=8/10 local GGUF magic/SHA-256, DH2 KV, airlock, and thermal axes via JNI (A4/A5 stay Unchecked until live weights load).",
                 axisBadge = "PRIVACY SHIELD",
                 pointsGainLabel = "+15 Privacy",
                 ctaTitle = "Verify 10 Axes"
@@ -1545,7 +1555,8 @@ data class QuestEvidenceReceipt(
     val verified: Boolean,
     val receiptId: String,
     val domainEvidenceKind: String,
-    val errorDetail: String? = null
+    val errorDetail: String? = null,
+    val receiptSummary: String? = null
 )
 
 /**
@@ -1570,9 +1581,11 @@ interface OnboardingRuntimeEvidenceSource {
     companion object {
         fun fromClient(
             client: SelfwareSubstrateClient?,
-            airGapHardLock: Boolean = true,
+            airGapHardLock: Boolean,
             ledgerMeasuredFromCore: Boolean = false,
-            modelDoctorReport: SovereignModelDoctorReport? = null
+            modelDoctorReport: SovereignModelDoctorReport? = null,
+            modelsDir: File? = client?.modelsDir,
+            uidTxBytesProvider: () -> Long = SovereignModelDoctorReport.defaultUidTxBytesProvider
         ): OnboardingRuntimeEvidenceSource? {
             if (client == null) return null
             return object : OnboardingRuntimeEvidenceSource {
@@ -1588,7 +1601,16 @@ interface OnboardingRuntimeEvidenceSource {
                     runCatching { client.listMicroApps() }.getOrDefault(emptyList())
                 override fun readPqIdentityReceipt(): JSONObject? =
                     runCatching { client.getOrCreatePqIdentity() }.getOrNull()
-                override fun readModelDoctorReport(): SovereignModelDoctorReport? = modelDoctorReport
+                override fun readModelDoctorReport(): SovereignModelDoctorReport? =
+                    modelDoctorReport ?: runCatching {
+                        SovereignModelDoctorReport.probeFromLiveJniRuntime(
+                            priorReport = SovereignModelDoctorReport.functionGemma270mV5_1,
+                            client = client,
+                            airGapHardLock = airGapHardLock,
+                            modelsDir = modelsDir,
+                            uidTxBytesProvider = uidTxBytesProvider
+                        )
+                    }.getOrNull()
                 override fun readUserPrefs(): JSONObject? =
                     runCatching { client.userPrefsJson("{\"action\":\"get\"}") }.getOrNull()
                 override fun readPeripheralAudit(): JSONObject? =
@@ -1746,25 +1768,49 @@ object QuestEvidenceEvaluator {
 
             UnlockQuestKind.VERIFY_TEN_AXIS_DOCTOR -> {
                 val report = source.readModelDoctorReport()
+                val summary = FirstBreathEvidenceEvaluator.modelDoctorVerificationReceiptSummary(report)
+                val totalAxes = ModelDoctorAxis.entries.size
                 val ok = report != null &&
+                    summary != null &&
                     report.hasLiveProbeReceipt &&
                     report.doctorRunCount > 0 &&
-                    report.passedAxisCount == ModelDoctorAxis.entries.size &&
-                    report.derivedBadge == SovereignModelTrustBadge.VERIFIED_FULL_AUTO
-                if (ok && report != null) {
+                    !report.hasQuarantineRisk &&
+                    report.failedAxisCount == 0 &&
+                    report.checkedAxisCount >= 8 &&
+                    report.passedAxisCount == report.checkedAxisCount
+                if (ok) {
+                    val uncheckedCodes = report.normalizedAxes
+                        .filter { it.status == ModelDoctorAxisStatus.UNCHECKED }
+                        .map { it.axis.axisNumberCode }
+                    val axisReceiptSuffix = if (uncheckedCodes.isEmpty() && report.passedAxisCount == totalAxes) {
+                        "passed=${totalAxes}_of_$totalAxes"
+                    } else {
+                        "passed=${report.passedAxisCount}_of_${totalAxes}_unchecked=${uncheckedCodes.joinToString("_")}"
+                    }
                     QuestEvidenceReceipt(
                         quest = kind,
                         verified = true,
-                        receiptId = "doctor_10_axis:${report.profileId}:run#${report.doctorRunCount}",
-                        domainEvidenceKind = "ten_axis_model_doctor_receipt"
+                        receiptId = "doctor_10_axis:${report.profileId}:run#${report.doctorRunCount}:$axisReceiptSuffix",
+                        domainEvidenceKind = "ten_axis_model_doctor_receipt",
+                        receiptSummary = summary
                     )
                 } else {
+                    val detail = when {
+                        report == null || !report.hasLiveProbeReceipt || report.doctorRunCount <= 0 ->
+                            "Live Model Doctor probe receipt not recorded"
+                        report.failedAxisCount > 0 || report.hasQuarantineRisk ->
+                            "Model Doctor recorded ${report.failedAxisCount} failed axis/quarantine blocker(s)"
+                        report.checkedAxisCount < 8 ->
+                            "Requires >= 8/10 verified Model Doctor axes (found ${report.checkedAxisCount}/10 checked)"
+                        else ->
+                            "Requires every checked Model Doctor axis to pass (${report.passedAxisCount}/${report.checkedAxisCount} passed)"
+                    }
                     QuestEvidenceReceipt(
                         quest = kind,
                         verified = false,
                         receiptId = "",
                         domainEvidenceKind = "ten_axis_model_doctor_receipt",
-                        errorDetail = "Live 10/10 Model Doctor VERIFIED_FULL_AUTO receipt not earned"
+                        errorDetail = detail
                     )
                 }
             }
@@ -1851,7 +1897,7 @@ object QuestEvidenceEvaluator {
                 val probe = source.readDeviceProbe()
                 val ledger = source.readPrivacyLedger()
                 val loadedVerifiedModel = ledger?.activeModels?.firstOrNull { it.sha256Verified && it.loaded }
-                val kvFourBit = ledger != null && !ledger.isFailClosedBlocked && ledger.kvPrecision in confirmedFourBitKv
+                val kvFourBit = ledger != null && !ledger.isTelemetrySchemaOrBridgeBlocked && ledger.kvPrecision in confirmedFourBitKv
                 if (probe?.ok == true && loadedVerifiedModel != null && kvFourBit) {
                     QuestEvidenceReceipt(
                         quest = kind,
@@ -1899,7 +1945,7 @@ object QuestEvidenceEvaluator {
                 val prefs = source.readUserPrefs()
                 val adapterCount = prefs?.optInt("verified_lora_adapters_count", 0) ?: 0
                 val ok = ledger?.vaultEncrypted == true &&
-                    !ledger.isFailClosedBlocked &&
+                    !ledger.isTelemetrySchemaOrBridgeBlocked &&
                     prefs?.optBoolean("ok", false) == true &&
                     prefs.optBoolean("lora_vault_encrypted", false) &&
                     adapterCount >= 2
@@ -2071,7 +2117,7 @@ fun SovereignSingularityJourneySheet(
     initialPreset: SovereignJourneyPreset = SovereignJourneyPreset.freshAwakenedGuest,
     availablePresets: List<SovereignJourneyPreset> = SovereignJourneyPreset.builtInPresets,
     client: SelfwareSubstrateClient? = null,
-    airGapHardLock: Boolean = true,
+    airGapHardLock: Boolean,
     ledgerMeasuredFromCore: Boolean = false,
     evidenceVerifier: ((FirstBreathOnboardingStep) -> FirstBreathStepEvidenceReceipt?)? = null,
     questEvidenceVerifier: ((UnlockQuestKind) -> Boolean)? = null,
@@ -2361,8 +2407,18 @@ fun SovereignSingularityJourneySheet(
                         milestones = activeMilestones,
                         onApplyQuest = { kind ->
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            val runtimeReceipt = if (kind == UnlockQuestKind.VERIFY_TEN_AXIS_DOCTOR) {
+                                val runtimeSource = OnboardingRuntimeEvidenceSource.fromClient(
+                                    client = client,
+                                    airGapHardLock = airGapHardLock,
+                                    ledgerMeasuredFromCore = ledgerMeasuredFromCore
+                                )
+                                QuestEvidenceEvaluator.evaluateQuestEvidence(kind, runtimeSource)
+                            } else {
+                                null
+                            }
                             if (verifyQuestReceipt(kind)) {
-                                lastQuestGateNotice = null
+                                lastQuestGateNotice = runtimeReceipt?.receiptSummary
                                 val nextBase = activeMilestones.applyingQuest(
                                     kind,
                                     receiptVerified = true
@@ -2375,7 +2431,8 @@ fun SovereignSingularityJourneySheet(
                                 onMilestonesChanged?.invoke(nextActive)
                             } else {
                                 lastQuestGateNotice =
-                                    "UNVERIFIED · Missing non-error domain receipt for ${kind.name}."
+                                    runtimeReceipt?.errorDetail?.let { "UNVERIFIED · $it." }
+                                        ?: "UNVERIFIED · Missing non-error domain receipt for ${kind.name}."
                             }
                         }
                     )

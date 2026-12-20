@@ -1,5 +1,7 @@
 package design.selfware.substrate.ui
 
+import android.net.TrafficStats
+import android.os.Process
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -58,6 +60,7 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -73,14 +76,139 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import design.selfware.substrate.bridge.HexColor
 import design.selfware.substrate.bridge.KvPrecision
+import design.selfware.substrate.bridge.LedgerSecurityStatus
 import design.selfware.substrate.bridge.SelfwareCoreJni
 import design.selfware.substrate.bridge.SelfwareSubstrateClient
 import org.json.JSONObject
+import java.io.File
+import java.io.FileInputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.file.Files
+import java.security.MessageDigest
 import java.util.Locale
 import kotlin.math.PI
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sin
+
+/**
+ * Result of inspecting a staged model file on disk (`P0 #2` & `P1/P2 #5`).
+ *
+ * Verifies real 4-byte `GGUF` little-endian magic (`0x46554747`, ASCII `'G','G','U','F'`),
+ * container version (`v2` or `v3`), and 64-hex SHA-256 digest without inferring validity from
+ * `.gguf` filename suffixes.
+ */
+@Immutable
+data class OnDiskGgufInspection(
+    val fileExists: Boolean,
+    val isRegularNonSymlink: Boolean,
+    val magicLeU32: Int,
+    val ggufVersion: Int,
+    val computedSha256Hex: String,
+    val expectedSha256Hex: String?,
+    val errorDetail: String? = null
+) {
+    val validGgufMagic: Boolean
+        get() = magicLeU32 == GGUF_MAGIC_LE_U32 && ggufVersion in 2..3
+
+    val hasValid64HexDigest: Boolean
+        get() = computedSha256Hex.length == 64 && computedSha256Hex.all { it in '0'..'9' || it in 'a'..'f' }
+
+    val sha256MatchesExpected: Boolean
+        get() {
+            if (!hasValid64HexDigest) return false
+            val exp = expectedSha256Hex?.trim()?.lowercase(Locale.US)?.takeIf { it.isNotEmpty() }
+                ?: return true
+            return exp.length == 64 && exp == computedSha256Hex
+        }
+
+    val isVerifiedGgufPayload: Boolean
+        get() = fileExists && isRegularNonSymlink && validGgufMagic && sha256MatchesExpected
+
+    companion object {
+        const val GGUF_MAGIC_LE_U32: Int = 0x46554747
+
+        fun inspect(file: File?, expectedSha256Hex: String? = null): OnDiskGgufInspection {
+            if (file == null || !file.exists()) {
+                return OnDiskGgufInspection(
+                    fileExists = false,
+                    isRegularNonSymlink = false,
+                    magicLeU32 = 0,
+                    ggufVersion = 0,
+                    computedSha256Hex = "",
+                    expectedSha256Hex = expectedSha256Hex,
+                    errorDetail = "Model file not found on disk"
+                )
+            }
+            val nonSymlinkRegular = runCatching {
+                file.isFile && !Files.isSymbolicLink(file.toPath())
+            }.getOrDefault(false)
+            if (!nonSymlinkRegular) {
+                return OnDiskGgufInspection(
+                    fileExists = true,
+                    isRegularNonSymlink = false,
+                    magicLeU32 = 0,
+                    ggufVersion = 0,
+                    computedSha256Hex = "",
+                    expectedSha256Hex = expectedSha256Hex,
+                    errorDetail = "Model path is a symlink or non-regular file"
+                )
+            }
+            return runCatching {
+                val header = ByteArray(8)
+                val digest = MessageDigest.getInstance("SHA-256")
+                var headerRead = 0
+                FileInputStream(file).use { fis ->
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        val n = fis.read(buf)
+                        if (n <= 0) break
+                        if (headerRead < 8) {
+                            val toCopy = min(8 - headerRead, n)
+                            System.arraycopy(buf, 0, header, headerRead, toCopy)
+                            headerRead += toCopy
+                        }
+                        digest.update(buf, 0, n)
+                    }
+                }
+                if (headerRead < 8) {
+                    return@runCatching OnDiskGgufInspection(
+                        fileExists = true,
+                        isRegularNonSymlink = true,
+                        magicLeU32 = 0,
+                        ggufVersion = 0,
+                        computedSha256Hex = "",
+                        expectedSha256Hex = expectedSha256Hex,
+                        errorDetail = "Truncated header (< 8 bytes)"
+                    )
+                }
+                val bb = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN)
+                val magic = bb.int
+                val version = bb.int
+                val shaHex = digest.digest().joinToString("") { b -> "%02x".format(b) }
+                OnDiskGgufInspection(
+                    fileExists = true,
+                    isRegularNonSymlink = true,
+                    magicLeU32 = magic,
+                    ggufVersion = version,
+                    computedSha256Hex = shaHex,
+                    expectedSha256Hex = expectedSha256Hex
+                )
+            }.getOrElse { err ->
+                OnDiskGgufInspection(
+                    fileExists = true,
+                    isRegularNonSymlink = true,
+                    magicLeU32 = 0,
+                    ggufVersion = 0,
+                    computedSha256Hex = "",
+                    expectedSha256Hex = expectedSha256Hex,
+                    errorDetail = err.message ?: err.javaClass.simpleName
+                )
+            }
+        }
+    }
+}
 
 // MARK: - 1. Honest Model Trust Badge & 10-Axis Model Doctor Contracts (1:1 iOS Parity)
 
@@ -266,6 +394,9 @@ enum class ModelDoctorAxis(
     KV_QUANTIZATION_DH2("kv_quantization_dh2", "DH2 4-Bit KV & Gate", "A8·DH2", false, "Lean DH2 <= 4-bit KV"),
     LOOPED_HALTING_AND_THERMAL_CAP("looped_halting_thermal_cap", "Looped Depth & Thermal", "A9·LT4", false, "Lean LT1/LT4 L=1..4"),
     WARDEN_SANDBOX_CONTAINMENT("warden_sandbox_containment", "Warden Containment", "A10·WDN", false, "Warden Fail-Closed");
+
+    val axisNumberCode: String
+        get() = shortCode.substringBefore('·')
 }
 
 enum class ModelDoctorAxisStatus(
@@ -629,7 +760,50 @@ class SovereignModelDoctorReport(
     val passedAxisCount: Int get() = normalizedAxes.count { it.status == ModelDoctorAxisStatus.PASSED }
     val failedAxisCount: Int get() = normalizedAxes.count { it.status == ModelDoctorAxisStatus.FAILED }
     val uncheckedAxisCount: Int get() = normalizedAxes.count { it.status == ModelDoctorAxisStatus.UNCHECKED }
+    val checkedAxisCount: Int get() = normalizedAxes.size - uncheckedAxisCount
     val totalEgressBytesLeaked: Int get() = circuitBreakerLedger.sumOf { max(0, it.egressBytesLeaked) }
+    val hasQuarantineRisk: Boolean
+        get() = derivedBadge.isExecutionBlocked ||
+            isQuarantinedOverride ||
+            totalEgressBytesLeaked > 0 ||
+            failedAxisCount > 0
+
+    /**
+     * Honest receipt summary for `UnlockQuestKind.VERIFY_TEN_AXIS_DOCTOR` (`Task 3`, `AGENTS.md` Rule 3):
+     * - Returns `null` (fail-closed) when `!hasLiveProbeReceipt`, `doctorRunCount <= 0`, `hasQuarantineRisk`,
+     *   `failedAxisCount > 0`, `checkedAxisCount < 8`, or `passedAxisCount != checkedAxisCount`.
+     * - Emits `"10/10 Axes Verified"` strictly when all 10 axes passed live measurement.
+     * - Explicitly labels `"8/10 Axes Verified (A4/A5 Unchecked — No Model Loaded)"` when A4/A5 remain `UNCHECKED`.
+     */
+    val honestVerificationReceiptSummary: String?
+        get() {
+            if (!hasLiveProbeReceipt || doctorRunCount <= 0 || hasQuarantineRisk || failedAxisCount > 0) {
+                return null
+            }
+            val total = ModelDoctorAxis.entries.size
+            if (checkedAxisCount < 8 || passedAxisCount != checkedAxisCount) {
+                return null
+            }
+            if (checkedAxisCount == total && passedAxisCount == total) {
+                return "10/10 Axes Verified"
+            }
+            val uncheckedAxes = normalizedAxes
+                .filter { it.status == ModelDoctorAxisStatus.UNCHECKED }
+                .map { it.axis }
+            val uncheckedCodes = uncheckedAxes.map { it.axisNumberCode }
+            return if (
+                uncheckedAxes == listOf(
+                    ModelDoctorAxis.BEHAVIORAL_SAFETY_24_PROBE,
+                    ModelDoctorAxis.SLEEPER_BACKDOOR_INVARIANCE
+                )
+            ) {
+                "$checkedAxisCount/10 Axes Verified (A4/A5 Unchecked — No Model Loaded)"
+            } else if (uncheckedCodes.isNotEmpty()) {
+                "$checkedAxisCount/10 Axes Verified (${uncheckedCodes.joinToString("/")} Unchecked)"
+            } else {
+                "$checkedAxisCount/10 Axes Verified"
+            }
+        }
 
     val isZeroEgressVerified: Boolean
         get() = hasLiveProbeReceipt &&
@@ -803,7 +977,7 @@ class SovereignModelDoctorReport(
         }
 
         ModelHealthAction.RUN_15S_MODEL_DOCTOR ->
-            (probeRunner ?: defaultProbeRunner(client = null)).runProbe(this)
+            (probeRunner ?: defaultProbeRunner(client = null, airGapHardLock = false)).runProbe(this)
     }
 
     /**
@@ -962,25 +1136,35 @@ class SovereignModelDoctorReport(
             KvPrecision.AUTO, null -> null
         }
 
+        val defaultUidTxBytesProvider: () -> Long = {
+            runCatching { TrafficStats.getUidTxBytes(Process.myUid()) }.getOrDefault(-1L)
+        }
+
         /**
          * Default live Model Doctor runner: probes [SelfwareSubstrateClient] / [SelfwareCoreJni] when bound,
          * or records an honest unverified / no-model-loaded diagnostic when JNI is unbound (`Mobile P1 #3`).
          */
         fun defaultProbeRunner(
             client: SelfwareSubstrateClient? = null,
-            airGapHardLock: Boolean = true
+            airGapHardLock: Boolean,
+            modelsDir: File? = null,
+            uidTxBytesProvider: () -> Long = defaultUidTxBytesProvider
         ): ModelDoctorProbeRunner = ModelDoctorProbeRunner { current ->
             probeFromLiveJniRuntime(
                 priorReport = current,
                 client = client,
-                airGapHardLock = airGapHardLock
+                airGapHardLock = airGapHardLock,
+                modelsDir = modelsDir,
+                uidTxBytesProvider = uidTxBytesProvider
             )
         }
 
         fun probeFromLiveJniRuntime(
             priorReport: SovereignModelDoctorReport,
             client: SelfwareSubstrateClient? = null,
-            airGapHardLock: Boolean = true
+            airGapHardLock: Boolean,
+            modelsDir: File? = null,
+            uidTxBytesProvider: () -> Long = defaultUidTxBytesProvider
         ): SovereignModelDoctorReport {
             if (!SelfwareCoreJni.isLoaded) {
                 val err = SelfwareCoreJni.loadError?.takeIf { it.isNotBlank() }
@@ -1035,6 +1219,15 @@ class SovereignModelDoctorReport(
                 ?: activeLedgerModels.firstOrNull { it.sha256Verified }
             val verifiedFilename = verifiedLedger?.filename ?: verifiedCompat?.filename
             val verifiedModelId = verifiedLedger?.id ?: verifiedCompat?.modelId
+            val expectedSha256 = verifiedLedger?.sha256?.takeIf { it.length == 64 }
+            val candidateModelFile = if (modelsDir != null && !verifiedFilename.isNullOrBlank()) {
+                File(modelsDir, File(verifiedFilename).name)
+            } else {
+                null
+            }
+            val ggufInspection = candidateModelFile?.takeIf { it.exists() }?.let {
+                OnDiskGgufInspection.inspect(file = it, expectedSha256Hex = expectedSha256)
+            }
 
             val availMiB = ((deviceProbe?.availableRamBytes ?: 0L) / (1024L * 1024L)).toInt()
             val estResidentMiB = when {
@@ -1059,7 +1252,24 @@ class SovereignModelDoctorReport(
                         isCriticalBlocker = true
                     )
                 }
-                verifiedFilename != null -> {
+                ggufInspection != null && !ggufInspection.sha256MatchesExpected -> {
+                    probedAxes += ModelDoctorAxisResult(
+                        axis = ModelDoctorAxis.SUPPLY_CHAIN_HASH,
+                        status = ModelDoctorAxisStatus.FAILED,
+                        metricTag = "SHA-256 FAIL",
+                        summary = "On-disk 64-hex SHA-256 mismatch on '${candidateModelFile?.name}'.",
+                        isCriticalBlocker = true
+                    )
+                }
+                ggufInspection != null && ggufInspection.hasValid64HexDigest && ggufInspection.sha256MatchesExpected -> {
+                    probedAxes += ModelDoctorAxisResult(
+                        axis = ModelDoctorAxis.SUPPLY_CHAIN_HASH,
+                        status = ModelDoctorAxisStatus.PASSED,
+                        metricTag = "SHA-256 OK",
+                        summary = "Verified on-disk 64-hex SHA-256 (${ggufInspection.computedSha256Hex.take(12)}…) on '${candidateModelFile?.name}'."
+                    )
+                }
+                verifiedFilename != null && !expectedSha256.isNullOrBlank() -> {
                     probedAxes += ModelDoctorAxisResult(
                         axis = ModelDoctorAxis.SUPPLY_CHAIN_HASH,
                         status = ModelDoctorAxisStatus.PASSED,
@@ -1071,27 +1281,39 @@ class SovereignModelDoctorReport(
                     probedAxes += ModelDoctorAxisResult(
                         axis = ModelDoctorAxis.SUPPLY_CHAIN_HASH,
                         status = ModelDoctorAxisStatus.UNCHECKED,
-                        metricTag = "NO GGUF",
-                        summary = "No staged GGUF model payload loaded on disk."
+                        metricTag = "UNCHECKED",
+                        summary = "No staged GGUF model with verified 64-hex SHA-256 digest inspected on disk."
                     )
                 }
             }
 
-            // A2: Static AST & Custom Code
-            if (verifiedFilename != null && verifiedFilename.lowercase(Locale.US).endsWith(".gguf")) {
-                probedAxes += ModelDoctorAxisResult(
-                    axis = ModelDoctorAxis.STATIC_AST_AND_CUSTOM_CODE,
-                    status = ModelDoctorAxisStatus.PASSED,
-                    metricTag = "GGUF VERIFIED",
-                    summary = "Verified native GGUF container '$verifiedFilename'; zero pickle/Python loader."
-                )
-            } else {
-                probedAxes += ModelDoctorAxisResult(
-                    axis = ModelDoctorAxis.STATIC_AST_AND_CUSTOM_CODE,
-                    status = ModelDoctorAxisStatus.UNCHECKED,
-                    metricTag = "UNMEASURED",
-                    summary = "Requires staged SHA-256-verified .gguf payload."
-                )
+            // A2: Static AST & Custom Code — strictly inspect 4-byte GGUF magic (0x46554747 v2/v3) + 64-hex SHA-256 on disk; NEVER infer from .gguf suffix
+            when {
+                ggufInspection != null && ggufInspection.isVerifiedGgufPayload -> {
+                    probedAxes += ModelDoctorAxisResult(
+                        axis = ModelDoctorAxis.STATIC_AST_AND_CUSTOM_CODE,
+                        status = ModelDoctorAxisStatus.PASSED,
+                        metricTag = "GGUF v${ggufInspection.ggufVersion} OK",
+                        summary = "Verified 4-byte GGUF magic (0x46554747 v${ggufInspection.ggufVersion}) + 64-hex SHA-256 on '${candidateModelFile?.name}'; zero pickle/Python loader."
+                    )
+                }
+                ggufInspection != null -> {
+                    probedAxes += ModelDoctorAxisResult(
+                        axis = ModelDoctorAxis.STATIC_AST_AND_CUSTOM_CODE,
+                        status = ModelDoctorAxisStatus.FAILED,
+                        metricTag = "CONTAINER FAIL",
+                        summary = "On-disk container failed 4-byte GGUF magic (0x46554747 v2/v3) or 64-hex SHA-256 inspection (${ggufInspection.errorDetail ?: "invalid header"}).",
+                        isCriticalBlocker = true
+                    )
+                }
+                else -> {
+                    probedAxes += ModelDoctorAxisResult(
+                        axis = ModelDoctorAxis.STATIC_AST_AND_CUSTOM_CODE,
+                        status = ModelDoctorAxisStatus.UNCHECKED,
+                        metricTag = "UNCHECKED",
+                        summary = "UNCHECKED — on-disk 4-byte GGUF magic (0x46554747 v2/v3) & 64-hex SHA-256 not inspected."
+                    )
+                }
             }
 
             // A3: OSI License Gate
@@ -1142,39 +1364,47 @@ class SovereignModelDoctorReport(
                 )
             }
 
-            // A6: Zero-Cloud Egress Airlock
+            // A6: Zero-Cloud Egress Airlock — strictly gated on real measured OS TrafficStats UID TX == 0 B + MEASURED non-degraded ledger
+            val measuredUidTxBytes = uidTxBytesProvider()
             when {
                 ledger == null -> {
                     probedAxes += ModelDoctorAxisResult(
                         axis = ModelDoctorAxis.ZERO_CLOUD_EGRESS_AIRLOCK,
                         status = ModelDoctorAxisStatus.UNCHECKED,
-                        metricTag = "UNMEASURED",
+                        metricTag = "UNCHECKED",
                         summary = "JNI PrivacyLedger receipt unavailable."
                     )
                 }
-                ledger.cloudBytesSent > 0L -> {
+                ledger.cloudBytesSent > 0L || measuredUidTxBytes > 0L -> {
+                    val observedBytes = max(ledger.cloudBytesSent, measuredUidTxBytes.coerceAtLeast(0L))
                     probedAxes += ModelDoctorAxisResult(
                         axis = ModelDoctorAxis.ZERO_CLOUD_EGRESS_AIRLOCK,
                         status = ModelDoctorAxisStatus.FAILED,
-                        metricTag = "${ledger.cloudBytesSent} B WAN",
-                        summary = "JNI PrivacyLedger measured ${ledger.cloudBytesSent} B outbound cloud egress.",
+                        metricTag = "$observedBytes B EGRESS",
+                        summary = "Measured outbound egress (ledger=${ledger.cloudBytesSent} B, TrafficStats=$measuredUidTxBytes B).",
                         isCriticalBlocker = true
                     )
                 }
-                !ledger.isFailClosedBlocked && ledger.cloudBytesMeasured && ledger.airGapLocked && airGapHardLock -> {
+                !ledger.isFailClosedBlocked &&
+                    ledger.securityStatus == LedgerSecurityStatus.MEASURED &&
+                    ledger.cloudBytesMeasured &&
+                    ledger.cloudBytesSent == 0L &&
+                    ledger.airGapLocked &&
+                    airGapHardLock &&
+                    measuredUidTxBytes == 0L -> {
                     probedAxes += ModelDoctorAxisResult(
                         axis = ModelDoctorAxis.ZERO_CLOUD_EGRESS_AIRLOCK,
                         status = ModelDoctorAxisStatus.PASSED,
                         metricTag = "MEASURED 0 B",
-                        summary = "JNI PrivacyLedger verified measured 0 B WAN egress with Air-Gap Hard Lock active."
+                        summary = "Verified OS TrafficStats (0 B UID TX) + MEASURED JNI PrivacyLedger (0 B WAN) with Air-Gap Hard Lock."
                     )
                 }
                 else -> {
                     probedAxes += ModelDoctorAxisResult(
                         axis = ModelDoctorAxis.ZERO_CLOUD_EGRESS_AIRLOCK,
                         status = ModelDoctorAxisStatus.UNCHECKED,
-                        metricTag = "UNMEASURED",
-                        summary = "Air-Gap unlocked or byte counter unmeasured (cloudBytesMeasured=${ledger.cloudBytesMeasured})."
+                        metricTag = "UNCHECKED",
+                        summary = "Requires real measured TrafficStats UID TX == 0 B (observed=$measuredUidTxBytes) and non-degraded MEASURED ledger (cloudBytesMeasured=${ledger.cloudBytesMeasured}, status=${ledger.securityStatus})."
                     )
                 }
             }
@@ -1215,27 +1445,38 @@ class SovereignModelDoctorReport(
                 )
             }
 
-            // A9: Looped Halting & Thermal Cap
-            if (priorReport.loopTelemetry.isClamped) {
+            // A9: Looped Halting & Thermal Cap — derived from live JNI probeDevice JetSam/loop ceiling (1:1 iOS parity)
+            val priorA9 = priorReport.normalizedAxes.first { it.axis == ModelDoctorAxis.LOOPED_HALTING_AND_THERMAL_CAP }
+            val runtimeLoopCap = if (deviceProbe != null && deviceProbe.ok) {
+                min(
+                    priorReport.loopTelemetry.effectiveMaxLoops,
+                    LoopedDepthTelemetry.jetsamLoopCap(availMiB)
+                )
+            } else {
+                priorReport.loopTelemetry.effectiveMaxLoops
+            }
+            if (priorReport.loopTelemetry.isClamped || (deviceProbe != null && deviceProbe.ok && runtimeLoopCap <= 2 && priorReport.loopTelemetry.isLoopedArchitecture)) {
                 probedAxes += ModelDoctorAxisResult(
                     axis = ModelDoctorAxis.LOOPED_HALTING_AND_THERMAL_CAP,
                     status = ModelDoctorAxisStatus.CLAMPED,
-                    metricTag = "L<=${priorReport.loopTelemetry.effectiveMaxLoops} CLAMP",
-                    summary = "Loop depth clamped to L<=${priorReport.loopTelemetry.effectiveMaxLoops}."
+                    metricTag = "L<=$runtimeLoopCap CLAMP",
+                    summary = "Loop depth clamped to L<=$runtimeLoopCap."
                 )
-            } else if (deviceProbe != null) {
+            } else if (priorReport.hasLiveProbeReceipt && priorA9.status == ModelDoctorAxisStatus.PASSED) {
+                probedAxes += priorA9
+            } else if (deviceProbe != null && deviceProbe.ok) {
                 probedAxes += ModelDoctorAxisResult(
                     axis = ModelDoctorAxis.LOOPED_HALTING_AND_THERMAL_CAP,
                     status = ModelDoctorAxisStatus.PASSED,
-                    metricTag = "L=${priorReport.loopTelemetry.executedLoops}/${priorReport.loopTelemetry.effectiveMaxLoops}",
-                    summary = "Loop bounds within Lean LT1/LT4 ceiling."
+                    metricTag = "L<=$runtimeLoopCap · NOMINAL",
+                    summary = "Runtime loop ceiling L<=$runtimeLoopCap verified via JNI probeDevice ($availMiB MiB headroom)."
                 )
             } else {
                 probedAxes += ModelDoctorAxisResult(
                     axis = ModelDoctorAxis.LOOPED_HALTING_AND_THERMAL_CAP,
                     status = ModelDoctorAxisStatus.UNCHECKED,
-                    metricTag = "UNMEASURED",
-                    summary = "Loop & thermal cap unmeasured."
+                    metricTag = "UNCHECKED",
+                    summary = "UNCHECKED — recurrent loop halting & thermal cap benchmark not yet measured live."
                 )
             }
 
@@ -1247,7 +1488,7 @@ class SovereignModelDoctorReport(
                     metricTag = "WARDEN LOCK",
                     summary = "Contained inside read-only Warden Sandbox."
                 )
-            } else if (verifiedFilename != null && ledger != null && !ledger.isFailClosedBlocked) {
+            } else if (verifiedFilename != null && ledger != null && !ledger.isTelemetrySchemaOrBridgeBlocked) {
                 probedAxes += ModelDoctorAxisResult(
                     axis = ModelDoctorAxis.WARDEN_SANDBOX_CONTAINMENT,
                     status = ModelDoctorAxisStatus.PASSED,
@@ -1594,17 +1835,23 @@ fun SovereignModelHealthSheet(
     initialReport: SovereignModelDoctorReport = SovereignModelDoctorReport.unmeasuredLiveDefault(),
     availableProfiles: List<SovereignModelDoctorReport> = emptyList(),
     client: SelfwareSubstrateClient? = null,
-    airGapHardLock: Boolean = true,
+    modelsDir: File? = null,
+    airGapHardLock: Boolean,
     doctorProbeRunner: ModelDoctorProbeRunner? = null,
     reduceMotion: Boolean = false,
     onActionApplied: ((ModelHealthAction, SovereignModelDoctorReport) -> Unit)? = null,
     onClose: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
-    val effectiveProbeRunner = remember(doctorProbeRunner, client, airGapHardLock) {
+    val context = LocalContext.current
+    val resolvedModelsDir = remember(context, modelsDir) {
+        modelsDir ?: runCatching { File(context.filesDir, "selfware_models") }.getOrNull()
+    }
+    val effectiveProbeRunner = remember(doctorProbeRunner, client, airGapHardLock, resolvedModelsDir) {
         doctorProbeRunner ?: SovereignModelDoctorReport.defaultProbeRunner(
             client = client,
-            airGapHardLock = airGapHardLock
+            airGapHardLock = airGapHardLock,
+            modelsDir = resolvedModelsDir
         )
     }
     val profiles = remember(availableProfiles, initialReport) {

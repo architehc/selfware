@@ -455,6 +455,208 @@ class Wave18HardenedControlPlaneRunnerTests(unittest.TestCase):
                                 f"Python <3.12 forbidden backslash inside f-string expression in {fp.name}:{tok.start[0]}",
                             )
 
+    def test_06_emit_receipt_json_dry_run_honesty_and_stdout_stderr_separation(self) -> None:
+        import contextlib
+        import subprocess
+
+        with tempfile.TemporaryDirectory(prefix="sw_w18_cli_dry_") as td:
+            out_dir = pathlib.Path(td) / "out_dry"
+            cmd = [
+                sys.executable,
+                str(SCRIPT_DIR / "run_browserstack_wave18_hardened_control_plane.py"),
+                "--dry-run",
+                "--emit-receipt-json",
+                "--device-action",
+                "deploy",
+                "--output-dir",
+                str(out_dir),
+            ]
+            proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            self.assertEqual(proc.returncode, 0, f"stderr={proc.stderr}")
+            receipt = json.loads(proc.stdout.strip())
+            self.assertEqual(receipt["schema_version"], wave18.RECEIPT_SCHEMA_VERSION)
+            self.assertEqual(receipt["tool_name"], "device_deploy")
+            self.assertEqual(receipt["verification_plane"], "local_fixture_dry_run")
+            self.assertEqual(receipt["trust_state"], "dry_run_plan_only")
+            self.assertFalse(receipt["passed"], "AGENTS.md Rule 3: dry_run_plan_only must NEVER pass")
+            self.assertEqual(receipt["cloud_egress_bytes"], 0)
+            self.assertTrue(receipt["run_id"].startswith("run_"))
+            summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(summary["verification_plane"], "local_fixture_dry_run")
+            self.assertEqual(summary["cloud_egress_bytes"], 0)
+
+    def test_07_emit_receipt_json_audit_dir_passes_and_routes_logs_to_stderr(self) -> None:
+        import subprocess
+
+        with tempfile.TemporaryDirectory(prefix="sw_w18_cli_audit_") as td:
+            root = pathlib.Path(td)
+            audit_in = root / "audit_in"
+            out_dir = root / "out_audit"
+            for slot in wave18.WAVE18_SLOTS:
+                _populate_audit_device_dir(audit_in / slot.slot_id, slot=slot)
+
+            cmd = [
+                sys.executable,
+                str(SCRIPT_DIR / "run_browserstack_wave18_hardened_control_plane.py"),
+                "--audit-dir",
+                str(audit_in),
+                "--output-dir",
+                str(out_dir),
+                "--emit-receipt-json",
+                "--device-action",
+                "visual_diff",
+            ]
+            proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            self.assertEqual(proc.returncode, 0, f"stderr={proc.stderr} stdout={proc.stdout}")
+            self.assertIn("[audit]", proc.stderr)
+            lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
+            self.assertEqual(len(lines), 1, f"Expected strictly one JSON line on stdout: {proc.stdout}")
+            receipt = json.loads(lines[0])
+            self.assertEqual(receipt["tool_name"], "device_visual_diff")
+            self.assertEqual(receipt["verification_plane"], "local_fixture_dry_run")
+            self.assertEqual(receipt["trust_state"], "local_audit_verified")
+            self.assertTrue(receipt["passed"])
+            self.assertEqual(receipt["cloud_egress_bytes"], 0)
+            self.assertTrue(receipt["artifact_hashes"])
+            self.assertTrue(receipt["log_digests"])
+
+    def test_08_live_without_opt_in_cloud_fails_closed_exit_2(self) -> None:
+        import subprocess
+
+        with tempfile.TemporaryDirectory(prefix="sw_w18_optin_") as td:
+            out_dir = pathlib.Path(td) / "out"
+            for flag in ("--live", "--execute-android", "--execute-ios", "--execute-all"):
+                cmd = [
+                    sys.executable,
+                    str(SCRIPT_DIR / "run_browserstack_wave18_hardened_control_plane.py"),
+                    flag,
+                    "--emit-receipt-json",
+                    "--output-dir",
+                    str(out_dir),
+                ]
+                proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+                self.assertEqual(proc.returncode, 2, f"flag={flag} stdout={proc.stdout} stderr={proc.stderr}")
+                payload = json.loads(proc.stdout.strip())
+                self.assertEqual(payload["error"], "browserstack_opt_in_required")
+                self.assertFalse(payload["ok"])
+                self.assertFalse(payload["passed"])
+                self.assertEqual(payload["cloud_egress_bytes"], 0)
+
+    def test_09_secret_scrubbing_across_receipts_summaries_and_reports(self) -> None:
+        import subprocess
+
+        secrets = [
+            "sk-proj-abc1234567890SECRET",
+            "ghp_1234567890abcdefSECRET",
+            "AKIAIOSFODNN7EXAMPLE",
+            "swpq1qdeadbeefcafebabe1234",
+            "Bearer topsecrettoken987654",
+            "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEAtest\n-----END RSA PRIVATE KEY-----",
+        ]
+        with tempfile.TemporaryDirectory(prefix="sw_w18_scrub_") as td:
+            root = pathlib.Path(td)
+            audit_in = root / "audit_in"
+            out_dir = root / "out"
+            slot = wave18.WAVE18_SLOTS[0]
+            _populate_audit_device_dir(
+                audit_in / slot.slot_id,
+                slot=slot,
+                assertion_overrides={"secret_leak_check": " ".join(secrets)},
+            )
+            log_path = audit_in / slot.slot_id / "device.log"
+            orig_log = log_path.read_text(encoding="utf-8")
+            # Inject raw secrets inside a receipt violation so they flow into parsed_receipt, summary, report, and stdout JSON
+            marker_pos = orig_log.index(wave18.RECEIPT_MARKER) + len(wave18.RECEIPT_MARKER)
+            rec_obj = json.loads(orig_log[marker_pos:])
+            rec_obj["violations"] = [f"leaked:{s}" for s in secrets]
+            log_path.write_text(
+                f"{wave18.RECEIPT_MARKER}{json.dumps(rec_obj)}\n",
+                encoding="utf-8",
+            )
+
+            cmd = [
+                sys.executable,
+                str(SCRIPT_DIR / "run_browserstack_wave18_hardened_control_plane.py"),
+                "--audit-dir",
+                str(audit_in),
+                "--output-dir",
+                str(out_dir),
+                "--emit-receipt-json",
+                "--device-action",
+                "logs",
+            ]
+            proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            self.assertEqual(proc.returncode, 1)
+            stdout_text = proc.stdout
+            summary_text = (out_dir / "summary.json").read_text(encoding="utf-8")
+            report_text = (out_dir / "report.md").read_text(encoding="utf-8")
+            for haystack_name, haystack in (
+                ("stdout_receipt", stdout_text),
+                ("summary.json", summary_text),
+                ("report.md", report_text),
+            ):
+                for secret in secrets:
+                    needle = secret.splitlines()[0]
+                    self.assertNotIn(
+                        needle,
+                        haystack,
+                        f"Secret {needle!r} leaked in {haystack_name}",
+                    )
+            # Also verify direct sanitize_wave18_text helper on all required shapes
+            for secret in secrets:
+                scrubbed = wave18.sanitize_wave18_text(f"payload={secret}")
+                self.assertNotIn(secret.splitlines()[0], scrubbed)
+            # Prefixed path/filename shapes & non-secret hyphenated words
+            prefixed = (
+                "/tmp/audit_AKIAIOSFODNN7EXAMPLE/out-sk-proj-ArgLeak1234567890/"
+                "log_gho_OauthLeak1234567890.txt task-1234567890 disk-1234567890"
+            )
+            scrubbed_prefixed = wave18.sanitize_wave18_text(prefixed)
+            self.assertNotIn("AKIAIOSFODNN7EXAMPLE", scrubbed_prefixed)
+            self.assertNotIn("sk-proj-ArgLeak1234567890", scrubbed_prefixed)
+            self.assertNotIn("gho_OauthLeak1234567890", scrubbed_prefixed)
+            self.assertIn("task-1234567890", scrubbed_prefixed)
+            self.assertIn("disk-1234567890", scrubbed_prefixed)
+
+    def test_10_corrupted_and_zero_byte_audit_png_fails_closed_cleanly(self) -> None:
+        import subprocess
+
+        with tempfile.TemporaryDirectory(prefix="sw_w18_corrupt_") as td:
+            root = pathlib.Path(td)
+            audit_in = root / "audit_corrupt"
+            out_dir = root / "out_corrupt"
+            slot = wave18.WAVE18_SLOTS[0]
+            _populate_audit_device_dir(audit_in / slot.slot_id, slot=slot)
+            (audit_in / slot.slot_id / "screenshots" / f"{wave18.EXPECTED_WAVE18_MILESTONES[0]}.png").write_bytes(
+                b"\x89PNG\r\n\x1a\nCORRUPT"
+            )
+            (audit_in / slot.slot_id / "screenshots" / f"{wave18.EXPECTED_WAVE18_MILESTONES[1]}.png").write_bytes(
+                b""
+            )
+
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT_DIR / "run_browserstack_wave18_hardened_control_plane.py"),
+                    "--audit-dir",
+                    str(audit_in),
+                    "--output-dir",
+                    str(out_dir),
+                    "--emit-receipt-json",
+                    "--device-action",
+                    "visual_diff",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 1)
+            self.assertNotIn("Traceback (most recent call last)", proc.stderr)
+            receipt = json.loads(proc.stdout.strip())
+            self.assertEqual(receipt["trust_state"], "fail_closed")
+            self.assertFalse(receipt["passed"])
+            self.assertTrue(any("corrupt_png_frame" in v for v in receipt["violations"]))
+
 
 if __name__ == "__main__":
     unittest.main()

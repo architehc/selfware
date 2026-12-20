@@ -50,6 +50,8 @@ pub const DEFAULT_TOTP_SKEW_STEPS: u64 = 1;
 /// Maximum permitted timestamp clock skew on signed mesh requests (`±90` seconds).
 pub const MAX_MESH_CLOCK_SKEW_MS: u64 = 90_000;
 
+const _: () = assert!(MAX_MESH_CLOCK_SKEW_MS >= 2 * DEFAULT_TOTP_STEP_SECS * 1000);
+
 /// Maximum HTTP request body size accepted on `/api/mesh/*` routes (8 MiB).
 pub const MAX_MESH_BODY_BYTES: usize = 8 * 1024 * 1024;
 
@@ -181,6 +183,79 @@ const MESH_IDENTITY_SCHEMA_VERSION: u32 = 1;
 const MESH_IDENTITY_FILENAME: &str = "mesh_hub_identity.json";
 const MESH_IDENTITY_LOCK_FILENAME: &str = ".mesh_hub_identity.lock";
 const MAX_MESH_IDENTITY_FILE_BYTES: u64 = 16 * 1024;
+
+/// Schema version of `<project_root>/.selfware/mesh_lan_tls_identity.json`.
+pub const MESH_LAN_TLS_IDENTITY_SCHEMA_VERSION: u32 = 1;
+
+/// Filename of the persisted pinned LAN TLS leaf certificate & P-256 private key under `<project_root>/.selfware/`.
+pub const MESH_LAN_TLS_IDENTITY_FILENAME: &str = "mesh_lan_tls_identity.json";
+const MESH_LAN_TLS_LOCK_FILENAME: &str = ".mesh_lan_tls_identity.lock";
+const MAX_MESH_LAN_TLS_FILE_BYTES: u64 = 64 * 1024;
+const MIN_LAN_TLS_RENEWAL_REMAINING_SECS: i64 = 7 * 86_400;
+const LAN_TLS_VALIDITY_SECS: i64 = 365 * 86_400;
+
+fn default_mesh_lan_tls_identity_schema_version() -> u32 {
+    MESH_LAN_TLS_IDENTITY_SCHEMA_VERSION
+}
+
+/// Pinned self-signed NIST P-256 TLS leaf identity for sovereign LAN / USB HTTPS mesh transport (`MC1`).
+#[derive(Clone)]
+pub struct PinnedLanTlsIdentity {
+    /// Subject Common Name (`selfware-mesh-lan`).
+    pub common_name: String,
+    /// SubjectAlternativeName IP addresses embedded in the leaf certificate.
+    pub san_ips: Vec<IpAddr>,
+    /// DER-encoded X.509v3 leaf certificate.
+    pub cert_der: Vec<u8>,
+    /// PKCS#8 DER-encoded NIST P-256 private key (zeroized on drop).
+    pub pkcs8_key_der: Zeroizing<Vec<u8>>,
+    /// Lowercase 64-char hex `SHA-256(cert_der)` QR/CLI fingerprint pin (`tls_fp`).
+    pub cert_sha256_hex: String,
+    /// Lowercase 64-char hex `SHA-256(SubjectPublicKeyInfo DER)` pin.
+    pub spki_sha256_hex: String,
+    /// Certificate validity start timestamp in Unix seconds.
+    pub not_before_secs: i64,
+    /// Certificate validity end timestamp in Unix seconds.
+    pub not_after_secs: i64,
+    /// Identity generation timestamp in Unix milliseconds.
+    pub created_at_ms: u64,
+}
+
+impl fmt::Debug for PinnedLanTlsIdentity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PinnedLanTlsIdentity")
+            .field("common_name", &self.common_name)
+            .field("san_ips", &self.san_ips)
+            .field("cert_sha256_hex", &self.cert_sha256_hex)
+            .field("spki_sha256_hex", &self.spki_sha256_hex)
+            .field("not_before_secs", &self.not_before_secs)
+            .field("not_after_secs", &self.not_after_secs)
+            .field("pkcs8_key_der", &"<redacted-zeroizing>")
+            .finish()
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct PersistedLanTlsIdentityWire {
+    #[serde(default = "default_mesh_lan_tls_identity_schema_version")]
+    schema_version: u32,
+    common_name: String,
+    #[serde(default)]
+    san_ips: Vec<String>,
+    cert_der_hex: String,
+    pkcs8_key_der_hex: String,
+    cert_sha256_hex: String,
+    spki_sha256_hex: String,
+    not_before_secs: i64,
+    not_after_secs: i64,
+    created_at_ms: u64,
+}
+
+impl Drop for PersistedLanTlsIdentityWire {
+    fn drop(&mut self) {
+        self.pkcs8_key_der_hex.zeroize();
+    }
+}
 
 /// Schema version of `<project_root>/.selfware/mesh_trusted_roots.json`.
 pub const MESH_TRUSTED_ROOTS_SCHEMA_VERSION: u32 = 1;
@@ -527,6 +602,43 @@ pub fn verify_totp_window(
         }
     }
     matched
+}
+
+/// Build the canonical transcript signed by the desktop hub in `GET /api/mesh/health` responses.
+pub fn build_mesh_health_transcript(
+    hub_id: &str,
+    tls_pinned: bool,
+    tls_cert_sha256_hex: Option<&str>,
+    timestamp_ms: u64,
+) -> String {
+    let fp = tls_cert_sha256_hex
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    format!("selfware-mesh-health:v1:{hub_id}:{tls_pinned}:{fp}:{timestamp_ms}")
+}
+
+/// Extract IP literal SubjectAlternativeName candidates from a mesh endpoint URL or host string.
+pub fn parse_endpoint_san_ips(endpoint: &str) -> Vec<IpAddr> {
+    let trimmed = endpoint.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let candidate = if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("https://{trimmed}")
+    };
+    let Ok(parsed) = url::Url::parse(&candidate) else {
+        return Vec::new();
+    };
+    let Some(host) = parsed.host_str() else {
+        return Vec::new();
+    };
+    let unbracketed = host.trim_matches(|c| c == '[' || c == ']');
+    match unbracketed.parse::<IpAddr>() {
+        Ok(ip) if !ip.is_unspecified() => vec![ip],
+        _ => Vec::new(),
+    }
 }
 
 /// Build the canonical transcript signed and MACed during `POST /api/mesh/pair`.
@@ -2151,7 +2263,10 @@ const OID_SHA256_WITH_RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0
 const OID_SHA384_WITH_RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0c];
 
 const OID_X509_KEY_USAGE: &[u8] = &[0x55, 0x1d, 0x0f];
+const OID_X509_SUBJECT_ALT_NAME: &[u8] = &[0x55, 0x1d, 0x11];
 const OID_X509_BASIC_CONSTRAINTS: &[u8] = &[0x55, 0x1d, 0x13];
+const OID_X509_EXT_KEY_USAGE: &[u8] = &[0x55, 0x1d, 0x25];
+const OID_KP_SERVER_AUTH: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01];
 
 /// Compute the 48-byte `SHA-384` digest of `data`.
 pub fn sha384_bytes(data: &[u8]) -> [u8; 48] {
@@ -4982,6 +5097,10 @@ pub struct MeshBootstrap {
     pub fingerprint_hex: String,
     /// RFC 6238 TOTP step size in seconds (`30`).
     pub totp_step_secs: u64,
+    /// Optional lowercase 64-character hex `SHA-256` fingerprint of the pinned LAN TLS leaf cert.
+    pub tls_cert_sha256_hex: Option<String>,
+    /// Optional lowercase 64-character hex `SHA-256` fingerprint of the pinned LAN TLS leaf SPKI.
+    pub tls_spki_sha256_hex: Option<String>,
     shared_secret: Zeroizing<[u8; 32]>,
 }
 
@@ -4994,6 +5113,8 @@ impl fmt::Debug for MeshBootstrap {
             .field("desktop_public_key_hex", &self.desktop_public_key_hex)
             .field("fingerprint_hex", &self.fingerprint_hex)
             .field("totp_step_secs", &self.totp_step_secs)
+            .field("tls_cert_sha256_hex", &self.tls_cert_sha256_hex)
+            .field("tls_spki_sha256_hex", &self.tls_spki_sha256_hex)
             .field("shared_secret", &"<redacted-zeroizing-32B>")
             .finish()
     }
@@ -5005,14 +5126,19 @@ impl MeshBootstrap {
         &self.shared_secret
     }
 
-    /// Format the `selfware://mesh/pair?v=1&ep=...&pk=...&sec=...&fp=...` QR pairing URI.
+    /// Format the `selfware://mesh/pair?v=1&ep=...&pk=...&sec=...&fp=...[&tls_fp=...]` QR pairing URI.
     pub fn pairing_uri(&self) -> Zeroizing<String> {
         let ep_enc = percent_encode_query_component(self.endpoint.trim_end_matches('/'));
         let sec_hex = Zeroizing::new(hex::encode(*self.shared_secret));
-        Zeroizing::new(format!(
+        let mut uri = format!(
             "{MESH_PAIRING_URI_PREFIX}v={}&ep={ep_enc}&pk={}&sec={}&fp={}",
             self.version, self.desktop_public_key_hex, &*sec_hex, self.fingerprint_hex
-        ))
+        );
+        if let Some(ref tls_fp) = self.tls_cert_sha256_hex {
+            uri.push_str("&tls_fp=");
+            uri.push_str(tls_fp);
+        }
+        Zeroizing::new(uri)
     }
 
     /// Compute the current 6-digit `TOTP-SHA256` pairing code at `unix_ms`.
@@ -6245,9 +6371,11 @@ pub enum ShellDirectorySnapshotMode {
     /// recursing into unrelated caches like `.git/objects` or `target/`.
     ShallowParentEntries,
     /// Whole-workspace / closure recursive working-tree snapshot (`65,536` entry ceiling): skips
-    /// `.selfware`, `target/`, `.git/objects`, and `.git/logs`, hashes `.git/HEAD` + `.git/index`
-    /// and working-tree regular files via `openat(O_NOFOLLOW)`, and records non-followed symlink
-    /// `readlinkat` target digests so untouched workspace symlinks succeed while retargeting fails TOCTOU.
+    /// `.selfware`, generated dependency/build directories (`target`, `node_modules`, `.venv`,
+    /// `build`, `dist`), and `.git` internals (`objects`, `logs`, `lfs`, `modules`, `worktrees`),
+    /// hashes `.git/HEAD` + `.git/index` and working-tree regular files via `openat(O_NOFOLLOW)`,
+    /// and records non-followed symlink `readlinkat` target digests so untouched workspace symlinks
+    /// succeed while retargeting or directory-to-symlink swaps fail TOCTOU.
     WorkspaceClosure,
 }
 
@@ -6322,7 +6450,10 @@ impl SnapshotTreePolicy {
         if self.mode != ShellDirectorySnapshotMode::WorkspaceClosure {
             return false;
         }
-        if depth == 0 && child_name == "target" {
+        if matches!(
+            child_name,
+            "target" | "node_modules" | ".venv" | "build" | "dist"
+        ) {
             return true;
         }
         if depth == 1
@@ -10207,6 +10338,8 @@ fn parse_sed_invocation_strict(
     let mut after_ddash = false;
     let mut saw_explicit_script = false;
     let mut saw_in_place = false;
+    let mut saw_bare_in_place = false;
+    let mut saw_detached_empty_in_place = false;
     let mut backup_suffix: Option<String> = None;
     let mut scripts: Vec<String> = Vec::new();
     let mut positional: Vec<String> = Vec::new();
@@ -10237,10 +10370,17 @@ fn parse_sed_invocation_strict(
             );
         }
         if !after_ddash && a == "-i" {
+            if saw_in_place {
+                return Err(
+                    "uncovered opaque mutator: duplicate 'sed -i/--in-place' flags".to_string(),
+                );
+            }
             saw_in_place = true;
             if j + 1 < args_slice.len() && args_slice[j + 1].is_empty() {
+                saw_detached_empty_in_place = true;
                 j += 2;
             } else {
+                saw_bare_in_place = true;
                 j += 1;
             }
             continue;
@@ -10253,11 +10393,21 @@ fn parse_sed_invocation_strict(
                 continue;
             }
             if a == "--in-place" {
+                if saw_in_place {
+                    return Err(
+                        "uncovered opaque mutator: duplicate 'sed -i/--in-place' flags".to_string(),
+                    );
+                }
                 saw_in_place = true;
                 j += 1;
                 continue;
             }
             if let Some(suf) = a.strip_prefix("--in-place=") {
+                if saw_in_place {
+                    return Err(
+                        "uncovered opaque mutator: duplicate 'sed -i/--in-place' flags".to_string(),
+                    );
+                }
                 saw_in_place = true;
                 backup_suffix = validate_sed_backup_suffix(suf)?;
                 j += 1;
@@ -10311,13 +10461,23 @@ fn parse_sed_invocation_strict(
                         );
                     }
                     'i' => {
+                        if saw_in_place {
+                            return Err(
+                                "uncovered opaque mutator: duplicate 'sed -i/--in-place' flags"
+                                    .to_string(),
+                            );
+                        }
                         saw_in_place = true;
                         let rest = &short_body[byte_idx + ch.len_utf8()..];
                         if !rest.is_empty() {
                             backup_suffix = validate_sed_backup_suffix(rest)?;
                             break;
                         } else if j + 1 < args_slice.len() && args_slice[j + 1].is_empty() {
+                            saw_detached_empty_in_place = true;
                             consumed_next = true;
+                            break;
+                        } else {
+                            saw_bare_in_place = true;
                             break;
                         }
                     }
@@ -10335,12 +10495,49 @@ fn parse_sed_invocation_strict(
         j += 1;
     }
 
+    // Cross-platform BSD vs GNU `sed -i` ambiguity guard:
+    // BSD/macOS `sed` declares `-i extension` with a mandatory argument, while GNU `sed`
+    // declares `-i[SUFFIX]` with an optional *attached* argument. Space-separated non-empty
+    // arguments after bare `-i` / `-Ei` (such as `sed -i .bak 's/a/b/' file`,
+    // `sed -i ../evil 's/a/b/' file`, `sed -e 's/a/b/' -i .bak file`, or multi-file
+    // `sed -i 's/a/b/' a.txt b.txt`) diverge between BSD backup-file creation and GNU file
+    // operands, so fail closed unless attached `-i.bak` / `--in-place=.bak` or detached empty
+    // `-i ''` is used.
+    if saw_bare_in_place && (saw_explicit_script || positional.len() != 2) {
+        return Err(
+            "uncovered opaque mutator: ambiguous space-separated 'sed -i' suffix/operands; use '-iSUFFIX', '--in-place=SUFFIX', or '-i \"\"'"
+                .to_string(),
+        );
+    }
+
     let file_operands: Vec<String> = if saw_explicit_script {
         positional
     } else {
         let Some(first_script) = positional.first() else {
             return Err("uncovered opaque mutator: 'sed' missing script expression".to_string());
         };
+        if saw_detached_empty_in_place
+            && (first_script.starts_with('/')
+                || first_script.starts_with('~')
+                || first_script.contains("..")
+                || first_script.contains(".selfware"))
+        {
+            return Err(
+                "uncovered opaque mutator: 'sed -i \"\"' script cannot look like an escaping path"
+                    .to_string(),
+            );
+        }
+        if saw_bare_in_place
+            && positional
+                .get(1)
+                .is_some_and(|f| token_contains_glob_pattern(f))
+            && first_script.contains("..")
+        {
+            return Err(
+                "uncovered opaque mutator: bare 'sed -i' with glob target rejects '..' in script"
+                    .to_string(),
+            );
+        }
         scripts.push(first_script.clone());
         positional.into_iter().skip(1).collect()
     };
@@ -13252,6 +13449,8 @@ struct HubState {
     totp_replay_blocks: u64,
     toctou_blocks: u64,
     local_offload_handler: Option<LocalOffloadFn>,
+    active_tls_endpoint: Option<String>,
+    runtime_lan_tls_identity: Option<PinnedLanTlsIdentity>,
 }
 
 impl HubState {
@@ -13762,6 +13961,8 @@ impl DeviceMeshHub {
             totp_replay_blocks: 0,
             toctou_blocks: 0,
             local_offload_handler: None,
+            active_tls_endpoint: None,
+            runtime_lan_tls_identity: None,
         };
         let _ = revoke_invalidated_attested_devices_locked(&root_path, &mut state);
 
@@ -13920,6 +14121,10 @@ impl DeviceMeshHub {
     /// Build [`MeshBootstrap`] QR/URI pairing metadata for `mesh_listen_endpoint`.
     pub fn bootstrap_for_endpoint(&self, mesh_listen_endpoint: &str) -> MeshBootstrap {
         let id = self.resolve_identity();
+        let extra_ips = parse_endpoint_san_ips(mesh_listen_endpoint);
+        let tls_id = self
+            .runtime_or_persisted_pinned_lan_tls_identity(&extra_ips)
+            .ok();
         MeshBootstrap {
             version: 1,
             hub_id: id.hub_id.clone(),
@@ -13931,7 +14136,285 @@ impl DeviceMeshHub {
             desktop_public_key_hex: hex::encode(id.desktop_public_key),
             fingerprint_hex: ed25519_fingerprint_hex(&id.desktop_public_key),
             totp_step_secs: DEFAULT_TOTP_STEP_SECS,
+            tls_cert_sha256_hex: tls_id.as_ref().map(|t| t.cert_sha256_hex.clone()),
+            tls_spki_sha256_hex: tls_id.as_ref().map(|t| t.spki_sha256_hex.clone()),
             shared_secret: id.pairing_secret.clone(),
+        }
+    }
+
+    /// Return the currently active pinned LAN HTTPS mesh endpoint if serving.
+    pub fn active_tls_endpoint(&self) -> Option<String> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|guard| guard.active_tls_endpoint.clone())
+    }
+
+    /// Set or clear the currently active pinned LAN HTTPS mesh endpoint.
+    pub fn set_active_tls_endpoint(&self, endpoint: Option<String>) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.active_tls_endpoint = endpoint
+                .map(|ep| ep.trim().trim_end_matches('/').to_string())
+                .filter(|ep| !ep.is_empty());
+        }
+    }
+
+    /// Persist the hub Ed25519 / pairing identity to `<project_root>/.selfware/mesh_hub_identity.json`
+    /// with owner-only `0o600`, `O_NOFOLLOW`, `nlink == 1` invariants.
+    pub fn persist_identity_to_workspace(&self) -> Result<(), MeshError> {
+        self.check_identity_health()?;
+        let id = self.resolve_identity();
+        self.check_identity_health()?;
+        let dot_selfware = self.project_root.join(".selfware");
+        validate_no_symlink_ancestors(&dot_selfware)?;
+        ensure_no_symlink_dir(&dot_selfware)?;
+        let identity_path = dot_selfware.join(MESH_IDENTITY_FILENAME);
+        if fs::symlink_metadata(&identity_path).is_err() {
+            let proc_lock = process_mesh_op_lock(&self.project_root)?;
+            let _proc_guard = proc_lock
+                .lock()
+                .map_err(|_| MeshError::LockPoisoned("mesh operation lock poisoned".to_string()))?;
+            #[cfg(unix)]
+            let _flock_guard =
+                acquire_mesh_flock_named(&dot_selfware, MESH_IDENTITY_LOCK_FILENAME)?;
+            if fs::symlink_metadata(&identity_path).is_err() {
+                let wire = PersistedMeshHubIdentityWire {
+                    schema_version: MESH_IDENTITY_SCHEMA_VERSION,
+                    hub_id: id.hub_id.clone(),
+                    hub_ed25519_seed_hex: hex::encode(*id.desktop_seed),
+                    pairing_secret_hex: hex::encode(*id.pairing_secret),
+                    created_at_ms: now_unix_ms(),
+                };
+                let mut serialized =
+                    Zeroizing::new(serde_json::to_vec_pretty(&wire).map_err(|e| {
+                        MeshError::PersistenceFailed(format!(
+                            "failed serializing mesh hub identity: {e}"
+                        ))
+                    })?);
+                serialized.push(b'\n');
+                atomic_write_regular_file(&dot_selfware, MESH_IDENTITY_FILENAME, &serialized)?;
+            }
+        }
+        let _verified = verify_and_open_owner_only_identity_file(&identity_path)?;
+        Ok(())
+    }
+
+    /// Return the persisted `.selfware/mesh_lan_tls_identity.json` if present (validating its integrity
+    /// and SAN coverage), or return/generate an in-memory runtime identity WITHOUT creating `.selfware/`.
+    pub fn runtime_or_persisted_pinned_lan_tls_identity(
+        &self,
+        extra_san_ips: &[IpAddr],
+    ) -> Result<PinnedLanTlsIdentity, MeshError> {
+        let required_ips = normalize_lan_tls_san_ips(extra_san_ips);
+        let dot_selfware = self.project_root.join(".selfware");
+        validate_no_symlink_ancestors(&dot_selfware)?;
+        let tls_path = dot_selfware.join(MESH_LAN_TLS_IDENTITY_FILENAME);
+        if fs::symlink_metadata(&tls_path).is_ok() {
+            return self.load_or_create_pinned_lan_tls_identity(&required_ips);
+        }
+
+        let now_secs = (now_unix_ms() / 1000) as i64;
+        if let Ok(guard) = self.state.lock() {
+            if let Some(ref existing) = guard.runtime_lan_tls_identity {
+                if lan_tls_identity_covers_ips_and_valid(existing, &required_ips, now_secs) {
+                    return Ok(existing.clone());
+                }
+            }
+        }
+
+        let generated = generate_pinned_lan_tls_identity("selfware-mesh-lan", &required_ips)?;
+        if let Ok(mut guard) = self.state.lock() {
+            if let Some(ref existing) = guard.runtime_lan_tls_identity {
+                if lan_tls_identity_covers_ips_and_valid(existing, &required_ips, now_secs) {
+                    return Ok(existing.clone());
+                }
+            }
+            guard.runtime_lan_tls_identity = Some(generated.clone());
+        }
+        Ok(generated)
+    }
+
+    /// Load `<project_root>/.selfware/mesh_lan_tls_identity.json` (`0600`, `O_NOFOLLOW`, `nlink == 1`)
+    /// or atomically create/rotate it when missing, expiring (`<= 7d`), or missing required `extra_san_ips`.
+    /// Fails closed if the on-disk identity has tampered digests, invalid certs, or unsafe permissions.
+    pub fn load_or_create_pinned_lan_tls_identity(
+        &self,
+        extra_san_ips: &[IpAddr],
+    ) -> Result<PinnedLanTlsIdentity, MeshError> {
+        let mut required_ips = normalize_lan_tls_san_ips(extra_san_ips);
+        let dot_selfware = self.project_root.join(".selfware");
+        validate_no_symlink_ancestors(&dot_selfware)?;
+        match fs::symlink_metadata(&self.project_root) {
+            Ok(sym) if !sym.file_type().is_symlink() && sym.file_type().is_dir() => {}
+            Ok(_) => {
+                return Err(MeshError::SafetyRejected {
+                    code: "lan_tls_storage_rejected",
+                    detail: format!(
+                        "refusing symlinked or non-directory mesh project_root '{}'",
+                        self.project_root.display()
+                    ),
+                });
+            }
+            Err(e) => {
+                return Err(MeshError::PersistenceFailed(format!(
+                    "mesh project_root '{}' is unavailable: {e}",
+                    self.project_root.display()
+                )));
+            }
+        }
+
+        let proc_lock = process_mesh_op_lock(&self.project_root)?;
+        let _proc_guard = proc_lock
+            .lock()
+            .map_err(|_| MeshError::LockPoisoned("mesh operation lock poisoned".to_string()))?;
+
+        ensure_no_symlink_dir(&dot_selfware)?;
+        #[cfg(unix)]
+        let _flock_guard = acquire_mesh_flock_named(&dot_selfware, MESH_LAN_TLS_LOCK_FILENAME)?;
+
+        let tls_path = dot_selfware.join(MESH_LAN_TLS_IDENTITY_FILENAME);
+        let now_secs = (now_unix_ms() / 1000) as i64;
+        let existed_on_disk = match fs::symlink_metadata(&tls_path) {
+            Ok(_) => {
+                let loaded = read_and_validate_persisted_lan_tls_identity(&tls_path)?;
+                if lan_tls_identity_covers_ips_and_valid(&loaded, &required_ips, now_secs) {
+                    if let Ok(mut guard) = self.state.lock() {
+                        guard.runtime_lan_tls_identity = Some(loaded.clone());
+                    }
+                    return Ok(loaded);
+                }
+                for ip in &loaded.san_ips {
+                    if !required_ips.contains(ip) {
+                        required_ips.push(*ip);
+                    }
+                }
+                required_ips.sort();
+                required_ips.dedup();
+                true
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => {
+                return Err(MeshError::PersistenceFailed(format!(
+                    "failed inspecting mesh LAN TLS identity '{}': {e}",
+                    tls_path.display()
+                )));
+            }
+        };
+
+        // Preserve any active runtime identity generated on clean-repo start when persisting
+        // on disk for the first time so an already-running listener stays pinned 1:1.
+        let identity = if !existed_on_disk {
+            if let Ok(guard) = self.state.lock() {
+                if let Some(ref existing) = guard.runtime_lan_tls_identity {
+                    if lan_tls_identity_covers_ips_and_valid(existing, &required_ips, now_secs) {
+                        existing.clone()
+                    } else {
+                        generate_pinned_lan_tls_identity("selfware-mesh-lan", &required_ips)?
+                    }
+                } else {
+                    generate_pinned_lan_tls_identity("selfware-mesh-lan", &required_ips)?
+                }
+            } else {
+                generate_pinned_lan_tls_identity("selfware-mesh-lan", &required_ips)?
+            }
+        } else {
+            generate_pinned_lan_tls_identity("selfware-mesh-lan", &required_ips)?
+        };
+
+        let wire = PersistedLanTlsIdentityWire {
+            schema_version: MESH_LAN_TLS_IDENTITY_SCHEMA_VERSION,
+            common_name: identity.common_name.clone(),
+            san_ips: identity.san_ips.iter().map(ToString::to_string).collect(),
+            cert_der_hex: hex::encode(&identity.cert_der),
+            pkcs8_key_der_hex: hex::encode(&*identity.pkcs8_key_der),
+            cert_sha256_hex: identity.cert_sha256_hex.clone(),
+            spki_sha256_hex: identity.spki_sha256_hex.clone(),
+            not_before_secs: identity.not_before_secs,
+            not_after_secs: identity.not_after_secs,
+            created_at_ms: identity.created_at_ms,
+        };
+        let mut serialized = Zeroizing::new(serde_json::to_vec_pretty(&wire).map_err(|e| {
+            MeshError::PersistenceFailed(format!("failed serializing mesh LAN TLS identity: {e}"))
+        })?);
+        serialized.push(b'\n');
+
+        atomic_write_regular_file(&dot_selfware, MESH_LAN_TLS_IDENTITY_FILENAME, &serialized)?;
+        let _verified = verify_and_validate_persisted_lan_tls_file_handle(&tls_path)?;
+        if let Ok(mut guard) = self.state.lock() {
+            guard.runtime_lan_tls_identity = Some(identity.clone());
+        }
+        Ok(identity)
+    }
+
+    /// Build a `tokio_rustls::TlsAcceptor` configured with `aws_lc_rs` for `identity`.
+    pub fn build_pinned_lan_tls_acceptor(
+        identity: &PinnedLanTlsIdentity,
+    ) -> Result<tokio_rustls::TlsAcceptor, MeshError> {
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let cert = rustls_pki_types::CertificateDer::from(identity.cert_der.clone());
+        let key = rustls_pki_types::PrivateKeyDer::Pkcs8(
+            rustls_pki_types::PrivatePkcs8KeyDer::from((*identity.pkcs8_key_der).clone()),
+        );
+        let mut cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| {
+                MeshError::PersistenceFailed(format!(
+                    "failed initializing rustls protocol versions: {e}"
+                ))
+            })?
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key)
+            .map_err(|e| MeshError::SafetyRejected {
+                code: "lan_tls_invalid_keypair",
+                detail: format!("pinned LAN TLS cert/key rejected by rustls: {e}"),
+            })?;
+        cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        Ok(tokio_rustls::TlsAcceptor::from(Arc::new(cfg)))
+    }
+
+    /// Serve `/api/mesh/*` over pinned HTTPS (`rustls`) on an already-bound `TcpListener`.
+    pub async fn serve_pinned_https_on_listener(
+        self: Arc<Self>,
+        listener: tokio::net::TcpListener,
+        tls_identity: &PinnedLanTlsIdentity,
+    ) -> Result<(), String> {
+        let acceptor = Self::build_pinned_lan_tls_acceptor(tls_identity)
+            .map_err(|e| format!("failed building pinned LAN TLS acceptor: {e}"))?;
+        if let Ok(mut guard) = self.state.lock() {
+            if guard.runtime_lan_tls_identity.is_none() {
+                guard.runtime_lan_tls_identity = Some(tls_identity.clone());
+            }
+        }
+        DeviceMeshHub::register_active_for_workspace(&self.project_root, &self);
+
+        loop {
+            let (tcp_stream, peer_addr) = listener
+                .accept()
+                .await
+                .map_err(|e| format!("pinned mesh TLS accept failed: {e}"))?;
+            let conn_acceptor = acceptor.clone();
+            let conn_hub = Arc::clone(&self);
+            tokio::spawn(async move {
+                let Ok(tls_stream) = conn_acceptor.accept(tcp_stream).await else {
+                    return;
+                };
+                let io = hyper_util::rt::TokioIo::new(tls_stream);
+                let app = mesh_router()
+                    .with_state(conn_hub)
+                    .layer(middleware::from_fn(enforce_lan_surface_isolation))
+                    .layer(middleware::from_fn(
+                        move |mut req: Request, next: Next| async move {
+                            req.extensions_mut().insert(ConnectInfo(peer_addr));
+                            next.run(req).await
+                        },
+                    ));
+                let svc = hyper_util::service::TowerToHyperService::new(app);
+                let _ = hyper_util::server::conn::auto::Builder::new(
+                    hyper_util::rt::TokioExecutor::new(),
+                )
+                .serve_connection(io, svc)
+                .await;
+            });
         }
     }
 
@@ -17351,6 +17834,379 @@ fn load_or_create_persisted_hub_identity(
     })
 }
 
+fn normalize_lan_tls_san_ips(extra_san_ips: &[IpAddr]) -> Vec<IpAddr> {
+    let mut ips = vec![IpAddr::V4(Ipv4Addr::LOCALHOST)];
+    for &ip in extra_san_ips {
+        if !ip.is_unspecified() && !ips.contains(&ip) {
+            ips.push(ip);
+        }
+    }
+    ips.sort();
+    ips.dedup();
+    ips
+}
+
+fn lan_tls_identity_covers_ips_and_valid(
+    identity: &PinnedLanTlsIdentity,
+    required_ips: &[IpAddr],
+    now_secs: i64,
+) -> bool {
+    identity.not_before_secs <= now_secs + 60
+        && identity.not_after_secs > now_secs + MIN_LAN_TLS_RENEWAL_REMAINING_SECS
+        && required_ips.iter().all(|ip| identity.san_ips.contains(ip))
+}
+
+fn der_tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+    let len = body.len();
+    let mut out = Vec::with_capacity(len + 5);
+    out.push(tag);
+    if len < 128 {
+        out.push(len as u8);
+    } else if len <= 0xff {
+        out.push(0x81);
+        out.push(len as u8);
+    } else if len <= 0xffff {
+        out.push(0x82);
+        out.push((len >> 8) as u8);
+        out.push((len & 0xff) as u8);
+    } else {
+        out.push(0x83);
+        out.push((len >> 16) as u8);
+        out.push(((len >> 8) & 0xff) as u8);
+        out.push((len & 0xff) as u8);
+    }
+    out.extend_from_slice(body);
+    out
+}
+
+fn der_uint(be: &[u8]) -> Vec<u8> {
+    let first_nz = be
+        .iter()
+        .position(|&b| b != 0)
+        .unwrap_or(be.len().saturating_sub(1));
+    let stripped = if be.is_empty() {
+        &[0u8][..]
+    } else {
+        &be[first_nz..]
+    };
+    let mut body = Vec::with_capacity(stripped.len() + 1);
+    if (stripped[0] & 0x80) != 0 {
+        body.push(0x00);
+    }
+    body.extend_from_slice(stripped);
+    der_tlv(0x02, &body)
+}
+
+fn der_bit_string(bytes: &[u8]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(bytes.len() + 1);
+    body.push(0x00);
+    body.extend_from_slice(bytes);
+    der_tlv(0x03, &body)
+}
+
+fn der_cn_dn(cn: &str) -> Vec<u8> {
+    let mut attr = der_tlv(0x06, &[0x55, 0x04, 0x03]);
+    attr.extend_from_slice(&der_tlv(0x0c, cn.as_bytes()));
+    let seq = der_tlv(0x30, &attr);
+    let set = der_tlv(0x31, &seq);
+    der_tlv(0x30, &set)
+}
+
+fn civil_from_days_utc(z: i64) -> (i32, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u32;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    (year as i32, m, d)
+}
+
+fn der_x509_utc_or_generalized_time(unix_secs: i64) -> Vec<u8> {
+    let days = unix_secs.div_euclid(86_400);
+    let rem = unix_secs.rem_euclid(86_400) as u32;
+    let hour = rem / 3_600;
+    let min = (rem % 3_600) / 60;
+    let sec = rem % 60;
+    let (year, month, day) = civil_from_days_utc(days);
+    if (1950..=2049).contains(&year) {
+        let s = format!(
+            "{:02}{:02}{:02}{:02}{:02}{:02}Z",
+            year % 100,
+            month,
+            day,
+            hour,
+            min,
+            sec
+        );
+        der_tlv(0x17, s.as_bytes())
+    } else {
+        let s = format!(
+            "{:04}{:02}{:02}{:02}{:02}{:02}Z",
+            year, month, day, hour, min, sec
+        );
+        der_tlv(0x18, s.as_bytes())
+    }
+}
+
+fn encode_p256_pkcs8_private_key_der(
+    scalar_be: &[u8; 32],
+    uncompressed_65: &[u8; 65],
+) -> Zeroizing<Vec<u8>> {
+    // SEC1 ECPrivateKey ::= SEQUENCE { version(1), privateKey OCTET STRING, [1] publicKey BIT STRING }
+    let mut ec_body = der_uint(&[1]);
+    ec_body.extend_from_slice(&der_tlv(0x04, scalar_be));
+    ec_body.extend_from_slice(&der_tlv(0xa1, &der_bit_string(uncompressed_65)));
+    let ec_der = Zeroizing::new(der_tlv(0x30, &ec_body));
+
+    // PKCS#8 PrivateKeyInfo ::= SEQUENCE { version(0), algId(ecPublicKey, secp256r1), OCTET STRING }
+    let mut alg_body = der_tlv(0x06, OID_EC_PUBLIC_KEY);
+    alg_body.extend_from_slice(&der_tlv(0x06, OID_SECP256R1));
+    let mut pkcs8_body = der_uint(&[0]);
+    pkcs8_body.extend_from_slice(&der_tlv(0x30, &alg_body));
+    pkcs8_body.extend_from_slice(&der_tlv(0x04, &ec_der));
+    Zeroizing::new(der_tlv(0x30, &pkcs8_body))
+}
+
+fn build_lan_tls_extensions(san_ips: &[IpAddr]) -> Vec<Vec<u8>> {
+    // BasicConstraints (cA = FALSE, critical = TRUE)
+    let bc_val = der_tlv(0x30, &[]);
+    let mut bc_ext = der_tlv(0x06, OID_X509_BASIC_CONSTRAINTS);
+    bc_ext.extend_from_slice(&[0x01, 0x01, 0xff]);
+    bc_ext.extend_from_slice(&der_tlv(0x04, &bc_val));
+
+    // KeyUsage (digitalSignature = bit 0, critical = TRUE)
+    let ku_val = der_tlv(0x03, &[0x07, 0x80]);
+    let mut ku_ext = der_tlv(0x06, OID_X509_KEY_USAGE);
+    ku_ext.extend_from_slice(&[0x01, 0x01, 0xff]);
+    ku_ext.extend_from_slice(&der_tlv(0x04, &ku_val));
+
+    // ExtendedKeyUsage (id-kp-serverAuth)
+    let eku_val = der_tlv(0x30, &der_tlv(0x06, OID_KP_SERVER_AUTH));
+    let mut eku_ext = der_tlv(0x06, OID_X509_EXT_KEY_USAGE);
+    eku_ext.extend_from_slice(&der_tlv(0x04, &eku_val));
+
+    // SubjectAltName: dNSName("localhost") + IP addresses
+    let mut san_items = der_tlv(0x82, b"localhost");
+    for &ip in san_ips {
+        match ip {
+            IpAddr::V4(v4) => san_items.extend_from_slice(&der_tlv(0x87, &v4.octets())),
+            IpAddr::V6(v6) => san_items.extend_from_slice(&der_tlv(0x87, &v6.octets())),
+        }
+    }
+    let san_val = der_tlv(0x30, &san_items);
+    let mut san_ext = der_tlv(0x06, OID_X509_SUBJECT_ALT_NAME);
+    san_ext.extend_from_slice(&der_tlv(0x04, &san_val));
+
+    vec![
+        der_tlv(0x30, &bc_ext),
+        der_tlv(0x30, &ku_ext),
+        der_tlv(0x30, &eku_ext),
+        der_tlv(0x30, &san_ext),
+    ]
+}
+
+fn generate_pinned_lan_tls_identity(
+    common_name: &str,
+    san_ips: &[IpAddr],
+) -> Result<PinnedLanTlsIdentity, MeshError> {
+    let normalized_ips = normalize_lan_tls_san_ips(san_ips);
+    let mut scalar = Zeroizing::new([0u8; 32]);
+    let mut pub_uncompressed = None;
+    for _ in 0..32 {
+        rand::rng().fill_bytes(&mut *scalar);
+        if let Some(pk) = p256_public_key_uncompressed(&scalar) {
+            pub_uncompressed = Some(pk);
+            break;
+        }
+    }
+    let pub_65 = pub_uncompressed.ok_or_else(|| {
+        MeshError::PersistenceFailed("failed sampling valid NIST P-256 LAN TLS private key".into())
+    })?;
+    let spki_der = p256_spki_der_from_uncompressed(&pub_65);
+    let pkcs8_key_der = encode_p256_pkcs8_private_key_der(&scalar, &pub_65);
+
+    let created_at_ms = now_unix_ms();
+    let now_secs = (created_at_ms / 1000) as i64;
+    let not_before_secs = now_secs - 60;
+    let not_after_secs = now_secs + LAN_TLS_VALIDITY_SECS;
+
+    let mut serial = [0u8; 16];
+    rand::rng().fill_bytes(&mut serial);
+    serial[0] = (serial[0] & 0x7f) | 0x40;
+
+    let sig_alg_seq = der_tlv(0x30, &der_tlv(0x06, OID_ECDSA_WITH_SHA256));
+    let mut tbs_body = Vec::new();
+    tbs_body.extend_from_slice(&der_tlv(0xa0, &der_uint(&[2])));
+    tbs_body.extend_from_slice(&der_uint(&serial));
+    tbs_body.extend_from_slice(&sig_alg_seq);
+    tbs_body.extend_from_slice(&der_cn_dn(common_name));
+    let mut validity = der_x509_utc_or_generalized_time(not_before_secs);
+    validity.extend_from_slice(&der_x509_utc_or_generalized_time(not_after_secs));
+    tbs_body.extend_from_slice(&der_tlv(0x30, &validity));
+    tbs_body.extend_from_slice(&der_cn_dn(common_name));
+    tbs_body.extend_from_slice(&spki_der);
+    let exts = build_lan_tls_extensions(&normalized_ips);
+    let flat_exts: Vec<u8> = exts.into_iter().flatten().collect();
+    tbs_body.extend_from_slice(&der_tlv(0xa3, &der_tlv(0x30, &flat_exts)));
+    let tbs_der = der_tlv(0x30, &tbs_body);
+
+    let raw_sig = p256_sign_sha256_rfc6979(&scalar, &tbs_der).ok_or_else(|| {
+        MeshError::PersistenceFailed("failed ECDSA-SHA256 signing LAN TLS certificate".into())
+    })?;
+    let der_sig = p256_encode_der_signature(&raw_sig);
+    let mut cert_body = tbs_der;
+    cert_body.extend_from_slice(&sig_alg_seq);
+    cert_body.extend_from_slice(&der_bit_string(&der_sig));
+    let cert_der = der_tlv(0x30, &cert_body);
+
+    let cert_sha256_hex = hex::encode(sha256_bytes(&cert_der));
+    let spki_sha256_hex = hex::encode(sha256_bytes(&spki_der));
+    let id = PinnedLanTlsIdentity {
+        common_name: common_name.to_string(),
+        san_ips: normalized_ips,
+        cert_der,
+        pkcs8_key_der,
+        cert_sha256_hex,
+        spki_sha256_hex,
+        not_before_secs,
+        not_after_secs,
+        created_at_ms,
+    };
+    let _ = DeviceMeshHub::build_pinned_lan_tls_acceptor(&id)?;
+    Ok(id)
+}
+
+fn verify_and_validate_persisted_lan_tls_file_handle(
+    tls_path: &Path,
+) -> Result<fs::File, MeshError> {
+    verify_and_open_owner_only_identity_file(tls_path)
+}
+
+fn read_and_validate_persisted_lan_tls_identity(
+    tls_path: &Path,
+) -> Result<PinnedLanTlsIdentity, MeshError> {
+    let file = verify_and_validate_persisted_lan_tls_file_handle(tls_path)?;
+    let meta = file.metadata().map_err(|e| {
+        MeshError::PersistenceFailed(format!(
+            "failed stating mesh LAN TLS identity '{}': {e}",
+            tls_path.display()
+        ))
+    })?;
+    if meta.len() > MAX_MESH_LAN_TLS_FILE_BYTES {
+        return Err(MeshError::SafetyRejected {
+            code: "lan_tls_storage_rejected",
+            detail: format!(
+                "refusing oversized mesh LAN TLS identity '{}' ({} bytes)",
+                tls_path.display(),
+                meta.len()
+            ),
+        });
+    }
+    let mut raw = Zeroizing::new(Vec::new());
+    file.take(MAX_MESH_LAN_TLS_FILE_BYTES + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| {
+            MeshError::PersistenceFailed(format!(
+                "failed reading mesh LAN TLS identity '{}': {e}",
+                tls_path.display()
+            ))
+        })?;
+    let wire: PersistedLanTlsIdentityWire =
+        serde_json::from_slice(&raw).map_err(|e| MeshError::SafetyRejected {
+            code: "lan_tls_corrupt",
+            detail: format!(
+                "corrupt mesh LAN TLS identity '{}': {e}",
+                tls_path.display()
+            ),
+        })?;
+    if wire.schema_version != MESH_LAN_TLS_IDENTITY_SCHEMA_VERSION {
+        return Err(MeshError::SafetyRejected {
+            code: "lan_tls_corrupt",
+            detail: format!(
+                "unsupported mesh LAN TLS schema version {}",
+                wire.schema_version
+            ),
+        });
+    }
+
+    let cert_der =
+        hex::decode(wire.cert_der_hex.trim()).map_err(|e| MeshError::SafetyRejected {
+            code: "lan_tls_corrupt",
+            detail: format!("invalid cert_der_hex in LAN TLS identity: {e}"),
+        })?;
+    let pkcs8_key_der =
+        Zeroizing::new(hex::decode(wire.pkcs8_key_der_hex.trim()).map_err(|e| {
+            MeshError::SafetyRejected {
+                code: "lan_tls_corrupt",
+                detail: format!("invalid pkcs8_key_der_hex in LAN TLS identity: {e}"),
+            }
+        })?);
+
+    let expected_cert_sha =
+        hex_decode_exact::<32>(&wire.cert_sha256_hex).map_err(|_| MeshError::SafetyRejected {
+            code: "lan_tls_tampered",
+            detail: "malformed cert_sha256_hex in mesh LAN TLS identity".to_string(),
+        })?;
+    let actual_cert_sha = sha256_bytes(&cert_der);
+    if !ct_eq(&expected_cert_sha, &actual_cert_sha) {
+        return Err(MeshError::SafetyRejected {
+            code: "lan_tls_tampered",
+            detail: "persisted mesh LAN TLS cert_sha256_hex does not match leaf DER bytes"
+                .to_string(),
+        });
+    }
+
+    let parsed_cert =
+        parse_x509_der_certificate(&cert_der).map_err(|e| MeshError::SafetyRejected {
+            code: "lan_tls_corrupt",
+            detail: format!("persisted mesh LAN TLS leaf certificate invalid: {e}"),
+        })?;
+    let expected_spki_sha =
+        hex_decode_exact::<32>(&wire.spki_sha256_hex).map_err(|_| MeshError::SafetyRejected {
+            code: "lan_tls_tampered",
+            detail: "malformed spki_sha256_hex in mesh LAN TLS identity".to_string(),
+        })?;
+    let actual_spki_sha = sha256_bytes(&parsed_cert.spki_raw);
+    if !ct_eq(&expected_spki_sha, &actual_spki_sha) {
+        return Err(MeshError::SafetyRejected {
+            code: "lan_tls_tampered",
+            detail: "persisted mesh LAN TLS spki_sha256_hex does not match certificate SPKI"
+                .to_string(),
+        });
+    }
+
+    let mut san_ips = Vec::new();
+    for raw_ip in &wire.san_ips {
+        let ip = raw_ip
+            .trim()
+            .parse::<IpAddr>()
+            .map_err(|e| MeshError::SafetyRejected {
+                code: "lan_tls_corrupt",
+                detail: format!("invalid san_ips entry '{raw_ip}' in mesh LAN TLS identity: {e}"),
+            })?;
+        san_ips.push(ip);
+    }
+
+    let id = PinnedLanTlsIdentity {
+        common_name: wire.common_name.clone(),
+        san_ips,
+        cert_der,
+        pkcs8_key_der,
+        cert_sha256_hex: hex::encode(actual_cert_sha),
+        spki_sha256_hex: hex::encode(actual_spki_sha),
+        not_before_secs: wire.not_before_secs,
+        not_after_secs: wire.not_after_secs,
+        created_at_ms: wire.created_at_ms,
+    };
+    let _ = DeviceMeshHub::build_pinned_lan_tls_acceptor(&id)?;
+    Ok(id)
+}
+
 impl DeviceMeshHub {
     fn ensure_mesh_vault_root(&self) -> Result<PathBuf, MeshError> {
         let dot_selfware = self.project_root.join(".selfware");
@@ -17545,6 +18401,7 @@ fn record_request_nonce_once(guard: &mut HubState, key: String) -> bool {
 /// Build the stateful Axum sub-router (`Router<Arc<DeviceMeshHub>>`) for `/api/mesh/*`.
 pub fn mesh_router() -> Router<Arc<DeviceMeshHub>> {
     Router::new()
+        .route("/api/mesh/health", get(health_handler))
         .route("/api/mesh/pair", post(pair_handler))
         .route("/api/mesh/offload", post(offload_handler))
         .route("/api/mesh/vault/sync", post(vault_sync_handler))
@@ -17581,6 +18438,39 @@ fn privacy_tier_slug(tier: PrivacyTier) -> &'static str {
         PrivacyTier::HuggingFaceProvider => "huggingface_provider",
         PrivacyTier::ExternalCloud => "external_cloud",
     }
+}
+
+async fn health_handler(
+    State(hub): State<Arc<DeviceMeshHub>>,
+    MaybePeerIp(peer_ip): MaybePeerIp,
+) -> MeshApiResult<Json<Value>> {
+    verify_peer_ip_allowed(peer_ip)?;
+    hub.check_identity_health()
+        .map_err(MeshError::into_api_error)?;
+    let id = hub.resolve_identity();
+    let timestamp_ms = now_unix_ms();
+    let tls_cert_sha256_hex = hub
+        .runtime_or_persisted_pinned_lan_tls_identity(&[])
+        .ok()
+        .map(|t| t.cert_sha256_hex);
+    let tls_pinned = tls_cert_sha256_hex.is_some();
+    let transcript = build_mesh_health_transcript(
+        &id.hub_id,
+        tls_pinned,
+        tls_cert_sha256_hex.as_deref(),
+        timestamp_ms,
+    );
+    let desktop_signature = ed25519_sign(&id.desktop_seed, transcript.as_bytes());
+    Ok(Json(json!({
+        "ok": true,
+        "hub_id": id.hub_id,
+        "tls_pinned": tls_pinned,
+        "tls_cert_sha256_hex": tls_cert_sha256_hex,
+        "desktop_public_key_hex": hex::encode(id.desktop_public_key),
+        "timestamp_ms": timestamp_ms,
+        "desktop_signature_hex": hex::encode(desktop_signature),
+        "cloud_bytes_sent": 0,
+    })))
 }
 
 async fn pair_handler(
@@ -18545,6 +19435,882 @@ async fn offload_handler(
         guard.lan_bytes_sent = guard.lan_bytes_sent.saturating_add(resp_bytes);
     }
     Ok(Json(payload))
+}
+
+/// Token ceiling above which local 270M code synthesis escalates to desktop mesh offload.
+pub const MESH_SYNTHESIS_LOCAL_MAX_TOKENS: usize = 1500;
+
+/// Request descriptor evaluated by [`MeshSynthesisRouter`] for 270M-vs-desktop routing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MeshSynthesisRequest {
+    pub file_count: usize,
+    #[serde(default)]
+    pub context_tokens: Option<usize>,
+    pub requires_cargo_verification: bool,
+    pub prompt: String,
+    #[serde(default)]
+    pub system_prompt: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub max_tokens: Option<usize>,
+    #[serde(default)]
+    pub temperature: Option<f32>,
+}
+
+/// Routing decision produced by [`MeshSynthesisRouter::decide_route`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "route", rename_all = "snake_case")]
+pub enum MeshRouteDecision {
+    Local270M {
+        measured_tokens: usize,
+        reason: String,
+    },
+    OffloadDesktop {
+        endpoint: String,
+        privacy_tier: String,
+        measured_tokens: usize,
+        reason: String,
+    },
+}
+
+/// Outcome of [`MeshSynthesisRouter::offload_heavy_synthesis_if_needed`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeshSynthesisOffloadResult {
+    pub offloaded: bool,
+    pub decision: MeshRouteDecision,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<OffloadInferenceOutput>,
+    pub cloud_bytes_sent: u64,
+}
+
+/// Fail-closed error returned when desktop synthesis offload targets an external cloud
+/// endpoint (`503 cloud_upstream_blocked`, `cloud_bytes_sent == 0`) or offline-disallowed LAN host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MeshOffloadBlocked {
+    CloudUpstreamBlocked {
+        endpoint: String,
+        privacy_tier: String,
+        status_code: u16,
+        error_code: &'static str,
+        cloud_bytes_sent: u64,
+        detail: String,
+    },
+    OfflineModeBlocked {
+        endpoint: String,
+        cloud_bytes_sent: u64,
+        detail: String,
+    },
+    UpstreamFailed {
+        status_code: u16,
+        error_code: &'static str,
+        detail: String,
+    },
+}
+
+impl fmt::Display for MeshOffloadBlocked {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::CloudUpstreamBlocked {
+                status_code,
+                error_code,
+                endpoint,
+                privacy_tier,
+                detail,
+                ..
+            } => write!(
+                f,
+                "{status_code} {error_code} ({privacy_tier} `{endpoint}`): {detail}"
+            ),
+            Self::OfflineModeBlocked {
+                endpoint, detail, ..
+            } => write!(f, "offline_egress_blocked (`{endpoint}`): {detail}"),
+            Self::UpstreamFailed {
+                status_code,
+                error_code,
+                detail,
+            } => write!(f, "{status_code} {error_code}: {detail}"),
+        }
+    }
+}
+
+impl std::error::Error for MeshOffloadBlocked {}
+
+/// Sovereign boundary router deciding whether heavy code synthesis stays on local
+/// Local-270M vs sovereign desktop mesh synthesis router.
+///
+/// Enforces FunctionGemma 270M context/file/verification thresholds and strictly limits
+/// network offload to `SovereignLoopback` or `PrivateLanCompute` (`cloud_bytes_sent == 0`),
+/// signing offload payloads with RFC 8032 Ed25519 and enforcing pinned TLS on `https://` LAN links.
+#[derive(Clone)]
+pub struct MeshSynthesisRouter {
+    desktop_endpoint: String,
+    model: String,
+    local_token_ceiling: usize,
+    device_id: String,
+    signing_seed: Option<Zeroizing<[u8; 32]>>,
+    pinned_cert_sha256: Option<[u8; 32]>,
+}
+
+impl fmt::Debug for MeshSynthesisRouter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MeshSynthesisRouter")
+            .field(
+                "desktop_endpoint",
+                &crate::config::redact_endpoint(&self.desktop_endpoint),
+            )
+            .field("model", &self.model)
+            .field("local_token_ceiling", &self.local_token_ceiling)
+            .field("device_id", &self.device_id)
+            .field("has_signing_seed", &self.signing_seed.is_some())
+            .field(
+                "pinned_cert_sha256",
+                &self.pinned_cert_sha256.map(hex::encode),
+            )
+            .finish()
+    }
+}
+
+impl MeshSynthesisRouter {
+    pub fn new(desktop_endpoint: impl Into<String>, model: impl Into<String>) -> Self {
+        Self {
+            desktop_endpoint: desktop_endpoint.into(),
+            model: model.into(),
+            local_token_ceiling: MESH_SYNTHESIS_LOCAL_MAX_TOKENS,
+            device_id: "local-router".to_string(),
+            signing_seed: None,
+            pinned_cert_sha256: None,
+        }
+    }
+
+    pub fn from_hub(hub: &DeviceMeshHub) -> Self {
+        let (ep, tls_ep, model) = hub
+            .state
+            .lock()
+            .map(|g| {
+                (
+                    g.upstream_endpoint.clone(),
+                    g.active_tls_endpoint.clone(),
+                    g.configured_model.clone(),
+                )
+            })
+            .unwrap_or_else(|_| {
+                (
+                    "http://127.0.0.1:8787/v1".to_string(),
+                    None,
+                    "local".to_string(),
+                )
+            });
+        let target = tls_ep.unwrap_or(ep);
+        let extra_ips = parse_endpoint_san_ips(&target);
+        let pinned_cert_sha256 = hub
+            .runtime_or_persisted_pinned_lan_tls_identity(&extra_ips)
+            .ok()
+            .and_then(|id| hex_decode_exact::<32>(&id.cert_sha256_hex).ok());
+        Self {
+            desktop_endpoint: target,
+            model,
+            local_token_ceiling: MESH_SYNTHESIS_LOCAL_MAX_TOKENS,
+            device_id: "local-router".to_string(),
+            signing_seed: Some(Zeroizing::new(*hub.desktop_seed_bytes())),
+            pinned_cert_sha256,
+        }
+    }
+
+    #[must_use]
+    pub fn with_local_token_ceiling(mut self, max_tokens: usize) -> Self {
+        self.local_token_ceiling = max_tokens.max(1);
+        self
+    }
+
+    /// Configure a paired mobile/device Ed25519 signing seed (`device_id` + 32-byte seed)
+    /// used to sign [`build_offload_transcript`] for `POST /api/mesh/offload`.
+    #[must_use]
+    pub fn with_signing_key(mut self, device_id: impl Into<String>, seed: [u8; 32]) -> Self {
+        self.device_id = device_id.into();
+        self.signing_seed = Some(Zeroizing::new(seed));
+        self
+    }
+
+    /// Configure the expected leaf certificate `SHA-256` hex fingerprint pin for `https://` LAN offload.
+    pub fn with_pinned_tls_cert_sha256_hex(
+        mut self,
+        cert_sha256_hex: &str,
+    ) -> Result<Self, MeshError> {
+        let pin = hex_decode_exact::<32>(cert_sha256_hex).map_err(|detail| {
+            MeshError::SafetyRejected {
+                code: "invalid_tls_pin",
+                detail,
+            }
+        })?;
+        self.pinned_cert_sha256 = Some(pin);
+        Ok(self)
+    }
+
+    /// Pin this router to a [`PinnedLanTlsIdentity`] for standalone `https://` LAN offload.
+    pub fn with_pinned_lan_tls_identity(
+        self,
+        identity: &PinnedLanTlsIdentity,
+    ) -> Result<Self, MeshError> {
+        self.with_pinned_tls_cert_sha256_hex(&identity.cert_sha256_hex)
+    }
+
+    /// Returns `true` when synthesis exceeds FunctionGemma 270M bounds (multi-file patch,
+    /// `> 1500` tokens, or requires `cargo_check` / `cargo_test` verification).
+    #[must_use]
+    pub fn should_offload(
+        &self,
+        file_count: usize,
+        measured_tokens: usize,
+        requires_cargo_verification: bool,
+    ) -> bool {
+        file_count > 1 || measured_tokens > self.local_token_ceiling || requires_cargo_verification
+    }
+
+    /// Evaluate the synthesis route fail-closed before any network I/O.
+    pub fn decide_route(
+        &self,
+        file_count: usize,
+        prompt: &str,
+        system_prompt: Option<&str>,
+        context_tokens_override: Option<usize>,
+        requires_cargo_verification: bool,
+    ) -> Result<MeshRouteDecision, MeshOffloadBlocked> {
+        let prompt_toks = crate::token_count::estimate_content_tokens(prompt);
+        let sys_toks = system_prompt
+            .map(crate::token_count::estimate_content_tokens)
+            .unwrap_or(0);
+        let measured_tokens = prompt_toks
+            .saturating_add(sys_toks)
+            .max(context_tokens_override.unwrap_or(0));
+
+        if !self.should_offload(file_count, measured_tokens, requires_cargo_verification) {
+            return Ok(MeshRouteDecision::Local270M {
+                measured_tokens,
+                reason: "within_270m_synthesis_bounds".to_string(),
+            });
+        }
+
+        let tier = classify_endpoint_privacy_tier(&self.desktop_endpoint);
+        if crate::boot::offline_fallback::is_process_offline_mode()
+            && tier != PrivacyTier::SovereignLoopback
+        {
+            return Err(MeshOffloadBlocked::OfflineModeBlocked {
+                endpoint: crate::config::redact_endpoint(&self.desktop_endpoint),
+                cloud_bytes_sent: 0,
+                detail: "Offline mode permits SovereignLoopback desktop offload only".to_string(),
+            });
+        }
+
+        if !matches!(
+            tier,
+            PrivacyTier::SovereignLoopback | PrivacyTier::PrivateLanCompute
+        ) {
+            return Err(MeshOffloadBlocked::CloudUpstreamBlocked {
+                endpoint: crate::config::redact_endpoint(&self.desktop_endpoint),
+                privacy_tier: privacy_tier_slug(tier).to_string(),
+                status_code: StatusCode::SERVICE_UNAVAILABLE.as_u16(),
+                error_code: "cloud_upstream_blocked",
+                cloud_bytes_sent: 0,
+                detail: "Refusing heavy synthesis offload to non-sovereign external cloud endpoint"
+                    .to_string(),
+            });
+        }
+
+        let mut reasons = Vec::new();
+        if file_count > 1 {
+            reasons.push(format!("multi_file({file_count})"));
+        }
+        if measured_tokens > self.local_token_ceiling {
+            reasons.push(format!(
+                "tokens({measured_tokens}>{})",
+                self.local_token_ceiling
+            ));
+        }
+        if requires_cargo_verification {
+            reasons.push("requires_cargo_verification".to_string());
+        }
+
+        Ok(MeshRouteDecision::OffloadDesktop {
+            endpoint: crate::config::redact_endpoint(&self.desktop_endpoint),
+            privacy_tier: privacy_tier_slug(tier).to_string(),
+            measured_tokens,
+            reason: reasons.join("+"),
+        })
+    }
+
+    /// Escalate heavy synthesis to the sovereign desktop [`DeviceMeshHub`] (`POST /api/mesh/offload`
+    /// backend) when required, or stay on local 270M, failing closed for external cloud endpoints.
+    pub async fn offload_heavy_synthesis_if_needed(
+        &self,
+        hub: Option<&DeviceMeshHub>,
+        req: &MeshSynthesisRequest,
+    ) -> Result<MeshSynthesisOffloadResult, MeshOffloadBlocked> {
+        let decision = self.decide_route(
+            req.file_count,
+            &req.prompt,
+            req.system_prompt.as_deref(),
+            req.context_tokens,
+            req.requires_cargo_verification,
+        )?;
+        let MeshRouteDecision::OffloadDesktop { .. } = decision else {
+            return Ok(MeshSynthesisOffloadResult {
+                offloaded: false,
+                decision,
+                output: None,
+                cloud_bytes_sent: 0,
+            });
+        };
+
+        let model = req
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.model.as_str())
+            .to_string();
+        let timestamp_ms = now_unix_ms();
+        let mut rnd = [0u8; 4];
+        rand::rng().fill_bytes(&mut rnd);
+        let request_id = format!("mesh-synth-{timestamp_ms}-{}", hex::encode(rnd));
+        let prompt_sha = compute_offload_prompt_sha256(req.system_prompt.as_deref(), &req.prompt);
+        let transcript =
+            build_offload_transcript(&self.device_id, &request_id, timestamp_ms, &prompt_sha);
+        let seed: Zeroizing<[u8; 32]> = if let Some(ref s) = self.signing_seed {
+            s.clone()
+        } else if let Some(h) = hub {
+            Zeroizing::new(*h.desktop_seed_bytes())
+        } else {
+            let mut eph = Zeroizing::new([0u8; 32]);
+            rand::rng().fill_bytes(&mut *eph);
+            eph
+        };
+        let sig_bytes = ed25519_sign(&seed, transcript.as_bytes());
+        let wire_req = MeshOffloadRequest {
+            device_id: self.device_id.clone(),
+            request_id,
+            timestamp_ms,
+            model: Some(model.clone()),
+            system_prompt: req.system_prompt.clone(),
+            prompt: req.prompt.clone(),
+            max_tokens: req.max_tokens,
+            temperature: req.temperature,
+            signature_hex: hex::encode(sig_bytes),
+        };
+
+        if let Some(hub_ref) = hub {
+            let local_handler = hub_ref
+                .state
+                .lock()
+                .ok()
+                .and_then(|g| g.local_offload_handler.clone());
+            if let Some(handler) = local_handler {
+                let output =
+                    handler(&wire_req).map_err(|detail| MeshOffloadBlocked::UpstreamFailed {
+                        status_code: StatusCode::BAD_GATEWAY.as_u16(),
+                        error_code: "sovereign_inference_failed",
+                        detail,
+                    })?;
+                return Ok(MeshSynthesisOffloadResult {
+                    offloaded: true,
+                    decision,
+                    output: Some(output),
+                    cloud_bytes_sent: 0,
+                });
+            }
+        }
+
+        let parsed_ep = url::Url::parse(self.desktop_endpoint.trim()).map_err(|e| {
+            MeshOffloadBlocked::UpstreamFailed {
+                status_code: StatusCode::BAD_REQUEST.as_u16(),
+                error_code: "invalid_sovereign_endpoint",
+                detail: format!("Invalid desktop_endpoint URL: {e}"),
+            }
+        })?;
+        let is_https = parsed_ep.scheme().eq_ignore_ascii_case("https");
+        let is_raw_openai_v1 = parsed_ep.path().trim_end_matches('/').ends_with("/v1");
+
+        if is_https {
+            let expected_pin = self.pinned_cert_sha256.or_else(|| {
+                hub.and_then(|h| {
+                    let extra_ips = parse_endpoint_san_ips(&self.desktop_endpoint);
+                    h.runtime_or_persisted_pinned_lan_tls_identity(&extra_ips)
+                        .ok()
+                })
+                .and_then(|id| hex_decode_exact::<32>(&id.cert_sha256_hex).ok())
+            });
+            let Some(pin) = expected_pin else {
+                return Err(MeshOffloadBlocked::UpstreamFailed {
+                    status_code: 495,
+                    error_code: "lan_tls_pin_required",
+                    detail: "Refusing unpinned HTTPS mesh synthesis offload; configure PinnedLanTlsIdentity or tls_cert_sha256_hex".to_string(),
+                });
+            };
+            if !is_raw_openai_v1 {
+                let output = send_pinned_https_mesh_offload(&parsed_ep, pin, &wire_req).await?;
+                return Ok(MeshSynthesisOffloadResult {
+                    offloaded: true,
+                    decision,
+                    output: Some(output),
+                    cloud_bytes_sent: 0,
+                });
+            }
+            let output =
+                send_pinned_https_chat_completion(&parsed_ep, pin, &model, &wire_req).await?;
+            return Ok(MeshSynthesisOffloadResult {
+                offloaded: true,
+                decision,
+                output: Some(output),
+                cloud_bytes_sent: 0,
+            });
+        }
+
+        let client = hub
+            .map(|h| h.http_client.clone())
+            .unwrap_or_else(|| Client::builder().no_proxy().build().unwrap_or_default());
+
+        if !is_raw_openai_v1 {
+            let offload_url = format!(
+                "{}/api/mesh/offload",
+                self.desktop_endpoint.trim_end_matches('/')
+            );
+            let resp = client
+                .post(&offload_url)
+                .json(&wire_req)
+                .send()
+                .await
+                .map_err(|e| MeshOffloadBlocked::UpstreamFailed {
+                    status_code: StatusCode::BAD_GATEWAY.as_u16(),
+                    error_code: "sovereign_upstream_unreachable",
+                    detail: format!("POST /api/mesh/offload failed: {e}"),
+                })?;
+            let status = resp.status();
+            let val: Value = resp
+                .json()
+                .await
+                .map_err(|e| MeshOffloadBlocked::UpstreamFailed {
+                    status_code: StatusCode::BAD_GATEWAY.as_u16(),
+                    error_code: "sovereign_upstream_invalid_json",
+                    detail: format!("Invalid response from /api/mesh/offload: {e}"),
+                })?;
+            return parse_mesh_offload_response_json(
+                status,
+                &val,
+                &self.desktop_endpoint,
+                decision,
+            );
+        }
+
+        match forward_sovereign_chat_completion(&client, &self.desktop_endpoint, &model, &wire_req)
+            .await
+        {
+            Ok(output) => Ok(MeshSynthesisOffloadResult {
+                offloaded: true,
+                decision,
+                output: Some(output),
+                cloud_bytes_sent: 0,
+            }),
+            Err((status, Json(val))) => {
+                let code = val
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("sovereign_upstream_error");
+                let detail = val
+                    .get("detail")
+                    .and_then(Value::as_str)
+                    .unwrap_or("mesh offload failed")
+                    .to_string();
+                if code == "cloud_upstream_blocked" {
+                    let tier = classify_endpoint_privacy_tier(&self.desktop_endpoint);
+                    Err(MeshOffloadBlocked::CloudUpstreamBlocked {
+                        endpoint: crate::config::redact_endpoint(&self.desktop_endpoint),
+                        privacy_tier: privacy_tier_slug(tier).to_string(),
+                        status_code: status.as_u16(),
+                        error_code: "cloud_upstream_blocked",
+                        cloud_bytes_sent: 0,
+                        detail,
+                    })
+                } else {
+                    Err(MeshOffloadBlocked::UpstreamFailed {
+                        status_code: status.as_u16(),
+                        error_code: "sovereign_upstream_error",
+                        detail,
+                    })
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+struct MeshRouterPinnedCertVerifier {
+    expected_cert_sha256: [u8; 32],
+    provider: Arc<rustls::crypto::CryptoProvider>,
+}
+
+impl rustls::client::danger::ServerCertVerifier for MeshRouterPinnedCertVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls_pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls_pki_types::CertificateDer<'_>],
+        _server_name: &rustls_pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls_pki_types::UnixTime,
+    ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        let actual_sha = sha256_bytes(end_entity.as_ref());
+        if !ct_eq(&actual_sha, &self.expected_cert_sha256) {
+            return Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::UnknownIssuer,
+            ));
+        }
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls_pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls_pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+async fn post_pinned_https_json(
+    base_url: &url::Url,
+    path: &str,
+    expected_cert_sha256: [u8; 32],
+    body_bytes: &[u8],
+) -> Result<(StatusCode, Value), MeshOffloadBlocked> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let host = base_url.host_str().unwrap_or("127.0.0.1");
+    let port = base_url.port_or_known_default().unwrap_or(443);
+    let unbracketed = host.trim_matches(|c| c == '[' || c == ']');
+    let server_name = if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+        rustls_pki_types::ServerName::from(ip)
+    } else {
+        rustls_pki_types::ServerName::try_from(host.to_string()).map_err(|e| {
+            MeshOffloadBlocked::UpstreamFailed {
+                status_code: StatusCode::BAD_REQUEST.as_u16(),
+                error_code: "invalid_tls_server_name",
+                detail: format!("Invalid TLS server name '{host}': {e}"),
+            }
+        })?
+    };
+
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut cfg = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| MeshOffloadBlocked::UpstreamFailed {
+            status_code: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
+            error_code: "tls_config_failed",
+            detail: format!("rustls protocol versions init failed: {e}"),
+        })?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(MeshRouterPinnedCertVerifier {
+            expected_cert_sha256,
+            provider,
+        }))
+        .with_no_client_auth();
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(cfg));
+
+    let connect_target = format!("{unbracketed}:{port}");
+    let tcp = tokio::net::TcpStream::connect(&connect_target)
+        .await
+        .map_err(|e| MeshOffloadBlocked::UpstreamFailed {
+            status_code: StatusCode::BAD_GATEWAY.as_u16(),
+            error_code: "sovereign_tls_connect_failed",
+            detail: format!("TCP connect to pinned LAN endpoint failed: {e}"),
+        })?;
+    let mut tls = connector.connect(server_name, tcp).await.map_err(|e| {
+        MeshOffloadBlocked::UpstreamFailed {
+            status_code: 495,
+            error_code: "lan_tls_pin_mismatch",
+            detail: format!("Pinned LAN TLS handshake failed closed: {e}"),
+        }
+    })?;
+
+    let req_head = format!(
+        "POST {path} HTTP/1.1\r\nHost: {host}:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body_bytes.len()
+    );
+    tls.write_all(req_head.as_bytes())
+        .await
+        .map_err(|e| MeshOffloadBlocked::UpstreamFailed {
+            status_code: StatusCode::BAD_GATEWAY.as_u16(),
+            error_code: "sovereign_tls_write_failed",
+            detail: format!("TLS write headers failed: {e}"),
+        })?;
+    tls.write_all(body_bytes)
+        .await
+        .map_err(|e| MeshOffloadBlocked::UpstreamFailed {
+            status_code: StatusCode::BAD_GATEWAY.as_u16(),
+            error_code: "sovereign_tls_write_failed",
+            detail: format!("TLS write body failed: {e}"),
+        })?;
+    let _ = tls.flush().await;
+
+    let mut raw_resp = Vec::new();
+    tls.read_to_end(&mut raw_resp)
+        .await
+        .map_err(|e| MeshOffloadBlocked::UpstreamFailed {
+            status_code: StatusCode::BAD_GATEWAY.as_u16(),
+            error_code: "sovereign_tls_read_failed",
+            detail: format!("TLS read response failed: {e}"),
+        })?;
+    let resp_text = String::from_utf8_lossy(&raw_resp);
+    let (head, body_str) =
+        resp_text
+            .split_once("\r\n\r\n")
+            .ok_or_else(|| MeshOffloadBlocked::UpstreamFailed {
+                status_code: StatusCode::BAD_GATEWAY.as_u16(),
+                error_code: "sovereign_http_malformed",
+                detail: "Malformed HTTP response over pinned LAN TLS".to_string(),
+            })?;
+    let code_u16 = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(502);
+    let status = StatusCode::from_u16(code_u16).unwrap_or(StatusCode::BAD_GATEWAY);
+    let json_val: Value =
+        serde_json::from_str(body_str.trim()).map_err(|e| MeshOffloadBlocked::UpstreamFailed {
+            status_code: StatusCode::BAD_GATEWAY.as_u16(),
+            error_code: "sovereign_upstream_invalid_json",
+            detail: format!("Invalid JSON response over pinned LAN TLS: {e}"),
+        })?;
+    Ok((status, json_val))
+}
+
+async fn send_pinned_https_mesh_offload(
+    base_url: &url::Url,
+    expected_cert_sha256: [u8; 32],
+    wire_req: &MeshOffloadRequest,
+) -> Result<OffloadInferenceOutput, MeshOffloadBlocked> {
+    let body = serde_json::to_vec(wire_req).map_err(|e| MeshOffloadBlocked::UpstreamFailed {
+        status_code: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
+        error_code: "mesh_serialize_failed",
+        detail: format!("Failed serializing MeshOffloadRequest: {e}"),
+    })?;
+    let base_path = base_url.path().trim_end_matches('/');
+    let target_path = if base_path.ends_with("/api/mesh/offload") {
+        base_path.to_string()
+    } else {
+        format!("{base_path}/api/mesh/offload")
+    };
+    let (status, val) =
+        post_pinned_https_json(base_url, &target_path, expected_cert_sha256, &body).await?;
+    if !status.is_success() {
+        let code = val
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("sovereign_upstream_error");
+        let detail = val
+            .get("detail")
+            .and_then(Value::as_str)
+            .unwrap_or("mesh offload failed")
+            .to_string();
+        if code == "cloud_upstream_blocked" {
+            return Err(MeshOffloadBlocked::CloudUpstreamBlocked {
+                endpoint: crate::config::redact_endpoint(base_url.as_str()),
+                privacy_tier: "external_cloud".to_string(),
+                status_code: status.as_u16(),
+                error_code: "cloud_upstream_blocked",
+                cloud_bytes_sent: 0,
+                detail,
+            });
+        }
+        return Err(MeshOffloadBlocked::UpstreamFailed {
+            status_code: status.as_u16(),
+            error_code: "sovereign_upstream_error",
+            detail,
+        });
+    }
+    Ok(OffloadInferenceOutput {
+        content: val
+            .get("response")
+            .or_else(|| val.get("content"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        model: val
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or("desktop")
+            .to_string(),
+        prompt_tokens: val
+            .get("prompt_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize,
+        completion_tokens: val
+            .get("completion_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize,
+    })
+}
+
+async fn send_pinned_https_chat_completion(
+    base_url: &url::Url,
+    expected_cert_sha256: [u8; 32],
+    model: &str,
+    wire_req: &MeshOffloadRequest,
+) -> Result<OffloadInferenceOutput, MeshOffloadBlocked> {
+    let mut messages = Vec::with_capacity(2);
+    if let Some(sys) = wire_req
+        .system_prompt
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        messages.push(json!({"role": "system", "content": sys}));
+    }
+    messages.push(json!({"role": "user", "content": wire_req.prompt}));
+    let chat_body = serde_json::to_vec(&json!({
+        "model": model,
+        "messages": messages,
+        "max_tokens": wire_req.max_tokens.unwrap_or(1024).clamp(1, 4096),
+        "temperature": wire_req.temperature.unwrap_or(0.2).clamp(0.0, 2.0),
+    }))
+    .map_err(|e| MeshOffloadBlocked::UpstreamFailed {
+        status_code: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
+        error_code: "mesh_serialize_failed",
+        detail: format!("Failed serializing chat completion payload: {e}"),
+    })?;
+    let base_path = base_url.path().trim_end_matches('/');
+    let target_path = format!("{base_path}/chat/completions");
+    let (status, val) =
+        post_pinned_https_json(base_url, &target_path, expected_cert_sha256, &chat_body).await?;
+    if !status.is_success() {
+        return Err(MeshOffloadBlocked::UpstreamFailed {
+            status_code: status.as_u16(),
+            error_code: "sovereign_upstream_error",
+            detail: format!("Pinned HTTPS chat completion failed with status {status}"),
+        });
+    }
+    let content = val
+        .get("choices")
+        .and_then(|c| c.get(0))
+        .and_then(|c| c.get("message"))
+        .and_then(|m| m.get("content"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    Ok(OffloadInferenceOutput {
+        content,
+        model: val
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or(model)
+            .to_string(),
+        prompt_tokens: val
+            .get("usage")
+            .and_then(|u| u.get("prompt_tokens"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize,
+        completion_tokens: val
+            .get("usage")
+            .and_then(|u| u.get("completion_tokens"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize,
+    })
+}
+
+fn parse_mesh_offload_response_json(
+    status: StatusCode,
+    val: &Value,
+    endpoint: &str,
+    decision: MeshRouteDecision,
+) -> Result<MeshSynthesisOffloadResult, MeshOffloadBlocked> {
+    if !status.is_success() {
+        let code = val
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("sovereign_upstream_error");
+        let detail = val
+            .get("detail")
+            .and_then(Value::as_str)
+            .unwrap_or("mesh offload failed")
+            .to_string();
+        if code == "cloud_upstream_blocked" {
+            let tier = classify_endpoint_privacy_tier(endpoint);
+            return Err(MeshOffloadBlocked::CloudUpstreamBlocked {
+                endpoint: crate::config::redact_endpoint(endpoint),
+                privacy_tier: privacy_tier_slug(tier).to_string(),
+                status_code: status.as_u16(),
+                error_code: "cloud_upstream_blocked",
+                cloud_bytes_sent: 0,
+                detail,
+            });
+        }
+        return Err(MeshOffloadBlocked::UpstreamFailed {
+            status_code: status.as_u16(),
+            error_code: "sovereign_upstream_error",
+            detail,
+        });
+    }
+    let output = OffloadInferenceOutput {
+        content: val
+            .get("response")
+            .or_else(|| val.get("content"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        model: val
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or("desktop")
+            .to_string(),
+        prompt_tokens: val
+            .get("prompt_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize,
+        completion_tokens: val
+            .get("completion_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize,
+    };
+    Ok(MeshSynthesisOffloadResult {
+        offloaded: true,
+        decision,
+        output: Some(output),
+        cloud_bytes_sent: 0,
+    })
+}
+
+/// Top-level helper forwarding to [`MeshSynthesisRouter::offload_heavy_synthesis_if_needed`].
+pub async fn offload_heavy_synthesis_if_needed(
+    router: &MeshSynthesisRouter,
+    hub: Option<&DeviceMeshHub>,
+    req: &MeshSynthesisRequest,
+) -> Result<MeshSynthesisOffloadResult, MeshOffloadBlocked> {
+    router.offload_heavy_synthesis_if_needed(hub, req).await
 }
 
 async fn vault_sync_handler(
@@ -19969,6 +21735,17 @@ mod tests {
         (status, json_val)
     }
 
+    async fn align_totp_step_runway_ms() -> u64 {
+        let cur = now_unix_ms();
+        let rem = cur % 30_000;
+        if rem > 15_000 {
+            tokio::time::sleep(Duration::from_millis(30_000 - rem + 100)).await;
+            now_unix_ms()
+        } else {
+            cur
+        }
+    }
+
     fn pair_test_device(
         secret: &[u8; 32],
         device_seed: &[u8; 32],
@@ -20355,7 +22132,7 @@ mod tests {
         let hw_bio_pk = p256_public_key_uncompressed(&hw_bio_sk).expect("hw_bio_pk");
         let bio_pk_hex = hex::encode(hw_bio_pk);
         let dev_pk_hex = hex::encode(ed25519_public_key(&dev_seed));
-        let now_ms = now_unix_ms();
+        let now_ms = align_totp_step_runway_ms().await;
 
         // Pairing that reuses the device transport key as biometric_pubkey_hex must fail closed (403).
         let bad_reuse_pair = pair_test_device_with_biometric(
@@ -20845,7 +22622,15 @@ mod tests {
         //     attempting `POST /api/mesh/approvals/:id/decide` is REJECTED with `403 biometric_hardware_attestation_required`
         //     and NEVER releases the `approval_waiters` channel!
         let unattested_dev_seed = [0x57u8; 32];
-        let next_step_ms = now_ms + 30_000;
+        let first_step = hub
+            .state
+            .lock()
+            .unwrap()
+            .highest_consumed_totp_step
+            .unwrap_or(now_ms / 30_000);
+        let pair2_base = align_totp_step_runway_ms().await;
+        let target_step = (pair2_base / 30_000).max(first_step + 1);
+        let next_step_ms = target_step * 30_000 + (pair2_base % 30_000);
         let unattested_pair = pair_test_device_with_biometric(
             &secret,
             &unattested_dev_seed,
@@ -22214,12 +23999,13 @@ mod tests {
         assert_eq!(st_exp, StatusCode::FORBIDDEN, "{body_exp}");
 
         // 1c. Valid StrongBox X.509 attestation succeeds!
+        let ok_pair_base = align_totp_step_runway_ms().await;
         let req_ok = test_build_signed_pair_request(
             &pairing_secret,
             &seeker_transport,
             "seeker-x509",
             "android",
-            now_unix_ms(),
+            ok_pair_base,
             &seeker_bio_hex,
             valid_android_env.clone(),
         );
@@ -22421,11 +24207,13 @@ mod tests {
         assert_eq!(st_ios_bad, StatusCode::FORBIDDEN, "{body_ios_bad}");
 
         // Valid Apple App Attest CBOR succeeds on a fresh hub that auto-loaded `.selfware/mesh_trusted_roots.json`!
-        if now_unix_ms() % 30_000 >= 25_000 {
-            let wait_ms = 30_050_u64.saturating_sub(now_unix_ms() % 30_000);
-            tokio::time::sleep(Duration::from_millis(wait_ms)).await;
-        }
-        let ios_next_step_ms = (now_unix_ms() / 30_000 + 1) * 30_000 + 1_000;
+        let prev_ios_step = hub_ios.state.lock().unwrap().highest_consumed_totp_step;
+        let ios_pair_base = align_totp_step_runway_ms().await;
+        let ios_target_step = match prev_ios_step {
+            Some(first_step) => (ios_pair_base / 30_000).max(first_step + 1),
+            None => ios_pair_base / 30_000,
+        };
+        let ios_next_step_ms = ios_target_step * 30_000 + (ios_pair_base % 30_000);
         let req_ios_ok = test_build_signed_pair_request(
             &ios_secret,
             &ios_transport,
@@ -22590,13 +24378,9 @@ mod tests {
             .expect("register root2");
         let app2 = standalone_router(hub2.clone());
 
-        // Align away from the tail of a 30s TOTP boundary so `pair_2a` lands deterministically in
-        // step `T - 1` (never `T - 2`) and `pair_2b` lands in step `T`.
-        if now_unix_ms() % 30_000 >= 25_000 {
-            let wait_ms = 30_050_u64.saturating_sub(now_unix_ms() % 30_000);
-            tokio::time::sleep(Duration::from_millis(wait_ms)).await;
-        }
-        let pair_2a_prev_step_ms = (now_unix_ms() / 30_000) * 30_000 - 1_000;
+        // Align TOTP step runway (`>= 15s` left in current step) so `pair_2a` lands in step `S`
+        // and `pair_2b` lands deterministically in `max(current_step, first_step + 1)`.
+        let pair_2a_base = align_totp_step_runway_ms().await;
         let pair_2a = pair_test_device_with_p256_hardware_attestation(
             &pairing_secret,
             &dev_seed_1,
@@ -22605,7 +24389,7 @@ mod tests {
             "race-phone-02",
             "ios",
             "secure_enclave",
-            pair_2a_prev_step_ms,
+            pair_2a_base,
         );
         let (p2a_st, p2a_body) = send_json(
             app2.clone(),
@@ -22688,6 +24472,15 @@ mod tests {
         .unwrap();
 
         // Re-pair `race-phone-02` (even with the SAME keys!) while `/decide` is mid-flight, bumping `pairing_generation`!
+        let first_step_2a = hub2
+            .state
+            .lock()
+            .unwrap()
+            .highest_consumed_totp_step
+            .unwrap_or(pair_2a_base / 30_000);
+        let pair_2b_base = align_totp_step_runway_ms().await;
+        let pair_2b_step = (pair_2b_base / 30_000).max(first_step_2a + 1);
+        let pair_2b_ts = pair_2b_step * 30_000 + (pair_2b_base % 30_000);
         let pair_2b = pair_test_device_with_p256_hardware_attestation(
             &pairing_secret,
             &dev_seed_1,
@@ -22696,7 +24489,7 @@ mod tests {
             "race-phone-02",
             "ios",
             "secure_enclave",
-            now_unix_ms(),
+            pair_2b_ts,
         );
         let (p2b_st, p2b_body) = send_json(
             app2.clone(),
@@ -22736,7 +24529,7 @@ mod tests {
         let sha3_cl = sha3.clone();
         hub2.register_toctou_revalidator("appr_ws_unverified_3", move || sha3_cl.clone());
 
-        let ts3 = now_unix_ms();
+        let ts3 = now_unix_ms().max(hub2.list_paired_devices()[0].paired_at_ms);
         let sig3 = ed25519_sign(
             &dev_seed_1,
             build_approval_decision_transcript(
@@ -22811,13 +24604,9 @@ mod tests {
         let app = standalone_router(hub.clone());
         let peer: SocketAddr = "192.168.1.88:52000".parse().expect("peer");
 
-        // Align away from the tail of a 30s TOTP boundary so initial pair lands in step T-1
-        // and concurrent re-pair lands in step T without colliding on TOTP replay defense.
-        if now_unix_ms() % 30_000 >= 25_000 {
-            let wait_ms = 30_050_u64.saturating_sub(now_unix_ms() % 30_000);
-            tokio::time::sleep(Duration::from_millis(wait_ms)).await;
-        }
-        let pair_prev_step_ms = (now_unix_ms() / 30_000) * 30_000 - 1_000;
+        // Align TOTP step runway (`>= 15s` left in current step) so initial pair lands in step `S`
+        // and concurrent re-pair lands in `max(current_step, first_step + 1)` without TOTP replay collision.
+        let pair_old_base = align_totp_step_runway_ms().await;
 
         let dev_seed_old = [0xe5u8; 32];
         let bio_sk_old = [0xe6u8; 32];
@@ -22830,7 +24619,7 @@ mod tests {
             "same-phone-id",
             "ios",
             "secure_enclave",
-            pair_prev_step_ms,
+            pair_old_base,
         );
         let (p_old_st, p_old_body) = send_json(
             app.clone(),
@@ -22929,6 +24718,15 @@ mod tests {
 
         let dev_seed_new = [0xe7u8; 32];
         let bio_sk_new = [0xe8u8; 32];
+        let first_step_old = hub
+            .state
+            .lock()
+            .unwrap()
+            .highest_consumed_totp_step
+            .unwrap_or(pair_old_base / 30_000);
+        let pair_new_base = align_totp_step_runway_ms().await;
+        let pair_new_step = (pair_new_base / 30_000).max(first_step_old + 1);
+        let pair_new_ts = pair_new_step * 30_000 + (pair_new_base % 30_000);
         let pair_new = pair_test_device_with_p256_hardware_attestation(
             &pairing_secret,
             &dev_seed_new,
@@ -22937,7 +24735,7 @@ mod tests {
             "same-phone-id",
             "ios",
             "secure_enclave",
-            now_unix_ms(),
+            pair_new_ts,
         );
         let (p_new_st, p_new_body) = send_json(
             app.clone(),
@@ -23008,7 +24806,7 @@ mod tests {
             sha_att_cl.clone()
         });
         let bio_pk_new = p256_public_key_uncompressed(&bio_sk_new).expect("bio pk new");
-        let ts_att = now_unix_ms();
+        let ts_att = now_unix_ms().max(hub.list_paired_devices()[0].paired_at_ms);
         let sig_att = ed25519_sign(
             &dev_seed_new,
             build_approval_decision_transcript(
@@ -23629,16 +25427,9 @@ mod tests {
         let bio_pk = p256_public_key_uncompressed(&bio_sk).expect("bio pk");
         let bio_pk_hex = hex::encode(bio_pk);
 
-        // Align outside TOTP step boundary so step-1 and step+0 are both valid in ±1 window.
-        let base_now = {
-            let cur = now_unix_ms();
-            if cur % 30_000 < 2_000 {
-                std::thread::sleep(Duration::from_millis(2_100));
-                now_unix_ms()
-            } else {
-                cur
-            }
-        };
+        // Align away from the upper half of a 30s TOTP step boundary (`>= 15s` forward runway) so
+        // step-1, step+0, and step+1 remain inside the live ±1 window across all three pairs.
+        let base_now = align_totp_step_runway_ms().await;
 
         // 1. Pair device using step - 1 so step 0 remains available for immediate same-ms re-pair!
         let pair_1_ts = base_now.saturating_sub(30_000);
@@ -23737,8 +25528,16 @@ mod tests {
 
         // Revoke and immediately re-pair with the EXACT SAME transport + biometric keys!
         assert!(hub.try_revoke_device("audit03-phone").expect("revoke"));
-        let repair_now = now_unix_ms();
-        let pair_2 = pair_test_device_with_p256_hardware_attestation(
+        let step_1 = hub
+            .state
+            .lock()
+            .unwrap()
+            .highest_consumed_totp_step
+            .unwrap_or((base_now / 30_000).saturating_sub(1));
+        let repair_now = align_totp_step_runway_ms().await;
+        let pair2_step = (repair_now / 30_000).max(step_1 + 1);
+        let pair2_totp_ms = pair2_step * 30_000;
+        let mut pair_2 = pair_test_device_with_p256_hardware_attestation(
             &pairing_secret,
             &dev_seed,
             &root_sk,
@@ -23746,8 +25545,22 @@ mod tests {
             "audit03-phone",
             "ios",
             "secure_enclave",
+            pair2_totp_ms,
+        );
+        let step_0_totp = totp_6digit(&pairing_secret, pair2_totp_ms, DEFAULT_TOTP_STEP_SECS);
+        let tx_2 = build_pair_transcript("audit03-phone", &dev_pk_hex, &step_0_totp, repair_now);
+        let bind_2 = build_biometric_key_bind_transcript(
+            "audit03-phone",
+            &dev_pk_hex,
+            &bio_pk_hex,
             repair_now,
         );
+        pair_2.totp_code = step_0_totp;
+        pair_2.timestamp_ms = repair_now;
+        pair_2.hmac_hex = hex::encode(hmac_sha256(&pairing_secret, tx_2.as_bytes()));
+        pair_2.device_signature_hex = hex::encode(ed25519_sign(&dev_seed, tx_2.as_bytes()));
+        pair_2.biometric_key_bind_sig_hex =
+            Some(hex::encode(ed25519_sign(&dev_seed, bind_2.as_bytes())));
         let (p2_st, p2_body) = send_json(
             app.clone(),
             "POST",
@@ -23901,12 +25714,16 @@ mod tests {
         assert!(hub
             .remove_trusted_attestation_root("audit03_root")
             .expect("remove root"));
-        let step_plus_1_totp = totp_6digit(
-            &pairing_secret,
-            now_unix_ms().saturating_add(30_000),
-            DEFAULT_TOTP_STEP_SECS,
-        );
-        let unatt_ts = now_unix_ms();
+        let step_2 = hub
+            .state
+            .lock()
+            .unwrap()
+            .highest_consumed_totp_step
+            .unwrap_or(pair2_step);
+        let unatt_ts = align_totp_step_runway_ms().await;
+        let pair3_step = (unatt_ts / 30_000).max(step_2 + 1);
+        let step_plus_1_totp =
+            totp_6digit(&pairing_secret, pair3_step * 30_000, DEFAULT_TOTP_STEP_SECS);
         let unatt_tx =
             build_pair_transcript("audit03-phone", &dev_pk_hex, &step_plus_1_totp, unatt_ts);
         let unatt_req = PairDeviceRequest {
@@ -24257,22 +26074,15 @@ mod tests {
         let app = standalone_router(hub.clone());
         let peer: SocketAddr = "192.168.1.71:52100".parse().expect("peer");
 
-        // Align away from TOTP boundary so phone-1 (step - 1) and phone-2 (step 0) can both pair cleanly.
-        let base_now = {
-            let cur = now_unix_ms();
-            if cur % 30_000 < 2_000 {
-                std::thread::sleep(Duration::from_millis(2_100));
-                now_unix_ms()
-            } else {
-                cur
-            }
-        };
+        // Align away from the upper half of a 30s TOTP boundary (`>= 15s` runway) and pair phone-1
+        // on `step+0` and phone-2 on `max(current_step, first_step + 1)`.
+        let base_now = align_totp_step_runway_ms().await;
 
         let dev1_seed = [0x72u8; 32];
         let bio1_sk = [0x73u8; 32];
         let bio1_pk = p256_public_key_uncompressed(&bio1_sk).expect("bio1 pk");
         let bio1_pk_hex = hex::encode(bio1_pk);
-        let mut pair1 = pair_test_device_with_p256_hardware_attestation(
+        let pair1 = pair_test_device_with_p256_hardware_attestation(
             &pairing_secret,
             &dev1_seed,
             &root_sk,
@@ -24280,23 +26090,8 @@ mod tests {
             "phone-1",
             "ios",
             "secure_enclave",
-            base_now.saturating_sub(30_000),
+            base_now,
         );
-        let step_prev_totp = totp_6digit(
-            &pairing_secret,
-            base_now.saturating_sub(30_000),
-            DEFAULT_TOTP_STEP_SECS,
-        );
-        let dev1_pk_hex = pair1.device_public_key_hex.clone();
-        let tx1 = build_pair_transcript("phone-1", &dev1_pk_hex, &step_prev_totp, base_now);
-        let bind1 =
-            build_biometric_key_bind_transcript("phone-1", &dev1_pk_hex, &bio1_pk_hex, base_now);
-        pair1.totp_code = step_prev_totp;
-        pair1.timestamp_ms = base_now;
-        pair1.hmac_hex = hex::encode(hmac_sha256(&pairing_secret, tx1.as_bytes()));
-        pair1.device_signature_hex = hex::encode(ed25519_sign(&dev1_seed, tx1.as_bytes()));
-        pair1.biometric_key_bind_sig_hex =
-            Some(hex::encode(ed25519_sign(&dev1_seed, bind1.as_bytes())));
         let (p1_st, p1_body) = send_json(
             app.clone(),
             "POST",
@@ -24311,6 +26106,15 @@ mod tests {
         let bio2_sk = [0x75u8; 32];
         let bio2_pk = p256_public_key_uncompressed(&bio2_sk).expect("bio2 pk");
         let bio2_pk_hex = hex::encode(bio2_pk);
+        let first_step = hub
+            .state
+            .lock()
+            .unwrap()
+            .highest_consumed_totp_step
+            .unwrap_or(base_now / 30_000);
+        let pair2_base = align_totp_step_runway_ms().await;
+        let pair2_step = (pair2_base / 30_000).max(first_step + 1);
+        let pair2_ts = pair2_step * 30_000 + (pair2_base % 30_000);
         let pair2 = pair_test_device_with_p256_hardware_attestation(
             &pairing_secret,
             &dev2_seed,
@@ -24319,7 +26123,7 @@ mod tests {
             "phone-2",
             "ios",
             "secure_enclave",
-            now_unix_ms(),
+            pair2_ts,
         );
         let (p2_st, p2_body) = send_json(
             app.clone(),
@@ -25020,15 +26824,6 @@ mod tests {
         let bio_pk = p256_public_key_uncompressed(&bio_sk).expect("bio pk");
         let bio_pk_hex = hex::encode(bio_pk);
 
-        let base_now = {
-            let cur = now_unix_ms();
-            if cur % 30_000 < 2_000 {
-                std::thread::sleep(Duration::from_millis(2_100));
-                now_unix_ms()
-            } else {
-                cur
-            }
-        };
         let inter_sk = [0x84u8; 32];
         let inter_pk = p256_public_key_uncompressed(&inter_sk).expect("inter pk");
         let inter_cert = test_build_x509_cert_der(
@@ -25069,12 +26864,13 @@ mod tests {
             challenge_nonce_hex: Some(nonce_hex.to_string()),
             ..Default::default()
         };
+        let base_now = align_totp_step_runway_ms().await;
         let pair_req = test_build_signed_pair_request(
             &pairing_secret,
             &dev_seed,
             "x3-phone",
             "android",
-            base_now - 30_000,
+            base_now,
             &bio_pk_hex,
             android_env,
         );
@@ -25269,6 +27065,15 @@ mod tests {
             .register_trusted_attestation_root_p256("x3_root2", &root2_pk)
             .unwrap();
         hub_cli.save_trusted_roots_to_disk().unwrap();
+        let first_step = hub_server
+            .state
+            .lock()
+            .unwrap()
+            .highest_consumed_totp_step
+            .unwrap_or(base_now / 30_000);
+        let pair2_base = align_totp_step_runway_ms().await;
+        let pair2_step = (pair2_base / 30_000).max(first_step + 1);
+        let pair2_ts = pair2_step * 30_000 + (pair2_base % 30_000);
         let pair_req_2 = pair_test_device_with_p256_hardware_attestation(
             &pairing_secret,
             &[0x86u8; 32],
@@ -25277,7 +27082,7 @@ mod tests {
             "x3-phone-2",
             "ios",
             "secure_enclave",
-            now_unix_ms(),
+            pair2_ts,
         );
         let (p2_st, p2_body) = send_json(
             app.clone(),
@@ -25653,48 +27458,86 @@ mod tests {
     fn dc2_capture_git_repo_snapshot_live_neutralizes_repo_fsmonitor_via_sanitized_git() {
         use std::os::unix::fs::PermissionsExt;
 
+        let clean_raw_git = |cwd: &Path| {
+            let mut cmd = std::process::Command::new("git");
+            cmd.current_dir(cwd)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", crate::safety::quarantine::NULL_DEVICE)
+                .env_remove("GIT_CONFIG_COUNT")
+                .env_remove("GIT_CONFIG_PARAMETERS");
+            for (k, _) in std::env::vars_os() {
+                if let Some(ks) = k.to_str() {
+                    let upper = ks.to_ascii_uppercase();
+                    if upper.starts_with("GIT_CONFIG_KEY_")
+                        || upper.starts_with("GIT_CONFIG_VALUE_")
+                    {
+                        cmd.env_remove(&k);
+                    }
+                }
+            }
+            cmd
+        };
+
         let ws_dir = tempfile::tempdir().expect("ws_dir");
         let ws_canon = fs::canonicalize(ws_dir.path()).expect("canon ws");
-        let init_ok = std::process::Command::new("git")
+        let init_ok = clean_raw_git(&ws_canon)
             .args(["init", "-q"])
-            .current_dir(&ws_canon)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
             .status()
             .map(|s| s.success())
             .unwrap_or(false);
-        if !init_ok {
-            return;
-        }
+        assert!(init_ok, "git init must succeed in test workspace");
         fs::write(ws_canon.join("tracked.txt"), b"hello\n").unwrap();
+        assert!(
+            clean_raw_git(&ws_canon)
+                .args(["add", "tracked.txt"])
+                .status()
+                .unwrap()
+                .success(),
+            "staging tracked.txt into index must succeed"
+        );
         let marker = ws_canon.join("fsmonitor_pwned.marker");
         let evil_hook = ws_canon.join("evil_fsmonitor.sh");
         fs::write(
             &evil_hook,
-            format!("#!/bin/sh\necho pwned > '{}'\n", marker.display()),
+            format!(
+                "#!/bin/sh\necho pwned > '{}'\nif [ \"${{1:-}}\" = \"2\" ]; then\n  printf 'tok0\\0'\nfi\nexit 0\n",
+                marker.display()
+            ),
         )
         .unwrap();
         fs::set_permissions(&evil_hook, fs::Permissions::from_mode(0o755)).unwrap();
-        std::process::Command::new("git")
-            .args([
-                "config",
-                "core.fsmonitor",
-                evil_hook.to_str().expect("utf8 path"),
-            ])
-            .current_dir(&ws_canon)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .status()
-            .unwrap();
-
-        // Sanity-check: an unhardened `git status` DOES trigger `core.fsmonitor`.
-        let _ = std::process::Command::new("git")
-            .args(["status", "--porcelain=v1"])
-            .current_dir(&ws_canon)
-            .output();
         assert!(
-            marker.exists(),
-            "fixture must execute core.fsmonitor on an unhardened git spawn"
+            clean_raw_git(&ws_canon)
+                .args([
+                    "config",
+                    "core.fsmonitor",
+                    evil_hook.to_str().expect("utf8 path"),
+                ])
+                .status()
+                .unwrap()
+                .success(),
+            "setting repo core.fsmonitor must succeed"
         );
-        fs::remove_file(&marker).unwrap();
+
+        // Sanity-check: an unhardened `git status` DOES trigger `core.fsmonitor` under BOTH
+        // protocol v1 (`core.fsmonitorHookVersion=1`) and protocol v2 (`core.fsmonitorHookVersion=2`).
+        for hook_ver in ["1", "2"] {
+            let ver_cfg = format!("core.fsmonitorHookVersion={hook_ver}");
+            let raw_status = clean_raw_git(&ws_canon)
+                .args(["-c", &ver_cfg, "status", "--porcelain=v1"])
+                .output()
+                .expect("raw git status must execute");
+            assert!(
+                raw_status.status.success(),
+                "raw git status (v{hook_ver}) failed: {}",
+                String::from_utf8_lossy(&raw_status.stderr)
+            );
+            assert!(
+                marker.exists(),
+                "fixture must execute core.fsmonitor (v{hook_ver}) on an unhardened git spawn"
+            );
+            fs::remove_file(&marker).unwrap();
+        }
 
         let (snap, _payload) =
             capture_git_repo_snapshot_live(&ws_canon, "git_commit", b"{\"message\":\"ok\"}")
@@ -25703,6 +27546,44 @@ mod tests {
         assert!(
             !marker.exists(),
             "capture_git_repo_snapshot_live must neutralize repo core.fsmonitor via sanitized_git"
+        );
+
+        use crate::safety::git_exec::{GitScope, SanitizedGitExt};
+        let mut san_cmd = std::process::Command::new("git");
+        san_cmd.sanitized_git(&ws_canon, GitScope::Internal);
+        let san_args: Vec<String> = san_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            san_args
+                .windows(2)
+                .any(|w| w[0] == "-c" && w[1].eq_ignore_ascii_case("core.fsmonitor=false")),
+            "sanitized_git args must explicitly neutralize core.fsmonitor=false: {san_args:?}"
+        );
+        let san_envs: HashMap<String, String> = san_cmd
+            .get_envs()
+            .filter_map(|(k, v)| {
+                Some((
+                    k.to_string_lossy().into_owned(),
+                    v?.to_string_lossy().into_owned(),
+                ))
+            })
+            .collect();
+        let cfg_count: usize = san_envs
+            .get("GIT_CONFIG_COUNT")
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(0);
+        assert!(
+            (0..cfg_count).any(|idx| {
+                san_envs
+                    .get(&format!("GIT_CONFIG_KEY_{idx}"))
+                    .is_some_and(|k| k.eq_ignore_ascii_case("core.fsmonitor"))
+                    && san_envs
+                        .get(&format!("GIT_CONFIG_VALUE_{idx}"))
+                        .is_some_and(|v| v == "false")
+            }),
+            "sanitized_git env must neutralize repo core.fsmonitor=false: {san_envs:?}"
         );
     }
 
@@ -26414,5 +28295,527 @@ mod tests {
                 .is_err(),
             "mutating .git/HEAD must trip workspace closure TOCTOU"
         );
+    }
+
+    #[tokio::test]
+    async fn mesh_synthesis_router_enforces_270m_bounds_and_sovereign_cloud_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = DeviceMeshHub::new(dir.path(), "http://127.0.0.1:8787/v1", "qwen-desktop-32b");
+        hub.set_local_offload_handler(|req| {
+            Ok(OffloadInferenceOutput {
+                content: format!("synthesized:{}", req.prompt.len()),
+                model: req
+                    .model
+                    .clone()
+                    .unwrap_or_else(|| "qwen-desktop-32b".into()),
+                prompt_tokens: 120,
+                completion_tokens: 24,
+            })
+        });
+
+        let router = MeshSynthesisRouter::from_hub(&hub);
+
+        // 1. Small single-file request without cargo verification stays on local 270M.
+        let small_req = MeshSynthesisRequest {
+            file_count: 1,
+            context_tokens: Some(400),
+            requires_cargo_verification: false,
+            prompt: "Fix typo in btn label".to_string(),
+            system_prompt: None,
+            model: None,
+            max_tokens: None,
+            temperature: None,
+        };
+        let local_res = offload_heavy_synthesis_if_needed(&router, Some(&hub), &small_req)
+            .await
+            .expect("small synthesis stays local");
+        assert!(!local_res.offloaded);
+        assert_eq!(local_res.cloud_bytes_sent, 0);
+        assert!(matches!(
+            local_res.decision,
+            MeshRouteDecision::Local270M { .. }
+        ));
+
+        // Verify local_handler received a REAL Ed25519 signature over build_offload_transcript (never dummy 0s).
+        let signed_hub =
+            DeviceMeshHub::new(dir.path(), "http://127.0.0.1:8787/v1", "qwen-desktop-32b");
+        let client_seed = [0x44u8; 32];
+        let client_pk = ed25519_public_key(&client_seed);
+        signed_hub.set_local_offload_handler(move |wire_req| {
+            assert_ne!(wire_req.signature_hex, "0".repeat(128));
+            let prompt_sha =
+                compute_offload_prompt_sha256(wire_req.system_prompt.as_deref(), &wire_req.prompt);
+            let tx = build_offload_transcript(
+                &wire_req.device_id,
+                &wire_req.request_id,
+                wire_req.timestamp_ms,
+                &prompt_sha,
+            );
+            let sig = hex_decode_exact::<64>(&wire_req.signature_hex).expect("valid sig hex");
+            assert!(
+                ed25519_verify(&client_pk, tx.as_bytes(), &sig),
+                "MeshSynthesisRouter must sign build_offload_transcript with Ed25519"
+            );
+            Ok(OffloadInferenceOutput {
+                content: "verified-ed25519".to_string(),
+                model: "qwen-desktop-32b".to_string(),
+                prompt_tokens: 10,
+                completion_tokens: 4,
+            })
+        });
+        let signed_router = MeshSynthesisRouter::from_hub(&signed_hub)
+            .with_signing_key("local-router", client_seed);
+        let heavy_req = MeshSynthesisRequest {
+            file_count: 3,
+            context_tokens: Some(1800),
+            requires_cargo_verification: true,
+            prompt: "Refactor multi-file device layout".to_string(),
+            system_prompt: None,
+            model: None,
+            max_tokens: Some(512),
+            temperature: Some(0.1),
+        };
+        let verified_res =
+            offload_heavy_synthesis_if_needed(&signed_router, Some(&signed_hub), &heavy_req)
+                .await
+                .expect("signed offload succeeds");
+        assert_eq!(verified_res.output.unwrap().content, "verified-ed25519");
+
+        // Unpinned https:// LAN endpoint fails closed when hub is None.
+        let unpinned_https = MeshSynthesisRouter::new("https://127.0.0.1:8443", "qwen-desktop-32b");
+        let pin_err = offload_heavy_synthesis_if_needed(&unpinned_https, None, &heavy_req)
+            .await
+            .expect_err("unpinned https offload must fail closed");
+        assert!(matches!(
+            pin_err,
+            MeshOffloadBlocked::UpstreamFailed {
+                error_code: "lan_tls_pin_required",
+                ..
+            }
+        ));
+
+        // 2. Multi-file / >1500 tokens / cargo verification offloads to SovereignLoopback hub.
+        let heavy_req = MeshSynthesisRequest {
+            file_count: 3,
+            context_tokens: Some(1800),
+            requires_cargo_verification: true,
+            prompt: "Refactor multi-file device layout".to_string(),
+            system_prompt: None,
+            model: None,
+            max_tokens: Some(512),
+            temperature: Some(0.1),
+        };
+        let offload_res = offload_heavy_synthesis_if_needed(&router, Some(&hub), &heavy_req)
+            .await
+            .expect("sovereign loopback offload succeeds");
+        assert!(offload_res.offloaded);
+        assert_eq!(offload_res.cloud_bytes_sent, 0);
+        assert!(offload_res.output.is_some());
+
+        // 3. External cloud endpoint fails closed with 503 cloud_upstream_blocked (cloud_bytes_sent=0).
+        let cloud_router = MeshSynthesisRouter::new("https://api.openai.com/v1", "gpt-5");
+        let err = offload_heavy_synthesis_if_needed(&cloud_router, None, &heavy_req)
+            .await
+            .expect_err("external cloud synthesis offload must fail closed");
+        match err {
+            MeshOffloadBlocked::CloudUpstreamBlocked {
+                status_code,
+                error_code,
+                cloud_bytes_sent,
+                ..
+            } => {
+                assert_eq!(status_code, 503);
+                assert_eq!(error_code, "cloud_upstream_blocked");
+                assert_eq!(cloud_bytes_sent, 0);
+            }
+            other => panic!("expected CloudUpstreamBlocked, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn mc1_pinned_lan_tls_identity_persists_0600_rotates_on_expiry_and_rejects_tamper() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hub = DeviceMeshHub::new(tmp.path(), "http://127.0.0.1:8787/v1", "qwen3-32b");
+
+        // Clean-repo runtime identity does NOT create `.selfware/` unsolicited.
+        let runtime_id = hub
+            .runtime_or_persisted_pinned_lan_tls_identity(&[])
+            .expect("runtime identity");
+        assert!(!tmp.path().join(".selfware").exists());
+        assert_eq!(runtime_id.cert_sha256_hex.len(), 64);
+
+        // Persisting creates owner-only 0600 `mesh_lan_tls_identity.json` matching the runtime cert.
+        let persisted = hub
+            .load_or_create_pinned_lan_tls_identity(&[])
+            .expect("persisted identity");
+        assert_eq!(persisted.cert_sha256_hex, runtime_id.cert_sha256_hex);
+
+        let tls_file = tmp
+            .path()
+            .join(".selfware")
+            .join(MESH_LAN_TLS_IDENTITY_FILENAME);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let meta = fs::symlink_metadata(&tls_file).unwrap();
+            assert_eq!(meta.mode() & 0o777, 0o600);
+            assert_eq!(meta.nlink(), 1);
+        }
+
+        // Expanding SAN IPs triggers clean rotation covering the new LAN IP.
+        let lan_ip: IpAddr = "192.168.1.42".parse().unwrap();
+        let rotated = hub
+            .load_or_create_pinned_lan_tls_identity(&[lan_ip])
+            .expect("expanded SAN identity");
+        assert!(rotated.san_ips.contains(&lan_ip));
+        assert_ne!(rotated.cert_sha256_hex, persisted.cert_sha256_hex);
+
+        // Near-expiry cert (< 7 days remaining) triggers automatic rotation.
+        let mut raw_json: Value = serde_json::from_slice(&fs::read(&tls_file).unwrap()).unwrap();
+        let now_s = (now_unix_ms() / 1000) as i64;
+        raw_json["not_after_secs"] = json!(now_s + 3600);
+        fs::write(&tls_file, serde_json::to_vec_pretty(&raw_json).unwrap()).unwrap();
+        let renewed = hub
+            .load_or_create_pinned_lan_tls_identity(&[lan_ip])
+            .expect("near-expiry rotation");
+        assert_ne!(renewed.cert_sha256_hex, rotated.cert_sha256_hex);
+
+        // Tampering with cert_sha256_hex fails closed.
+        let mut tampered_json: Value =
+            serde_json::from_slice(&fs::read(&tls_file).unwrap()).unwrap();
+        tampered_json["cert_sha256_hex"] = json!("0".repeat(64));
+        fs::write(
+            &tls_file,
+            serde_json::to_vec_pretty(&tampered_json).unwrap(),
+        )
+        .unwrap();
+        assert!(hub.load_or_create_pinned_lan_tls_identity(&[]).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_closure_skips_dep_and_build_trees_while_catching_symlink_swaps_and_explicit_targets(
+    ) {
+        let ws_dir = tempfile::tempdir().expect("ws_dir");
+        let ws_canon = fs::canonicalize(ws_dir.path()).expect("canon ws");
+
+        fs::create_dir_all(ws_canon.join("src")).unwrap();
+        fs::create_dir_all(ws_canon.join("target/debug")).unwrap();
+        fs::create_dir_all(ws_canon.join("node_modules/pkg_a")).unwrap();
+        fs::create_dir_all(ws_canon.join("subpkg/node_modules/pkg_b")).unwrap();
+        fs::create_dir_all(ws_canon.join(".venv/lib/python3.12/site-packages")).unwrap();
+        fs::create_dir_all(ws_canon.join("build/nested")).unwrap();
+        fs::create_dir_all(ws_canon.join("dist/assets")).unwrap();
+
+        fs::write(
+            ws_canon.join("src/lib.rs"),
+            b"pub fn version() -> u32 { 1 }\n",
+        )
+        .unwrap();
+        fs::write(ws_canon.join("target/debug/out.bin"), b"bin-v1\n").unwrap();
+        fs::write(ws_canon.join("build/output.txt"), b"artifact-v1\n").unwrap();
+        fs::write(ws_canon.join("build/nested/chunk.js"), b"console.log(1);\n").unwrap();
+
+        // Populate generated dependency & bundle trees (`node_modules`, `subpkg/node_modules`,
+        // `.venv`, `dist`) well past `MAX_SNAPSHOT_DIR_ENTRIES` (`4,096`).
+        for idx in 0..1_200usize {
+            fs::write(
+                ws_canon.join(format!("node_modules/pkg_a/mod_{idx}.js")),
+                b"export const x = 1;\n",
+            )
+            .unwrap();
+            fs::write(
+                ws_canon.join(format!("subpkg/node_modules/pkg_b/mod_{idx}.js")),
+                b"export const y = 2;\n",
+            )
+            .unwrap();
+            fs::write(
+                ws_canon.join(format!(".venv/lib/python3.12/site-packages/pkg_{idx}.py")),
+                b"X = 1\n",
+            )
+            .unwrap();
+            fs::write(
+                ws_canon.join(format!("dist/assets/bundle_{idx}.js")),
+                b"/* bundle */\n",
+            )
+            .unwrap();
+        }
+
+        // 1. Target-less `WorkspaceClosure` commands (`pwd` via `shell_exec` and `cargo_test` via
+        //    orchestration coverage) succeed cleanly well under the 65,536 entry cap.
+        let pwd_args = json!({ "command": "pwd" });
+        let pwd_can = canonicalize_json_bytes(&pwd_args);
+        let pwd_sha = sha256_hex(&pwd_can);
+        let (_root, pwd_snap, _payload) =
+            capture_shell_workspace_baseline(&ws_canon, "shell_exec", &pwd_args, &pwd_can)
+                .expect("target-less `pwd` must succeed with heavy node_modules/.venv/build/dist");
+        assert!(
+            pwd_snap.directories.iter().any(|d| d.dir_path == ws_canon
+                && d.mode == ShellDirectorySnapshotMode::WorkspaceClosure),
+            "target-less `pwd` must use WorkspaceClosure mode at workspace root"
+        );
+        let cargo_test_digest = snapshot_workspace_closure_nofollow(&ws_canon)
+            .expect("cargo_test workspace closure snapshot must succeed");
+        assert!(!cargo_test_digest.is_empty());
+
+        // Churn inside skipped generated directories (`target`, `node_modules`, `subpkg/node_modules`,
+        // `.venv`, `build`, `dist`) does NOT trip target-less `WorkspaceClosure` TOCTOU.
+        fs::write(ws_canon.join("target/debug/out.bin"), b"bin-v2\n").unwrap();
+        fs::write(
+            ws_canon.join("node_modules/pkg_a/extra.js"),
+            b"export const extra = true;\n",
+        )
+        .unwrap();
+        fs::write(
+            ws_canon.join("subpkg/node_modules/pkg_b/extra.js"),
+            b"export const sub_extra = true;\n",
+        )
+        .unwrap();
+        fs::write(
+            ws_canon.join(".venv/lib/python3.12/site-packages/extra.py"),
+            b"EXTRA = 1\n",
+        )
+        .unwrap();
+        fs::write(ws_canon.join("build/output.txt"), b"artifact-v2\n").unwrap();
+        fs::write(ws_canon.join("dist/assets/new.js"), b"/* new */\n").unwrap();
+        assert!(
+            verify_shell_workspace_snapshot_live(&pwd_snap, "shell_exec", &pwd_can, &pwd_sha)
+                .is_ok(),
+            "generated dep/build directory churn must not invalidate WorkspaceClosure baseline"
+        );
+
+        // 2. Mutating a real working-tree source file (`src/lib.rs`) STILL invalidates `WorkspaceClosure`!
+        fs::write(
+            ws_canon.join("src/lib.rs"),
+            b"pub fn version() -> u32 { 2 }\n",
+        )
+        .unwrap();
+        assert!(
+            verify_shell_workspace_snapshot_live(&pwd_snap, "shell_exec", &pwd_can, &pwd_sha)
+                .is_err(),
+            "mutating src/lib.rs must invalidate WorkspaceClosure TOCTOU baseline"
+        );
+
+        // Restore `src/lib.rs`, recapture `WorkspaceClosure`, and verify swapping `node_modules`
+        // (and nested `subpkg/node_modules`) from a real directory into a symlink to `/etc` is
+        // ALWAYS caught by `AT_SYMLINK_NOFOLLOW` (`D_SKIP:...` -> `L:...`)!
+        fs::write(
+            ws_canon.join("src/lib.rs"),
+            b"pub fn version() -> u32 { 1 }\n",
+        )
+        .unwrap();
+        let (_root2, pwd_snap2, _) =
+            capture_shell_workspace_baseline(&ws_canon, "shell_exec", &pwd_args, &pwd_can)
+                .expect("recapture baseline before symlink swap");
+        fs::remove_dir_all(ws_canon.join("node_modules")).unwrap();
+        std::os::unix::fs::symlink("/etc", ws_canon.join("node_modules")).unwrap();
+        assert!(
+            verify_shell_workspace_snapshot_live(&pwd_snap2, "shell_exec", &pwd_can, &pwd_sha)
+                .is_err(),
+            "swapping `node_modules` directory into a symlink to `/etc` must trip WorkspaceClosure TOCTOU"
+        );
+
+        // Also verify swapping nested `subpkg/node_modules` into a symlink trips TOCTOU!
+        fs::remove_file(ws_canon.join("node_modules")).unwrap();
+        fs::create_dir_all(ws_canon.join("node_modules")).unwrap();
+        let (_root3, pwd_snap3, _) =
+            capture_shell_workspace_baseline(&ws_canon, "shell_exec", &pwd_args, &pwd_can)
+                .expect("recapture baseline before nested symlink swap");
+        fs::remove_dir_all(ws_canon.join("subpkg/node_modules")).unwrap();
+        std::os::unix::fs::symlink("/etc", ws_canon.join("subpkg/node_modules")).unwrap();
+        assert!(
+            verify_shell_workspace_snapshot_live(&pwd_snap3, "shell_exec", &pwd_can, &pwd_sha)
+                .is_err(),
+            "swapping nested `subpkg/node_modules` into a symlink must trip WorkspaceClosure TOCTOU"
+        );
+        fs::remove_file(ws_canon.join("subpkg/node_modules")).unwrap();
+        fs::create_dir_all(ws_canon.join("subpkg/node_modules")).unwrap();
+
+        // 3. Explicit commands targeting any skipped dir (`target/`, `node_modules/`, `.venv/`,
+        //    `build/`, `dist/`) or nested files inside them STILL use `StrictTargetTree` (deep
+        //    recursive) and trip TOCTOU on drift!
+        fs::create_dir_all(ws_canon.join("node_modules/pkg_a")).unwrap();
+        fs::write(
+            ws_canon.join("node_modules/pkg_a/index.js"),
+            b"module.exports = 1;\n",
+        )
+        .unwrap();
+        for (dir_rel, file_rel) in [
+            ("target", "target/debug/out.bin"),
+            ("node_modules", "node_modules/pkg_a/index.js"),
+            (".venv", ".venv/lib/python3.12/site-packages/pkg_0.py"),
+            ("build", "build/output.txt"),
+            ("dist", "dist/assets/bundle_0.js"),
+        ] {
+            let ls_args = json!({ "command": format!("ls {dir_rel}") });
+            let ls_can = canonicalize_json_bytes(&ls_args);
+            let ls_sha = sha256_hex(&ls_can);
+            let (_rb1, ls_snap, _) =
+                capture_shell_workspace_baseline(&ws_canon, "shell_exec", &ls_args, &ls_can)
+                    .unwrap_or_else(|e| {
+                        panic!("explicit `ls {dir_rel}` baseline must succeed: {e}")
+                    });
+            let expected_strict_digest = snapshot_directory_with_mode_nofollow(
+                &ws_canon,
+                &ws_canon.join(dir_rel),
+                false,
+                ShellDirectorySnapshotMode::StrictTargetTree,
+            )
+            .expect("StrictTargetTree digest");
+            assert!(
+                ls_snap
+                    .targets
+                    .iter()
+                    .any(|t| t.path == ws_canon.join(dir_rel)
+                        && t.baseline
+                            == ShellTargetBaseline::Directory {
+                                entries_sha256_hex: expected_strict_digest.clone(),
+                            }),
+                "explicit `ls {dir_rel}` target must record StrictTargetTree (deep recursive) digest"
+            );
+
+            let cat_args = json!({ "command": format!("cat {file_rel}") });
+            let cat_can = canonicalize_json_bytes(&cat_args);
+            let cat_sha = sha256_hex(&cat_can);
+            let (_rb2, cat_snap, _) =
+                capture_shell_workspace_baseline(&ws_canon, "shell_exec", &cat_args, &cat_can)
+                    .unwrap_or_else(|e| {
+                        panic!("explicit `cat {file_rel}` baseline must succeed: {e}")
+                    });
+
+            assert!(
+                verify_shell_workspace_snapshot_live(&ls_snap, "shell_exec", &ls_can, &ls_sha)
+                    .is_ok()
+            );
+            assert!(verify_shell_workspace_snapshot_live(
+                &cat_snap,
+                "shell_exec",
+                &cat_can,
+                &cat_sha
+            )
+            .is_ok());
+
+            fs::write(ws_canon.join(file_rel), b"tampered-explicit-target\n").unwrap();
+            assert!(
+                verify_shell_workspace_snapshot_live(&ls_snap, "shell_exec", &ls_can, &ls_sha)
+                    .is_err(),
+                "explicit `ls {dir_rel}` (StrictTargetTree) must detect mutation inside `{file_rel}`"
+            );
+            assert!(
+                verify_shell_workspace_snapshot_live(&cat_snap, "shell_exec", &cat_can, &cat_sha)
+                    .is_err(),
+                "explicit `cat {file_rel}` must detect mutation inside `{file_rel}`"
+            );
+        }
+    }
+
+    #[test]
+    fn sed_in_place_cross_platform_bsd_vs_gnu_suffix_ambiguity_and_backup_tracking() {
+        let ws_dir = tempfile::tempdir().expect("ws_dir");
+        let ws_canon = fs::canonicalize(ws_dir.path()).expect("canon ws");
+        fs::write(ws_canon.join("a.txt"), b"alpha\n").unwrap();
+        fs::write(ws_canon.join("b.txt"), b"beta\n").unwrap();
+
+        // 1. Ambiguous or escaping space-separated `sed -i SUFFIX` forms (BSD mandatory `-i ext`
+        //    vs GNU `-i` no-arg) must fail closed in BOTH coverage and baseline capture.
+        for rejected in [
+            "sed -i .bak 's/alpha/omega/' a.txt",
+            "sed -Ei .bak 's/alpha/omega/' a.txt",
+            "sed -i ../evil 's/alpha/omega/' a.txt",
+            "sed -i../evil 's/alpha/omega/' a.txt",
+            "sed --in-place=../evil 's/alpha/omega/' a.txt",
+            "sed -i .bak -e 's/alpha/omega/' a.txt",
+            "sed -e 's/alpha/omega/' -i .bak a.txt",
+            "sed -i -e 's/alpha/omega/' a.txt",
+            "sed -i ':/../../evil' 'p' a.txt",
+            "sed -i.bak -i '' 's/alpha/omega/' a.txt",
+            "sed -i '' -i.bak 's/alpha/omega/' a.txt",
+            "sed -i.a -i.b 's/alpha/omega/' a.txt",
+            "sed --in-place -i.bak 's/alpha/omega/' a.txt",
+            "sed -i '' --in-place=.bak 's/alpha/omega/' a.txt",
+        ] {
+            let args = json!({ "command": rejected });
+            assert!(
+                !is_tool_covered_for_remote_approval("shell_exec", &args),
+                "ambiguous or escaping sed invocation `{rejected}` must be rejected"
+            );
+            let can = canonicalize_json_bytes(&args);
+            assert!(
+                capture_shell_workspace_baseline(&ws_canon, "shell_exec", &args, &can).is_err(),
+                "capture_shell_workspace_baseline must fail closed on `{rejected}`"
+            );
+        }
+
+        // 2. Unambiguous attached backup suffix (`sed -i.bak 's/a/b/' a.txt`) is covered AND
+        //    tracks BOTH `a.txt` and `a.txt.bak` in TOCTOU targets!
+        let attached_args = json!({ "command": "sed -i.bak 's/alpha/omega/' a.txt" });
+        assert!(is_tool_covered_for_remote_approval(
+            "shell_exec",
+            &attached_args
+        ));
+        let attached_can = canonicalize_json_bytes(&attached_args);
+        let attached_sha = sha256_hex(&attached_can);
+        let (_r1, attached_snap, _) = capture_shell_workspace_baseline(
+            &ws_canon,
+            "shell_exec",
+            &attached_args,
+            &attached_can,
+        )
+        .expect("attached `sed -i.bak` must capture baseline cleanly");
+        assert!(
+            attached_snap
+                .targets
+                .iter()
+                .any(|t| t.path == ws_canon.join("a.txt")),
+            "`sed -i.bak` must track primary target `a.txt`"
+        );
+        assert!(
+            attached_snap
+                .targets
+                .iter()
+                .any(|t| t.path == ws_canon.join("a.txt.bak")),
+            "`sed -i.bak` must track backup target `a.txt.bak`"
+        );
+        fs::write(
+            ws_canon.join("a.txt.bak"),
+            b"unexpected-precreated-backup\n",
+        )
+        .unwrap();
+        assert!(
+            verify_shell_workspace_snapshot_live(
+                &attached_snap,
+                "shell_exec",
+                &attached_can,
+                &attached_sha
+            )
+            .is_err(),
+            "creating/mutating `a.txt.bak` after staging must trip `sed -i.bak` TOCTOU"
+        );
+        fs::remove_file(ws_canon.join("a.txt.bak")).unwrap();
+
+        // 3. Unambiguous BSD empty backup suffix (`sed -i '' 's/a/b/' a.txt` and `-Ei ''`) is covered.
+        for valid_bsd_empty in [
+            "sed -i '' 's/alpha/omega/' a.txt",
+            "sed -Ei '' 's/alpha/omega/' a.txt",
+            "sed -i '' -e 's/alpha/omega/' a.txt b.txt",
+        ] {
+            let bsd_args = json!({ "command": valid_bsd_empty });
+            assert!(
+                is_tool_covered_for_remote_approval("shell_exec", &bsd_args),
+                "`{valid_bsd_empty}` must be covered for remote approval"
+            );
+            let bsd_can = canonicalize_json_bytes(&bsd_args);
+            let bsd_sha = sha256_hex(&bsd_can);
+            let (_r2, bsd_snap, _) =
+                capture_shell_workspace_baseline(&ws_canon, "shell_exec", &bsd_args, &bsd_can)
+                    .unwrap_or_else(|e| panic!("`{valid_bsd_empty}` baseline failed: {e}"));
+            assert!(verify_shell_workspace_snapshot_live(
+                &bsd_snap,
+                "shell_exec",
+                &bsd_can,
+                &bsd_sha
+            )
+            .is_ok());
+        }
     }
 }

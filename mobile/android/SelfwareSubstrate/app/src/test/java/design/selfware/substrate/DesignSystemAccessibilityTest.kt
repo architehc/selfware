@@ -332,7 +332,33 @@ class DesignSystemAccessibilityTest {
                     observedPollHeaders[MeshSignedPollHeaders.HEADER_SIGNATURE] =
                         req.headers[MeshSignedPollHeaders.HEADER_SIGNATURE].orEmpty()
 
+                    val hubId = "hub_1234567890abcdef"
+                    val createdAtMs = 1_700_000_000_000L
+                    val expiresAtMs = 1_700_000_300_000L
+                    val reqTsMs = req.headers[MeshSignedPollHeaders.HEADER_TIMESTAMP]?.toLongOrNull() ?: 1_700_000_050_000L
+                    val cardTx = MeshWireValidator.buildApprovalCardTranscriptV1(
+                        hubId = hubId,
+                        approvalId = approvalId,
+                        toolName = "file_edit",
+                        riskLabel = "[filesystem]",
+                        summary = "Patch Android mesh client",
+                        diffOrPreview = "+ verified transactional commit",
+                        payloadSha256 = payloadSha,
+                        biometricChallengeNonce = challengeNonce,
+                        toctouMode = "workspace_files",
+                        createdAtMs = createdAtMs,
+                        expiresAtMs = expiresAtMs
+                    )
+                    val cardTxSha = MeshWireValidator.sha256Hex(cardTx.toByteArray(StandardCharsets.UTF_8))
+                    val cardSigHex = MeshWireValidator.encodeHex(
+                        Signature.getInstance("Ed25519").run {
+                            initSign(desktopEdKp.private)
+                            update(cardTx.toByteArray(StandardCharsets.UTF_8))
+                            sign()
+                        }
+                    )
                     val cardObj = JSONObject().apply {
+                        put("hub_id", hubId)
                         put("approval_id", approvalId)
                         put("tool_name", "file_edit")
                         put("risk_label", "[filesystem]")
@@ -340,10 +366,32 @@ class DesignSystemAccessibilityTest {
                         put("diff_or_preview", "+ verified transactional commit")
                         put("payload_sha256", payloadSha)
                         put("biometric_challenge_nonce", challengeNonce)
-                        put("created_at_ms", 1_700_000_000_000L)
-                        put("expires_at_ms", 1_700_000_300_000L)
+                        put("toctou_mode", "workspace_files")
+                        put("created_at_ms", createdAtMs)
+                        put("expires_at_ms", expiresAtMs)
+                        put("desktop_public_key_hex", desktopPkHex)
+                        put("card_transcript_sha256", cardTxSha)
+                        put("desktop_signature_hex", cardSigHex)
                     }
+                    val listTx = MeshWireValidator.buildPollApprovalsListTranscriptV1(
+                        hubId = hubId,
+                        deviceId = req.headers[MeshSignedPollHeaders.HEADER_DEVICE].orEmpty().ifBlank { deviceId },
+                        requestTimestampMs = reqTsMs,
+                        cardsDigestSha256 = MeshWireValidator.computeApprovalCardsDigestSha256(listOf(cardTxSha))
+                    )
+                    val listTxSha = MeshWireValidator.sha256Hex(listTx.toByteArray(StandardCharsets.UTF_8))
+                    val listSigHex = MeshWireValidator.encodeHex(
+                        Signature.getInstance("Ed25519").run {
+                            initSign(desktopEdKp.private)
+                            update(listTx.toByteArray(StandardCharsets.UTF_8))
+                            sign()
+                        }
+                    )
                     val resp = JSONObject().apply {
+                        put("hub_id", hubId)
+                        put("desktop_public_key_hex", desktopPkHex)
+                        put("approvals_transcript_sha256", listTxSha)
+                        put("desktop_signature_hex", listSigHex)
                         put("approvals", JSONArray().put(cardObj))
                         put("count", 1)
                         put("cloud_bytes_sent", 0)
@@ -371,39 +419,80 @@ class DesignSystemAccessibilityTest {
                     val sigValid = verifier.verify(MeshWireValidator.decodeHexOrNull(sigDerHex)!!)
                     assertTrue("Server must receive valid EC P-256 SHA256withECDSA signature", sigValid)
 
+                    val hubId = "hub_1234567890abcdef"
+                    val commitTsMs = 1_700_000_050_000L
+                    fun buildSignedDecideAckBytes(hwAttested: Boolean, bioVerified: Boolean): ByteArray {
+                        val ackTx = MeshWireValidator.buildApprovalDecideAckTranscriptV1(
+                            hubId = hubId,
+                            approvalId = approvalId,
+                            deviceId = reqBody.getString("device_id"),
+                            decision = "once",
+                            payloadSha256 = payloadSha,
+                            biometricChallengeNonce = challengeNonce,
+                            serverCommitTimestampMs = commitTsMs
+                        )
+                        val ackTxSha = MeshWireValidator.sha256Hex(ackTx.toByteArray(StandardCharsets.UTF_8))
+                        val ackSigHex = MeshWireValidator.encodeHex(
+                            Signature.getInstance("Ed25519").run {
+                                initSign(desktopEdKp.private)
+                                update(ackTx.toByteArray(StandardCharsets.UTF_8))
+                                sign()
+                            }
+                        )
+                        val toctouTx = MeshWireValidator.buildApprovalDecideAckToctouTranscript(
+                            hubId = hubId,
+                            approvalId = approvalId,
+                            deviceId = reqBody.getString("device_id"),
+                            decision = "once",
+                            payloadSha256 = payloadSha,
+                            biometricChallengeNonce = challengeNonce,
+                            toctouMode = "workspace_files",
+                            toctouVerified = true,
+                            workspaceToctouVerified = true,
+                            closureToctouVerified = false,
+                            biometricVerified = bioVerified,
+                            hardwareAttestationVerified = hwAttested,
+                            serverCommitTimestampMs = commitTsMs
+                        )
+                        val toctouSigHex = MeshWireValidator.encodeHex(
+                            Signature.getInstance("Ed25519").run {
+                                initSign(desktopEdKp.private)
+                                update(toctouTx.toByteArray(StandardCharsets.UTF_8))
+                                sign()
+                            }
+                        )
+                        return JSONObject().apply {
+                            put("status", "decided")
+                            put("hub_id", hubId)
+                            put("approval_id", approvalId)
+                            put("decided_by_device_id", reqBody.getString("device_id"))
+                            put("decision", "once")
+                            put("permission_answer", "once")
+                            put("payload_sha256", payloadSha)
+                            put("biometric_challenge_nonce", challengeNonce)
+                            put("server_commit_timestamp_ms", commitTsMs)
+                            put("desktop_public_key_hex", desktopPkHex)
+                            put("ack_transcript_sha256", ackTxSha)
+                            put("desktop_signature_hex", ackSigHex)
+                            put("desktop_toctou_signature_hex", toctouSigHex)
+                            put("toctou_mode", "workspace_files")
+                            put("toctou_verified", true)
+                            put("workspace_toctou_verified", true)
+                            put("closure_toctou_verified", false)
+                            put("biometric_key_signature_valid", true)
+                            put("hardware_attestation_verified", hwAttested)
+                            put("biometric_verified", bioVerified)
+                            put("cloud_bytes_sent", 0)
+                        }.toString().toByteArray(StandardCharsets.UTF_8)
+                    }
+
                     when (decideMode.get()) {
                         0 -> {
                             val err = JSONObject().put("error", "internal_desktop_error").toString().toByteArray()
                             MiniHttpReply(statusCode = 500, body = err)
                         }
-                        1 -> {
-                            val unattestedAck = JSONObject().apply {
-                                put("status", "decided")
-                                put("approval_id", approvalId)
-                                put("decision", "once")
-                                put("payload_sha256", payloadSha)
-                                put("biometric_key_signature_valid", true)
-                                put("hardware_attestation_verified", false)
-                                put("biometric_verified", false)
-                                put("toctou_verified", true)
-                                put("cloud_bytes_sent", 0)
-                            }.toString().toByteArray()
-                            MiniHttpReply(statusCode = 200, body = unattestedAck)
-                        }
-                        else -> {
-                            val okAck = JSONObject().apply {
-                                put("status", "decided")
-                                put("approval_id", approvalId)
-                                put("decision", "once")
-                                put("payload_sha256", payloadSha)
-                                put("biometric_key_signature_valid", true)
-                                put("hardware_attestation_verified", true)
-                                put("biometric_verified", true)
-                                put("toctou_verified", true)
-                                put("cloud_bytes_sent", 0)
-                            }.toString().toByteArray()
-                            MiniHttpReply(statusCode = 200, body = okAck)
-                        }
+                        1 -> MiniHttpReply(statusCode = 200, body = buildSignedDecideAckBytes(hwAttested = false, bioVerified = false))
+                        else -> MiniHttpReply(statusCode = 200, body = buildSignedDecideAckBytes(hwAttested = true, bioVerified = true))
                     }
                 }
 

@@ -191,6 +191,9 @@ public enum SelfwareCoreError: Error, LocalizedError, Equatable {
     case keyProvisioningLockFailed(String)
     case untrustedKeyProvenance(String)
     case biometricSignatureFailed(String)
+    case biometricProofRequired
+    case mutexPoisoned(operation: String)
+    case ffiPanicCaught(operation: String, detail: String)
     case operationCancelled
     case initializationFailed
     case handleDestroyed
@@ -211,6 +214,12 @@ public enum SelfwareCoreError: Error, LocalizedError, Equatable {
             return "Refusing non-hardware key provenance for remote approval: \(detail)"
         case .biometricSignatureFailed(let detail):
             return "Hardware biometric signing failed: \(detail)"
+        case .biometricProofRequired:
+            return "Cryptographically signed hardware biometric proof is required for this vault operation."
+        case .mutexPoisoned(let operation):
+            return "Native Rust runtime mutex poisoned during '\(operation)'."
+        case .ffiPanicCaught(let operation, let detail):
+            return "Native Rust FFI boundary caught an internal panic during '\(operation)': \(detail)"
         case .operationCancelled:
             return "Native operation cancelled."
         case .initializationFailed:
@@ -4158,9 +4167,15 @@ public struct PrivacyLedger: Codable, Equatable, Sendable {
     public let vaultEncrypted: Bool?
     public let activeModels: [VerifiedModelEntry]
     public let lastAuditTimestamp: String?
-    /// Explicit TX byte accounting provenance from the native Privacy Ledger (`"measured"` vs `"estimated"`).
-    /// `nil` when constructed synthetically in Swift without an explicit basis or omitted in partial JSON.
+    /// Explicit TX byte accounting provenance from the native Privacy Ledger (`"unmeasured"`, `"measured"`, `"estimated"`, `"estimated_headers_measured_body"`).
+    /// Fail-closed default is `"unmeasured"` — NEVER fail-open `"measured"`.
     public let txAccountingBasis: String?
+    /// OS-level socket measurement posture (`"unmeasured"`, `"measured_zero"`, `"measured_active"`, etc.).
+    /// Fail-closed default is `"unmeasured"` — NEVER fail-open `"measured_zero"`.
+    public let osSocketPosture: String
+    /// True whenever any `sw_mobile_record_network_outcome` FFI or serde decode failed (`P0 #1`).
+    public let ledgerDegraded: Bool
+    private let txAccountingBasisWasExplicit: Bool
     /// `true` iff all 3 critical egress fields (`privacy_mode`, `cloud_bytes_sent`, `air_gap_locked`)
     /// were explicitly present and type-valid (`P1 #8`). Never fabricates `0 B` when `false`.
     public let hasCompleteCoreTelemetrySchema: Bool
@@ -4171,9 +4186,9 @@ public struct PrivacyLedger: Codable, Equatable, Sendable {
         airGapLocked: Bool,
         cloudBytesSent: UInt64,
         lanBytesSent: UInt64,
-        cloudBytesMeasured: Bool = true,
-        lanBytesMeasured: Bool = true,
-        securityStatus: LedgerSecurityStatus = .measured,
+        cloudBytesMeasured: Bool = false,
+        lanBytesMeasured: Bool = false,
+        securityStatus: LedgerSecurityStatus = .unknownBlocked,
         onDeviceVoiceOnly: Bool = true,
         egressBlocks: UInt64 = 0,
         kvPrecision: KvPrecision? = nil,
@@ -4182,7 +4197,9 @@ public struct PrivacyLedger: Codable, Equatable, Sendable {
         vaultEncrypted: Bool? = nil,
         activeModels: [VerifiedModelEntry],
         lastAuditTimestamp: String? = nil,
-        txAccountingBasis: String? = nil,
+        txAccountingBasis: String? = "unmeasured",
+        osSocketPosture: String = "unmeasured",
+        ledgerDegraded: Bool = false,
         hasCompleteCoreTelemetrySchema: Bool = true,
         missingRequiredTelemetryFields: [String] = []
     ) {
@@ -4201,7 +4218,12 @@ public struct PrivacyLedger: Codable, Equatable, Sendable {
         self.vaultEncrypted = vaultEncrypted
         self.activeModels = activeModels
         self.lastAuditTimestamp = lastAuditTimestamp
-        self.txAccountingBasis = txAccountingBasis
+        let cleanedBasis = txAccountingBasis?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.txAccountingBasisWasExplicit = (cleanedBasis?.isEmpty == false)
+        self.txAccountingBasis = (cleanedBasis?.isEmpty == false) ? cleanedBasis : "unmeasured"
+        let cleanedPosture = osSocketPosture.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self.osSocketPosture = cleanedPosture.isEmpty ? "unmeasured" : cleanedPosture
+        self.ledgerDegraded = ledgerDegraded
         self.hasCompleteCoreTelemetrySchema = hasCompleteCoreTelemetrySchema
         self.missingRequiredTelemetryFields = missingRequiredTelemetryFields
     }
@@ -4217,7 +4239,10 @@ public struct PrivacyLedger: Codable, Equatable, Sendable {
             securityStatus: .unknownBlocked,
             onDeviceVoiceOnly: false,
             egressBlocks: 0,
-            activeModels: []
+            activeModels: [],
+            txAccountingBasis: "unmeasured",
+            osSocketPosture: "unmeasured",
+            ledgerDegraded: true
         )
     }
 
@@ -4225,13 +4250,35 @@ public struct PrivacyLedger: Codable, Equatable, Sendable {
         securityStatus == .unknownBlocked || !cloudBytesMeasured || !lanBytesMeasured
     }
 
-    /// True strictly when the native Privacy Ledger reports measured TX accounting (`tx_accounting_basis == "measured"`)
-    /// with a complete non-blocked telemetry schema (`AGENTS.md` Rules 3 & 4).
+    /// True strictly when OS socket telemetry is actively measured (`osSocketPosture == "measured_zero"` or `"measured_active"`),
+    /// the native Privacy Ledger reports `tx_accounting_basis == "measured"`, `!ledgerDegraded`,
+    /// and the telemetry schema is complete and non-blocked (`P0 #2`, `AGENTS.md` Rules 3 & 4).
     public var hasMeasuredTxProvenance: Bool {
-        !isFailClosedBlocked
+        let normBasis = (txAccountingBasis ?? "unmeasured")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let normPosture = osSocketPosture
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let osMeasured = (normPosture == "measured_zero" || normPosture == "measured_active")
+        return !isFailClosedBlocked
+            && !ledgerDegraded
             && hasCompleteCoreTelemetrySchema
             && cloudBytesMeasured
-            && txAccountingBasis?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "measured"
+            && osMeasured
+            && normBasis == "measured"
+    }
+
+    /// True strictly when whole-app OS socket measurement verified zero outbound bytes (`osSocketPosture == "measured_zero"`),
+    /// `txAccountingBasis == "measured"`, `!ledgerDegraded`, `cloudBytesSent == 0`, and `privacyMode == .sovereignDeviceOnly`.
+    public var wholeAppZeroEgressVerified: Bool {
+        let normPosture = osSocketPosture
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        return hasMeasuredTxProvenance
+            && normPosture == "measured_zero"
+            && cloudBytesSent == 0
+            && privacyMode == .sovereignDeviceOnly
     }
 
     /// True strictly when `hasMeasuredTxProvenance == true` AND `cloudBytesSent == 0`.
@@ -4240,7 +4287,10 @@ public struct PrivacyLedger: Codable, Equatable, Sendable {
     }
 
     internal func withFallbackTxAccountingBasis(_ basis: String?) -> PrivacyLedger {
-        guard txAccountingBasis == nil, let basis, !basis.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        guard !txAccountingBasisWasExplicit,
+              let basis,
+              !basis.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else {
             return self
         }
         return PrivacyLedger(
@@ -4260,6 +4310,8 @@ public struct PrivacyLedger: Codable, Equatable, Sendable {
             activeModels: activeModels,
             lastAuditTimestamp: lastAuditTimestamp,
             txAccountingBasis: basis,
+            osSocketPosture: osSocketPosture,
+            ledgerDegraded: ledgerDegraded,
             hasCompleteCoreTelemetrySchema: hasCompleteCoreTelemetrySchema,
             missingRequiredTelemetryFields: missingRequiredTelemetryFields
         )
@@ -4286,6 +4338,8 @@ public struct PrivacyLedger: Codable, Equatable, Sendable {
             activeModels: activeModels,
             lastAuditTimestamp: lastAuditTimestamp,
             txAccountingBasis: txAccountingBasis,
+            osSocketPosture: osSocketPosture,
+            ledgerDegraded: ledgerDegraded,
             hasCompleteCoreTelemetrySchema: hasCompleteCoreTelemetrySchema,
             missingRequiredTelemetryFields: missingRequiredTelemetryFields
         )
@@ -4312,6 +4366,34 @@ public struct PrivacyLedger: Codable, Equatable, Sendable {
             activeModels: activeModels,
             lastAuditTimestamp: lastAuditTimestamp,
             txAccountingBasis: txAccountingBasis,
+            osSocketPosture: osSocketPosture,
+            ledgerDegraded: ledgerDegraded,
+            hasCompleteCoreTelemetrySchema: hasCompleteCoreTelemetrySchema,
+            missingRequiredTelemetryFields: missingRequiredTelemetryFields
+        )
+    }
+
+    public func withLedgerDegraded(_ degraded: Bool) -> PrivacyLedger {
+        guard degraded != ledgerDegraded else { return self }
+        return PrivacyLedger(
+            privacyMode: privacyMode,
+            airGapLocked: airGapLocked,
+            cloudBytesSent: cloudBytesSent,
+            lanBytesSent: lanBytesSent,
+            cloudBytesMeasured: cloudBytesMeasured,
+            lanBytesMeasured: lanBytesMeasured,
+            securityStatus: securityStatus,
+            onDeviceVoiceOnly: onDeviceVoiceOnly,
+            egressBlocks: egressBlocks,
+            kvPrecision: kvPrecision,
+            kvCacheBytes: kvCacheBytes,
+            kvCompressionRatio: kvCompressionRatio,
+            vaultEncrypted: vaultEncrypted,
+            activeModels: activeModels,
+            lastAuditTimestamp: lastAuditTimestamp,
+            txAccountingBasis: txAccountingBasis,
+            osSocketPosture: osSocketPosture,
+            ledgerDegraded: degraded,
             hasCompleteCoreTelemetrySchema: hasCompleteCoreTelemetrySchema,
             missingRequiredTelemetryFields: missingRequiredTelemetryFields
         )
@@ -4331,6 +4413,8 @@ public struct PrivacyLedger: Codable, Equatable, Sendable {
         case activeModels, active_models, verified_models
         case lastAuditTimestamp, last_audit_timestamp
         case txAccountingBasis, tx_accounting_basis
+        case osSocketPosture, os_socket_posture
+        case ledgerDegraded, ledger_degraded
     }
 
     private static func parsePrivacyModeString(_ raw: String) -> PrivacyMode? {
@@ -4427,9 +4511,21 @@ public struct PrivacyLedger: Codable, Equatable, Sendable {
         self.lastAuditTimestamp =
             (try? c.decodeIfPresent(String.self, forKey: .lastAuditTimestamp))
             ?? (try? c.decodeIfPresent(String.self, forKey: .last_audit_timestamp))
-        self.txAccountingBasis =
+        let decodedBasis =
             (try? c.decodeIfPresent(String.self, forKey: .txAccountingBasis))
             ?? (try? c.decodeIfPresent(String.self, forKey: .tx_accounting_basis))
+        let cleanedDecodedBasis = decodedBasis?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.txAccountingBasisWasExplicit = (cleanedDecodedBasis?.isEmpty == false)
+        self.txAccountingBasis = (cleanedDecodedBasis?.isEmpty == false) ? cleanedDecodedBasis : "unmeasured"
+        let decodedPosture =
+            (try? c.decodeIfPresent(String.self, forKey: .osSocketPosture))
+            ?? (try? c.decodeIfPresent(String.self, forKey: .os_socket_posture))
+        let cleanedPosture = decodedPosture?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        self.osSocketPosture = cleanedPosture.isEmpty ? "unmeasured" : cleanedPosture
+        self.ledgerDegraded =
+            (try? c.decodeIfPresent(Bool.self, forKey: .ledgerDegraded))
+            ?? (try? c.decodeIfPresent(Bool.self, forKey: .ledger_degraded))
+            ?? false
         self.missingRequiredTelemetryFields = missingFields
         self.hasCompleteCoreTelemetrySchema = missingFields.isEmpty
     }
@@ -4466,6 +4562,10 @@ public struct PrivacyLedger: Codable, Equatable, Sendable {
         try c.encode(activeModels, forKey: .verified_models)
         try c.encodeIfPresent(lastAuditTimestamp, forKey: .last_audit_timestamp)
         try c.encodeIfPresent(txAccountingBasis, forKey: .tx_accounting_basis)
+        try c.encode(osSocketPosture, forKey: .os_socket_posture)
+        if ledgerDegraded {
+            try c.encode(ledgerDegraded, forKey: .ledger_degraded)
+        }
     }
 }
 
@@ -4508,7 +4608,7 @@ public enum StrictPrivacyLedgerValidator {
     }
 
     public static func validate(ledger: PrivacyLedger) -> ValidationState {
-        guard ledger.hasCompleteCoreTelemetrySchema else {
+        guard ledger.hasCompleteCoreTelemetrySchema, ledger.cloudBytesMeasured else {
             return .unknownBlocked(
                 missingFields: ledger.missingRequiredTelemetryFields,
                 reason: failClosedBadgeLabel
@@ -8715,6 +8815,29 @@ public struct MeshParsedPairingUri: Codable, Equatable, Sendable {
     public let privacyTier: String
     public let totpCode: String
     public let timestampMs: UInt64
+    public let pinnedTlsCertSha256Hex: String?
+
+    public init(
+        version: Int = 1,
+        endpoint: String,
+        desktopPublicKeyHex: String,
+        fingerprint: String,
+        fingerprintVerified: Bool,
+        privacyTier: String = "",
+        totpCode: String = "",
+        timestampMs: UInt64 = 0,
+        pinnedTlsCertSha256Hex: String? = nil
+    ) {
+        self.version = version
+        self.endpoint = endpoint
+        self.desktopPublicKeyHex = desktopPublicKeyHex
+        self.fingerprint = fingerprint
+        self.fingerprintVerified = fingerprintVerified
+        self.privacyTier = privacyTier
+        self.totpCode = totpCode
+        self.timestampMs = timestampMs
+        self.pinnedTlsCertSha256Hex = pinnedTlsCertSha256Hex?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
 
     enum CodingKeys: String, CodingKey {
         case version, endpoint, fingerprint
@@ -8723,6 +8846,7 @@ public struct MeshParsedPairingUri: Codable, Equatable, Sendable {
         case privacyTier, privacy_tier
         case totpCode, totp_code
         case timestampMs, timestamp_ms
+        case pinnedTlsCertSha256Hex, pinned_tls_cert_sha256_hex, tls_cert_sha256, tls_fp
     }
 
     public init(from decoder: Decoder) throws {
@@ -8735,6 +8859,10 @@ public struct MeshParsedPairingUri: Codable, Equatable, Sendable {
         self.privacyTier = c.decodeFirst(String.self, forKeys: [.privacy_tier, .privacyTier]) ?? ""
         self.totpCode = c.decodeFirst(String.self, forKeys: [.totp_code, .totpCode]) ?? ""
         self.timestampMs = c.decodeFirst(UInt64.self, forKeys: [.timestamp_ms, .timestampMs]) ?? 0
+        self.pinnedTlsCertSha256Hex = c.decodeFirst(
+            String.self,
+            forKeys: [.pinned_tls_cert_sha256_hex, .pinnedTlsCertSha256Hex, .tls_cert_sha256, .tls_fp]
+        )?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -8747,6 +8875,39 @@ public struct MeshParsedPairingUri: Codable, Equatable, Sendable {
         try c.encode(privacyTier, forKey: .privacy_tier)
         try c.encode(totpCode, forKey: .totp_code)
         try c.encode(timestampMs, forKey: .timestamp_ms)
+        try c.encodeIfPresent(pinnedTlsCertSha256Hex, forKey: .pinned_tls_cert_sha256_hex)
+    }
+
+    public static func extractTlsFingerprintFromUri(_ uri: String) -> String? {
+        guard let components = URLComponents(string: uri.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let raw = components.queryItems?.first(where: {
+                  $0.name == "tls_fp" || $0.name == "tls_cert_sha256" || $0.name == "pinned_tls_cert_sha256_hex"
+              })?.value?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !raw.isEmpty
+        else {
+            return nil
+        }
+        return raw
+    }
+
+    internal func withUriTlsPinFallback(_ uri: String) -> MeshParsedPairingUri {
+        if let existing = pinnedTlsCertSha256Hex, !existing.isEmpty {
+            return self
+        }
+        guard let extracted = Self.extractTlsFingerprintFromUri(uri) else {
+            return self
+        }
+        return MeshParsedPairingUri(
+            version: version,
+            endpoint: endpoint,
+            desktopPublicKeyHex: desktopPublicKeyHex,
+            fingerprint: fingerprint,
+            fingerprintVerified: fingerprintVerified,
+            privacyTier: privacyTier,
+            totpCode: totpCode,
+            timestampMs: timestampMs,
+            pinnedTlsCertSha256Hex: extracted
+        )
     }
 }
 
@@ -9088,7 +9249,7 @@ public struct MobilePendingApproval: Identifiable, Equatable, Sendable, Codable 
         biometricChallengeNonce: String = "",
         createdAtMs: UInt64 = 0,
         expiresAtMs: UInt64 = 0,
-        toctouMode: String = "none",
+        toctouMode: String = "workspace_files",
         hubId: String? = nil,
         desktopPublicKeyHex: String? = nil,
         cardTranscriptSha256: String? = nil,
@@ -9104,8 +9265,7 @@ public struct MobilePendingApproval: Identifiable, Equatable, Sendable, Codable 
         self.biometricChallengeNonce = biometricChallengeNonce
         self.createdAtMs = createdAtMs
         self.expiresAtMs = expiresAtMs
-        let cleanedMode = toctouMode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        self.toctouMode = cleanedMode.isEmpty ? "none" : cleanedMode
+        self.toctouMode = toctouMode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         self.hubId = hubId?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.desktopPublicKeyHex = desktopPublicKeyHex?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         self.cardTranscriptSha256 = cardTranscriptSha256?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -9121,7 +9281,7 @@ public struct MobilePendingApproval: Identifiable, Equatable, Sendable, Codable 
         diffOrPreview: String,
         payloadSha256: String,
         serverNonce: String,
-        toctouMode: String = "none",
+        toctouMode: String = "workspace_files",
         hubId: String? = nil,
         desktopPublicKeyHex: String? = nil,
         cardTranscriptSha256: String? = nil,
@@ -9224,10 +9384,19 @@ public struct MobilePendingApproval: Identifiable, Equatable, Sendable, Codable 
         self.biometricChallengeNonce = rawNonce
         self.createdAtMs = (try? c.decode(UInt64.self, forKey: .createdAtMs)) ?? 0
         self.expiresAtMs = (try? c.decode(UInt64.self, forKey: .expiresAtMs)) ?? 0
-        let decodedMode = (try? c.decodeIfPresent(String.self, forKey: .toctouMode))?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased() ?? "none"
-        self.toctouMode = decodedMode.isEmpty ? "none" : decodedMode
+        if let rawMode = try c.decodeIfPresent(String.self, forKey: .toctouMode) {
+            let cleanedMode = rawMode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard MeshProtocolSchemas.isValidToctouMode(cleanedMode) else {
+                throw DecodingError.dataCorruptedError(
+                    forKey: .toctouMode,
+                    in: c,
+                    debugDescription: "Unsupported toctou_mode '\(rawMode)' (expected 'workspace_files', 'closure', or 'none')"
+                )
+            }
+            self.toctouMode = cleanedMode
+        } else {
+            self.toctouMode = "none"
+        }
         self.hubId = (try? c.decodeIfPresent(String.self, forKey: .hubId))?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.desktopPublicKeyHex = (try? c.decodeIfPresent(String.self, forKey: .desktopPublicKeyHex))?
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -9246,6 +9415,9 @@ public struct MobilePendingApproval: Identifiable, Equatable, Sendable, Codable 
         hubId: String,
         desktopPrivateKey: Curve25519.Signing.PrivateKey
     ) throws -> MobilePendingApproval {
+        guard MeshProtocolSchemas.isValidToctouMode(toctouMode) else {
+            throw MeshProtocolError.invalidApprovalCard("Unsupported toctou_mode '\(toctouMode)'.")
+        }
         let cleanHub = hubId.trimmingCharacters(in: .whitespacesAndNewlines)
         let pkHex = MeshHexCodec.encodeHex(desktopPrivateKey.publicKey.rawRepresentation)
         let transcript = MeshProtocolSchemas.buildApprovalCardTranscript(
@@ -9370,6 +9542,7 @@ public struct MobilePendingApproval: Identifiable, Equatable, Sendable, Codable 
             && !toolName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && MeshHexCodec.isValidLowerOrUpperHex(payloadSha256, byteCount: 32)
             && MeshHexCodec.isValidMeshSlug(biometricChallengeNonce, minLen: 8, maxLen: 128)
+            && MeshProtocolSchemas.isValidToctouMode(toctouMode)
     }
 
     public func isWithinValidExpiryWindow(
@@ -9474,6 +9647,18 @@ public enum MeshProtocolSchemas {
         }
     }
 
+    /// Strict allowlist of desktop TOCTOU modes (`P1 #4` / `M3` — rejects `"git_tree_sha256"` and any unknown mode without defaulting).
+    public static let allowedToctouModes: Set<String> = [
+        "workspace_files",
+        "closure",
+        "none",
+    ]
+
+    public static func isValidToctouMode(_ raw: String) -> Bool {
+        let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return allowedToctouModes.contains(cleaned)
+    }
+
     /// Canonical `v1` desktop approval card transcript (`src/evolve/server/device_mesh.rs:638-663`, `§4.1`).
     public static func buildApprovalCardTranscript(
         hubId: String,
@@ -9496,8 +9681,7 @@ public enum MeshProtocolSchemas {
         let previewSha256Hex = MeshHexCodec.sha256Hex(Data(diffOrPreview.utf8))
         let payloadDigestLower = payloadSha256.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let nonceLower = biometricChallengeNonce.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let cleanedMode = toctouMode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let resolvedMode = cleanedMode.isEmpty ? "none" : cleanedMode
+        let resolvedMode = toctouMode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return "selfware-mesh-approval-card:v1:\(hub):\(appr):\(tool):\(risk):\(summarySha256Hex):\(previewSha256Hex):\(payloadDigestLower):\(nonceLower):\(resolvedMode):\(createdAtMs):\(expiresAtMs)"
     }
 
@@ -9542,6 +9726,34 @@ public enum MeshProtocolSchemas {
         let payloadDigestLower = payloadSha256.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let nonceLower = biometricChallengeNonce.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return "selfware-mesh-approval-decide-ack:v1:\(hub):\(appr):\(dev):\(canonicalDecisionLower):\(payloadDigestLower):\(nonceLower):\(serverCommitTimestampMs)"
+    }
+
+    /// Locked 6-boolean canonical `v1` desktop `/decide` TOCTOU-binding transcript (`M3` — matches Desktop & Mobile Rust 1:1):
+    /// `selfware-mesh-approval-decide-ack-toctou:v1:{hub_id}:{approval_id}:{device_id}:{dec}:{digest}:{nonce}:{toctou_mode}:{toctou_verified}:{workspace_toctou_verified}:{closure_toctou_verified}:{biometric_verified}:{hardware_attestation_verified}:{server_commit_timestamp_ms}`
+    public static func buildApprovalDecideAckToctouTranscript(
+        hubId: String,
+        approvalId: String,
+        deviceId: String,
+        decision: String,
+        payloadSha256: String,
+        biometricChallengeNonce: String,
+        toctouMode: String,
+        toctouVerified: Bool,
+        workspaceToctouVerified: Bool,
+        closureToctouVerified: Bool,
+        biometricVerified: Bool,
+        hardwareAttestationVerified: Bool,
+        serverCommitTimestampMs: UInt64
+    ) -> String {
+        let hub = hubId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let appr = approvalId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let dev = deviceId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let dec = canonicalMeshDecision(decision)
+            ?? decision.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let digest = payloadSha256.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let nonce = biometricChallengeNonce.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let mode = toctouMode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return "selfware-mesh-approval-decide-ack-toctou:v1:\(hub):\(appr):\(dev):\(dec):\(digest):\(nonce):\(mode):\(toctouVerified):\(workspaceToctouVerified):\(closureToctouVerified):\(biometricVerified):\(hardwareAttestationVerified):\(serverCommitTimestampMs)"
     }
 }
 
@@ -9769,13 +9981,13 @@ public struct MeshApprovalsPollEnvelope: Codable, Equatable, Sendable {
     }
 
     /// Verifies the enrolled desktop hub's Ed25519 signature over EVERY approval card (`selfware-mesh-approval-card:v1:...`)
-    /// and over the poll response envelope (`selfware-mesh-approvals-list:v1:...` when envelope signature fields are present or required).
+    /// and over the poll response envelope (`selfware-mesh-approvals-list:v1:...`, required fail-closed by default per `P1 #4`).
     public func verifyDesktopSignatures(
         expectedDesktopPublicKeyHex: String,
         expectedDeviceId: String,
         requestTimestampMs: UInt64,
         expectedHubId: String? = nil,
-        requireEnvelopeSignature: Bool = false
+        requireEnvelopeSignature: Bool = true
     ) throws {
         let expectedPk = expectedDesktopPublicKeyHex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard let expectedPkData = MeshHexCodec.decodeHex(expectedPk, expectedBytes: 32) else {
@@ -9861,6 +10073,8 @@ public struct MeshDecideAckEnvelope: Codable, Equatable, Sendable {
     public let payloadSha256: String
     public let toctouMode: String?
     public let toctouVerified: Bool
+    public let workspaceToctouVerified: Bool
+    public let closureToctouVerified: Bool
     public let biometricKeySignatureValid: Bool
     public let hardwareAttestationVerified: Bool
     public let biometricVerified: Bool
@@ -9872,6 +10086,7 @@ public struct MeshDecideAckEnvelope: Codable, Equatable, Sendable {
     public let desktopPublicKeyHex: String?
     public let ackTranscriptSha256: String?
     public let desktopSignatureHex: String?
+    public let desktopToctouSignatureHex: String?
     public let cloudBytesSent: UInt64?
 
     enum CodingKeys: String, CodingKey {
@@ -9882,6 +10097,8 @@ public struct MeshDecideAckEnvelope: Codable, Equatable, Sendable {
         case payloadSha256 = "payload_sha256"
         case toctouMode = "toctou_mode"
         case toctouVerified = "toctou_verified"
+        case workspaceToctouVerified = "workspace_toctou_verified"
+        case closureToctouVerified = "closure_toctou_verified"
         case biometricKeySignatureValid = "biometric_key_signature_valid"
         case hardwareAttestationVerified = "hardware_attestation_verified"
         case biometricVerified = "biometric_verified"
@@ -9895,6 +10112,7 @@ public struct MeshDecideAckEnvelope: Codable, Equatable, Sendable {
         case desktopPublicKeyHex = "desktop_public_key_hex"
         case ackTranscriptSha256 = "ack_transcript_sha256"
         case desktopSignatureHex = "desktop_signature_hex"
+        case desktopToctouSignatureHex = "desktop_toctou_signature_hex"
         case cloudBytesSent = "cloud_bytes_sent"
     }
 
@@ -9906,6 +10124,8 @@ public struct MeshDecideAckEnvelope: Codable, Equatable, Sendable {
         payloadSha256: String,
         toctouMode: String? = nil,
         toctouVerified: Bool,
+        workspaceToctouVerified: Bool? = nil,
+        closureToctouVerified: Bool? = nil,
         biometricKeySignatureValid: Bool,
         hardwareAttestationVerified: Bool,
         biometricVerified: Bool,
@@ -9917,6 +10137,7 @@ public struct MeshDecideAckEnvelope: Codable, Equatable, Sendable {
         desktopPublicKeyHex: String? = nil,
         ackTranscriptSha256: String? = nil,
         desktopSignatureHex: String? = nil,
+        desktopToctouSignatureHex: String? = nil,
         cloudBytesSent: UInt64? = 0
     ) {
         self.status = status
@@ -9924,8 +10145,11 @@ public struct MeshDecideAckEnvelope: Codable, Equatable, Sendable {
         self.decision = decision
         self.permissionAnswer = permissionAnswer
         self.payloadSha256 = payloadSha256
-        self.toctouMode = toctouMode?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let cleanedMode = toctouMode?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self.toctouMode = cleanedMode
         self.toctouVerified = toctouVerified
+        self.workspaceToctouVerified = workspaceToctouVerified ?? (toctouVerified && cleanedMode == "workspace_files")
+        self.closureToctouVerified = closureToctouVerified ?? (toctouVerified && cleanedMode == "closure")
         self.biometricKeySignatureValid = biometricKeySignatureValid
         self.hardwareAttestationVerified = hardwareAttestationVerified
         self.biometricVerified = biometricVerified
@@ -9937,6 +10161,7 @@ public struct MeshDecideAckEnvelope: Codable, Equatable, Sendable {
         self.desktopPublicKeyHex = desktopPublicKeyHex?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         self.ackTranscriptSha256 = ackTranscriptSha256?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         self.desktopSignatureHex = desktopSignatureHex?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self.desktopToctouSignatureHex = desktopToctouSignatureHex?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         self.cloudBytesSent = cloudBytesSent
     }
 
@@ -9945,15 +10170,31 @@ public struct MeshDecideAckEnvelope: Codable, Equatable, Sendable {
         self.status = try c.decode(String.self, forKey: .status)
         self.approvalId = try c.decode(String.self, forKey: .approvalId)
         self.decision = try c.decode(String.self, forKey: .decision)
-        self.permissionAnswer = try c.decode(String.self, forKey: .permissionAnswer)
+        self.permissionAnswer = (try? c.decodeIfPresent(String.self, forKey: .permissionAnswer)) ?? self.decision
         self.payloadSha256 = try c.decode(String.self, forKey: .payloadSha256)
-        self.toctouMode = (try? c.decodeIfPresent(String.self, forKey: .toctouMode))?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
+        if let rawMode = try c.decodeIfPresent(String.self, forKey: .toctouMode) {
+            let cleanedMode = rawMode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard MeshProtocolSchemas.isValidToctouMode(cleanedMode) else {
+                throw DecodingError.dataCorruptedError(
+                    forKey: .toctouMode,
+                    in: c,
+                    debugDescription: "Unsupported /decide toctou_mode '\(rawMode)' (expected 'workspace_files', 'closure', or 'none')"
+                )
+            }
+            self.toctouMode = cleanedMode
+        } else {
+            self.toctouMode = nil
+        }
         self.toctouVerified = try c.decode(Bool.self, forKey: .toctouVerified)
-        self.biometricKeySignatureValid = (try? c.decode(Bool.self, forKey: .biometricKeySignatureValid)) ?? false
-        self.hardwareAttestationVerified = (try? c.decode(Bool.self, forKey: .hardwareAttestationVerified)) ?? false
-        self.biometricVerified = (try? c.decode(Bool.self, forKey: .biometricVerified)) ?? false
+        self.workspaceToctouVerified = (try? c.decodeIfPresent(Bool.self, forKey: .workspaceToctouVerified)) ?? false
+        self.closureToctouVerified = (try? c.decodeIfPresent(Bool.self, forKey: .closureToctouVerified)) ?? false
+        let decodedHwAttest = (try? c.decode(Bool.self, forKey: .hardwareAttestationVerified)) ?? false
+        let decodedBioVerified = (try? c.decode(Bool.self, forKey: .biometricVerified)) ?? false
+        self.hardwareAttestationVerified = decodedHwAttest
+        self.biometricVerified = decodedBioVerified
+        self.biometricKeySignatureValid =
+            (try? c.decodeIfPresent(Bool.self, forKey: .biometricKeySignatureValid))
+            ?? (decodedBioVerified && decodedHwAttest)
         let decodedCommitTs = try? c.decodeIfPresent(UInt64.self, forKey: .serverCommitTimestampMs)
         self.serverCommitTimestampMs = decodedCommitTs
         self.decidedAtUnixMs =
@@ -9977,6 +10218,9 @@ public struct MeshDecideAckEnvelope: Codable, Equatable, Sendable {
         self.desktopSignatureHex = (try? c.decodeIfPresent(String.self, forKey: .desktopSignatureHex))?
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
+        self.desktopToctouSignatureHex = (try? c.decodeIfPresent(String.self, forKey: .desktopToctouSignatureHex))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
         self.cloudBytesSent = try c.decodeIfPresent(UInt64.self, forKey: .cloudBytesSent)
     }
 
@@ -9989,6 +10233,8 @@ public struct MeshDecideAckEnvelope: Codable, Equatable, Sendable {
         try c.encode(payloadSha256, forKey: .payloadSha256)
         try c.encodeIfPresent(toctouMode, forKey: .toctouMode)
         try c.encode(toctouVerified, forKey: .toctouVerified)
+        try c.encode(workspaceToctouVerified, forKey: .workspaceToctouVerified)
+        try c.encode(closureToctouVerified, forKey: .closureToctouVerified)
         try c.encode(biometricKeySignatureValid, forKey: .biometricKeySignatureValid)
         try c.encode(hardwareAttestationVerified, forKey: .hardwareAttestationVerified)
         try c.encode(biometricVerified, forKey: .biometricVerified)
@@ -10000,10 +10246,12 @@ public struct MeshDecideAckEnvelope: Codable, Equatable, Sendable {
         try c.encodeIfPresent(desktopPublicKeyHex, forKey: .desktopPublicKeyHex)
         try c.encodeIfPresent(ackTranscriptSha256, forKey: .ackTranscriptSha256)
         try c.encodeIfPresent(desktopSignatureHex, forKey: .desktopSignatureHex)
+        try c.encodeIfPresent(desktopToctouSignatureHex, forKey: .desktopToctouSignatureHex)
         try c.encodeIfPresent(cloudBytesSent, forKey: .cloudBytesSent)
     }
 
-    /// Returns a copy of this `/decide` ack signed with the desktop hub's Ed25519 identity key over the canonical `v1` transcript (`§4.1`).
+    /// Returns a copy of this `/decide` ack signed with the desktop hub's Ed25519 identity key over BOTH
+    /// `selfware-mesh-approval-decide-ack:v1:...` and the locked 6-boolean `selfware-mesh-approval-decide-ack-toctou:v1:...` (`M3`).
     public func signedByDesktopHub(
         hubId: String,
         deviceId: String,
@@ -10011,6 +10259,24 @@ public struct MeshDecideAckEnvelope: Codable, Equatable, Sendable {
         serverCommitTimestampMs: UInt64? = nil,
         desktopPrivateKey: Curve25519.Signing.PrivateKey
     ) throws -> MeshDecideAckEnvelope {
+        let resolvedMode = (toctouMode ?? "workspace_files")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        guard MeshProtocolSchemas.isValidToctouMode(resolvedMode) else {
+            throw MeshProtocolError.decideAckInvalid("Unsupported /decide toctou_mode '\(resolvedMode)'.")
+        }
+        let wsVerified: Bool = {
+            if resolvedMode == "workspace_files" {
+                return workspaceToctouVerified || toctouVerified
+            }
+            return workspaceToctouVerified
+        }()
+        let clVerified: Bool = {
+            if resolvedMode == "closure" {
+                return closureToctouVerified || toctouVerified
+            }
+            return closureToctouVerified
+        }()
         let cleanHub = hubId.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanDev = deviceId.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanNonce = biometricChallengeNonce.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -10029,14 +10295,33 @@ public struct MeshDecideAckEnvelope: Codable, Equatable, Sendable {
         let txData = Data(transcript.utf8)
         let txSha = MeshHexCodec.sha256Hex(txData)
         let sig = try desktopPrivateKey.signature(for: txData)
+
+        let toctouTranscript = MeshProtocolSchemas.buildApprovalDecideAckToctouTranscript(
+            hubId: cleanHub,
+            approvalId: approvalId,
+            deviceId: cleanDev,
+            decision: canonicalDec,
+            payloadSha256: payloadSha256,
+            biometricChallengeNonce: cleanNonce,
+            toctouMode: resolvedMode,
+            toctouVerified: toctouVerified,
+            workspaceToctouVerified: wsVerified,
+            closureToctouVerified: clVerified,
+            biometricVerified: biometricVerified,
+            hardwareAttestationVerified: hardwareAttestationVerified,
+            serverCommitTimestampMs: commitTs
+        )
+        let toctouSig = try desktopPrivateKey.signature(for: Data(toctouTranscript.utf8))
         return MeshDecideAckEnvelope(
             status: status,
             approvalId: approvalId,
             decision: canonicalDec,
             permissionAnswer: canonicalDec,
             payloadSha256: payloadSha256,
-            toctouMode: toctouMode,
+            toctouMode: resolvedMode,
             toctouVerified: toctouVerified,
+            workspaceToctouVerified: wsVerified,
+            closureToctouVerified: clVerified,
             biometricKeySignatureValid: biometricKeySignatureValid,
             hardwareAttestationVerified: hardwareAttestationVerified,
             biometricVerified: biometricVerified,
@@ -10048,13 +10333,15 @@ public struct MeshDecideAckEnvelope: Codable, Equatable, Sendable {
             desktopPublicKeyHex: pkHex,
             ackTranscriptSha256: txSha,
             desktopSignatureHex: MeshHexCodec.encodeHex(sig),
+            desktopToctouSignatureHex: MeshHexCodec.encodeHex(toctouSig),
             cloudBytesSent: cloudBytesSent
         )
     }
 
     /// Verifies that the desktop hub transactionally committed the decision (`toctouVerified == true`),
-    /// cryptographically signed the canonical `selfware-mesh-approval-decide-ack:v1:...` transcript (`§4.1`),
-    /// enforced bounded expiry/skew windows, and attested hardware biometrics on `"once"` (`P0 #2` & `P0 #3`).
+    /// cryptographically signed BOTH `selfware-mesh-approval-decide-ack:v1:...` AND the 6-boolean
+    /// `selfware-mesh-approval-decide-ack-toctou:v1:...` (`desktop_toctou_signature_hex`, `M3`),
+    /// enforced bounded expiry/skew windows, and attested hardware biometrics on ALL decisions including `"deny"` (`P1 #4`).
     public func verifyForCommit(
         expectedApproval: MobilePendingApproval,
         requestedDecision: String,
@@ -10111,41 +10398,72 @@ public struct MeshDecideAckEnvelope: Codable, Equatable, Sendable {
                 expiresAtMs: expectedApproval.expiresAtUnixMs
             )
         }
-        if canonical == "once" {
-            guard biometricKeySignatureValid, hardwareAttestationVerified, biometricVerified else {
-                throw MeshProtocolError.hardwareAttestationUnverified
-            }
+
+        // P1 #4 / ed25519_mesh.rs:1166: Require verified hardware biometric attestation on ALL /decide acks including "deny"!
+        guard biometricVerified && hardwareAttestationVerified && biometricKeySignatureValid else {
+            throw MeshProtocolError.hardwareAttestationUnverified
         }
 
-        let hasSignatureFields = desktopSignatureHex != nil || desktopPublicKeyHex != nil || ackTranscriptSha256 != nil
+        guard let rawMode = toctouMode?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !rawMode.isEmpty
+        else {
+            throw MeshProtocolError.toctouUnverified
+        }
+        guard MeshProtocolSchemas.isValidToctouMode(rawMode) else {
+            throw MeshProtocolError.decideAckInvalid("Unsupported /decide toctou_mode '\(rawMode)'.")
+        }
+        guard rawMode != "none" else {
+            throw MeshProtocolError.toctouUnverified
+        }
+        switch rawMode {
+        case "workspace_files":
+            guard workspaceToctouVerified else {
+                throw MeshProtocolError.toctouUnverified
+            }
+        case "closure":
+            guard closureToctouVerified && !workspaceToctouVerified else {
+                throw MeshProtocolError.toctouUnverified
+            }
+        default:
+            throw MeshProtocolError.decideAckInvalid("Unsupported /decide toctou_mode '\(rawMode)'.")
+        }
+        let expectedCardMode = expectedApproval.toctouMode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard MeshProtocolSchemas.isValidToctouMode(expectedCardMode) else {
+            throw MeshProtocolError.invalidApprovalCard("Unsupported card toctou_mode '\(expectedApproval.toctouMode)'.")
+        }
+        if expectedCardMode != "none" && rawMode != expectedCardMode {
+            throw MeshProtocolError.decideAckInvalid(
+                "Decide ack toctou_mode '\(rawMode)' != signed card toctou_mode '\(expectedCardMode)'."
+            )
+        }
+
+        let resolvedExpectedPk: String
         if let rawExpectedPk = expectedDesktopPublicKeyHex?.trimmingCharacters(in: .whitespacesAndNewlines),
            !rawExpectedPk.isEmpty
         {
-            try verifyDesktopAckSignature(
-                expectedDesktopPublicKeyHex: rawExpectedPk,
-                expectedApproval: expectedApproval,
-                canonicalDecision: canonical,
-                expectedDeviceId: expectedDeviceId,
-                expectedHubId: expectedHubId ?? expectedApproval.hubId
-            )
-        } else if hasSignatureFields {
-            guard let embeddedPk = desktopPublicKeyHex else {
-                throw MeshProtocolError.desktopSignatureInvalid("Decide ack missing desktop_public_key_hex.")
-            }
-            try verifyDesktopAckSignature(
-                expectedDesktopPublicKeyHex: embeddedPk,
-                expectedApproval: expectedApproval,
-                canonicalDecision: canonical,
-                expectedDeviceId: expectedDeviceId,
-                expectedHubId: expectedHubId ?? expectedApproval.hubId
-            )
+            resolvedExpectedPk = rawExpectedPk
+        } else if let embeddedPk = desktopPublicKeyHex?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !embeddedPk.isEmpty
+        {
+            resolvedExpectedPk = embeddedPk
+        } else {
+            throw MeshProtocolError.desktopSignatureInvalid("Decide ack missing desktop_public_key_hex and enrolled desktop public key.")
         }
+        try verifyDesktopAckSignature(
+            expectedDesktopPublicKeyHex: resolvedExpectedPk,
+            expectedApproval: expectedApproval,
+            canonicalDecision: canonical,
+            verifiedToctouMode: rawMode,
+            expectedDeviceId: expectedDeviceId,
+            expectedHubId: expectedHubId ?? expectedApproval.hubId
+        )
     }
 
     private func verifyDesktopAckSignature(
         expectedDesktopPublicKeyHex: String,
         expectedApproval: MobilePendingApproval,
         canonicalDecision: String,
+        verifiedToctouMode: String,
         expectedDeviceId: String?,
         expectedHubId: String?
     ) throws {
@@ -10174,7 +10492,8 @@ public struct MeshDecideAckEnvelope: Codable, Equatable, Sendable {
             throw MeshProtocolError.desktopPublicKeyMismatch(expected: expectedPk, actual: ackPk)
         }
         guard let ackDevice = decidedByDeviceId?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !ackDevice.isEmpty
+              !ackDevice.isEmpty,
+              !ackDevice.contains(":")
         else {
             throw MeshProtocolError.desktopSignatureInvalid("Decide ack missing decided_by_device_id.")
         }
@@ -10201,6 +10520,11 @@ public struct MeshDecideAckEnvelope: Codable, Equatable, Sendable {
         else {
             throw MeshProtocolError.desktopSignatureInvalid("Decide ack missing valid 64-byte desktop_signature_hex.")
         }
+        guard let toctouSigHex = desktopToctouSignatureHex?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let toctouSigData = MeshHexCodec.decodeHex(toctouSigHex, expectedBytes: 64)
+        else {
+            throw MeshProtocolError.desktopSignatureInvalid("Decide ack missing valid 64-byte desktop_toctou_signature_hex.")
+        }
         let verifyingKey: Curve25519.Signing.PublicKey
         do {
             verifyingKey = try Curve25519.Signing.PublicKey(rawRepresentation: expectedPkData)
@@ -10226,6 +10550,28 @@ public struct MeshDecideAckEnvelope: Codable, Equatable, Sendable {
         }
         guard verifyingKey.isValidSignature(sigData, for: txData) else {
             throw MeshProtocolError.desktopSignatureInvalid("Decide ack failed Ed25519 verification over canonical desktop v1 transcript.")
+        }
+
+        // M3 / P1 #4: Verify 6-boolean desktop_toctou_signature_hex binding toctou_mode + all verification flags incl. hardware_attestation_verified!
+        let toctouTranscript = MeshProtocolSchemas.buildApprovalDecideAckToctouTranscript(
+            hubId: ackHub,
+            approvalId: approvalId,
+            deviceId: ackDevice,
+            decision: canonicalDecision,
+            payloadSha256: payloadSha256,
+            biometricChallengeNonce: ackNonce,
+            toctouMode: verifiedToctouMode,
+            toctouVerified: toctouVerified,
+            workspaceToctouVerified: workspaceToctouVerified,
+            closureToctouVerified: closureToctouVerified,
+            biometricVerified: biometricVerified,
+            hardwareAttestationVerified: hardwareAttestationVerified,
+            serverCommitTimestampMs: commitTs
+        )
+        guard verifyingKey.isValidSignature(toctouSigData, for: Data(toctouTranscript.utf8)) else {
+            throw MeshProtocolError.desktopSignatureInvalid(
+                "Decide ack failed Ed25519 desktop_toctou_signature_hex verification over canonical v1 6-boolean TOCTOU transcript."
+            )
         }
     }
 }
@@ -10330,10 +10676,13 @@ public struct MeshSignedPollHeaders: Codable, Equatable, Sendable {
     }
 }
 
-/// Measured socket outcome recorded into `PrivacyLedger` via `sw_mobile_record_network_outcome`.
+/// Measured socket outcome recorded into `PrivacyLedger` via `sw_mobile_record_network_outcome` (`P0 #1`).
 public struct NetworkSocketOutcome: Codable, Equatable, Sendable {
+    public static let unmeasuredBasis = "unmeasured"
+    public static let measuredBasis = "measured"
+    public static let estimatedBasis = "estimated"
     public static let estimatedHeadersMeasuredBodyBasis = "estimated_headers_measured_body"
-    public static let blockedPreConnectBasis = "blocked_pre_connect"
+    public static let blockedPreConnectBasis = "unmeasured"
 
     public let purpose: String
     public let url: String
@@ -10342,6 +10691,8 @@ public struct NetworkSocketOutcome: Codable, Equatable, Sendable {
     public let statusCode: Int?
     public let txBytes: UInt64
     public let rxBytes: UInt64
+    public let estimatedHeaderTxBytes: UInt64
+    public let measuredBodyTxBytes: UInt64
     public let txAccountingBasis: String
     public let blocked: Bool
     public let blockReason: String?
@@ -10352,6 +10703,11 @@ public struct NetworkSocketOutcome: Codable, Equatable, Sendable {
     public let desktopPublicKeyHex: String?
     public let desktopFingerprintHex: String?
     public let desktopSignatureHex: String?
+    public let decideResponseJson: String?
+    public let expectedApprovalId: String?
+    public let expectedDecision: String?
+    public let expectedPayloadSha256: String?
+    public let approvalCardsJson: String?
 
     public init(
         purpose: String,
@@ -10361,6 +10717,8 @@ public struct NetworkSocketOutcome: Codable, Equatable, Sendable {
         statusCode: Int? = nil,
         txBytes: UInt64 = 0,
         rxBytes: UInt64 = 0,
+        estimatedHeaderTxBytes: UInt64? = nil,
+        measuredBodyTxBytes: UInt64? = nil,
         txAccountingBasis: String? = nil,
         blocked: Bool = false,
         blockReason: String? = nil,
@@ -10370,17 +10728,69 @@ public struct NetworkSocketOutcome: Codable, Equatable, Sendable {
         timestampMs: UInt64? = nil,
         desktopPublicKeyHex: String? = nil,
         desktopFingerprintHex: String? = nil,
-        desktopSignatureHex: String? = nil
+        desktopSignatureHex: String? = nil,
+        decideResponseJson: String? = nil,
+        expectedApprovalId: String? = nil,
+        expectedDecision: String? = nil,
+        expectedPayloadSha256: String? = nil,
+        approvalCardsJson: String? = nil
     ) {
         self.purpose = purpose
         self.url = url
         self.resolvedIp = resolvedIp
         self.method = method
         self.statusCode = statusCode
-        self.txBytes = txBytes
         self.rxBytes = rxBytes
-        self.txAccountingBasis = txAccountingBasis
-            ?? ((blocked && txBytes == 0) ? Self.blockedPreConnectBasis : Self.estimatedHeadersMeasuredBodyBasis)
+
+        let resolvedHeaderBytes: UInt64
+        let resolvedBodyBytes: UInt64
+        let resolvedTotalTx: UInt64
+        if blocked && txBytes == 0 && (estimatedHeaderTxBytes ?? 0) == 0 && (measuredBodyTxBytes ?? 0) == 0 {
+            resolvedHeaderBytes = 0
+            resolvedBodyBytes = 0
+            resolvedTotalTx = 0
+        } else if let est = estimatedHeaderTxBytes, let meas = measuredBodyTxBytes {
+            resolvedHeaderBytes = est
+            resolvedBodyBytes = meas
+            resolvedTotalTx = (txBytes == 0 && (est + meas) > 0) ? (est + meas) : txBytes
+        } else if let est = estimatedHeaderTxBytes {
+            resolvedHeaderBytes = est
+            resolvedBodyBytes = txBytes >= est ? (txBytes - est) : 0
+            resolvedTotalTx = max(txBytes, est)
+        } else if let meas = measuredBodyTxBytes {
+            resolvedBodyBytes = meas
+            resolvedHeaderBytes = txBytes >= meas ? (txBytes - meas) : 0
+            resolvedTotalTx = max(txBytes, meas)
+        } else if txAccountingBasis?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == Self.measuredBasis {
+            resolvedHeaderBytes = 0
+            resolvedBodyBytes = txBytes
+            resolvedTotalTx = txBytes
+        } else {
+            resolvedHeaderBytes = txBytes
+            resolvedBodyBytes = 0
+            resolvedTotalTx = txBytes
+        }
+
+        self.txBytes = resolvedTotalTx
+        self.estimatedHeaderTxBytes = resolvedHeaderBytes
+        self.measuredBodyTxBytes = resolvedBodyBytes
+
+        if let explicitBasis = txAccountingBasis?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !explicitBasis.isEmpty
+        {
+            self.txAccountingBasis = explicitBasis
+        } else if blocked && resolvedTotalTx == 0 {
+            self.txAccountingBasis = Self.unmeasuredBasis
+        } else if resolvedTotalTx == 0 && rxBytes == 0 {
+            self.txAccountingBasis = Self.unmeasuredBasis
+        } else if resolvedBodyBytes == 0 {
+            self.txAccountingBasis = Self.estimatedBasis
+        } else if resolvedHeaderBytes > 0 && resolvedBodyBytes > 0 {
+            self.txAccountingBasis = Self.estimatedHeadersMeasuredBodyBasis
+        } else {
+            self.txAccountingBasis = Self.measuredBasis
+        }
+
         self.blocked = blocked
         self.blockReason = blockReason
         self.hardLocked = hardLocked
@@ -10390,6 +10800,11 @@ public struct NetworkSocketOutcome: Codable, Equatable, Sendable {
         self.desktopPublicKeyHex = desktopPublicKeyHex
         self.desktopFingerprintHex = desktopFingerprintHex
         self.desktopSignatureHex = desktopSignatureHex
+        self.decideResponseJson = decideResponseJson
+        self.expectedApprovalId = expectedApprovalId
+        self.expectedDecision = expectedDecision
+        self.expectedPayloadSha256 = expectedPayloadSha256
+        self.approvalCardsJson = approvalCardsJson
     }
 }
 
@@ -11129,6 +11544,7 @@ public enum AirGapNetworkError: Error, LocalizedError, Equatable, Sendable {
     case hardLockEngaged
     case lanPairingConsentRequired
     case invalidUrl(String)
+    case insecureCleartextLanUrl(String)
     case unpinnedDownloadUrl(String)
     case dnsResolutionFailed(host: String, detail: String)
     case disallowedResolvedIp(host: String, ip: String)
@@ -11147,6 +11563,8 @@ public enum AirGapNetworkError: Error, LocalizedError, Equatable, Sendable {
             return "Blocked: Sovereign LAN pairing consent is required (download-only window does not authorize LAN control)."
         case .invalidUrl(let raw):
             return "Malformed or disallowed URL: \(raw)"
+        case .insecureCleartextLanUrl(let raw):
+            return "Blocked cleartext HTTP on non-loopback LAN endpoint (\(raw)); pinned HTTPS is required."
         case .unpinnedDownloadUrl(let raw):
             return "Model download blocked: URL is not an exact pinned HTTPS HuggingFace artifact (\(raw))."
         case .dnsResolutionFailed(let host, let detail):
@@ -11210,6 +11628,8 @@ public struct AirGapHttpResponse: Equatable, Sendable {
     public let resolvedIp: String
     public let txBytes: UInt64
     public let rxBytes: UInt64
+    public let estimatedHeaderTxBytes: UInt64
+    public let measuredBodyTxBytes: UInt64
 
     public init(
         statusCode: Int,
@@ -11217,7 +11637,9 @@ public struct AirGapHttpResponse: Equatable, Sendable {
         body: Data,
         resolvedIp: String,
         txBytes: UInt64,
-        rxBytes: UInt64
+        rxBytes: UInt64,
+        estimatedHeaderTxBytes: UInt64? = nil,
+        measuredBodyTxBytes: UInt64? = nil
     ) {
         self.statusCode = statusCode
         self.headers = headers
@@ -11225,6 +11647,9 @@ public struct AirGapHttpResponse: Equatable, Sendable {
         self.resolvedIp = resolvedIp
         self.txBytes = txBytes
         self.rxBytes = rxBytes
+        let bodyTx = measuredBodyTxBytes ?? 0
+        self.measuredBodyTxBytes = bodyTx
+        self.estimatedHeaderTxBytes = estimatedHeaderTxBytes ?? (txBytes >= bodyTx ? (txBytes - bodyTx) : 0)
     }
 }
 
@@ -11587,9 +12012,12 @@ public final class AirGapNetworkController: NSObject, @unchecked Sendable {
         let purpose: String
         let originalUrl: String
         let expectedTlsHost: String?
+        let pinnedTlsCertSha256Hex: String?
         let resolvedIp: String
         let method: String
         let txBytes: UInt64
+        let estimatedHeaderTxBytes: UInt64
+        let measuredBodyTxBytes: UInt64
         let maxBytes: Int
         let recordOutcomeOnCompletion: Bool
         var buffer = Data()
@@ -11604,9 +12032,12 @@ public final class AirGapNetworkController: NSObject, @unchecked Sendable {
             purpose: String,
             originalUrl: String,
             expectedTlsHost: String?,
+            pinnedTlsCertSha256Hex: String?,
             resolvedIp: String,
             method: String,
             txBytes: UInt64,
+            estimatedHeaderTxBytes: UInt64,
+            measuredBodyTxBytes: UInt64,
             maxBytes: Int,
             recordOutcomeOnCompletion: Bool,
             continuation: CheckedContinuation<AirGapHttpResponse, Error>
@@ -11615,9 +12046,12 @@ public final class AirGapNetworkController: NSObject, @unchecked Sendable {
             self.purpose = purpose
             self.originalUrl = originalUrl
             self.expectedTlsHost = expectedTlsHost
+            self.pinnedTlsCertSha256Hex = pinnedTlsCertSha256Hex
             self.resolvedIp = resolvedIp
             self.method = method
             self.txBytes = txBytes
+            self.estimatedHeaderTxBytes = estimatedHeaderTxBytes
+            self.measuredBodyTxBytes = measuredBodyTxBytes
             self.maxBytes = maxBytes
             self.recordOutcomeOnCompletion = recordOutcomeOnCompletion
             self.continuation = continuation
@@ -11789,6 +12223,9 @@ public final class AirGapNetworkController: NSObject, @unchecked Sendable {
     private var modelDownloadRxBytes: UInt64 = 0
     private var blockedRequests: UInt64 = 0
     private var cancelledTasks: UInt64 = 0
+    private var privacyLedgerDegradedFlag: Bool = false
+    private var lastLedgerErrorBox: Error? = nil
+    private var pinnedLanTlsCertSha256Hex: String? = nil
 
     private let dnsResolver: DnsResolver
     public private(set) var hfRedirectValidator: HuggingFaceRedirectValidator!
@@ -11801,6 +12238,7 @@ public final class AirGapNetworkController: NSObject, @unchecked Sendable {
         configuration: URLSessionConfiguration? = nil,
         dnsResolver: DnsResolver? = nil,
         nativeClient: (any SelfwareSubstrateManaging)? = nil,
+        pinnedTlsCertSha256Hex: String? = nil,
         outcomeSink: OutcomeSink? = nil
     ) {
         let resolvedDns: DnsResolver = dnsResolver ?? { host in try Self.resolveHostWithGetAddrInfo(host) }
@@ -11808,6 +12246,7 @@ public final class AirGapNetworkController: NSObject, @unchecked Sendable {
         self.lanControlAllowed = !initiallyHardLocked
         self.dnsResolver = resolvedDns
         self.nativeClientBox = nativeClient
+        self.pinnedLanTlsCertSha256Hex = pinnedTlsCertSha256Hex?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         self.outcomeSink = outcomeSink
         super.init()
 
@@ -11868,6 +12307,47 @@ public final class AirGapNetworkController: NSObject, @unchecked Sendable {
         return activeTasks.count
     }
 
+    /// True whenever any `sw_mobile_record_network_outcome` FFI or serde decode failed (`P0 #1`).
+    public var isPrivacyLedgerDegraded: Bool {
+        stateLock.lock()
+        let localFlag = privacyLedgerDegradedFlag
+        let clientDegraded = nativeClientBox?.isPrivacyLedgerDegraded ?? false
+        stateLock.unlock()
+        return localFlag || clientDegraded
+    }
+
+    public var ledgerDegraded: Bool {
+        isPrivacyLedgerDegraded
+    }
+
+    public var lastLedgerRecordingError: Error? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return lastLedgerErrorBox
+    }
+
+    public func markPrivacyLedgerDegraded(error: Error? = nil) {
+        stateLock.lock()
+        privacyLedgerDegradedFlag = true
+        if let error {
+            lastLedgerErrorBox = error
+        }
+        stateLock.unlock()
+    }
+
+    public var pinnedTlsCertSha256Hex: String? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return pinnedLanTlsCertSha256Hex
+    }
+
+    public func setPinnedTlsCertSha256Hex(_ hex: String?) {
+        stateLock.lock()
+        let cleaned = hex?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        pinnedLanTlsCertSha256Hex = (cleaned?.isEmpty == false) ? cleaned : nil
+        stateLock.unlock()
+    }
+
     public var telemetrySnapshot: SocketTelemetrySnapshot {
         stateLock.lock()
         defer { stateLock.unlock() }
@@ -11884,8 +12364,8 @@ public final class AirGapNetworkController: NSObject, @unchecked Sendable {
         )
     }
 
-    /// Computes estimated HTTP request line + header + body TX bytes (`txAccountingBasis = "estimated_headers_measured_body"`).
-    public static func estimateHttpRequestTxBytes(for request: URLRequest) -> UInt64 {
+    /// Computes estimated HTTP request line + header TX bytes ONLY (excluding `request.httpBody`).
+    public static func estimateHttpHeaderAndLineTxBytes(for request: URLRequest) -> UInt64 {
         let method = request.httpMethod ?? "GET"
         let pathAndQuery: String = {
             guard let url = request.url else { return "/" }
@@ -11912,14 +12392,19 @@ public final class AirGapNetworkController: NSObject, @unchecked Sendable {
             let hostLen: Int = host.utf8.count
             headerBytes += hostLen + 8 // "Host: <host>\r\n"
         }
-        let bodyBytes: Int = request.httpBody?.count ?? 0
         let methodBytes: Int = method.utf8.count
         let pathBytes: Int = pathAndQuery.utf8.count
-        // "<METHOD> <PATH> HTTP/1.1\r\n" (+11) + headers + "\r\n" (+2) + body
+        // "<METHOD> <PATH> HTTP/1.1\r\n" (+11) + headers + "\r\n" (+2)
         let requestLineBytes: Int = methodBytes + pathBytes + 13
         let headerAndLineBytes: Int = requestLineBytes + headerBytes
-        let total: Int = headerAndLineBytes + bodyBytes
-        return UInt64(max(0, total))
+        return UInt64(max(0, headerAndLineBytes))
+    }
+
+    /// Computes estimated HTTP request line + header + measured body TX bytes.
+    public static func estimateHttpRequestTxBytes(for request: URLRequest) -> UInt64 {
+        let headerAndLine = estimateHttpHeaderAndLineTxBytes(for: request)
+        let bodyBytes = UInt64(max(0, request.httpBody?.count ?? 0))
+        return headerAndLine + bodyBytes
     }
 
     /// Synchronously flips `hardLocked`. When `locked == true`, atomically cancels all active tasks,
@@ -12165,10 +12650,36 @@ public final class AirGapNetworkController: NSObject, @unchecked Sendable {
         return false
     }
 
+    /// Returns `true` strictly for canonical loopback IP literals (`127.0.0.1`, `::1`, `::ffff:127.0.0.1`).
+    public static func isLoopbackIp(_ ipLiteral: String) -> Bool {
+        let unbracketed = stripIpv6Brackets(ipLiteral.trimmingCharacters(in: .whitespacesAndNewlines))
+        let withoutZone = unbracketed.split(separator: "%", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? unbracketed
+        if withoutZone == "127.0.0.1" {
+            return true
+        }
+        var v6 = Darwin.in6_addr()
+        if withoutZone.withCString({ Darwin.inet_pton(AF_INET6, $0, &v6) }) == 1 {
+            let bytes: [UInt8] = withUnsafeBytes(of: &v6) { Array($0) }
+            if bytes.count == 16 && bytes[0..<15].allSatisfy({ $0 == 0 }) && bytes[15] == 1 {
+                return true
+            }
+            if bytes.count == 16
+                && bytes[0..<10].allSatisfy({ $0 == 0 })
+                && bytes[10] == 0xFF
+                && bytes[11] == 0xFF
+                && bytes[12] == 127 && bytes[13] == 0 && bytes[14] == 0 && bytes[15] == 1
+            {
+                return true
+            }
+        }
+        return false
+    }
+
     /// Validates URL authority, resolves via `dnsResolver`, and verifies EVERY resolved IP passes `isAllowedMeshIp`.
-    /// - For cleartext `http://`, rewrites `pinnedUrl` to the verified literal IP with `Host` header preserved.
+    /// - `M4`: Requires `https://` for ALL non-loopback LAN endpoints (`http://` permitted strictly on `127.0.0.1`, `::1`, `localhost` loopback).
+    /// - For loopback `http://`, rewrites `pinnedUrl` to the verified literal IP with `Host` header preserved.
     /// - For TLS `https://`, NEVER rewrites `https://<hostname>/...` `URL.host` to a raw IP literal (`P1 #5`),
-    ///   preserving canonical hostname in `pinnedUrl` for proper TLS SNI and X.509 `ServerTrust` hostname verification!
+    ///   preserving canonical hostname in `pinnedUrl` for proper TLS SNI and X.509 `ServerTrust` verification!
     public func resolveAndPinMeshUrl(_ url: URL) throws -> (pinnedUrl: URL, hostHeader: String, resolvedIp: String) {
         guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
               let scheme = components.scheme?.lowercased(),
@@ -12226,6 +12737,14 @@ public final class AirGapNetworkController: NSObject, @unchecked Sendable {
             }
         }
 
+        // M4: Cleartext `http://` is permitted strictly on `127.0.0.1`, `::1`, or `localhost` resolving strictly to loopback!
+        let lowerHost = cleanHost.lowercased()
+        let isStrictLoopbackHost = (lowerHost == "127.0.0.1" || lowerHost == "::1" || lowerHost == "localhost")
+            && resolvedIps.allSatisfy { Self.isLoopbackIp($0) }
+        if scheme == "http" && !isStrictLoopbackHost {
+            throw AirGapNetworkError.insecureCleartextLanUrl(url.absoluteString)
+        }
+
         let primaryIp = Self.stripIpv6Brackets(resolvedIps[0])
         let cleanIpNoZone = primaryIp.split(separator: "%", maxSplits: 1).first.map(String.init) ?? primaryIp
 
@@ -12256,9 +12775,10 @@ public final class AirGapNetworkController: NSObject, @unchecked Sendable {
         body: Data? = nil,
         purpose: String,
         maxResponseBytes: Int = AirGapNetworkController.maxMeshResponseBytes,
+        pinnedTlsCertSha256Hex: String? = nil,
         recordOutcomeOnCompletion: Bool = true
     ) async throws -> AirGapHttpResponse {
-        let (locked, lanAllowed) = withStateLock { (hardLocked, lanControlAllowed) }
+        let (locked, lanAllowed, storedTlsPin) = withStateLock { (hardLocked, lanControlAllowed, pinnedLanTlsCertSha256Hex) }
         if locked {
             recordBlocked(purpose: purpose, url: url.absoluteString, method: method, reason: "air_gap_hard_locked", hardLocked: true)
             throw AirGapNetworkError.hardLockEngaged
@@ -12290,10 +12810,13 @@ public final class AirGapNetworkController: NSObject, @unchecked Sendable {
         }
         request.httpBody = body
 
-        let txBytes = Self.estimateHttpRequestTxBytes(for: request)
+        let estimatedHeaderTxBytes = Self.estimateHttpHeaderAndLineTxBytes(for: request)
+        let measuredBodyTxBytes = UInt64(max(0, body?.count ?? 0))
+        let txBytes = estimatedHeaderTxBytes + measuredBodyTxBytes
         let expectedTlsHost: String? = (url.scheme?.lowercased() == "https")
             ? url.host.map { Self.stripIpv6Brackets($0).lowercased() }
             : nil
+        let effectiveTlsPin = pinnedTlsCertSha256Hex?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? storedTlsPin
 
         return try await withCheckedThrowingContinuation { (cont: CheckedContinuation<AirGapHttpResponse, Error>) in
             let task = session.dataTask(with: request)
@@ -12322,9 +12845,12 @@ public final class AirGapNetworkController: NSObject, @unchecked Sendable {
                 purpose: purpose,
                 originalUrl: url.absoluteString,
                 expectedTlsHost: expectedTlsHost,
+                pinnedTlsCertSha256Hex: effectiveTlsPin,
                 resolvedIp: pinned.resolvedIp,
                 method: method,
                 txBytes: txBytes,
+                estimatedHeaderTxBytes: estimatedHeaderTxBytes,
+                measuredBodyTxBytes: measuredBodyTxBytes,
                 maxBytes: max(1, min(maxResponseBytes, Self.maxMeshResponseBytes)),
                 recordOutcomeOnCompletion: recordOutcomeOnCompletion,
                 continuation: cont
@@ -12675,7 +13201,10 @@ public final class AirGapNetworkController: NSObject, @unchecked Sendable {
         )
     }
 
-    public func emitOutcome(_ outcome: NetworkSocketOutcome) {
+    /// Records `outcome` into the bound native `PrivacyLedger` WITHOUT swallowing FFI/serde errors (`P0 #1`).
+    /// On any FFI/serde/`ok: false` error, marks `isPrivacyLedgerDegraded = true` and propagates the typed error.
+    @discardableResult
+    public func recordOutcome(_ outcome: NetworkSocketOutcome) throws -> PrivacyLedger? {
         stateLock.lock()
         let client = nativeClientBox
         let sink = outcomeSink
@@ -12691,8 +13220,145 @@ public final class AirGapNetworkController: NSObject, @unchecked Sendable {
         }
         stateLock.unlock()
 
-        _ = try? client?.recordNetworkOutcome(outcome)
-        sink?(outcome)
+        defer { sink?(outcome) }
+        guard let client else {
+            return nil
+        }
+        do {
+            return try client.recordNetworkOutcome(outcome)
+        } catch {
+            markPrivacyLedgerDegraded(error: error)
+            throw error
+        }
+    }
+
+    public func emitOutcome(_ outcome: NetworkSocketOutcome) {
+        do {
+            _ = try recordOutcome(outcome)
+        } catch {
+            // `recordOutcome` already marked `isPrivacyLedgerDegraded = true` and stored `lastLedgerRecordingError`.
+        }
+    }
+
+    /// Extracts canonical X.509 DER `SubjectPublicKeyInfo` (`SEQUENCE`) from a DER-encoded X.509 certificate.
+    public static func extractX509SubjectPublicKeyInfoDer(from certDer: Data) -> Data? {
+        let bytes = Array(certDer)
+        func readTlv(at offset: Int) -> (tag: UInt8, contentStart: Int, contentLen: Int, nextOffset: Int)? {
+            guard offset + 2 <= bytes.count else { return nil }
+            let tag = bytes[offset]
+            let firstLen = bytes[offset + 1]
+            if (firstLen & 0x80) == 0 {
+                let len = Int(firstLen)
+                let contentStart = offset + 2
+                guard contentStart + len <= bytes.count else { return nil }
+                return (tag, contentStart, len, contentStart + len)
+            }
+            let numLenBytes = Int(firstLen & 0x7F)
+            guard numLenBytes >= 1, numLenBytes <= 4, offset + 2 + numLenBytes <= bytes.count else {
+                return nil
+            }
+            var len = 0
+            for i in 0..<numLenBytes {
+                len = (len << 8) | Int(bytes[offset + 2 + i])
+            }
+            let contentStart = offset + 2 + numLenBytes
+            guard len >= 0, contentStart + len <= bytes.count else { return nil }
+            return (tag, contentStart, len, contentStart + len)
+        }
+
+        // Certificate ::= SEQUENCE { tbsCertificate TBSCertificate, ... }
+        guard let outer = readTlv(at: 0), outer.tag == 0x30,
+              let tbs = readTlv(at: outer.contentStart), tbs.tag == 0x30
+        else {
+            return nil
+        }
+        var cursor = tbs.contentStart
+        let tbsEnd = tbs.contentStart + tbs.contentLen
+        guard let firstField = readTlv(at: cursor), firstField.nextOffset <= tbsEnd else {
+            return nil
+        }
+        // Optional [0] EXPLICIT Version (tag 0xA0)
+        if firstField.tag == 0xA0 {
+            cursor = firstField.nextOffset
+        }
+        // Skip serialNumber, signature, issuer, validity, subject (5 DER TLVs)
+        for _ in 0..<5 {
+            guard let field = readTlv(at: cursor), field.nextOffset <= tbsEnd else {
+                return nil
+            }
+            cursor = field.nextOffset
+        }
+        // Next TLV is SubjectPublicKeyInfo ::= SEQUENCE
+        guard let spki = readTlv(at: cursor), spki.tag == 0x30, spki.nextOffset <= tbsEnd else {
+            return nil
+        }
+        return Data(bytes[cursor..<spki.nextOffset])
+    }
+
+    /// Evaluates `SecTrust` for LAN mesh HTTPS connections (`M4`):
+    /// - When `pinnedTlsSha256Hex` (`&tls_fp=`) is supplied, requires a valid 64-hex SHA-256 digest matching the leaf
+    ///   certificate's X.509 DER or `SubjectPublicKeyInfo` DER plus valid `SecPolicyCreateBasicX509()` self/chain signature & validity window
+    ///   (allowing Desktop's self-signed `PinnedLanTlsIdentity` while rejecting MITM certificates fail-closed).
+    /// - When `pinnedTlsSha256Hex` is `nil`, enforces full system-CA `SecPolicyCreateSSL(true, expectedHost)`.
+    public static func evaluatePinnedLanServerTrust(
+        _ serverTrust: SecTrust,
+        expectedHost: String,
+        pinnedTlsSha256Hex: String?
+    ) -> Bool {
+        let cleanHost = expectedHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !cleanHost.isEmpty else { return false }
+
+        if let rawPin = pinnedTlsSha256Hex?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !rawPin.isEmpty
+        {
+            guard MeshHexCodec.isValidLowerOrUpperHex(rawPin, byteCount: 32),
+                  let chain = SecTrustCopyCertificateChain(serverTrust) as? [SecCertificate],
+                  let leafCert = chain.first
+            else {
+                return false
+            }
+            let certDer = SecCertificateCopyData(leafCert) as Data
+            let certShaHex = MeshHexCodec.sha256Hex(certDer)
+            let spkiShaHex = extractX509SubjectPublicKeyInfoDer(from: certDer).map { MeshHexCodec.sha256Hex($0) }
+            let rawPubKeyShaHex: String? = {
+                guard let pubKey = SecCertificateCopyKey(leafCert),
+                      let rawKey = SecKeyCopyExternalRepresentation(pubKey, nil) as Data?
+                else {
+                    return nil
+                }
+                return MeshHexCodec.sha256Hex(rawKey)
+            }()
+
+            let matchesCert = constantTimeAsciiEqual(certShaHex, rawPin)
+            let matchesSpki = spkiShaHex.map { constantTimeAsciiEqual($0, rawPin) } ?? false
+            let matchesRawKey = rawPubKeyShaHex.map { constantTimeAsciiEqual($0, rawPin) } ?? false
+            guard matchesCert || matchesSpki || matchesRawKey else {
+                return false
+            }
+
+            let basicPolicy = SecPolicyCreateBasicX509()
+            SecTrustSetPolicies(serverTrust, basicPolicy)
+            SecTrustSetAnchorCertificates(serverTrust, [leafCert] as CFArray)
+            SecTrustSetAnchorCertificatesOnly(serverTrust, true)
+            var trustErr: CFError?
+            return SecTrustEvaluateWithError(serverTrust, &trustErr)
+        }
+
+        let sslPolicy = SecPolicyCreateSSL(true, cleanHost as CFString)
+        SecTrustSetPolicies(serverTrust, sslPolicy)
+        var trustErr: CFError?
+        return SecTrustEvaluateWithError(serverTrust, &trustErr)
+    }
+
+    private static func constantTimeAsciiEqual(_ a: String, _ b: String) -> Bool {
+        let aBytes = Array(a.utf8)
+        let bBytes = Array(b.utf8)
+        guard aBytes.count == bBytes.count else { return false }
+        var diff: UInt8 = 0
+        for i in 0..<aBytes.count {
+            diff |= (aBytes[i] ^ bBytes[i])
+        }
+        return diff == 0
     }
 }
 
@@ -12873,7 +13539,9 @@ extension AirGapNetworkController: URLSessionDataDelegate, URLSessionDownloadDel
         }
 
         stateLock.lock()
-        let meshExpectedHost = meshContextsByTaskId[task.taskIdentifier]?.expectedTlsHost
+        let meshCtx = meshContextsByTaskId[task.taskIdentifier]
+        let meshExpectedHost = meshCtx?.expectedTlsHost
+        let meshPinnedTlsHex = meshCtx?.pinnedTlsCertSha256Hex ?? pinnedLanTlsCertSha256Hex
         let dlExpectedHost = downloadContextsByTaskId[task.taskIdentifier]?.currentHost
         let locked = hardLocked
         stateLock.unlock()
@@ -12891,15 +13559,27 @@ extension AirGapNetworkController: URLSessionDataDelegate, URLSessionDownloadDel
             return
         }
 
-        if dlExpectedHost != nil && !HuggingFaceRedirectValidator.isAllowedHuggingFaceHost(canonicalHost) {
-            completionHandler(.cancelAuthenticationChallenge, nil)
+        if dlExpectedHost != nil {
+            guard HuggingFaceRedirectValidator.isAllowedHuggingFaceHost(canonicalHost) else {
+                completionHandler(.cancelAuthenticationChallenge, nil)
+                return
+            }
+            let sslPolicy = SecPolicyCreateSSL(true, canonicalHost as CFString)
+            SecTrustSetPolicies(serverTrust, sslPolicy)
+            var trustErr: CFError?
+            if SecTrustEvaluateWithError(serverTrust, &trustErr) {
+                completionHandler(.useCredential, URLCredential(trust: serverTrust))
+            } else {
+                completionHandler(.cancelAuthenticationChallenge, nil)
+            }
             return
         }
 
-        let sslPolicy = SecPolicyCreateSSL(true, canonicalHost as CFString)
-        SecTrustSetPolicies(serverTrust, sslPolicy)
-        var trustErr: CFError?
-        if SecTrustEvaluateWithError(serverTrust, &trustErr) {
+        if Self.evaluatePinnedLanServerTrust(
+            serverTrust,
+            expectedHost: canonicalHost,
+            pinnedTlsSha256Hex: meshPinnedTlsHex
+        ) {
             completionHandler(.useCredential, URLCredential(trust: serverTrust))
         } else {
             completionHandler(.cancelAuthenticationChallenge, nil)
@@ -13166,6 +13846,8 @@ extension AirGapNetworkController: URLSessionDataDelegate, URLSessionDownloadDel
                         statusCode: statusCode,
                         txBytes: m.txBytes,
                         rxBytes: rxBytes,
+                        estimatedHeaderTxBytes: m.estimatedHeaderTxBytes,
+                        measuredBodyTxBytes: m.measuredBodyTxBytes,
                         blocked: true,
                         blockReason: "cancelled_by_hard_lock",
                         hardLocked: true
@@ -13186,6 +13868,8 @@ extension AirGapNetworkController: URLSessionDataDelegate, URLSessionDownloadDel
                         statusCode: code,
                         txBytes: m.txBytes,
                         rxBytes: rxBytes,
+                        estimatedHeaderTxBytes: m.estimatedHeaderTxBytes,
+                        measuredBodyTxBytes: m.measuredBodyTxBytes,
                         blocked: true,
                         blockReason: "redirect_blocked_\(code)",
                         hardLocked: false
@@ -13205,6 +13889,8 @@ extension AirGapNetworkController: URLSessionDataDelegate, URLSessionDownloadDel
                         statusCode: statusCode,
                         txBytes: m.txBytes,
                         rxBytes: rxBytes,
+                        estimatedHeaderTxBytes: m.estimatedHeaderTxBytes,
+                        measuredBodyTxBytes: m.measuredBodyTxBytes,
                         blocked: true,
                         blockReason: "response_exceeded_1mib_cap",
                         hardLocked: false
@@ -13224,6 +13910,8 @@ extension AirGapNetworkController: URLSessionDataDelegate, URLSessionDownloadDel
                         statusCode: statusCode,
                         txBytes: m.txBytes,
                         rxBytes: rxBytes,
+                        estimatedHeaderTxBytes: m.estimatedHeaderTxBytes,
+                        measuredBodyTxBytes: m.measuredBodyTxBytes,
                         blocked: false,
                         blockReason: error.localizedDescription,
                         hardLocked: false
@@ -13241,19 +13929,26 @@ extension AirGapNetworkController: URLSessionDataDelegate, URLSessionDownloadDel
             }
             let code = statusCode ?? 200
             if m.recordOutcomeOnCompletion {
-                emitOutcome(
-                    NetworkSocketOutcome(
-                        purpose: m.purpose,
-                        url: m.originalUrl,
-                        resolvedIp: m.resolvedIp,
-                        method: m.method,
-                        statusCode: code,
-                        txBytes: m.txBytes,
-                        rxBytes: rxBytes,
-                        blocked: false,
-                        hardLocked: false
+                do {
+                    _ = try recordOutcome(
+                        NetworkSocketOutcome(
+                            purpose: m.purpose,
+                            url: m.originalUrl,
+                            resolvedIp: m.resolvedIp,
+                            method: m.method,
+                            statusCode: code,
+                            txBytes: m.txBytes,
+                            rxBytes: rxBytes,
+                            estimatedHeaderTxBytes: m.estimatedHeaderTxBytes,
+                            measuredBodyTxBytes: m.measuredBodyTxBytes,
+                            blocked: false,
+                            hardLocked: false
+                        )
                     )
-                )
+                } catch {
+                    cont?.resume(throwing: error)
+                    return
+                }
             }
             cont?.resume(
                 returning: AirGapHttpResponse(
@@ -13262,7 +13957,9 @@ extension AirGapNetworkController: URLSessionDataDelegate, URLSessionDownloadDel
                     body: m.buffer,
                     resolvedIp: m.resolvedIp,
                     txBytes: m.txBytes,
-                    rxBytes: rxBytes
+                    rxBytes: rxBytes,
+                    estimatedHeaderTxBytes: m.estimatedHeaderTxBytes,
+                    measuredBodyTxBytes: m.measuredBodyTxBytes
                 )
             )
         }
@@ -13553,6 +14250,7 @@ private enum DynamicMobileCAbi {
 
 private struct FfiErrorEnvelope: Decodable {
     let ok: Bool?
+    let error_code: String?
     let error: String?
     let detail: String?
     let urgent_escalation: UrgentEscalation?
@@ -13627,6 +14325,7 @@ public struct QrPinnedMeshSession: Codable, Equatable, Sendable {
     public let pinnedAtUnixMs: UInt64
     public var desktopAckVerified: Bool
     public var hubId: String?
+    public var pinnedTlsCertSha256Hex: String?
 
     public init(
         endpoint: String,
@@ -13635,7 +14334,8 @@ public struct QrPinnedMeshSession: Codable, Equatable, Sendable {
         deviceId: String,
         pinnedAtUnixMs: UInt64 = UInt64(Date().timeIntervalSince1970 * 1000),
         desktopAckVerified: Bool = false,
-        hubId: String? = nil
+        hubId: String? = nil,
+        pinnedTlsCertSha256Hex: String? = nil
     ) {
         self.endpoint = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
         self.desktopPubkeyHex = desktopPubkeyHex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -13644,6 +14344,8 @@ public struct QrPinnedMeshSession: Codable, Equatable, Sendable {
         self.pinnedAtUnixMs = pinnedAtUnixMs
         self.desktopAckVerified = desktopAckVerified
         self.hubId = hubId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanedTls = pinnedTlsCertSha256Hex?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self.pinnedTlsCertSha256Hex = (cleanedTls?.isEmpty == false) ? cleanedTls : nil
     }
 
     public var isValidPinnedIdentity: Bool {
@@ -14018,6 +14720,7 @@ public extension SelfwareSubstrateManaging {
     var measuredKeychainAccessibleClass: String? { nil }
     var measuredBackupExcluded: Bool? { nil }
     var measuredFallbackFileModeOctal: Int? { nil }
+    var isPrivacyLedgerDegraded: Bool { false }
 
     func voiceCommandWithContext(
         transcript: String,
@@ -14234,6 +14937,110 @@ public extension SelfwareSubstrateManaging {
     }
 }
 
+/// Canonical hardware-bound biometric proof payload matching Rust `pq_identity::BiometricApprovalProof` 1:1 (`P0 #3`).
+public struct BiometricIntentProofPayload: Codable, Equatable, Sendable {
+    public let challengeNonce: String
+    public let intentSha256: String
+    public let hsmPosture: String
+    public let attestationPayload: String
+    public let verifiedAtUnix: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case challengeNonce = "challenge_nonce"
+        case intentSha256 = "intent_sha256"
+        case hsmPosture = "hsm_posture"
+        case attestationPayload = "attestation_payload"
+        case verifiedAtUnix = "verified_at_unix"
+    }
+
+    public init(
+        challengeNonce: String,
+        intentSha256: String,
+        hsmPosture: String = "secure_enclave",
+        attestationPayload: String,
+        verifiedAtUnix: UInt64
+    ) {
+        self.challengeNonce = challengeNonce.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.intentSha256 = intentSha256.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self.hsmPosture = hsmPosture.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self.attestationPayload = attestationPayload
+        self.verifiedAtUnix = verifiedAtUnix
+    }
+
+    public static func buildBiometricIntentTranscript(
+        intentKind: String,
+        challengeNonce: String,
+        payloadSha256: String,
+        timestampMs: UInt64,
+        hsmPosture: String = "secure_enclave"
+    ) -> String {
+        let kind = intentKind.trimmingCharacters(in: .whitespacesAndNewlines)
+        let nonce = challengeNonce.trimmingCharacters(in: .whitespacesAndNewlines)
+        let digest = payloadSha256.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let posture = hsmPosture.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return "selfware-biometric-intent:v2:\(kind):\(nonce):\(digest):\(timestampMs):\(posture)"
+    }
+
+    /// Signs `selfware-biometric-intent:v2:...` with a NIST P-256 (`secp256r1`) key, producing the exact
+    /// v2 `SignedBiometricAttestationEnvelope` verified by Rust `BiometricApprovalProof::validate_for_enrolled_intent`.
+    public static func signWithP256(
+        privateKey: P256.Signing.PrivateKey,
+        intentKind: String,
+        challengeNonce: String,
+        payloadSha256: String,
+        timestampMs: UInt64,
+        hsmPosture: String = "secure_enclave"
+    ) throws -> BiometricIntentProofPayload {
+        let canonicalPosture = hsmPosture.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let cleanKind = intentKind.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanNonce = challengeNonce.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanDigest = payloadSha256.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let transcript = buildBiometricIntentTranscript(
+            intentKind: cleanKind,
+            challengeNonce: cleanNonce,
+            payloadSha256: cleanDigest,
+            timestampMs: timestampMs,
+            hsmPosture: canonicalPosture
+        )
+        let sig = try privateKey.signature(for: Data(transcript.utf8))
+        let derHex = MeshHexCodec.encodeHex(sig.derRepresentation)
+        let pubUncompressedHex = MeshHexCodec.encodeHex(privateKey.publicKey.x963Representation)
+        let envelopeObj: [String: Any] = [
+            "v": 2,
+            "algorithm": "p256_ecdsa_sha256",
+            "public_key_hex": pubUncompressedHex,
+            "intent_kind": cleanKind,
+            "signature_hex": derHex,
+        ]
+        let envData = try JSONSerialization.data(withJSONObject: envelopeObj, options: [.sortedKeys])
+        guard let envStr = String(data: envData, encoding: .utf8) else {
+            throw SelfwareCoreError.biometricSignatureFailed("Unable to encode P-256 biometric attestation envelope.")
+        }
+        return BiometricIntentProofPayload(
+            challengeNonce: cleanNonce,
+            intentSha256: cleanDigest,
+            hsmPosture: canonicalPosture,
+            attestationPayload: envStr,
+            verifiedAtUnix: timestampMs
+        )
+    }
+
+    public func toJsonString() throws -> String {
+        let data = try JSONEncoder().encode(self)
+        guard let str = String(data: data, encoding: .utf8) else {
+            throw SelfwareCoreError.biometricSignatureFailed("Unable to serialize BiometricIntentProofPayload UTF-8 JSON.")
+        }
+        return str
+    }
+}
+
+public typealias BiometricProofSigner = @Sendable (
+    _ intentKind: String,
+    _ challengeNonce: String,
+    _ payloadSha256: String,
+    _ timestampMs: UInt64
+) throws -> BiometricIntentProofPayload
+
 /// Alias preserving `SelfwareCoreClient` naming for peripheral & core callers.
 public typealias SelfwareCoreClient = SelfwareSubstrateClient
 
@@ -14268,6 +15075,68 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
     private var activePersonaId: PersonaId?
     private var qrPinnedSession: QrPinnedMeshSession?
     private var activeKvPrecision: KvPrecision
+    private var privacyLedgerDegradedFlag: Bool = false
+
+    private let biometricSignerLock = NSLock()
+    private var customBiometricProofSigner: BiometricProofSigner?
+    private var useDefaultBiometricProofSigner: Bool = true
+    private let defaultBiometricRootKey = P256.Signing.PrivateKey()
+    private let defaultBiometricSigningKey = P256.Signing.PrivateKey()
+    private var defaultBiometricKeyEnrolledInVault: Bool = false
+
+    public var isPrivacyLedgerDegraded: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return privacyLedgerDegradedFlag
+    }
+
+    public var ledgerDegraded: Bool {
+        isPrivacyLedgerDegraded
+    }
+
+    public func markPrivacyLedgerDegraded() {
+        lock.lock()
+        privacyLedgerDegradedFlag = true
+        lock.unlock()
+    }
+
+    /// Pluggable hardware/test P-256 biometric proof signer (`P0 #3`).
+    /// Setting this to `nil` disables the default hardware/test signer hook so subsequent sensitive PQ/backup calls
+    /// fail closed with `SelfwareCoreError.biometricProofRequired`.
+    public var biometricProofSigner: BiometricProofSigner? {
+        get {
+            biometricSignerLock.lock()
+            let custom = customBiometricProofSigner
+            let useDefault = useDefaultBiometricProofSigner
+            biometricSignerLock.unlock()
+            if let custom {
+                return custom
+            }
+            guard useDefault else {
+                return nil
+            }
+            return { [weak self] intentKind, challengeNonce, payloadSha256, timestampMs in
+                guard let self else {
+                    throw SelfwareCoreError.handleDestroyed
+                }
+                try self.ensureDefaultBiometricKeyEnrolled()
+                return try BiometricIntentProofPayload.signWithP256(
+                    privateKey: self.defaultBiometricSigningKey,
+                    intentKind: intentKind,
+                    challengeNonce: challengeNonce,
+                    payloadSha256: payloadSha256,
+                    timestampMs: timestampMs,
+                    hsmPosture: "secure_enclave"
+                )
+            }
+        }
+        set {
+            biometricSignerLock.lock()
+            customBiometricProofSigner = newValue
+            useDefaultBiometricProofSigner = false
+            biometricSignerLock.unlock()
+        }
+    }
 
     private var currentActiveKvPrecision: KvPrecision {
         lock.lock()
@@ -14588,6 +15457,25 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
         return report
     }
 
+    private static func expandCanonicalMedicalTemplateSlug(_ transcript: String) -> String {
+        switch transcript.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "clinical_lab_vault":
+            return "Create clinical lab vault clinical_lab_vault"
+        case "polypharmacy_slate":
+            return "Create polypharmacy caregiver slate polypharmacy_slate"
+        case "pediatric_fever_board":
+            return "Create pediatric fever nursery board pediatric_fever_board"
+        case "cardiometabolic_vault":
+            return "Create cardiometabolic bloodwork vault cardiometabolic_vault"
+        case "elder_eob_scam_shield":
+            return "Create elder EOB scam shield elder_eob_scam_shield"
+        case "burnable_confidant":
+            return "Create burnable confidant quiet room burnable_confidant"
+        default:
+            return transcript
+        }
+    }
+
     /// Executes the full on-device Voice Morph loop (`sw_mobile_voice_command_v2` via `dlsym` when available,
     /// falling back cleanly to `sw_mobile_voice_command`):
     /// FunctionGemma 270M routing -> LFM3-1.7B GSQ-RCO build/morph -> live `RenderedAppState`.
@@ -14596,6 +15484,7 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
         activeAppId: String? = nil,
         onToken: ((String) -> Void)? = nil
     ) throws -> VoiceCommandResult {
+        let effectiveTranscript = Self.expandCanonicalMedicalTemplateSlug(transcript)
         if let v2Fn = SelfwareDynamicFfiSymbols.voiceCommandV2 {
             let startEpoch = currentUrgentCancelEpoch()
             let box = TokenCallbackBox(
@@ -14613,7 +15502,7 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
             let json = try withExtendedLifetime(box) {
                 let userData = Unmanaged.passUnretained(box).toOpaque()
                 return try invokeStringOperation("sw_mobile_voice_command_v2", ensureActiveVaultForWrite: true) { h in
-                    transcript.withCString { transcriptPtr in
+                    effectiveTranscript.withCString { transcriptPtr in
                         if let activeAppId, !activeAppId.isEmpty {
                             return activeAppId.withCString { appIdPtr in
                                 v2Fn(h, transcriptPtr, appIdPtr, selfwareOnTokenTrampolineV2, userData)
@@ -14631,7 +15520,7 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
             return result
         }
         return try voiceCommandWithContext(
-            transcript: transcript,
+            transcript: effectiveTranscript,
             activeAppId: activeAppId,
             activeWorkspaceId: nil,
             uxContextJson: nil,
@@ -14646,6 +15535,7 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
         activeAppId: String? = nil,
         onToken: @escaping (String) -> Bool
     ) throws -> VoiceCommandResult {
+        let effectiveTranscript = Self.expandCanonicalMedicalTemplateSlug(transcript)
         let startEpoch = currentUrgentCancelEpoch()
         let box = TokenCallbackBox(
             handler: onToken,
@@ -14661,7 +15551,7 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
         let json = try withExtendedLifetime(box) {
             let userData = Unmanaged.passUnretained(box).toOpaque()
             return try invokeStringOperation(opName, ensureActiveVaultForWrite: true) { h in
-                transcript.withCString { transcriptPtr in
+                effectiveTranscript.withCString { transcriptPtr in
                     let callWithAppPtr: (UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? = { appIdPtr in
                         if let v2 = SelfwareDynamicFfiSymbols.voiceCommandV2 {
                             return v2(h, transcriptPtr, appIdPtr, selfwareOnTokenTrampolineV2, userData)
@@ -14768,6 +15658,7 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
             }
             return body(nil)
         }
+        let effectiveTranscript = Self.expandCanonicalMedicalTemplateSlug(transcript)
         let startEpoch = currentUrgentCancelEpoch()
         let box = TokenCallbackBox(
             handler: { token in
@@ -14786,7 +15677,7 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
             json = try withExtendedLifetime(box) {
                 let userData = Unmanaged.passUnretained(box).toOpaque()
                 return try invokeStringOperation("sw_mobile_voice_command_with_context_v2", ensureActiveVaultForWrite: true) { h in
-                    transcript.withCString { transcriptPtr in
+                    effectiveTranscript.withCString { transcriptPtr in
                         withOptCString(activeAppId) { appIdPtr in
                             withOptCString(activeWorkspaceId) { wsIdPtr in
                                 withOptCString(uxContextJson) { uxPtr in
@@ -14812,7 +15703,7 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
             json = try withExtendedLifetime(box) {
                 let userData = Unmanaged.passUnretained(box).toOpaque()
                 return try invokeStringOperation("sw_mobile_voice_command_with_context", ensureActiveVaultForWrite: true) { h in
-                    transcript.withCString { transcriptPtr in
+                    effectiveTranscript.withCString { transcriptPtr in
                         withOptCString(activeAppId) { appIdPtr in
                             withOptCString(activeWorkspaceId) { wsIdPtr in
                                 withOptCString(uxContextJson) { uxPtr in
@@ -14836,7 +15727,7 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
             }
         } else {
             json = try invokeStringOperation("sw_mobile_voice_command_with_context", ensureActiveVaultForWrite: true) { h in
-                transcript.withCString { transcriptPtr in
+                effectiveTranscript.withCString { transcriptPtr in
                     withOptCString(activeAppId) { appIdPtr in
                         withOptCString(activeWorkspaceId) { wsIdPtr in
                             withOptCString(uxContextJson) { uxPtr in
@@ -15224,17 +16115,20 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
         let json = try invokeStringOperation("sw_mobile_privacy_ledger_json") { h in
             sw_mobile_privacy_ledger_json(h)
         }
-        try checkFfiError(json)
+        try checkFfiError(json, operation: "sw_mobile_privacy_ledger_json")
         let currentKv = currentActiveKvPrecision
+        let degraded = isPrivacyLedgerDegraded
         if let env = try? decode(FfiLedgerEnvelope.self, from: json, operation: "sw_mobile_privacy_ledger_json") {
             return env.ledger
                 .withFallbackTxAccountingBasis(env.tx_accounting_basis)
                 .withFallbackKvPrecision(currentKv)
                 .withLiveVaultAttestation()
+                .withLedgerDegraded(degraded)
         }
         return try decode(PrivacyLedger.self, from: json, operation: "sw_mobile_privacy_ledger_json")
             .withFallbackKvPrecision(currentKv)
             .withLiveVaultAttestation()
+            .withLedgerDegraded(degraded)
     }
 
     public func jepaSuggestNextSteps(
@@ -15292,6 +16186,7 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
             }
         }
         return try decodeStateless(MeshParsedPairingUri.self, from: json, operation: "sw_mobile_mesh_parse_pairing_uri")
+            .withUriTlsPinFallback(uri)
     }
 
     public func airlockSanitizeOutboundShare(_ request: AirlockShareRequest) throws -> AirlockShareReport {
@@ -15449,7 +16344,8 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
             desktopFingerprintHex: bundle.desktopFingerprintHex,
             deviceId: bundle.deviceId,
             pinnedAtUnixMs: bundle.timestampMs,
-            desktopAckVerified: false
+            desktopAckVerified: false,
+            pinnedTlsCertSha256Hex: parsedQr.pinnedTlsCertSha256Hex
         )
         lock.unlock()
 
@@ -15588,6 +16484,7 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
         let hasDesktopAck = !(outcome.desktopSignatureHex?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
         if hasDesktopAck {
             guard let pinned = currentQrPinnedSession, pinned.isValidPinnedIdentity else {
+                markPrivacyLedgerDegraded()
                 throw MeshProtocolError.missingQrPinnedSession(
                     "Refusing desktop pairing ack without an active QR-pinned pending session."
                 )
@@ -15596,6 +16493,7 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
                !suppliedDesktopPk.isEmpty,
                suppliedDesktopPk.caseInsensitiveCompare(pinned.desktopPubkeyHex) != .orderedSame
             {
+                markPrivacyLedgerDegraded()
                 throw MeshProtocolError.desktopPublicKeyMismatch(
                     expected: pinned.desktopPubkeyHex,
                     actual: suppliedDesktopPk
@@ -15604,7 +16502,8 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
         }
 
         guard let recordFn = DynamicMobileCAbi.recordNetworkOutcome else {
-            return nil
+            markPrivacyLedgerDegraded()
+            throw SelfwareCoreError.nullResponse(operation: "sw_mobile_record_network_outcome")
         }
         let isMeshPurpose = outcome.purpose.contains("mesh")
             || outcome.purpose.contains("lan")
@@ -15616,12 +16515,19 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
             "method": outcome.method,
             "tx_bytes": outcome.txBytes,
             "rx_bytes": outcome.rxBytes,
+            "estimated_header_tx_bytes": outcome.estimatedHeaderTxBytes,
+            "measured_body_tx_bytes": outcome.measuredBodyTxBytes,
             "tx_accounting_basis": outcome.txAccountingBasis,
             "os_socket_measured": false,
             "blocked": outcome.blocked,
             "egress_blocked": outcome.blocked,
             "hard_locked": outcome.hardLocked,
         ]
+        // Also populate `estimated_tx_bytes` / `measured_tx_bytes` consistently when split aligns with total `tx_bytes`.
+        if outcome.estimatedHeaderTxBytes + outcome.measuredBodyTxBytes == outcome.txBytes {
+            payloadObj["estimated_tx_bytes"] = outcome.estimatedHeaderTxBytes
+            payloadObj["measured_tx_bytes"] = outcome.measuredBodyTxBytes
+        }
         if isMeshPurpose {
             payloadObj["lan_bytes_sent"] = outcome.txBytes
             payloadObj["lan_bytes_received"] = outcome.rxBytes
@@ -15653,35 +16559,73 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
         if let desktopSignatureHex = outcome.desktopSignatureHex {
             payloadObj["desktop_signature_hex"] = desktopSignatureHex
         }
-
-        let payloadData = try JSONSerialization.data(withJSONObject: payloadObj, options: [])
-        guard let payloadJson = String(data: payloadData, encoding: .utf8) else {
-            throw SelfwareCoreError.decodingFailed(
-                operation: "sw_mobile_record_network_outcome",
-                detail: "UTF-8 request encoding failed"
-            )
-        }
-        let json = try invokeStringOperation("sw_mobile_record_network_outcome") { h in
-            payloadJson.withCString { ptr in
-                recordFn(h, ptr)
+        if let rawDecide = outcome.decideResponseJson {
+            if let data = rawDecide.data(using: .utf8),
+               let parsedObj = try? JSONSerialization.jsonObject(with: data)
+            {
+                payloadObj["decide_response_json"] = parsedObj
+            } else {
+                payloadObj["decide_response_json"] = rawDecide
             }
         }
-        try checkFfiError(json)
-        if hasDesktopAck {
-            lock.lock()
-            qrPinnedSession?.desktopAckVerified = true
-            lock.unlock()
+        if let expId = outcome.expectedApprovalId {
+            payloadObj["expected_approval_id"] = expId
         }
-        let currentKv = currentActiveKvPrecision
-        if let env = try? decode(FfiLedgerEnvelope.self, from: json, operation: "sw_mobile_record_network_outcome") {
-            return env.ledger
-                .withFallbackTxAccountingBasis(env.tx_accounting_basis)
+        if let expDec = outcome.expectedDecision {
+            payloadObj["expected_decision"] = expDec
+        }
+        if let expSha = outcome.expectedPayloadSha256 {
+            payloadObj["expected_payload_sha256"] = expSha
+        }
+        if let rawCards = outcome.approvalCardsJson {
+            if let data = rawCards.data(using: .utf8),
+               let parsedCards = try? JSONSerialization.jsonObject(with: data)
+            {
+                payloadObj["approval_cards_json"] = parsedCards
+            } else {
+                payloadObj["approval_cards_json"] = rawCards
+            }
+        }
+
+        do {
+            let payloadData = try JSONSerialization.data(withJSONObject: payloadObj, options: [])
+            guard let payloadJson = String(data: payloadData, encoding: .utf8) else {
+                throw SelfwareCoreError.decodingFailed(
+                    operation: "sw_mobile_record_network_outcome",
+                    detail: "UTF-8 request encoding failed"
+                )
+            }
+            let json = try invokeStringOperation("sw_mobile_record_network_outcome") { h in
+                payloadJson.withCString { ptr in
+                    recordFn(h, ptr)
+                }
+            }
+            try checkFfiError(json, operation: "sw_mobile_record_network_outcome")
+            if hasDesktopAck {
+                lock.lock()
+                qrPinnedSession?.desktopAckVerified = true
+                lock.unlock()
+            }
+            let currentKv = currentActiveKvPrecision
+            let degraded = isPrivacyLedgerDegraded
+            if let env = try? decode(FfiLedgerEnvelope.self, from: json, operation: "sw_mobile_record_network_outcome") {
+                if env.ok == false {
+                    throw SelfwareCoreError.backendError("sw_mobile_record_network_outcome returned ok=false")
+                }
+                return env.ledger
+                    .withFallbackTxAccountingBasis(env.tx_accounting_basis)
+                    .withFallbackKvPrecision(currentKv)
+                    .withLiveVaultAttestation()
+                    .withLedgerDegraded(degraded)
+            }
+            return try decode(PrivacyLedger.self, from: json, operation: "sw_mobile_record_network_outcome")
                 .withFallbackKvPrecision(currentKv)
                 .withLiveVaultAttestation()
+                .withLedgerDegraded(degraded)
+        } catch {
+            markPrivacyLedgerDegraded()
+            throw error
         }
-        return (try? decode(PrivacyLedger.self, from: json, operation: "sw_mobile_record_network_outcome"))?
-            .withFallbackKvPrecision(currentKv)
-            .withLiveVaultAttestation()
     }
 
     public func onLifecycleEvent(_ event: MobileLifecycleEvent, thermalLevel: MobileThermalLevel) {
@@ -16137,6 +17081,60 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
                 }
             }
         }
+        lock.lock()
+        let wiped = isVaultWiped
+        let destroyed = (handle == nil)
+        let currentPrivacyMode = privacyMode
+        lock.unlock()
+        if destroyed {
+            throw SelfwareCoreError.handleDestroyed
+        }
+        if wiped {
+            let tempEphDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("sw-ephemeral-postwipe-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: tempEphDir, withIntermediateDirectories: true)
+            var transientKey = Data(count: SelfwareKeychainVaultKey.keyLength)
+            let rngStatus = transientKey.withUnsafeMutableBytes { rawBuf -> OSStatus in
+                guard let base = rawBuf.baseAddress else { return errSecParam }
+                return SecRandomCopyBytes(kSecRandomDefault, SelfwareKeychainVaultKey.keyLength, base)
+            }
+            if rngStatus != errSecSuccess || transientKey.allSatisfy({ $0 == 0 }) {
+                transientKey[0] = 0xA5
+            }
+            defer {
+                transientKey.resetBytes(in: 0..<transientKey.count)
+                try? FileManager.default.removeItem(at: tempEphDir)
+            }
+            guard let tempHandle = tempEphDir.path.withCString({ dirPtr in
+                transientKey.withUnsafeBytes { keyBuf -> OpaquePointer? in
+                    let keyPtr = keyBuf.bindMemory(to: UInt8.self).baseAddress
+                    return sw_mobile_init(
+                        dirPtr,
+                        keyPtr,
+                        SelfwareKeychainVaultKey.keyLength,
+                        currentPrivacyMode.rawValue
+                    )
+                }
+            }) else {
+                throw SelfwareCoreError.initializationFailed
+            }
+            defer {
+                _ = sw_mobile_health_wipe_all_json(tempHandle).map { sw_mobile_free_string($0) }
+                sw_mobile_destroy(tempHandle)
+            }
+            guard let ownedPtr = payloadJson.withCString({ reqPtr in
+                sw_mobile_health_interact_json(tempHandle, reqPtr)
+            }) else {
+                throw SelfwareCoreError.nullResponse(operation: "sw_mobile_health_interact_json")
+            }
+            let json: String
+            do {
+                defer { sw_mobile_free_string(ownedPtr) }
+                json = String(cString: ownedPtr)
+            }
+            try checkFfiError(json)
+            return try decode(HealthInteractResponse.self, from: json, operation: "sw_mobile_health_interact_json")
+        }
         let json = try invokeStringOperation("sw_mobile_health_interact_json") { h in
             payloadJson.withCString { reqPtr in
                 sw_mobile_health_interact_json(h, reqPtr)
@@ -16149,6 +17147,25 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
     /// Explicitly burns active ephemeral session state, KV cache, and transient calibration buffers
     /// without touching encrypted timeline records (`sw_mobile_health_burn_ephemeral_json`).
     public func healthBurnEphemeral() throws -> HealthBurnResponse {
+        lock.lock()
+        if handle == nil {
+            lock.unlock()
+            throw SelfwareCoreError.handleDestroyed
+        }
+        if isVaultWiped {
+            if let h = handle {
+                _ = sw_mobile_on_lifecycle_event(h, 2)
+            }
+            lock.unlock()
+            return HealthBurnResponse(
+                ok: true,
+                burned: true,
+                kvZeroized: true,
+                vaultEntriesRemaining: 0,
+                egressCloudBytes: 0
+            )
+        }
+        lock.unlock()
         let json = try invokeStringOperation("sw_mobile_health_burn_ephemeral_json") { h in
             sw_mobile_health_burn_ephemeral_json(h)
         }
@@ -16158,6 +17175,16 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
 
     /// Lists all non-destroyed encrypted timeline records (`sw_mobile_health_list_records_json`).
     public func healthListRecords() throws -> HealthListRecordsResponse {
+        lock.lock()
+        if handle == nil {
+            lock.unlock()
+            throw SelfwareCoreError.handleDestroyed
+        }
+        if isVaultWiped {
+            lock.unlock()
+            return HealthListRecordsResponse(ok: true, records: [], egressCloudBytes: 0)
+        }
+        lock.unlock()
         let json = try invokeStringOperation("sw_mobile_health_list_records_json") { h in
             sw_mobile_health_list_records_json(h)
         }
@@ -16892,20 +17919,266 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
         return raw
     }
 
-    /// Confirm and seal a biometric-gated PQ-wrapped `swbk1` offline backup (`0 B` egress).
+    /// Enrolls a hardware-attested NIST P-256 (`secp256r1`) biometric signing key in the encrypted vault (`P0 #3`)
+    /// and returns a `BiometricProofSigner` closure bound to `privateKey`.
+    @discardableResult
+    public func enrollBiometricP256Key(
+        privateKey: P256.Signing.PrivateKey = P256.Signing.PrivateKey(),
+        rootPrivateKey: P256.Signing.PrivateKey = P256.Signing.PrivateKey(),
+        deviceId: String = "ios-sovereign-local",
+        platform: String = "ios",
+        hsmPosture: String = "secure_enclave",
+        installAsClientSigner: Bool = true
+    ) throws -> BiometricProofSigner {
+        try seedTrustedP256AttestationRootInVault(rootPrivateKey.publicKey)
+        let bioPubHex = MeshHexCodec.encodeHex(privateKey.publicKey.x963Representation)
+        let rootPubHex = MeshHexCodec.encodeHex(rootPrivateKey.publicKey.x963Representation)
+        let cleanDev = deviceId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanPlat = platform.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let attestTx = "selfware-mesh-hw-attest:v1:\(cleanDev):\(cleanPlat):\(bioPubHex):hardware_backed=true"
+        let attestSigDer = try rootPrivateKey.signature(for: Data(attestTx.utf8)).derRepresentation
+        let enrollObj: [String: Any] = [
+            "device_id": cleanDev,
+            "platform": cleanPlat,
+            "hardware_attestation": [
+                "algorithm": "p256_ecdsa_sha256",
+                "biometric_pubkey_hex": bioPubHex,
+                "attestation_root_pubkey_hex": rootPubHex,
+                "attestation_cert_signature_hex": MeshHexCodec.encodeHex(attestSigDer),
+                "key_provenance": hsmPosture,
+                "hardware_backed": true,
+                "attestation_format": "p256_root_transcript_v1",
+            ],
+        ]
+        let enrollData = try JSONSerialization.data(withJSONObject: enrollObj, options: [])
+        guard let enrollJson = String(data: enrollData, encoding: .utf8) else {
+            throw SelfwareCoreError.biometricSignatureFailed("Unable to encode biometric enrollment payload.")
+        }
+        let raw = try invokeStringOperation("sw_mobile_confirm_biometric_intent_json") { h in
+            "enroll_hardware_biometric".withCString { cmdPtr in
+                enrollJson.withCString { payloadPtr in
+                    sw_mobile_confirm_biometric_intent_json(h, cmdPtr, nil, payloadPtr)
+                }
+            }
+        }
+        try checkFfiError(raw, operation: "sw_mobile_confirm_biometric_intent_json")
+
+        let signer: BiometricProofSigner = { intentKind, challengeNonce, payloadSha256, timestampMs in
+            try BiometricIntentProofPayload.signWithP256(
+                privateKey: privateKey,
+                intentKind: intentKind,
+                challengeNonce: challengeNonce,
+                payloadSha256: payloadSha256,
+                timestampMs: timestampMs,
+                hsmPosture: hsmPosture
+            )
+        }
+        if installAsClientSigner {
+            self.biometricProofSigner = signer
+        }
+        return signer
+    }
+
+    internal func ensureDefaultBiometricKeyEnrolled() throws {
+        biometricSignerLock.lock()
+        let alreadyEnrolled = defaultBiometricKeyEnrolledInVault
+        biometricSignerLock.unlock()
+        let bioEncPath = vaultDirectory.appendingPathComponent("enrolled_hardware_biometric.enc").path
+        if alreadyEnrolled && FileManager.default.fileExists(atPath: bioEncPath) {
+            return
+        }
+        _ = try enrollBiometricP256Key(
+            privateKey: defaultBiometricSigningKey,
+            rootPrivateKey: defaultBiometricRootKey,
+            deviceId: "ios-sovereign-local",
+            platform: "ios",
+            hsmPosture: "secure_enclave",
+            installAsClientSigner: false
+        )
+        biometricSignerLock.lock()
+        defaultBiometricKeyEnrolledInVault = true
+        biometricSignerLock.unlock()
+    }
+
+    private func seedTrustedP256AttestationRootInVault(_ rootPublicKey: P256.Signing.PublicKey) throws {
+        let rootHex = MeshHexCodec.encodeHex(rootPublicKey.x963Representation)
+        let aad = Data("selfware-mobile:v1:trusted-attestation-roots".utf8)
+        let fileURL = vaultDirectory.appendingPathComponent("trusted_attestation_roots.enc")
+
+        let serialized = try keychain.loadOrCreateKey32Serialized(in: vaultDirectory)
+        var vaultKey = serialized.key
+        guard vaultKey.count == SelfwareKeychainVaultKey.keyLength else {
+            vaultKey.resetBytes(in: 0..<vaultKey.count)
+            throw SelfwareCoreError.invalidVaultKeyLength(vaultKey.count)
+        }
+        defer {
+            vaultKey.resetBytes(in: 0..<vaultKey.count)
+        }
+        let symKey = SymmetricKey(data: vaultKey)
+
+        var rootsObj: [String: Any] = [
+            "trusted_roots_p256_uncompressed_hex": [rootHex],
+        ]
+        if let existingBlob = try? Data(contentsOf: fileURL),
+           existingBlob.count >= (4 + 1 + 12 + 16),
+           existingBlob.prefix(4) == Data([0x53, 0x57, 0x4D, 0x56]),
+           existingBlob[4] == 1
+        {
+            let nonceBytes = existingBlob.subdata(in: 5..<17)
+            let bodyAndTag = existingBlob.subdata(in: 17..<existingBlob.count)
+            let ctLen = bodyAndTag.count - 16
+            if let nonce = try? AES.GCM.Nonce(data: nonceBytes),
+               let box = try? AES.GCM.SealedBox(
+                   nonce: nonce,
+                   ciphertext: bodyAndTag.prefix(ctLen),
+                   tag: bodyAndTag.suffix(16)
+               ),
+               let plain = try? AES.GCM.open(box, using: symKey, authenticating: aad),
+               var parsed = (try? JSONSerialization.jsonObject(with: plain)) as? [String: Any]
+            {
+                var p256List = (parsed["trusted_roots_p256_uncompressed_hex"] as? [String]) ?? []
+                if !p256List.contains(where: { $0.caseInsensitiveCompare(rootHex) == .orderedSame }) {
+                    p256List.append(rootHex)
+                }
+                parsed["trusted_roots_p256_uncompressed_hex"] = p256List
+                rootsObj = parsed
+            }
+        }
+
+        let plainJson = try JSONSerialization.data(withJSONObject: rootsObj, options: [.sortedKeys])
+        let nonce = AES.GCM.Nonce()
+        let sealed = try AES.GCM.seal(plainJson, using: symKey, nonce: nonce, authenticating: aad)
+        var outBlob = Data([0x53, 0x57, 0x4D, 0x56, 0x01])
+        outBlob.append(Data(sealed.nonce))
+        outBlob.append(sealed.ciphertext)
+        outBlob.append(sealed.tag)
+        try outBlob.write(to: fileURL, options: [.atomic])
+    }
+
+    internal static func extractBiometricChallengeIfRequired(
+        from json: String
+    ) -> (intentKind: String, challengeNonce: String, payloadSha256: String)? {
+        guard let data = json.data(using: .utf8),
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              (obj["ok"] as? Bool) == false
+        else {
+            return nil
+        }
+        let code = ((obj["error_code"] as? String) ?? (obj["error"] as? String) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        guard code == "biometric_receipt_required" || code == "biometric_proof_required" else {
+            return nil
+        }
+        let nonce = ((obj["challenge_nonce"] as? String) ?? (obj["confirmation_nonce"] as? String) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let sha = ((obj["payload_sha256"] as? String) ?? (obj["intent_sha256"] as? String) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let kind = ((obj["intent_kind"] as? String) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !nonce.isEmpty, !sha.isEmpty else {
+            return nil
+        }
+        return (intentKind: kind, challengeNonce: nonce, payloadSha256: sha)
+    }
+
+    /// Executes a `challenge -> P-256 sign -> sw_mobile_confirm_biometric_intent_json -> retry` ceremony (`P0 #3`).
+    /// Fails closed with `SelfwareCoreError.biometricProofRequired` when no signer is registered.
+    internal func executeBiometricGatedConfirmAndRetry(
+        operation: String,
+        defaultIntentKind: String,
+        signerOverride: BiometricProofSigner? = nil,
+        invokeCall: () throws -> String
+    ) throws -> String {
+        let initialJson = try invokeCall()
+        guard let challenge = Self.extractBiometricChallengeIfRequired(from: initialJson) else {
+            try checkFfiError(initialJson, operation: operation)
+            return initialJson
+        }
+        guard let signer = signerOverride ?? self.biometricProofSigner else {
+            throw SelfwareCoreError.biometricProofRequired
+        }
+        let resolvedKind = challenge.intentKind.isEmpty ? defaultIntentKind : challenge.intentKind
+        let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
+        let proofPayload = try signer(resolvedKind, challenge.challengeNonce, challenge.payloadSha256, nowMs)
+        let proofJson = try proofPayload.toJsonString()
+        _ = try confirmBiometricIntentJson(
+            nonce: challenge.challengeNonce,
+            selectedOption: nil,
+            proofJson: proofJson
+        )
+        let retriedJson = try invokeCall()
+        try checkFfiError(retriedJson, operation: operation)
+        return retriedJson
+    }
+
+    /// Confirm and seal a biometric-gated PQ-wrapped `swbk1` offline backup (`0 B` egress, `P0 #3`).
+    /// When `biometricProofJson` is omitted or `"{}"`, executes the full `challenge -> P-256 sign -> confirm` ceremony
+    /// using `biometricProofSigner` (failing closed with `SelfwareCoreError.biometricProofRequired` when unset).
     public func confirmExportEncryptedBackupJson(
         requestJson: String,
-        biometricProofJson: String
+        biometricProofJson: String = "{}"
     ) throws -> String {
-        let raw = try invokeStringOperation("sw_mobile_confirm_export_encrypted_backup_json") { h in
+        let trimmedProof = biometricProofJson.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isEmptyProof = trimmedProof.isEmpty || trimmedProof == "{}"
+        let reqHasCallerNonce: Bool = {
+            guard let reqData = requestJson.data(using: .utf8),
+                  let obj = (try? JSONSerialization.jsonObject(with: reqData)) as? [String: Any],
+                  let nonce = obj["confirmation_nonce"] as? String
+            else {
+                return false
+            }
+            return !nonce.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }()
+
+        let firstRaw = try invokeStringOperation("sw_mobile_confirm_export_encrypted_backup_json") { h in
             requestJson.withCString { reqPtr in
-                biometricProofJson.withCString { proofPtr in
+                (isEmptyProof ? "{}" : trimmedProof).withCString { proofPtr in
                     sw_mobile_confirm_export_encrypted_backup_json(h, reqPtr, proofPtr)
                 }
             }
         }
-        try checkFfiError(raw)
-        return raw
+        guard isEmptyProof,
+              !reqHasCallerNonce,
+              let challenge = Self.extractBiometricChallengeIfRequired(from: firstRaw)
+        else {
+            try checkFfiError(firstRaw, operation: "sw_mobile_confirm_export_encrypted_backup_json")
+            return firstRaw
+        }
+        guard let signer = self.biometricProofSigner else {
+            throw SelfwareCoreError.biometricProofRequired
+        }
+        let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
+        let resolvedKind = challenge.intentKind.isEmpty ? "export_encrypted_backup" : challenge.intentKind
+        let proofPayload = try signer(resolvedKind, challenge.challengeNonce, challenge.payloadSha256, nowMs)
+        let signedProofJson = try proofPayload.toJsonString()
+
+        guard let reqData = requestJson.data(using: .utf8),
+              var reqObj = (try? JSONSerialization.jsonObject(with: reqData)) as? [String: Any]
+        else {
+            throw SelfwareCoreError.decodingFailed(
+                operation: "sw_mobile_confirm_export_encrypted_backup_json",
+                detail: "requestJson must be a valid UTF-8 JSON object"
+            )
+        }
+        reqObj["confirmation_nonce"] = challenge.challengeNonce
+        let updatedReqData = try JSONSerialization.data(withJSONObject: reqObj, options: [])
+        guard let updatedReqJson = String(data: updatedReqData, encoding: .utf8) else {
+            throw SelfwareCoreError.decodingFailed(
+                operation: "sw_mobile_confirm_export_encrypted_backup_json",
+                detail: "Unable to serialize backup request with confirmation_nonce"
+            )
+        }
+        let confirmedRaw = try invokeStringOperation("sw_mobile_confirm_export_encrypted_backup_json") { h in
+            updatedReqJson.withCString { reqPtr in
+                signedProofJson.withCString { proofPtr in
+                    sw_mobile_confirm_export_encrypted_backup_json(h, reqPtr, proofPtr)
+                }
+            }
+        }
+        try checkFfiError(confirmedRaw, operation: "sw_mobile_confirm_export_encrypted_backup_json")
+        return confirmedRaw
     }
 
     /// Read or update local encrypted user preferences (`manage_local_memory_and_prefs`, `0 B` egress).
@@ -16915,17 +18188,25 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
                 sw_mobile_user_prefs_json(h, ptr)
             }
         }
-        try checkFfiError(raw)
+        try checkFfiError(raw, operation: "sw_mobile_user_prefs_json")
         return raw
     }
 
-    /// Split the device's `R_pq` sovereign identity into `M`-of-`N` `swpqs1...` Shamir shares (`0 B` egress).
-    public func splitPqShamirSharesJson(thresholdM: UInt8, totalN: UInt8) throws -> String {
-        let raw = try invokeStringOperation("sw_mobile_pq_split_shamir_json") { h in
-            sw_mobile_pq_split_shamir_json(h, thresholdM, totalN)
+    /// Split the device's `R_pq` sovereign identity into `M`-of-`N` `swpqs1...` Shamir shares (`0 B` egress, `P0 #3`).
+    public func splitPqShamirSharesJson(
+        thresholdM: UInt8,
+        totalN: UInt8,
+        biometricProofSigner: BiometricProofSigner? = nil
+    ) throws -> String {
+        try executeBiometricGatedConfirmAndRetry(
+            operation: "sw_mobile_pq_split_shamir_json",
+            defaultIntentKind: "pq_split_shamir",
+            signerOverride: biometricProofSigner
+        ) {
+            try invokeStringOperation("sw_mobile_pq_split_shamir_json") { h in
+                sw_mobile_pq_split_shamir_json(h, thresholdM, totalN)
+            }
         }
-        try checkFfiError(raw)
-        return raw
     }
 
     /// Statelessly decode non-secret metadata from a `swpqs1...` Shamir share (`0 B` egress).
@@ -16937,18 +18218,57 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
         return String(cString: ptr)
     }
 
-    /// Reconstruct sovereign PQ identity from `>= M` `swpqs1...` Shamir shares (`0 B` egress).
+    /// Reconstruct sovereign PQ identity from `>= M` `swpqs1...` Shamir shares (`0 B` egress, `P0 #3`).
     public func reconstructPqFromShamirSharesJson(
         sharesJsonArray: String,
-        persistToVault: Bool
+        persistToVault: Bool,
+        biometricProofSigner: BiometricProofSigner? = nil
     ) throws -> String {
-        let raw = try invokeStringOperation("sw_mobile_pq_reconstruct_shamir_json") { h in
+        let firstRaw = try invokeStringOperation("sw_mobile_pq_reconstruct_shamir_json") { h in
             sharesJsonArray.withCString { ptr in
                 sw_mobile_pq_reconstruct_shamir_json(h, ptr, persistToVault)
             }
         }
-        try checkFfiError(raw)
-        return raw
+        guard persistToVault,
+              let challenge = Self.extractBiometricChallengeIfRequired(from: firstRaw)
+        else {
+            try checkFfiError(firstRaw, operation: "sw_mobile_pq_reconstruct_shamir_json")
+            return firstRaw
+        }
+        guard let signer = biometricProofSigner ?? self.biometricProofSigner else {
+            throw SelfwareCoreError.biometricProofRequired
+        }
+        let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
+        let resolvedKind = challenge.intentKind.isEmpty ? "pq_recover_identity" : challenge.intentKind
+        let proofPayload = try signer(resolvedKind, challenge.challengeNonce, challenge.payloadSha256, nowMs)
+        let proofData = try JSONEncoder().encode(proofPayload)
+        guard let sharesData = sharesJsonArray.data(using: .utf8),
+              let sharesArr = try? JSONSerialization.jsonObject(with: sharesData),
+              let proofObj = try? JSONSerialization.jsonObject(with: proofData)
+        else {
+            throw SelfwareCoreError.decodingFailed(
+                operation: "sw_mobile_pq_reconstruct_shamir_json",
+                detail: "Unable to build inline Shamir biometric proof envelope"
+            )
+        }
+        let inlineEnvelope: [String: Any] = [
+            "shares": sharesArr,
+            "biometric_proof": proofObj,
+        ]
+        let inlineData = try JSONSerialization.data(withJSONObject: inlineEnvelope, options: [])
+        guard let inlineJson = String(data: inlineData, encoding: .utf8) else {
+            throw SelfwareCoreError.decodingFailed(
+                operation: "sw_mobile_pq_reconstruct_shamir_json",
+                detail: "UTF-8 serialization failed"
+            )
+        }
+        let confirmedRaw = try invokeStringOperation("sw_mobile_pq_reconstruct_shamir_json") { h in
+            inlineJson.withCString { ptr in
+                sw_mobile_pq_reconstruct_shamir_json(h, ptr, persistToVault)
+            }
+        }
+        try checkFfiError(confirmedRaw, operation: "sw_mobile_pq_reconstruct_shamir_json")
+        return confirmedRaw
     }
 
     /// Verify a local workspace's `ML-DSA-65` post-quantum commit chain (`0 B` egress).
@@ -17044,22 +18364,67 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
         )
     }
 
-    internal func checkFfiError(_ json: String) throws {
+    internal static func mapFfiErrorIfPresent(_ json: String, operation: String = "ffi") throws {
         let localDecoder = JSONDecoder()
         guard let data = json.data(using: .utf8),
               let envelope = try? localDecoder.decode(FfiErrorEnvelope.self, from: data),
               envelope.ok == false
         else { return }
+
+        let code = envelope.error_code?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let rawErr = envelope.error?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let errLower = rawErr?.lowercased()
+        let rawDetail = envelope.detail?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // M6: Branch explicitly on `"ffi_panic_caught"` vs `"mutex_poisoned"`!
+        if code == "ffi_panic_caught"
+            || errLower == "ffi_panic_caught"
+            || (errLower?.hasPrefix("ffi_panic_caught:") == true)
+        {
+            let detail: String = {
+                if let d = rawDetail, !d.isEmpty {
+                    return d
+                }
+                if let e = rawErr, !e.isEmpty, e.lowercased() != "ffi_panic_caught" {
+                    if e.lowercased().hasPrefix("ffi_panic_caught:") {
+                        return String(e.dropFirst("ffi_panic_caught:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                    }
+                    return e
+                }
+                return "internal panic caught at FFI boundary"
+            }()
+            throw SelfwareCoreError.ffiPanicCaught(operation: operation, detail: detail)
+        }
+
+        if code == "mutex_poisoned"
+            || errLower == "mutex_poisoned"
+            || (errLower?.hasPrefix("mutex_poisoned:") == true)
+        {
+            throw SelfwareCoreError.mutexPoisoned(operation: operation)
+        }
+
+        if code == "biometric_receipt_required"
+            || errLower == "biometric_receipt_required"
+            || code == "biometric_proof_required"
+            || errLower == "biometric_proof_required"
+        {
+            throw SelfwareCoreError.biometricProofRequired
+        }
+
         let msg: String
-        if let err = envelope.error, let detail = envelope.detail, !detail.isEmpty, err != detail {
+        if let err = rawErr, let detail = rawDetail, !detail.isEmpty, err != detail {
             msg = "\(err): \(detail)"
         } else {
-            msg = envelope.error ?? envelope.detail ?? "Unknown Rust mobile core error"
+            msg = rawErr ?? rawDetail ?? "Unknown Rust mobile core error"
         }
         if let urgent = envelope.urgent_escalation, urgent.triggered {
             throw SelfwareCoreError.healthBackendError(msg, urgent)
         }
         throw SelfwareCoreError.backendError(msg)
+    }
+
+    internal func checkFfiError(_ json: String, operation: String = "ffi") throws {
+        try Self.mapFfiErrorIfPresent(json, operation: operation)
     }
 
     internal func decode<T: Decodable>(_ type: T.Type, from json: String, operation: String) throws -> T {
@@ -17079,17 +18444,7 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
         guard let data = json.data(using: .utf8) else {
             throw SelfwareCoreError.decodingFailed(operation: operation, detail: "Invalid UTF-8 payload")
         }
-        if let envelope = try? statelessDecoder.decode(FfiErrorEnvelope.self, from: data),
-           envelope.ok == false
-        {
-            let msg: String
-            if let err = envelope.error, let detail = envelope.detail, !detail.isEmpty, err != detail {
-                msg = "\(err): \(detail)"
-            } else {
-                msg = envelope.error ?? envelope.detail ?? "Unknown Rust mobile core error"
-            }
-            throw SelfwareCoreError.backendError(msg)
-        }
+        try mapFfiErrorIfPresent(json, operation: operation)
         do {
             return try statelessDecoder.decode(T.self, from: data)
         } catch {

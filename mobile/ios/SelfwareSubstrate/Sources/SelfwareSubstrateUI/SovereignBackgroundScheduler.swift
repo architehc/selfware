@@ -1625,8 +1625,8 @@ public final class AppleBGTaskSchedulerDriver: SovereignBackgroundTaskDriver, @u
         return SovereignOsTaskRequest(
             taskKind: taskKind,
             iosTaskIdentifier: identifier,
-            iosRequestType: taskKind == .vaultMaintenance ? .processing : .appRefresh,
-            androidUniqueWorkName: taskKind == .vaultMaintenance ? "selfware_vault_maintenance" : "selfware_heartbeat_refresh",
+            iosRequestType: taskKind.iosRequestType,
+            androidUniqueWorkName: taskKind.androidUniqueWorkName,
             androidWorkTag: taskKind.androidWorkTag,
             androidNetworkType: .notRequired,
             requiresNetworkConnectivity: false,

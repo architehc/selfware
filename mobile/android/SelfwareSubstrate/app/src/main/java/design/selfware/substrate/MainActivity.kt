@@ -174,6 +174,7 @@ import design.selfware.substrate.bridge.AndroidJobSchedulerWorkDriver
 import design.selfware.substrate.bridge.SovereignBackgroundDeviceSnapshot
 import design.selfware.substrate.bridge.SovereignBackgroundPolicyEngine
 import design.selfware.substrate.bridge.SovereignBackgroundScheduler
+import design.selfware.substrate.bridge.SovereignOsSchedulerRegistrationReceipt
 import design.selfware.substrate.bridge.SovereignLanChannelValidator
 import design.selfware.substrate.bridge.StrongBoxKeystoreManager
 import design.selfware.substrate.bridge.VaultSecurityPayload
@@ -261,6 +262,11 @@ import design.selfware.substrate.ui.SovereignLoadingCanvasStyle
 import design.selfware.substrate.ui.SovereignLoadingRouter
 import design.selfware.substrate.ui.SovereignModelHealthLauncherCard
 import design.selfware.substrate.ui.SovereignModelHealthSheet
+import design.selfware.substrate.ui.OnDiskGgufInspection
+import design.selfware.substrate.ui.OnboardingRuntimeEvidenceSource
+import design.selfware.substrate.ui.QuestEvidenceEvaluator
+import design.selfware.substrate.ui.UnlockQuestKind
+import design.selfware.substrate.ui.probeHonestHeartbeatOsSchedulerReceipt
 import design.selfware.substrate.ui.SovereignRuntimeWaitingPhase
 import design.selfware.substrate.ui.SovereignSaasCoworkStudioScreen
 import design.selfware.substrate.ui.SovereignSingularityJourneySheet
@@ -347,6 +353,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
     private var reduceMotionEnabled by mutableStateOf(false)
     private var ledger by mutableStateOf(defaultEmptyLedger())
     private var ledgerMeasuredFromCore by mutableStateOf(false)
+    private var osSchedulerReceipt by mutableStateOf(SovereignOsSchedulerRegistrationReceipt.UNREGISTERED_MANUAL_ONLY)
     private var jepaReport by mutableStateOf<JepaPredictionReport?>(null)
     private var pairedLanEndpoint by mutableStateOf<String?>(null)
     private var livePendingApprovals by mutableStateOf<List<MobilePendingApproval>>(emptyList())
@@ -611,6 +618,10 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                     snapshot = SovereignBackgroundDeviceSnapshot.nominalFlagship()
                 )
             }
+            val liveOsSchedulerReceipt = probeHonestHeartbeatOsSchedulerReceipt(applicationContext)
+            withContext(Dispatchers.Main) {
+                osSchedulerReceipt = liveOsSchedulerReceipt
+            }
             val initResult = clientInitMutex.withLock {
                 runCatching {
                     ensureClientForModeLocked(
@@ -869,7 +880,17 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                                     )
                                 }
                                 UnifiedStudioRoute.HEARTBEAT_PIPELINE_SYNERGY -> {
+                                    val liveUidTxForHeartbeat = remember(airGapHardLock, ledger) {
+                                        runCatching { TrafficStats.getUidTxBytes(Process.myUid()) }.getOrDefault(-1L)
+                                    }
                                     HeartbeatPipelineAndSynergyScreen(
+                                        hasMeasuredZeroEgressReceipt = isMeasuredZeroCloudEgress(
+                                            airGapHardLock = airGapHardLock,
+                                            ledgerMeasuredFromCore = ledgerMeasuredFromCore,
+                                            ledger = ledger,
+                                            uidTxBytes = liveUidTxForHeartbeat
+                                        ),
+                                        privacyLedger = ledger,
                                         onClose = { activeStudioRoute = null },
                                         modifier = Modifier.fillMaxSize()
                                     )
@@ -953,10 +974,23 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                         showSingularityJourneySheet = false
                     }
                     if (showSingularityJourneySheet) {
+                        val liveUidTxForJourney = remember(airGapHardLock, ledger) {
+                            runCatching { TrafficStats.getUidTxBytes(Process.myUid()) }.getOrDefault(-1L)
+                        }
                         SovereignSingularityJourneySheet(
                             client = client,
                             airGapHardLock = airGapHardLock,
-                            ledgerMeasuredFromCore = ledgerMeasuredFromCore,
+                            ledgerMeasuredFromCore = ledgerMeasuredFromCore && liveUidTxForJourney == 0L,
+                            questEvidenceVerifier = { questKind ->
+                                verifyOnboardingQuestHonest(
+                                    kind = questKind,
+                                    client = client,
+                                    modelsDir = modelsDir,
+                                    airGapHardLock = airGapHardLock,
+                                    ledgerMeasuredFromCore = ledgerMeasuredFromCore,
+                                    uidTxBytes = liveUidTxForJourney
+                                )
+                            },
                             reduceMotion = isThermalThrottled,
                             onClose = { showSingularityJourneySheet = false }
                         )
@@ -968,6 +1002,9 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                     }
                     if (showModelHealthSheet) {
                         SovereignModelHealthSheet(
+                            client = client,
+                            modelsDir = modelsDir,
+                            airGapHardLock = airGapHardLock,
                             reduceMotion = isThermalThrottled,
                             onClose = { showModelHealthSheet = false }
                         )
@@ -984,6 +1021,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                                 .testTag("sheet_endpoint_enablement")
                         ) {
                             EndpointEnablementStudioScreen(
+                                airGapHardLock = airGapHardLock,
                                 client = client,
                                 reduceMotion = reduceMotionEnabled || isThermalThrottled,
                                 onClose = { showEndpointEnablementSheet = false }
@@ -1887,18 +1925,34 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
+                                    val halLiveUidTx = runCatching { TrafficStats.getUidTxBytes(Process.myUid()) }.getOrDefault(-1L)
+                                    val halZeroEgressVerified = isMeasuredZeroCloudEgress(
+                                        airGapHardLock = airGapHardLock,
+                                        ledgerMeasuredFromCore = ledgerMeasuredFromCore,
+                                        ledger = ledger,
+                                        uidTxBytes = halLiveUidTx
+                                    )
+                                    val halTint = if (halZeroEgressVerified) {
+                                        HonestStatusLevel.VERIFIED.textColor()
+                                    } else {
+                                        HonestStatusLevel.INFO.textColor()
+                                    }
                                     Icon(
                                         imageVector = Icons.Default.Shield,
                                         contentDescription = null,
-                                        tint = HonestStatusLevel.VERIFIED.textColor(),
+                                        tint = halTint,
                                         modifier = Modifier.size(16.dp)
                                     )
                                     Text(
-                                        text = "HAL FIREWALL ACTIVE · WEBVIEW / TEL / SMS / QR BLOCKED · 0 B CLOUD",
+                                        text = if (halZeroEgressVerified) {
+                                            "HAL FIREWALL ACTIVE · WEBVIEW / TEL / SMS / QR BLOCKED · MEASURED 0 B CLOUD"
+                                        } else {
+                                            "HAL FIREWALL ACTIVE · WEBVIEW / TEL / SMS / QR BLOCKED · EGRESS UNMEASURED"
+                                        },
                                         fontFamily = FontFamily.Monospace,
                                         fontSize = 10.sp,
                                         fontWeight = FontWeight.Bold,
-                                        color = HonestStatusLevel.VERIFIED.textColor(),
+                                        color = halTint,
                                         maxLines = 2,
                                         softWrap = true,
                                         overflow = TextOverflow.Ellipsis
@@ -2863,7 +2917,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
-                        HonestStatusBadge("P0/P1", HonestStatusLevel.VERIFIED)
+                        HonestStatusBadge("P0/P1", HonestStatusLevel.INFO)
                     }
                 }
 
@@ -2978,16 +3032,24 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                 }
 
                 val stackHomeCardBadges = LocalDensity.current.fontScale >= 1.5f
-                val measuredZeroEgressLevel = if (
-                    isMeasuredZeroCloudEgress(
-                        airGapHardLock = airGapHardLock,
-                        ledgerMeasuredFromCore = ledgerMeasuredFromCore,
-                        ledger = ledger
-                    )
-                ) {
+                val homeLiveUidTx = remember(airGapHardLock, ledger) {
+                    runCatching { TrafficStats.getUidTxBytes(Process.myUid()) }.getOrDefault(-1L)
+                }
+                val measuredZeroEgressVerified = isMeasuredZeroCloudEgress(
+                    airGapHardLock = airGapHardLock,
+                    ledgerMeasuredFromCore = ledgerMeasuredFromCore,
+                    ledger = ledger,
+                    uidTxBytes = homeLiveUidTx
+                )
+                val measuredZeroEgressLevel = if (measuredZeroEgressVerified) {
                     HonestStatusLevel.VERIFIED
                 } else {
                     HonestStatusLevel.INFO
+                }
+                val measuredZeroEgressBadgeLabel = if (measuredZeroEgressVerified) {
+                    ZERO_BYTES_NBSP
+                } else {
+                    "UNMEASURED"
                 }
                 Card(
                     colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel.copy(alpha = 0.95f)),
@@ -3030,7 +3092,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                                     overflow = TextOverflow.Ellipsis
                                 )
                                 Text(
-                                    text = "MedGemma 2 E4B · 0 B Cloud · Burn or Encrypted Timeline",
+                                    text = "MedGemma 2 E4B · Local Vault · Burn or Encrypted Timeline",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = SelfwareColors.TextSecondary,
                                     maxLines = if (stackHomeCardBadges) 3 else 2,
@@ -3039,11 +3101,11 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                                 )
                             }
                             if (!stackHomeCardBadges) {
-                                HonestStatusBadge(ZERO_BYTES_NBSP, measuredZeroEgressLevel)
+                                HonestStatusBadge(measuredZeroEgressBadgeLabel, measuredZeroEgressLevel)
                             }
                         }
                         if (stackHomeCardBadges) {
-                            HonestStatusBadge(ZERO_BYTES_NBSP, measuredZeroEgressLevel)
+                            HonestStatusBadge(measuredZeroEgressBadgeLabel, measuredZeroEgressLevel)
                         }
                     }
                 }
@@ -3096,11 +3158,11 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                                 )
                             }
                             if (!stackHomeCardBadges) {
-                                HonestStatusBadge(ZERO_BYTES_NBSP, measuredZeroEgressLevel)
+                                HonestStatusBadge(measuredZeroEgressBadgeLabel, measuredZeroEgressLevel)
                             }
                         }
                         if (stackHomeCardBadges) {
-                            HonestStatusBadge(ZERO_BYTES_NBSP, measuredZeroEgressLevel)
+                            HonestStatusBadge(measuredZeroEgressBadgeLabel, measuredZeroEgressLevel)
                         }
                     }
                 }
@@ -3135,6 +3197,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                 // Wave 6A: Zero-Config Endpoint & Local-Stack Enablement entry card
                 EndpointEnablementLauncherCard(
                     accentColor = accentColor,
+                    hasMeasuredZeroEgressReceipt = measuredZeroEgressVerified,
                     onClick = {
                         onUserInteracted()
                         showEndpointEnablementSheet = true
@@ -3184,7 +3247,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                             )
                         }
                         if (!stackHomeCardBadges) {
-                            HonestStatusBadge("AAA E-INK", HonestStatusLevel.VERIFIED)
+                            HonestStatusBadge("AAA E-INK", HonestStatusLevel.INFO)
                         }
                     }
                 }
@@ -3232,7 +3295,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                             )
                         }
                         if (!stackHomeCardBadges) {
-                            HonestStatusBadge("120 HZ", HonestStatusLevel.VERIFIED)
+                            HonestStatusBadge("120 HZ", HonestStatusLevel.INFO)
                         }
                     }
                 }
@@ -3280,7 +3343,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                             )
                         }
                         if (!stackHomeCardBadges) {
-                            HonestStatusBadge("8 APPS", HonestStatusLevel.VERIFIED)
+                            HonestStatusBadge("8 APPS", HonestStatusLevel.INFO)
                         }
                     }
                 }
@@ -3328,7 +3391,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                             )
                         }
                         if (!stackHomeCardBadges) {
-                            HonestStatusBadge("16 APPS", HonestStatusLevel.VERIFIED)
+                            HonestStatusBadge("16 APPS", HonestStatusLevel.INFO)
                         }
                     }
                 }
@@ -3376,7 +3439,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                             )
                         }
                         if (!stackHomeCardBadges) {
-                            HonestStatusBadge("LEAN #35", HonestStatusLevel.VERIFIED)
+                            HonestStatusBadge("LEAN #35", HonestStatusLevel.INFO)
                         }
                     }
                 }
@@ -3424,7 +3487,10 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                             )
                         }
                         if (!stackHomeCardBadges) {
-                            HonestStatusBadge("0 B WAN", measuredZeroEgressLevel)
+                            HonestStatusBadge(
+                                if (measuredZeroEgressVerified) "MEASURED 0 B WAN" else "WAN UNMEASURED",
+                                measuredZeroEgressLevel
+                            )
                         }
                     }
                 }
@@ -3520,7 +3586,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                                             HonestStatusBadge("BURNABLE", HonestStatusLevel.PARTIAL)
                                         }
                                         if (tpl.appId == "elder_eob_scam_shield") {
-                                            HonestStatusBadge("HAL FIREWALL", HonestStatusLevel.VERIFIED)
+                                            HonestStatusBadge("HAL FIREWALL", HonestStatusLevel.INFO)
                                         }
                                     }
                                     Text(
@@ -5639,13 +5705,68 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
         internal fun isMeasuredZeroCloudEgress(
             airGapHardLock: Boolean,
             ledgerMeasuredFromCore: Boolean,
-            ledger: PrivacyLedger
+            ledger: PrivacyLedger,
+            uidTxBytes: Long = 0L
         ): Boolean =
             airGapHardLock &&
                 ledgerMeasuredFromCore &&
                 !ledger.isFailClosedBlocked &&
                 ledger.cloudBytesMeasured &&
-                ledger.cloudBytesSent == 0L
+                ledger.cloudBytesSent == 0L &&
+                uidTxBytes == 0L
+
+        /**
+         * Strict fail-closed Android onboarding quest verifier (`P0 #2` & `P1/P2 #5`).
+         *
+         * Rejects bare `probeDevice().ok` fallbacks, passive `getOrCreatePqIdentity()` side-effect creation,
+         * unmeasured `TrafficStats` (`uidTxBytes != 0L`), and uninspected `.gguf` suffix heuristics (requiring
+         * real on-disk 4-byte `GGUF` magic `0x46554747` v2/v3 + 64-hex SHA-256 for full-silicon runtime unlock).
+         */
+        internal fun verifyOnboardingQuestHonest(
+            kind: UnlockQuestKind,
+            client: SelfwareSubstrateClient?,
+            modelsDir: File?,
+            airGapHardLock: Boolean,
+            ledgerMeasuredFromCore: Boolean,
+            uidTxBytes: Long
+        ): Boolean {
+            if (client == null) return false
+            val baseSource = OnboardingRuntimeEvidenceSource.fromClient(
+                client = client,
+                airGapHardLock = airGapHardLock,
+                ledgerMeasuredFromCore = ledgerMeasuredFromCore && uidTxBytes == 0L,
+                modelsDir = modelsDir,
+                uidTxBytesProvider = { uidTxBytes }
+            ) ?: return false
+
+            return when (kind) {
+                UnlockQuestKind.SEAL_FIRST_CLOUD_BUBBLE,
+                UnlockQuestKind.RESEAL_ZERO_EGRESS_BUBBLE -> {
+                    uidTxBytes == 0L &&
+                        ledgerMeasuredFromCore &&
+                        QuestEvidenceEvaluator.isQuestVerified(kind, baseSource)
+                }
+                UnlockQuestKind.STAMP_PQ_FOX_SEAL -> {
+                    // Passive quest check must read existing persisted identity metadata without auto-creating on read
+                    val prefs = baseSource.readUserPrefs()
+                    val persistedFp = prefs?.optString("pq_identity_fingerprint_sha256", "")?.trim().orEmpty()
+                    prefs?.optBoolean("ok", false) == true && persistedFp.length >= 16
+                }
+                UnlockQuestKind.UNLOCK_FULL_SILICON_RUNTIME -> {
+                    if (!QuestEvidenceEvaluator.isQuestVerified(kind, baseSource)) return false
+                    val ledgerSnap = baseSource.readPrivacyLedger() ?: return false
+                    val loadedVerified = ledgerSnap.activeModels.firstOrNull { it.sha256Verified && it.loaded }
+                        ?: return false
+                    if (modelsDir == null) return false
+                    val candidateFile = File(modelsDir, File(loadedVerified.filename).name)
+                    OnDiskGgufInspection.inspect(
+                        file = candidateFile,
+                        expectedSha256Hex = loadedVerified.sha256.takeIf { it.length == 64 }
+                    ).isVerifiedGgufPayload
+                }
+                else -> QuestEvidenceEvaluator.isQuestVerified(kind, baseSource)
+            }
+        }
         const val SEED_27_WIDGETS_APP_ID = "seed-27-widgets"
         const val EXTRA_OPEN_HEALTH_DIAGNOSTICS = "open_health_diagnostics"
         const val EXTRA_OPEN_INVISIBLE_FORCES = "design.selfware.substrate.EXTRA_OPEN_INVISIBLE_FORCES"

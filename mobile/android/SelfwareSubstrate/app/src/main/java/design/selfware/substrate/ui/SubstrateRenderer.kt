@@ -507,6 +507,7 @@ class WidgetOptimisticStateReconciler(
         inputs: Map<String, Any?>,
         searchQuery: String?,
         activeTab: String?,
+        field: String? = null,
         rollback: () -> Unit
     ): PreparedOptimisticWidgetDispatch {
         val fence = WidgetOperationFence(
@@ -520,6 +521,7 @@ class WidgetOptimisticStateReconciler(
             expectedVersion = fence.expectedVersion,
             opGeneration = fence.opGeneration,
             widgetKind = widgetKind,
+            field = field,
             inputs = inputs,
             searchQuery = searchQuery,
             activeTab = activeTab
@@ -624,7 +626,8 @@ class WidgetOptimisticStateReconciler(
             widgetKind = "Checklist",
             inputs = inputs,
             searchQuery = searchQuery,
-            activeTab = activeTab
+            activeTab = activeTab,
+            field = checkedField
         ) {
             if (hadPrior && priorVal != null) {
                 overrides[itemId] = priorVal
@@ -663,7 +666,8 @@ class WidgetOptimisticStateReconciler(
             widgetKind = "Checklist",
             inputs = inputs,
             searchQuery = searchQuery,
-            activeTab = activeTab
+            activeTab = activeTab,
+            field = checkedField
         ) {
             added.removeAll { it["id"] == localId }
         }
@@ -689,7 +693,8 @@ class WidgetOptimisticStateReconciler(
             widgetKind = "Slider",
             inputs = inputs,
             searchQuery = null,
-            activeTab = null
+            activeTab = null,
+            field = stateKey
         ) {
             if (hadPrior && priorVal != null) {
                 sliderOverridesByKey[stateKey] = priorVal
@@ -720,7 +725,8 @@ class WidgetOptimisticStateReconciler(
             widgetKind = "Toggle",
             inputs = inputs,
             searchQuery = null,
-            activeTab = null
+            activeTab = null,
+            field = stateKey
         ) {
             if (hadPrior && priorVal != null) {
                 toggleOverridesByKey[stateKey] = priorVal
@@ -751,7 +757,8 @@ class WidgetOptimisticStateReconciler(
             widgetKind = "SegmentedControl",
             inputs = inputs,
             searchQuery = null,
-            activeTab = null
+            activeTab = null,
+            field = stateKey
         ) {
             if (hadPrior && priorVal != null) {
                 segmentedOverridesByKey[stateKey] = priorVal

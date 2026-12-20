@@ -85,9 +85,10 @@ android {
     // staged in `jniLibs/arm64-v8a/` (or when `-PskipCmakeJni=true` is passed) so AGP never hits a
     // duplicate `lib/arm64-v8a/libselfware_mobile_jni.so` merge conflict, while local Android Studio
     // builds without the prebuilt `.so` still compile `selfware_jni.c` automatically via CMake.
+    val prebuiltRustCoreSo = file("src/main/jniLibs/arm64-v8a/libselfware_mobile.so")
     val prebuiltJniSo = file("src/main/jniLibs/arm64-v8a/libselfware_mobile_jni.so")
     val skipCmakeJni = project.findProperty("skipCmakeJni")?.toString()?.toBoolean() == true
-    if (!skipCmakeJni && !prebuiltJniSo.exists()) {
+    if (!skipCmakeJni && prebuiltRustCoreSo.exists() && !prebuiltJniSo.exists()) {
         externalNativeBuild {
             cmake {
                 path = file("src/main/cpp/CMakeLists.txt")
@@ -163,4 +164,29 @@ dependencies {
 
     debugImplementation("androidx.compose.ui:ui-tooling")
     debugImplementation("androidx.compose.ui:ui-test-manifest")
+}
+
+// Task 6: Forward Host-JNI library directory & strict requirement flags from Gradle CLI / environment
+// into every forked JUnit worker JVM (`:app:testDebugUnitTest`, `:app:testReleaseUnitTest`).
+tasks.withType<Test>().configureEach {
+    val hostJniDir = (project.findProperty("selfwareHostJniDir") as? String)?.trim()?.takeIf { it.isNotEmpty() }
+        ?: System.getProperty("selfware.host.jni.dir")?.trim()?.takeIf { it.isNotEmpty() }
+        ?: System.getenv("SELFWARE_HOST_JNI_DIR")?.trim()?.takeIf { it.isNotEmpty() }
+    if (hostJniDir != null) {
+        systemProperty("selfware.host.jni.dir", hostJniDir)
+        environment("SELFWARE_HOST_JNI_DIR", hostJniDir)
+    }
+
+    val rawRequireHostJni = (project.findProperty("selfwareRequireHostJni") as? String)?.trim()?.takeIf { it.isNotEmpty() }
+        ?: System.getProperty("selfware.require.host.jni")?.trim()?.takeIf { it.isNotEmpty() }
+        ?: System.getenv("SELFWARE_REQUIRE_HOST_JNI")?.trim()?.takeIf { it.isNotEmpty() }
+    if (rawRequireHostJni != null) {
+        val normalizedRequire = if (rawRequireHostJni == "1" || rawRequireHostJni.equals("true", ignoreCase = true)) {
+            "true"
+        } else {
+            rawRequireHostJni
+        }
+        systemProperty("selfware.require.host.jni", normalizedRequire)
+        environment("SELFWARE_REQUIRE_HOST_JNI", rawRequireHostJni)
+    }
 }

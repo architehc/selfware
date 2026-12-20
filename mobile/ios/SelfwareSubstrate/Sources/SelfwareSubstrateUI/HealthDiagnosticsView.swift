@@ -46,6 +46,9 @@ public final class HealthDiagnosticsViewModel: ObservableObject {
     @Published public var errorMessage: String?
     @Published public var isBusy: Bool = false
     @Published public private(set) var livePrivacyLedger: PrivacyLedger?
+    private var osSocketPostureOverrideForTesting: String? = nil
+    private var txAccountingBasisOverrideForTesting: String? = nil
+    private var ledgerDegradedOverrideForTesting: Bool? = nil
 
     private let client: SelfwareCoreClient?
     private let privacyLedgerProvider: (() throws -> PrivacyLedger)?
@@ -61,8 +64,16 @@ public final class HealthDiagnosticsViewModel: ObservableObject {
         self.onTimelineMutated = onTimelineMutated
     }
 
-    public func setPrivacyLedgerForTesting(_ ledger: PrivacyLedger?) {
+    public func setPrivacyLedgerForTesting(
+        _ ledger: PrivacyLedger?,
+        osSocketPosture: String? = nil,
+        txAccountingBasis: String? = nil,
+        ledgerDegraded: Bool? = nil
+    ) {
         self.livePrivacyLedger = ledger
+        self.osSocketPostureOverrideForTesting = osSocketPosture
+        self.txAccountingBasisOverrideForTesting = txAccountingBasis
+        self.ledgerDegradedOverrideForTesting = ledgerDegraded
     }
 
     private func refreshLivePrivacyLedger() {
@@ -81,12 +92,89 @@ public final class HealthDiagnosticsViewModel: ObservableObject {
             || (failedUrgentEscalation?.triggered == true)
     }
 
-    /// True strictly when a real native Privacy Ledger receipt confirms `tx_accounting_basis == "measured"`
-    /// with complete non-blocked telemetry schema and `0 B` actual cloud egress (`AGENTS.md` Rules 3 & 4).
-    /// Never inferred from `capability != nil` or unmeasured health responses.
+    /// True strictly when a real native Privacy Ledger receipt confirms
+    /// `osSocketPosture == "measured_zero"`, `txAccountingBasis == "measured"`, `!ledgerDegraded`,
+    /// complete non-blocked telemetry schema, and `0 B` actual cloud egress (`P0 #2`, `AGENTS.md` Rules 3 & 4).
+    /// Never inferred from `capability != nil` or unmeasured iOS sandbox socket posture.
     public var hasMeasuredEgressReceipt: Bool {
         guard let ledger = livePrivacyLedger else { return false }
-        return ledger.hasVerifiedMeasuredZeroCloudEgress && totalEgressCloudBytes == 0
+        return SovereignOsSocketEgressEvaluator.isStrictlyMeasuredZeroEgress(
+            ledger: ledger,
+            isNativeLedgerBacked: true,
+            osSocketPostureOverride: osSocketPostureOverrideForTesting,
+            txAccountingBasisOverride: txAccountingBasisOverrideForTesting,
+            ledgerDegradedOverride: ledgerDegradedOverrideForTesting
+        ) && totalEgressCloudBytes == 0
+    }
+
+    /// Resolves the authoritative header egress badge (`Task 5`): NEVER claims `"AIR-GAP"` or `.verified`
+    /// unless `airGapHardLock == true`, `livePrivacyLedger?.airGapLocked == true`, AND `hasMeasuredEgressReceipt == true`.
+    public func resolveHeaderEgressBadge(
+        airGapHardLock: Bool
+    ) -> (label: String, level: HonestStatusBadge.Level) {
+        if totalEgressCloudBytes > 0 {
+            return ("EGRESS DETECTED", .blocked)
+        }
+        if hasMeasuredEgressReceipt {
+            if airGapHardLock && livePrivacyLedger?.airGapLocked == true {
+                return ("AIR-GAP · MEASURED 0 B", .verified)
+            }
+            return ("LAN · MEASURED 0 B", .info)
+        }
+        return (honestHeaderEgressBadgeLabel, .partial)
+    }
+
+    /// Honest header egress badge label (`P0 #2`): renders `"CORE GATE 0 B · OS SOCKET UNMEASURED"` /
+    /// `"UNMEASURED (iOS Sandbox)"` whenever `osSocketPosture` is `"unmeasured"`.
+    public var honestHeaderEgressBadgeLabel: String {
+        if totalEgressCloudBytes > 0 {
+            return "EGRESS DETECTED"
+        }
+        if hasMeasuredEgressReceipt {
+            return livePrivacyLedger?.airGapLocked == true ? "AIR-GAP · MEASURED 0 B" : "LAN · MEASURED 0 B"
+        }
+        if let ledger = livePrivacyLedger,
+           !ledger.isFailClosedBlocked,
+           !SovereignOsSocketEgressEvaluator.extractLedgerDegraded(
+               from: ledger,
+               explicitOverride: ledgerDegradedOverrideForTesting
+           ),
+           ledger.cloudBytesMeasured,
+           ledger.cloudBytesSent == 0,
+           SovereignOsSocketEgressEvaluator.extractOsSocketPosture(
+               from: ledger,
+               explicitOverride: osSocketPostureOverrideForTesting
+           ) == "unmeasured"
+        {
+            return SovereignOsSocketEgressEvaluator.coreGateUnmeasuredBadge
+        }
+        return SovereignOsSocketEgressEvaluator.unmeasuredIosSandboxBadge
+    }
+
+    /// Honest capability-card egress badge label (`P0 #2`).
+    public var honestCardEgressBadgeLabel: String {
+        if totalEgressCloudBytes > 0 {
+            return "EGRESS · \(totalEgressCloudBytes) B"
+        }
+        if hasMeasuredEgressReceipt {
+            return "MEASURED 0 B CLOUD"
+        }
+        if let ledger = livePrivacyLedger,
+           !ledger.isFailClosedBlocked,
+           !SovereignOsSocketEgressEvaluator.extractLedgerDegraded(
+               from: ledger,
+               explicitOverride: ledgerDegradedOverrideForTesting
+           ),
+           ledger.cloudBytesMeasured,
+           ledger.cloudBytesSent == 0,
+           SovereignOsSocketEgressEvaluator.extractOsSocketPosture(
+               from: ledger,
+               explicitOverride: osSocketPostureOverrideForTesting
+           ) == "unmeasured"
+        {
+            return SovereignOsSocketEgressEvaluator.coreGateUnmeasuredBadge
+        }
+        return SovereignOsSocketEgressEvaluator.unmeasuredIosSandboxBadge
     }
 
     public var totalEgressCloudBytes: UInt64 {
@@ -478,7 +566,7 @@ public struct HealthDiagnosticsView: View {
 
     public init(
         client: SelfwareCoreClient?,
-        airGapHardLock: Bool = true,
+        airGapHardLock: Bool,
         onTimelineMutated: (() -> Void)? = nil,
         onClose: (() -> Void)? = nil
     ) {
@@ -576,20 +664,17 @@ public struct HealthDiagnosticsView: View {
                     .lineLimit(1)
             }
             Spacer(minLength: 4)
+            let headerBadge = viewModel.resolveHeaderEgressBadge(airGapHardLock: airGapHardLock)
             HonestStatusBadge(
-                viewModel.totalEgressCloudBytes > 0
-                    ? "EGRESS DETECTED"
-                    : (viewModel.hasMeasuredEgressReceipt ? "AIR-GAP · MEASURED 0 B" : "UNMEASURED"),
-                level: viewModel.totalEgressCloudBytes > 0
-                    ? .blocked
-                    : (viewModel.hasMeasuredEgressReceipt && airGapHardLock ? .verified : .partial)
+                headerBadge.label,
+                level: headerBadge.level
             )
             .fixedSize(horizontal: true, vertical: false)
             .accessibilityLabel("Health diagnostics outbound cloud egress status")
             .accessibilityValue(
                 viewModel.totalEgressCloudBytes > 0
                     ? "Egress detected: \(viewModel.totalEgressCloudBytes) bytes"
-                    : (viewModel.hasMeasuredEgressReceipt ? "Measured zero bytes" : "Unmeasured")
+                    : (viewModel.hasMeasuredEgressReceipt ? "Measured zero bytes" : "Core gate zero bytes, OS socket unmeasured in iOS sandbox")
             )
             if let onClose {
                 Button("Done", action: onClose)
@@ -609,12 +694,10 @@ public struct HealthDiagnosticsView: View {
         return cardContainer {
             HStack(spacing: 8) {
                 HonestStatusBadge(
-                    viewModel.totalEgressCloudBytes > 0
-                        ? "EGRESS · \(viewModel.totalEgressCloudBytes) B"
-                        : (viewModel.hasMeasuredEgressReceipt ? "MEASURED 0 B CLOUD" : "UNMEASURED"),
+                    viewModel.honestCardEgressBadgeLabel,
                     level: viewModel.totalEgressCloudBytes > 0
                         ? .blocked
-                        : (viewModel.hasMeasuredEgressReceipt ? .verified : .partial)
+                        : (viewModel.hasMeasuredEgressReceipt && airGapHardLock ? .verified : .partial)
                 )
                 HonestStatusBadge(mode.displayBadge, level: modeLevel)
                 Spacer()

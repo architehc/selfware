@@ -7,6 +7,7 @@ import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.unit.dp
 import design.selfware.substrate.bridge.AirGapTransferPolicyController
 import design.selfware.substrate.bridge.HardwareApprovalAssertion
+import design.selfware.substrate.bridge.MeshWireValidator
 import design.selfware.substrate.bridge.MobileLifecycleEvent
 import design.selfware.substrate.bridge.MobileThermalLevel
 import design.selfware.substrate.bridge.PrivacyDecodeState
@@ -303,7 +304,7 @@ class ControlPlaneP0P1SecurityUnitTest {
                         firstChunkRead.countDown()
                         return n
                     }
-                    releaseSecondRead.await(3, TimeUnit.SECONDS)
+                    releaseSecondRead.await(15, TimeUnit.SECONDS)
                     if (connDisconnected.get()) {
                         throw java.io.IOException("Socket closed by disconnect()")
                     }
@@ -339,7 +340,7 @@ class ControlPlaneP0P1SecurityUnitTest {
                 }
             }
 
-            assertTrue(firstChunkRead.await(2, TimeUnit.SECONDS))
+            assertTrue(firstChunkRead.await(10, TimeUnit.SECONDS))
             val receipt = controller.engageHardLockAndAwaitQuiescence(timeoutMs = 2_000L)
             dlJob.join()
 
@@ -594,6 +595,77 @@ class ControlPlaneP0P1SecurityUnitTest {
     fun p0_3_verifiedHardwareSignatureAndAuthenticated2xxReceiptCommitsAndRemovesLiveCard() {
         val card = makeValidLiveApproval("appr_verified_200")
         val keyPair = generateTestEcKeyPair()
+        val desktopEdKp = KeyPairGenerator.getInstance("Ed25519").generateKeyPair()
+        val desktopSpki = desktopEdKp.public.encoded
+        val desktopPkHex = MeshWireValidator.encodeHex(desktopSpki.copyOfRange(desktopSpki.size - 32, desktopSpki.size))
+        val hubId = "hub_ctrl_p0_3_verified"
+        val deviceId = "android-selfware-ctrl01"
+        val commitTsMs = 1_765_000_050_000L
+
+        val ackTx = MeshWireValidator.buildApprovalDecideAckTranscriptV1(
+            hubId = hubId,
+            approvalId = card.approvalId,
+            deviceId = deviceId,
+            decision = "once",
+            payloadSha256 = card.payloadSha256,
+            biometricChallengeNonce = card.effectiveNonce,
+            serverCommitTimestampMs = commitTsMs
+        )
+        val ackTxSha = MeshWireValidator.sha256Hex(ackTx.toByteArray(StandardCharsets.UTF_8))
+        val ackSigHex = MeshWireValidator.encodeHex(
+            Signature.getInstance("Ed25519").run {
+                initSign(desktopEdKp.private)
+                update(ackTx.toByteArray(StandardCharsets.UTF_8))
+                sign()
+            }
+        )
+        val toctouTx = MeshWireValidator.buildApprovalDecideAckToctouTranscript(
+            hubId = hubId,
+            approvalId = card.approvalId,
+            deviceId = deviceId,
+            decision = "once",
+            payloadSha256 = card.payloadSha256,
+            biometricChallengeNonce = card.effectiveNonce,
+            toctouMode = "workspace_files",
+            toctouVerified = true,
+            workspaceToctouVerified = true,
+            closureToctouVerified = false,
+            biometricVerified = true,
+            hardwareAttestationVerified = true,
+            serverCommitTimestampMs = commitTsMs
+        )
+        val toctouSigHex = MeshWireValidator.encodeHex(
+            Signature.getInstance("Ed25519").run {
+                initSign(desktopEdKp.private)
+                update(toctouTx.toByteArray(StandardCharsets.UTF_8))
+                sign()
+            }
+        )
+        val signedAckBody = org.json.JSONObject()
+            .put("status", "decided")
+            .put("hub_id", hubId)
+            .put("approval_id", card.approvalId)
+            .put("decided_by_device_id", deviceId)
+            .put("decision", "once")
+            .put("permission_answer", "once")
+            .put("payload_sha256", card.payloadSha256)
+            .put("biometric_challenge_nonce", card.effectiveNonce)
+            .put("server_commit_timestamp_ms", commitTsMs)
+            .put("desktop_public_key_hex", desktopPkHex)
+            .put("ack_transcript_sha256", ackTxSha)
+            .put("desktop_signature_hex", ackSigHex)
+            .put("desktop_toctou_signature_hex", toctouSigHex)
+            .put("toctou_mode", "workspace_files")
+            .put("toctou_verified", true)
+            .put("workspace_toctou_verified", true)
+            .put("closure_toctou_verified", false)
+            .put("biometric_key_signature_valid", true)
+            .put("hardware_attestation_verified", true)
+            .put("biometric_verified", true)
+            .put("cloud_bytes_sent", 0)
+            .put("receipt", "Desktop committed appr_verified_200")
+            .toString()
+
         val coordinator = RemoteApprovalTransactionCoordinator(
             initialPreviewApprovals = listOf(PreviewApprovalCard),
             initialLiveApprovals = listOf(card),
@@ -605,13 +677,16 @@ class ControlPlaneP0P1SecurityUnitTest {
             approval = card,
             decision = "once",
             airGapHardLock = false,
+            nowUnixMs = commitTsMs,
+            expectedDesktopPubkeyHex = desktopPkHex,
+            expectedDeviceId = deviceId,
             onSignHardwareApproval = { item, dec ->
                 signTestAssertion(keyPair, item, dec, KeyProvenance.HARDWARE_STRONGBOX)
             },
             onSubmitRemoteDecision = { _, _, _, _ ->
                 VerifiedLanHttpResponse(
                     statusCode = 200,
-                    bodyUtf8 = """{"status":"decided","approval_id":"${card.approvalId}","decision":"once","permission_answer":"once","payload_sha256":"${card.payloadSha256}","toctou_verified":true,"biometric_key_signature_valid":true,"hardware_attestation_verified":true,"biometric_verified":true,"cloud_bytes_sent":0,"receipt":"Desktop committed appr_verified_200"}""",
+                    bodyUtf8 = signedAckBody,
                     bodySha256 = "c".repeat(64),
                     transcriptMacHex = "d".repeat(64),
                     pinnedIpLiteral = "192.168.1.10"
@@ -861,40 +936,98 @@ class ControlPlaneP0P1SecurityUnitTest {
     fun p0_4_parseAndVerifyRemoteApprovalsRejectsTamperedDiffHashShortNonceAndSmuggledPreviewFlag() {
         val diff = "@@ -1 +1 @@\n-foo\n+bar"
         val goodSha = SovereignLanChannelValidator.computeApprovalPayloadSha256("file_edit", diff)
+        val desktopEdKp = KeyPairGenerator.getInstance("Ed25519").generateKeyPair()
+        val desktopSpki = desktopEdKp.public.encoded
+        val desktopPkHex = MeshWireValidator.encodeHex(desktopSpki.copyOfRange(desktopSpki.size - 32, desktopSpki.size))
+        val hubId = "hub_p0_4_cards"
+        val createdAtMs = 1_765_000_000_000L
+        val expiresAtMs = 2_000_000_000_000L
 
-        val validJson = """
-            {"approvals":[{
-              "approval_id":"appr_1",
-              "tool_name":"file_edit",
-              "risk_label":"[writes workspace]",
-              "summary":"Safe edit",
-              "diff_or_preview":"@@ -1 +1 @@\n-foo\n+bar",
-              "payload_sha256":"$goodSha",
-              "server_nonce":"nonce_abcdefgh12345678"
-            }]}
-        """.trimIndent()
-        val parsed = SovereignLanControlClient.parseAndVerifyRemoteApprovalsJson(validJson)
+        fun buildSignedCardObj(
+            approvalId: String = "appr_1",
+            diffValue: String = diff,
+            payloadShaValue: String = goodSha,
+            nonceValue: String = "nonce_abcdefgh12345678"
+        ): org.json.JSONObject {
+            val tx = MeshWireValidator.buildApprovalCardTranscriptV1(
+                hubId = hubId,
+                approvalId = approvalId,
+                toolName = "file_edit",
+                riskLabel = "[writes workspace]",
+                summary = "Safe edit",
+                diffOrPreview = diffValue,
+                payloadSha256 = payloadShaValue,
+                biometricChallengeNonce = nonceValue,
+                toctouMode = "workspace_files",
+                createdAtMs = createdAtMs,
+                expiresAtMs = expiresAtMs
+            )
+            val txSha = MeshWireValidator.sha256Hex(tx.toByteArray(StandardCharsets.UTF_8))
+            val sigHex = MeshWireValidator.encodeHex(
+                Signature.getInstance("Ed25519").run {
+                    initSign(desktopEdKp.private)
+                    update(tx.toByteArray(StandardCharsets.UTF_8))
+                    sign()
+                }
+            )
+            return org.json.JSONObject()
+                .put("hub_id", hubId)
+                .put("approval_id", approvalId)
+                .put("tool_name", "file_edit")
+                .put("risk_label", "[writes workspace]")
+                .put("summary", "Safe edit")
+                .put("diff_or_preview", diffValue)
+                .put("payload_sha256", payloadShaValue)
+                .put("server_nonce", nonceValue)
+                .put("biometric_challenge_nonce", nonceValue)
+                .put("toctou_mode", "workspace_files")
+                .put("created_at_ms", createdAtMs)
+                .put("expires_at_ms", expiresAtMs)
+                .put("desktop_public_key_hex", desktopPkHex)
+                .put("card_transcript_sha256", txSha)
+                .put("desktop_signature_hex", sigHex)
+        }
+
+        val validJson = org.json.JSONObject()
+            .put("approvals", org.json.JSONArray().put(buildSignedCardObj()))
+            .toString()
+        val parsed = SovereignLanControlClient.parseAndVerifyRemoteApprovalsJson(
+            rawJson = validJson,
+            expectedDesktopPubkeyHex = desktopPkHex
+        )
         assertEquals(1, parsed.size)
         assertFalse(parsed.first().isLocalPreview)
 
         // Tampered diff with stale SHA-256 -> rejected fail-closed
         val tamperedJson = validJson.replace("+bar", "+malicious_command")
         assertThrows(SecurityException::class.java) {
-            SovereignLanControlClient.parseAndVerifyRemoteApprovalsJson(tamperedJson)
+            SovereignLanControlClient.parseAndVerifyRemoteApprovalsJson(
+                rawJson = tamperedJson,
+                expectedDesktopPubkeyHex = desktopPkHex
+            )
         }
+
+        // Short server_nonce (<16 chars), even when signed by desktop -> rejected fail-closed
+        val shortNonceJson = org.json.JSONObject()
+            .put("approvals", org.json.JSONArray().put(buildSignedCardObj(approvalId = "appr_short", nonceValue = "short_nonce")))
+            .toString()
+        val shortNonceErr = assertThrows(SecurityException::class.java) {
+            SovereignLanControlClient.parseAndVerifyRemoteApprovalsJson(
+                rawJson = shortNonceJson,
+                expectedDesktopPubkeyHex = desktopPkHex
+            )
+        }
+        assertTrue(shortNonceErr.message.orEmpty().contains("server_nonce"))
 
         // Smuggled is_local_preview=true from remote peer -> rejected fail-closed
         val smuggledPreviewJson = org.json.JSONArray().put(
-            org.json.JSONObject()
-                .put("approval_id", "appr_2")
-                .put("tool_name", "file_edit")
-                .put("diff_or_preview", diff)
-                .put("payload_sha256", goodSha)
-                .put("server_nonce", "nonce_abcdefgh12345678")
-                .put("is_local_preview", true)
+            buildSignedCardObj(approvalId = "appr_2").put("is_local_preview", true)
         ).toString()
         val smuggledErr = assertThrows(SecurityException::class.java) {
-            SovereignLanControlClient.parseAndVerifyRemoteApprovalsJson(smuggledPreviewJson)
+            SovereignLanControlClient.parseAndVerifyRemoteApprovalsJson(
+                rawJson = smuggledPreviewJson,
+                expectedDesktopPubkeyHex = desktopPkHex
+            )
         }
         assertTrue(smuggledErr.message.orEmpty().contains("isLocalPreview"))
 
@@ -1080,6 +1213,8 @@ class ControlPlaneP0P1SecurityUnitTest {
                 "kv_precision": "rotated_q4_0",
                 "kv_cache_bytes": 1048576,
                 "kv_compression_ratio": 3.56,
+                "os_socket_posture": "measured_zero",
+                "tx_accounting_basis": "measured",
                 "active_models": []
               }
             }

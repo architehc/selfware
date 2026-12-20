@@ -62,8 +62,8 @@ use crate::frontier_wave5_microapps::{
     UltrasonicBeaconShieldRequest,
 };
 use crate::health_diagnostics::{
-    build_capability_json, burn_ephemeral_json, execute_health_interaction, wipe_all_json,
-    DeterministicOverviewBuilder, EncryptedTimelineStore, EphemeralHealthSession,
+    build_capability_json, burn_ephemeral_json, execute_health_interaction_with_ledger,
+    wipe_all_json, DeterministicOverviewBuilder, EncryptedTimelineStore, EphemeralHealthSession,
     HealthDiagnosticsError, HkdfSha256AesGcmPqAdapter,
 };
 use crate::invisible_forces::{
@@ -212,6 +212,7 @@ struct VerifiedBiometricGrant {
     intent_kind: String,
     payload_sha256: String,
     receipt: VerifiedBiometricReceipt,
+    proof: Option<BiometricApprovalProof>,
     expires_at_ms: u64,
 }
 
@@ -402,6 +403,8 @@ struct VaultTxAccountingProvenance {
     estimated_rx_bytes: u64,
     #[serde(default)]
     has_estimated_samples: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cumulative_basis: Option<TxAccountingBasis>,
 }
 
 fn load_tx_accounting_provenance(
@@ -853,6 +856,21 @@ struct PendingHostConsentProposal {
 
 const FFI_MUTEX_POISONED_PREFIX: &str = "mutex_poisoned: ";
 
+/// Canonical FFI boundary error code emitted when `std::panic::catch_unwind` traps an unwind (`"ffi_panic_caught"`).
+pub const fn ffi_panic_caught_error_code() -> &'static str {
+    SwMobileInitErrorCode::FfiPanicCaught.as_str()
+}
+
+/// Canonical FFI boundary error code emitted when a runtime `std::sync::Mutex` is poisoned (`"mutex_poisoned"`).
+pub const fn ffi_mutex_poisoned_error_code() -> &'static str {
+    SwMobileInitErrorCode::MutexPoisoned.as_str()
+}
+
+/// Format the canonical `FFI_MUTEX_POISONED_PREFIX`-tagged error string emitted when locking a poisoned runtime `std::sync::Mutex`.
+pub fn format_mutex_poisoned_ffi_error(context: &str) -> String {
+    format!("{FFI_MUTEX_POISONED_PREFIX}{context}")
+}
+
 /// Typed initialization and runtime lock-poison error classification (`FFI-3` / `FFI-4`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -867,14 +885,16 @@ pub enum SwMobileInitErrorCode {
     SchemaDowngrade,
     /// Persisted encrypted vault artifact, staging journal, or JSON structure is corrupted.
     CorruptVault,
-    /// Handle state mutex or initialization boundary encountered a panic/poison fault.
+    /// Handle state mutex encountered a real `PoisonError`.
     MutexPoisoned,
+    /// An unexpected panic unwind was caught at the `catch_unwind` FFI boundary (`M6`).
+    FfiPanicCaught,
     /// Underlying filesystem or confinement I/O failure.
     IoError,
 }
 
 impl SwMobileInitErrorCode {
-    /// Canonical snake_case error code string (`"bad_key"`, `"migration_locked"`, `"schema_downgrade"`, `"corrupt_vault"`, `"mutex_poisoned"`, ...).
+    /// Canonical snake_case error code string (`"bad_key"`, `"migration_locked"`, `"schema_downgrade"`, `"corrupt_vault"`, `"mutex_poisoned"`, `"ffi_panic_caught"`, ...).
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::InvalidArgument => "invalid_argument",
@@ -883,6 +903,7 @@ impl SwMobileInitErrorCode {
             Self::SchemaDowngrade => "schema_downgrade",
             Self::CorruptVault => "corrupt_vault",
             Self::MutexPoisoned => "mutex_poisoned",
+            Self::FfiPanicCaught => "ffi_panic_caught",
             Self::IoError => "io_error",
         }
     }
@@ -1286,7 +1307,7 @@ impl<'a> TrackedStateGuard<'a> {
                 .take()
                 .expect("TrackedStateGuard invariant: guard present");
             let next_raw = inner.neural_checkout_cv.wait(raw).map_err(|_| {
-                format!("{FFI_MUTEX_POISONED_PREFIX}mobile runtime state lock poisoned")
+                format_mutex_poisoned_ffi_error("mobile runtime state lock poisoned")
             })?;
             self.guard = Some(next_raw);
         }
@@ -1363,9 +1384,10 @@ impl ScopedFfiOpGuard {
         if self.inner.destroying.load(Ordering::Acquire) {
             return Err("SwMobileHandle is destroying".to_string());
         }
-        let raw_guard = self.inner.state.lock().map_err(|_| {
-            format!("{FFI_MUTEX_POISONED_PREFIX}mobile runtime state lock poisoned")
-        })?;
+        let raw_guard =
+            self.inner.state.lock().map_err(|_| {
+                format_mutex_poisoned_ffi_error("mobile runtime state lock poisoned")
+            })?;
         let mut tracked = TrackedStateGuard::new(raw_guard);
         if tracked.neural_slot.is_some() {
             drain_deferred_lifecycle_events_into_state(&self.inner, &mut tracked);
@@ -1418,9 +1440,10 @@ impl OwnedHandleStateGuard {
         // `Arc` pointer, never the heap `Mutex<MobileRuntimeState>`, and `Drop` for
         // `OwnedHandleStateGuard` explicitly drops `self.guard` strictly before `_op_guard`.
         let inner_static: &'static SwMobileHandleInner = unsafe { &*Arc::as_ptr(&op_guard.inner) };
-        let raw_guard = inner_static.state.lock().map_err(|_| {
-            format!("{FFI_MUTEX_POISONED_PREFIX}mobile runtime state lock poisoned")
-        })?;
+        let raw_guard = inner_static
+            .state
+            .lock()
+            .map_err(|_| format_mutex_poisoned_ffi_error("mobile runtime state lock poisoned"))?;
         let mut tracked = TrackedStateGuard::new(raw_guard);
         if tracked.neural_slot.is_some() {
             drain_deferred_lifecycle_events_into_state(inner_static, &mut tracked);
@@ -2290,14 +2313,34 @@ pub unsafe fn sw_mobile_try_init_typed(
             .map_err(|e| {
                 SwMobileInitDiagnostic::new(SwMobileInitErrorCode::CorruptVault, e.to_string())
             })?;
-    let tx_provenance =
+    let mut tx_provenance =
         load_tx_accounting_provenance(&vault).map_err(|e| classify_vault_init_error(&e))?;
-    if tx_provenance.has_estimated_samples
+    ledger.measured_tx_bytes = ledger
+        .measured_tx_bytes
+        .max(tx_provenance.measured_tx_bytes);
+    ledger.estimated_tx_bytes = ledger
+        .estimated_tx_bytes
+        .max(tx_provenance.estimated_tx_bytes);
+    ledger.measured_rx_bytes = ledger
+        .measured_rx_bytes
+        .max(tx_provenance.measured_rx_bytes);
+    ledger.estimated_rx_bytes = ledger
+        .estimated_rx_bytes
+        .max(tx_provenance.estimated_rx_bytes);
+    tx_provenance.measured_tx_bytes = ledger.measured_tx_bytes;
+    tx_provenance.estimated_tx_bytes = ledger.estimated_tx_bytes;
+    tx_provenance.measured_rx_bytes = ledger.measured_rx_bytes;
+    tx_provenance.estimated_rx_bytes = ledger.estimated_rx_bytes;
+    if let Some(saved_basis) = tx_provenance.cumulative_basis {
+        ledger.tx_accounting_basis = ledger.tx_accounting_basis.combine(saved_basis);
+    } else if (tx_provenance.has_estimated_samples
         || tx_provenance.estimated_tx_bytes > 0
-        || tx_provenance.estimated_rx_bytes > 0
+        || tx_provenance.estimated_rx_bytes > 0)
+        && !ledger.tx_accounting_basis.has_estimated_component()
     {
         ledger.tx_accounting_basis = TxAccountingBasis::Estimated;
     }
+    tx_provenance.cumulative_basis = Some(ledger.tx_accounting_basis);
     let chain_snapshots = load_chain_journals(&vault).map_err(|e| classify_vault_init_error(&e))?;
     let last_chain_snapshot_id = chain_snapshots
         .values()
@@ -2408,7 +2451,7 @@ pub unsafe extern "C" fn sw_mobile_init(
         }
         Err(_) => {
             record_init_diagnostic(Some(SwMobileInitDiagnostic::new(
-                SwMobileInitErrorCode::MutexPoisoned,
+                SwMobileInitErrorCode::FfiPanicCaught,
                 "panic caught at sw_mobile_init FFI boundary",
             )));
             ptr::null_mut()
@@ -5499,6 +5542,7 @@ pub unsafe extern "C" fn sw_mobile_privacy_ledger_json(handle: *mut SwMobileHand
             "hard_locked": state._op_guard.inner.air_gap_controller.is_hard_locked(),
             "active_transfers": state._op_guard.inner.air_gap_controller.active_transfers(),
             "whole_app_zero_egress_verified": state.ledger.whole_app_zero_egress_verified,
+            "os_socket_posture": state.ledger.os_socket_posture,
             "tx_accounting_basis": state.ledger.tx_accounting_basis,
             "measured_tx_bytes": state.tx_provenance.measured_tx_bytes,
             "estimated_tx_bytes": state.tx_provenance.estimated_tx_bytes,
@@ -5569,52 +5613,180 @@ pub unsafe extern "C" fn sw_mobile_record_network_outcome(
             .to_string();
         let purpose = classify_outcome_purpose(input.purpose.as_deref());
 
-        // Honest TX/RX accounting provenance (`§4.1` & `AGENTS.md` Rules 3 & 4):
-        // Never coerce estimated bytes or `tx_accounting_basis == "estimated"` into `"measured"`!
+        // Honest TX/RX accounting provenance (`P0 #1`, `§4.1` & `AGENTS.md` Rules 3 & 4):
+        // Never coerce estimated bytes, split header/body estimation, or `tx_accounting_basis` into pure `"measured"`!
         let explicit_est_tx = input.estimated_tx_bytes.unwrap_or(0);
         let explicit_est_rx = input.estimated_rx_bytes.unwrap_or(0);
+        let explicit_est_hdr_tx = input.estimated_header_tx_bytes.unwrap_or(0);
         if (input.tx_accounting_basis == Some(TxAccountingBasis::Measured)
             || input.os_socket_measured == Some(true))
-            && (explicit_est_tx > 0 || explicit_est_rx > 0)
+            && (explicit_est_tx > 0 || explicit_est_rx > 0 || explicit_est_hdr_tx > 0)
         {
             return Err(
-                "contradictory network outcome: tx_accounting_basis='measured' / os_socket_measured=true cannot carry non-zero estimated_tx_bytes or estimated_rx_bytes"
+                "contradictory network outcome: tx_accounting_basis='measured' / os_socket_measured=true cannot carry non-zero estimated_tx_bytes, estimated_header_tx_bytes, or estimated_rx_bytes"
                     .to_string(),
             );
         }
+        if let (Some(eh), Some(et)) = (input.estimated_header_tx_bytes, input.estimated_tx_bytes) {
+            if eh != et {
+                return Err(format!(
+                    "inconsistent estimated_header_tx_bytes ({eh}) vs estimated_tx_bytes ({et})"
+                ));
+            }
+        }
+        if let (Some(mb), Some(mt)) = (input.measured_body_tx_bytes, input.measured_tx_bytes) {
+            if mb != mt {
+                return Err(format!(
+                    "inconsistent measured_body_tx_bytes ({mb}) vs measured_tx_bytes ({mt})"
+                ));
+            }
+        }
 
-        let has_split_tx = input.measured_tx_bytes.is_some() || input.estimated_tx_bytes.is_some();
+        let has_header_body_split =
+            input.estimated_header_tx_bytes.is_some() || input.measured_body_tx_bytes.is_some();
+        let has_legacy_split_tx =
+            input.measured_tx_bytes.is_some() || input.estimated_tx_bytes.is_some();
         let has_split_rx = input.measured_rx_bytes.is_some() || input.estimated_rx_bytes.is_some();
-        let sample_is_estimated = input.tx_accounting_basis == Some(TxAccountingBasis::Estimated)
-            || input.os_socket_measured == Some(false)
-            || explicit_est_tx > 0
-            || explicit_est_rx > 0;
+        let raw_tx_opt = input.tx_bytes.or(input.lan_bytes_sent);
+        let raw_tx = raw_tx_opt.unwrap_or(0);
+        let raw_rx_opt = input.rx_bytes.or(input.lan_bytes_received);
+        let raw_rx_hint = raw_rx_opt.unwrap_or(0);
 
-        let (sample_measured_tx, sample_estimated_tx) = if has_split_tx {
+        let (sample_measured_tx, sample_estimated_tx, tx_bytes) = if has_header_body_split {
+            let est_hdr = input
+                .estimated_header_tx_bytes
+                .or(input.estimated_tx_bytes)
+                .unwrap_or(0);
+            let meas_body = input
+                .measured_body_tx_bytes
+                .or(input.measured_tx_bytes)
+                .unwrap_or(0);
+            let split_sum = est_hdr.saturating_add(meas_body);
+            if raw_tx > 0 && split_sum > 0 && raw_tx != split_sum {
+                return Err(format!(
+                    "inconsistent tx_bytes ({raw_tx}) vs estimated_header_tx_bytes + measured_body_tx_bytes ({split_sum})"
+                ));
+            }
+            let effective_tx = if raw_tx > 0 { raw_tx } else { split_sum };
+            let (m_tx, e_tx) = if split_sum == 0 && effective_tx > 0 {
+                if matches!(
+                    input.tx_accounting_basis,
+                    Some(
+                        TxAccountingBasis::Estimated
+                            | TxAccountingBasis::EstimatedHeadersMeasuredBody
+                    )
+                ) {
+                    (0, effective_tx)
+                } else {
+                    (effective_tx, 0)
+                }
+            } else {
+                (meas_body, est_hdr)
+            };
+            (m_tx, e_tx, effective_tx)
+        } else if has_legacy_split_tx {
             let m = input.measured_tx_bytes.unwrap_or(0);
             let e = explicit_est_tx;
-            if let Some(total_legacy) = input.tx_bytes.or(input.lan_bytes_sent) {
-                let split_sum = m.saturating_add(e);
+            let split_sum = m.saturating_add(e);
+            if let Some(total_legacy) = raw_tx_opt {
                 if total_legacy != split_sum {
                     return Err(format!(
                         "inconsistent tx_bytes ({total_legacy}) vs measured_tx_bytes + estimated_tx_bytes ({split_sum})"
                     ));
                 }
             }
-            (m, e)
+            (m, e, split_sum)
+        } else if input.tx_accounting_basis == Some(TxAccountingBasis::Unmeasured) && raw_tx == 0 {
+            (0, 0, 0)
+        } else if matches!(
+            input.tx_accounting_basis,
+            Some(TxAccountingBasis::Estimated | TxAccountingBasis::EstimatedHeadersMeasuredBody)
+        ) || input.os_socket_measured == Some(false)
+            || explicit_est_rx > 0
+        {
+            (0, raw_tx, raw_tx)
         } else {
-            let raw_tx = input.tx_bytes.or(input.lan_bytes_sent).unwrap_or(0);
-            if sample_is_estimated {
-                (0, raw_tx)
-            } else {
-                (raw_tx, 0)
+            (raw_tx, 0, raw_tx)
+        };
+
+        let blocked = input.blocked || input.egress_blocked;
+        let has_os_socket_measured_witness = input.os_socket_measured != Some(false)
+            && (input.os_socket_measured_zero == Some(true)
+                || (input.os_socket_measured == Some(true)
+                    && tx_bytes == 0
+                    && raw_rx_hint == 0
+                    && input.measured_rx_bytes.unwrap_or(0) == 0
+                    && url.is_empty()));
+        let zero_measured_socket_bytes = sample_measured_tx == 0
+            && raw_rx_hint == 0
+            && input.measured_rx_bytes.unwrap_or(0) == 0;
+
+        let sample_basis = match input.tx_accounting_basis {
+            Some(TxAccountingBasis::Estimated) => TxAccountingBasis::Estimated,
+            Some(TxAccountingBasis::EstimatedHeadersMeasuredBody) => {
+                TxAccountingBasis::EstimatedHeadersMeasuredBody
+            }
+            Some(TxAccountingBasis::Unmeasured) => {
+                if has_header_body_split && sample_estimated_tx > 0 {
+                    TxAccountingBasis::EstimatedHeadersMeasuredBody
+                } else if sample_estimated_tx > 0
+                    || explicit_est_rx > 0
+                    || (input.os_socket_measured == Some(false) && raw_rx_hint > 0)
+                {
+                    TxAccountingBasis::Estimated
+                } else if !zero_measured_socket_bytes && input.os_socket_measured != Some(false) {
+                    TxAccountingBasis::Measured
+                } else {
+                    TxAccountingBasis::Unmeasured
+                }
+            }
+            Some(TxAccountingBasis::Measured) => {
+                if (blocked || zero_measured_socket_bytes)
+                    && !has_os_socket_measured_witness
+                    && (zero_measured_socket_bytes || input.os_socket_measured == Some(false))
+                {
+                    if has_header_body_split && sample_estimated_tx > 0 {
+                        TxAccountingBasis::EstimatedHeadersMeasuredBody
+                    } else if sample_estimated_tx > 0
+                        || explicit_est_rx > 0
+                        || (input.os_socket_measured == Some(false) && raw_rx_hint > 0)
+                    {
+                        TxAccountingBasis::Estimated
+                    } else {
+                        TxAccountingBasis::Unmeasured
+                    }
+                } else if input.os_socket_measured == Some(false) {
+                    if has_header_body_split && sample_estimated_tx > 0 {
+                        TxAccountingBasis::EstimatedHeadersMeasuredBody
+                    } else {
+                        TxAccountingBasis::Estimated
+                    }
+                } else {
+                    TxAccountingBasis::Measured
+                }
+            }
+            None => {
+                if has_header_body_split && sample_estimated_tx > 0 {
+                    TxAccountingBasis::EstimatedHeadersMeasuredBody
+                } else if sample_estimated_tx > 0
+                    || explicit_est_rx > 0
+                    || (input.os_socket_measured == Some(false) && raw_rx_hint > 0)
+                {
+                    TxAccountingBasis::Estimated
+                } else if zero_measured_socket_bytes && !has_os_socket_measured_witness {
+                    TxAccountingBasis::Unmeasured
+                } else if input.os_socket_measured == Some(false) {
+                    TxAccountingBasis::Estimated
+                } else {
+                    TxAccountingBasis::Measured
+                }
             }
         };
 
         let (sample_measured_rx, sample_estimated_rx) = if has_split_rx {
             let m = input.measured_rx_bytes.unwrap_or(0);
             let e = explicit_est_rx;
-            if let Some(total_legacy) = input.rx_bytes.or(input.lan_bytes_received) {
+            if let Some(total_legacy) = raw_rx_opt {
                 let split_sum = m.saturating_add(e);
                 if total_legacy != split_sum {
                     return Err(format!(
@@ -5623,57 +5795,21 @@ pub unsafe extern "C" fn sw_mobile_record_network_outcome(
                 }
             }
             (m, e)
+        } else if sample_basis == TxAccountingBasis::Estimated {
+            (0, raw_rx_hint)
+        } else if sample_basis == TxAccountingBasis::Unmeasured && raw_rx_hint == 0 {
+            (0, 0)
         } else {
-            let raw_rx = input.rx_bytes.or(input.lan_bytes_received).unwrap_or(0);
-            if sample_is_estimated {
-                (0, raw_rx)
-            } else {
-                (raw_rx, 0)
-            }
+            (raw_rx_hint, 0)
         };
-
-        let tx_bytes = sample_measured_tx.saturating_add(sample_estimated_tx);
         let rx_bytes = sample_measured_rx.saturating_add(sample_estimated_rx);
-        let sample_basis =
-            if sample_is_estimated || sample_estimated_tx > 0 || sample_estimated_rx > 0 {
-                TxAccountingBasis::Estimated
-            } else {
-                input
-                    .tx_accounting_basis
-                    .unwrap_or(TxAccountingBasis::Measured)
-            };
-        let cumulative_basis = if sample_basis == TxAccountingBasis::Estimated
-            || state.tx_provenance.has_estimated_samples
-            || state.tx_provenance.estimated_tx_bytes > 0
-            || state.tx_provenance.estimated_rx_bytes > 0
-            || state.ledger.tx_accounting_basis == TxAccountingBasis::Estimated
+        let sample_basis = if sample_estimated_rx > 0 && sample_basis == TxAccountingBasis::Measured
         {
             TxAccountingBasis::Estimated
         } else {
-            TxAccountingBasis::Measured
+            sample_basis
         };
 
-        state.tx_provenance.measured_tx_bytes = state
-            .tx_provenance
-            .measured_tx_bytes
-            .saturating_add(sample_measured_tx);
-        state.tx_provenance.estimated_tx_bytes = state
-            .tx_provenance
-            .estimated_tx_bytes
-            .saturating_add(sample_estimated_tx);
-        state.tx_provenance.measured_rx_bytes = state
-            .tx_provenance
-            .measured_rx_bytes
-            .saturating_add(sample_measured_rx);
-        state.tx_provenance.estimated_rx_bytes = state
-            .tx_provenance
-            .estimated_rx_bytes
-            .saturating_add(sample_estimated_rx);
-        if cumulative_basis == TxAccountingBasis::Estimated {
-            state.tx_provenance.has_estimated_samples = true;
-        }
-
-        let blocked = input.blocked || input.egress_blocked;
         let redirect_blocked = input.redirect_blocked
             || input
                 .block_reason
@@ -5688,7 +5824,9 @@ pub unsafe extern "C" fn sw_mobile_record_network_outcome(
             state.ledger.egress_blocks = state.ledger.egress_blocks.saturating_add(1);
         }
 
-        let measured_zero = if sample_basis == TxAccountingBasis::Estimated {
+        let measured_zero = if sample_basis.has_estimated_component()
+            || sample_basis == TxAccountingBasis::Unmeasured
+        {
             None
         } else {
             input.os_socket_measured_zero.or_else(|| {
@@ -5721,12 +5859,42 @@ pub unsafe extern "C" fn sw_mobile_record_network_outcome(
             active_transfers: input.active_transfers,
             air_gap_hard_lock_transition: if input.hard_locked { Some(true) } else { None },
             unlock_verified_download_window: input.unlock_verified_download_window,
-            tx_accounting_basis: Some(cumulative_basis),
+            tx_accounting_basis: Some(sample_basis),
         };
-        let socket_res = state.ledger.record_socket_outcome(&socket_outcome);
-        if cumulative_basis == TxAccountingBasis::Estimated {
-            state.ledger.tx_accounting_basis = TxAccountingBasis::Estimated;
+        let socket_res = state.ledger.record_split_socket_outcome(
+            &socket_outcome,
+            sample_estimated_tx,
+            sample_measured_tx,
+        );
+        if let Some(prev_cb) = state.tx_provenance.cumulative_basis {
+            state.ledger.tx_accounting_basis = prev_cb.combine(state.ledger.tx_accounting_basis);
         }
+        if has_split_rx
+            && state
+                .ledger
+                .measured_rx_bytes
+                .saturating_add(state.ledger.estimated_rx_bytes)
+                == prev_ledger
+                    .measured_rx_bytes
+                    .saturating_add(prev_ledger.estimated_rx_bytes)
+                    .saturating_add(rx_bytes)
+        {
+            state.ledger.measured_rx_bytes = prev_ledger
+                .measured_rx_bytes
+                .saturating_add(sample_measured_rx);
+            state.ledger.estimated_rx_bytes = prev_ledger
+                .estimated_rx_bytes
+                .saturating_add(sample_estimated_rx);
+        }
+        state.tx_provenance.measured_tx_bytes = state.ledger.measured_tx_bytes;
+        state.tx_provenance.estimated_tx_bytes = state.ledger.estimated_tx_bytes;
+        state.tx_provenance.measured_rx_bytes = state.ledger.measured_rx_bytes;
+        state.tx_provenance.estimated_rx_bytes = state.ledger.estimated_rx_bytes;
+        state.tx_provenance.has_estimated_samples =
+            state.ledger.tx_accounting_basis.has_estimated_component()
+                || state.ledger.estimated_tx_bytes > 0
+                || state.ledger.estimated_rx_bytes > 0;
+        state.tx_provenance.cumulative_basis = Some(state.ledger.tx_accounting_basis);
 
         // If `desktop_signature_hex` is supplied, require an authoritative QR-pinned pairing session
         // (`pending_pairing_session` established via `sw_mobile_pair_lan_node`) and cryptographically
@@ -6448,9 +6616,12 @@ pub unsafe extern "C" fn sw_mobile_record_network_outcome(
             "paired_ack_verified": paired_ack_verified,
             "airgapped": state.ledger.is_airgapped(),
             "whole_app_zero_egress_verified": state.ledger.whole_app_zero_egress_verified,
+            "os_socket_posture": state.ledger.os_socket_posture,
             "os_socket_measurement_state": state.ledger.os_socket_measurement_state,
             "tx_accounting_basis": state.ledger.tx_accounting_basis,
             "sample_tx_accounting_basis": sample_basis,
+            "estimated_header_tx_bytes": sample_estimated_tx,
+            "measured_body_tx_bytes": sample_measured_tx,
             "measured_tx_bytes": state.tx_provenance.measured_tx_bytes,
             "estimated_tx_bytes": state.tx_provenance.estimated_tx_bytes,
             "measured_rx_bytes": state.tx_provenance.measured_rx_bytes,
@@ -6892,6 +7063,9 @@ struct FfiNetworkOutcomeInput {
     #[serde(default)]
     endpoint: Option<String>,
     #[serde(default)]
+    #[allow(dead_code)]
+    method: Option<String>,
+    #[serde(default)]
     resolved_ip: Option<String>,
     #[serde(default)]
     status_code: Option<u16>,
@@ -6905,6 +7079,10 @@ struct FfiNetworkOutcomeInput {
     lan_bytes_received: Option<u64>,
     #[serde(default)]
     tx_accounting_basis: Option<TxAccountingBasis>,
+    #[serde(default, alias = "estimatedHeaderTxBytes")]
+    estimated_header_tx_bytes: Option<u64>,
+    #[serde(default, alias = "measuredBodyTxBytes")]
+    measured_body_tx_bytes: Option<u64>,
     #[serde(default)]
     measured_tx_bytes: Option<u64>,
     #[serde(default)]
@@ -9425,34 +9603,128 @@ pub unsafe extern "C" fn sw_mobile_health_interact_json(
     request_json: *const c_char,
 ) -> *mut c_char {
     health_json_ffi_boundary(|| {
-        let mut state = lock_handle(handle)?;
-        state.ensure_neural_slot()?;
-        enforce_burnable_ttl_if_expired(&mut state);
+        let op_guard = ScopedFfiOpGuard::from_mut_handle(handle)?;
         let req_str = read_c_str(request_json)?;
-        let res = {
-            let MobileRuntimeState {
-                ref vault,
-                ref ledger,
-                ref device_profile,
-                ref mut neural_slot,
-                ref mut ephemeral_health_session,
-                ..
-            } = *state;
-            let neural = neural_slot
-                .as_mut()
-                .ok_or_else(|| "MobileNeuralRuntime unavailable".to_string())?;
-            execute_health_interaction(
-                vault,
-                ledger.privacy_mode,
-                device_profile,
-                neural,
-                ephemeral_health_session,
-                req_str,
-            )
+        let requested_op_id = serde_json::from_str::<Value>(req_str)
+            .ok()
+            .and_then(|v| {
+                v.get("operation_id")
+                    .or_else(|| v.get("op_id"))
+                    .and_then(Value::as_u64)
+            })
+            .filter(|&id| id > 0);
+        let op_cancel = match RegisteredOpGuard::begin_with_optional_id(
+            &op_guard.inner,
+            "health_interact",
+            requested_op_id,
+        ) {
+            Ok(g) => g,
+            Err((early_op_id, SynthesisError::CancelledByFlag)) => {
+                let oid = early_op_id.unwrap_or(0);
+                return Ok(json!({
+                    "ok": false,
+                    "cancelled": true,
+                    "error": "cancelled",
+                    "error_code": "cancelled",
+                    "phase": "prefill",
+                    "completed_tokens": 0,
+                    "operation_id": oid,
+                    "op_id": oid,
+                    "egress_cloud_bytes": 0,
+                }));
+            }
+            Err((_, SynthesisError::HandleDestroying)) => {
+                return Err("SwMobileHandle is destroying".to_string());
+            }
+            Err((_, other)) => {
+                return Err(format!("health interaction setup aborted: {other:?}"));
+            }
         };
-        state.refresh_neural_caches();
+        let op_id = op_cancel.op_id();
+
+        let (
+            vault_handle,
+            ledger_snapshot,
+            device_profile,
+            mut ephemeral_session,
+            mut neural_checkout,
+        ) = {
+            let mut state = op_guard.lock_state_with_neural()?;
+            enforce_burnable_ttl_if_expired(&mut state);
+            let vault_clone = state
+                .vault
+                .try_clone_same_epoch()
+                .map_err(|e| e.to_string())?;
+            let ledger_clone = state.ledger.clone();
+            let profile_clone = state.device_profile.clone();
+            let eph = std::mem::take(&mut state.ephemeral_health_session);
+            let mut checkout = NeuralCheckoutGuard::checkout(&op_guard.inner, &mut state)?;
+            checkout
+                .as_mut()
+                .set_active_op_cancel_token(Some(Arc::clone(&op_cancel.record.cancel_flag)));
+            (vault_clone, ledger_clone, profile_clone, eph, checkout)
+        };
+
+        let res = match op_cancel.check_synthesis() {
+            Err(SynthesisError::HandleDestroying) => {
+                neural_checkout.as_mut().set_active_op_cancel_token(None);
+                let _ = neural_checkout.as_mut().burn_ephemeral();
+                let mut state = op_guard.lock_state()?;
+                state.ephemeral_health_session = ephemeral_session;
+                neural_checkout.checkin_into_locked(&mut state);
+                return Err("SwMobileHandle is destroying".to_string());
+            }
+            Err(SynthesisError::CancelledByFlag) => Err(HealthDiagnosticsError::Cancelled {
+                phase: "prefill",
+                completed_tokens: 0,
+                urgent_escalation: Box::default(),
+            }),
+            _ => execute_health_interaction_with_ledger(
+                &vault_handle,
+                ledger_snapshot.privacy_mode,
+                &device_profile,
+                neural_checkout.as_mut(),
+                &mut ephemeral_session,
+                req_str,
+                Some(&ledger_snapshot),
+            ),
+        };
+        neural_checkout.as_mut().set_active_op_cancel_token(None);
+        if matches!(res, Err(HealthDiagnosticsError::Cancelled { .. })) {
+            let _ = neural_checkout.as_mut().burn_ephemeral();
+        }
+
+        {
+            let mut state = op_guard.lock_state()?;
+            state.ephemeral_health_session = ephemeral_session;
+            enforce_burnable_ttl_if_expired(&mut state);
+            neural_checkout.checkin_into_locked(&mut state);
+        }
+
         match res {
-            Ok(val) => Ok(val),
+            Ok(mut val) => {
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("operation_id".to_string(), json!(op_id));
+                    obj.insert("op_id".to_string(), json!(op_id));
+                }
+                Ok(val)
+            }
+            Err(HealthDiagnosticsError::Cancelled {
+                phase,
+                completed_tokens,
+                urgent_escalation,
+            }) => Ok(json!({
+                "ok": false,
+                "cancelled": true,
+                "error": "cancelled",
+                "error_code": "cancelled",
+                "phase": phase,
+                "completed_tokens": completed_tokens,
+                "urgent_escalation": *urgent_escalation,
+                "operation_id": op_id,
+                "op_id": op_id,
+                "egress_cloud_bytes": 0
+            })),
             Err(HealthDiagnosticsError::UrgentEscalationWithError {
                 message,
                 urgent_escalation,
@@ -9460,6 +9732,8 @@ pub unsafe extern "C" fn sw_mobile_health_interact_json(
                 "ok": false,
                 "error": message,
                 "urgent_escalation": urgent_escalation,
+                "operation_id": op_id,
+                "op_id": op_id,
                 "egress_cloud_bytes": 0
             })),
             Err(e) => Err(e.to_string()),
@@ -9584,18 +9858,99 @@ pub unsafe extern "C" fn sw_mobile_health_regenerate_overview_json(
     handle: *mut SwMobileHandle,
 ) -> *mut c_char {
     health_json_ffi_boundary(|| {
-        let mut state = lock_handle(handle)?;
-        state.ensure_neural_slot()?;
-        enforce_burnable_ttl_if_expired(&mut state);
-        let MobileRuntimeState {
-            ref vault,
-            ref mut neural_slot,
-            ..
-        } = *state;
-        let neural = neural_slot
-            .as_mut()
-            .ok_or_else(|| "MobileNeuralRuntime unavailable".to_string())?;
-        DeterministicOverviewBuilder::regenerate(vault, neural).map_err(|e| e.to_string())
+        let op_guard = ScopedFfiOpGuard::from_mut_handle(handle)?;
+        let op_cancel =
+            match RegisteredOpGuard::begin(&op_guard.inner, "health_regenerate_overview") {
+                Ok(g) => g,
+                Err((early_op_id, SynthesisError::CancelledByFlag)) => {
+                    let oid = early_op_id.unwrap_or(0);
+                    return Ok(json!({
+                        "ok": false,
+                        "cancelled": true,
+                        "error": "cancelled",
+                        "error_code": "cancelled",
+                        "phase": "prefill",
+                        "completed_tokens": 0,
+                        "operation_id": oid,
+                        "op_id": oid,
+                        "egress_cloud_bytes": 0,
+                    }));
+                }
+                Err((_, SynthesisError::HandleDestroying)) => {
+                    return Err("SwMobileHandle is destroying".to_string());
+                }
+                Err((_, other)) => {
+                    return Err(format!("health overview regeneration aborted: {other:?}"));
+                }
+            };
+        let op_id = op_cancel.op_id();
+
+        let (vault_handle, ledger_snapshot, mut neural_checkout) = {
+            let mut state = op_guard.lock_state_with_neural()?;
+            enforce_burnable_ttl_if_expired(&mut state);
+            let vault_clone = state
+                .vault
+                .try_clone_same_epoch()
+                .map_err(|e| e.to_string())?;
+            let ledger_clone = state.ledger.clone();
+            let mut checkout = NeuralCheckoutGuard::checkout(&op_guard.inner, &mut state)?;
+            checkout
+                .as_mut()
+                .set_active_op_cancel_token(Some(Arc::clone(&op_cancel.record.cancel_flag)));
+            (vault_clone, ledger_clone, checkout)
+        };
+
+        let res = match op_cancel.check_synthesis() {
+            Err(SynthesisError::HandleDestroying) => {
+                neural_checkout.as_mut().set_active_op_cancel_token(None);
+                let mut state = op_guard.lock_state()?;
+                neural_checkout.checkin_into_locked(&mut state);
+                return Err("SwMobileHandle is destroying".to_string());
+            }
+            Err(SynthesisError::CancelledByFlag) => Err(HealthDiagnosticsError::Cancelled {
+                phase: "prefill",
+                completed_tokens: 0,
+                urgent_escalation: Box::default(),
+            }),
+            _ => DeterministicOverviewBuilder::regenerate_with_ledger(
+                &vault_handle,
+                neural_checkout.as_mut(),
+                Some(&ledger_snapshot),
+            ),
+        };
+        neural_checkout.as_mut().set_active_op_cancel_token(None);
+
+        {
+            let mut state = op_guard.lock_state()?;
+            enforce_burnable_ttl_if_expired(&mut state);
+            neural_checkout.checkin_into_locked(&mut state);
+        }
+
+        match res {
+            Ok(mut val) => {
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("operation_id".to_string(), json!(op_id));
+                    obj.insert("op_id".to_string(), json!(op_id));
+                }
+                Ok(val)
+            }
+            Err(HealthDiagnosticsError::Cancelled {
+                phase,
+                completed_tokens,
+                ..
+            }) => Ok(json!({
+                "ok": false,
+                "cancelled": true,
+                "error": "cancelled",
+                "error_code": "cancelled",
+                "phase": phase,
+                "completed_tokens": completed_tokens,
+                "operation_id": op_id,
+                "op_id": op_id,
+                "egress_cloud_bytes": 0
+            })),
+            Err(e) => Err(e.to_string()),
+        }
     })
 }
 
@@ -11218,19 +11573,87 @@ pub unsafe extern "C" fn sw_mobile_pq_seal_backup_json(
     aad_label_or_null: *const c_char,
 ) -> *mut c_char {
     json_ffi_boundary(|| {
-        let state = lock_handle(handle)?;
+        let mut state = lock_handle(handle)?;
         let plaintext = read_c_str(plaintext_utf8)?;
-        let aad_label = read_optional_c_str(aad_label_or_null)?.unwrap_or("vault-snapshot");
+        let raw_aad_opt = read_optional_c_str(aad_label_or_null)?;
+        let (aad_label, require_biometric, inline_proof_opt): (
+            String,
+            bool,
+            Option<BiometricApprovalProof>,
+        ) = match raw_aad_opt.map(str::trim) {
+            Some(trimmed) if trimmed.starts_with('{') => {
+                let parsed: Value = serde_json::from_str(trimmed)
+                    .map_err(|e| format!("invalid pq_seal_backup options JSON: {e}"))?;
+                let label = parsed
+                    .get("aad_label")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("vault-snapshot")
+                    .to_string();
+                let proof_val_opt = parsed
+                    .get("biometric_proof")
+                    .or_else(|| parsed.get("biometric_receipt"))
+                    .filter(|v| !v.is_null() && !v.as_object().is_some_and(|o| o.is_empty()));
+                let proof_opt = match proof_val_opt {
+                    Some(v) => match serde_json::from_value::<BiometricApprovalProof>(v.clone()) {
+                        Ok(p) => Some(p),
+                        Err(e) => {
+                            return Ok(json!({
+                                "ok": false,
+                                "error_code": "biometric_signature_invalid",
+                                "error": format!("invalid BiometricApprovalProof JSON: {e}"),
+                                "cloud_egress_bytes": 0,
+                                "egress_cloud_bytes": 0,
+                            }));
+                        }
+                    },
+                    None => None,
+                };
+                let req_bio = parsed
+                    .get("require_biometric")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true)
+                    || proof_opt.is_some();
+                (label, req_bio, proof_opt)
+            }
+            Some(label) if !label.is_empty() => (label.to_string(), false, None),
+            _ => ("vault-snapshot".to_string(), false, None),
+        };
+
+        let biometric_receipt_opt = if require_biometric {
+            let plain_sha = compute_ffi_biometric_payload_sha256(plaintext);
+            let payload_sha256 = compute_ffi_biometric_payload_sha256(&format!(
+                "pq_seal_portable_backup:{aad_label}:{plain_sha}"
+            ));
+            match authorize_or_issue_biometric_challenge(
+                &mut state,
+                "pq_seal_portable_backup",
+                &payload_sha256,
+                Some(&aad_label),
+                inline_proof_opt.as_ref(),
+            ) {
+                Ok(r) => Some(r),
+                Err(denied_json) => return Ok(denied_json),
+            }
+        } else {
+            None
+        };
+
         let (identity, _) =
             PqIdentityMaterial::load_or_create_in_vault(&state.vault).map_err(|e| e.to_string())?;
         let ek = hex::decode(&identity.public().kem_public_key_hex).map_err(|e| e.to_string())?;
-        let envelope = seal_portable_backup(&ek, Some(&identity), plaintext.as_bytes(), aad_label)
+        let envelope = seal_portable_backup(&ek, Some(&identity), plaintext.as_bytes(), &aad_label)
             .map_err(|e| e.to_string())?;
-        Ok(json!({
+        let mut resp = json!({
             "ok": true,
             "envelope": envelope,
             "egress_cloud_bytes": 0,
-        }))
+        });
+        if let (Some(receipt), Some(obj)) = (biometric_receipt_opt, resp.as_object_mut()) {
+            obj.insert("biometric_receipt".to_string(), json!(receipt));
+        }
+        Ok(resp)
     })
 }
 
@@ -11451,7 +11874,31 @@ impl<'a> RegisteredOpGuard<'a> {
         inner: &'a Arc<SwMobileHandleInner>,
         kind: &'static str,
     ) -> Result<Self, (Option<u64>, SynthesisError)> {
-        let op_id = inner.next_op_id.fetch_add(1, Ordering::SeqCst);
+        Self::begin_with_optional_id(inner, kind, None)
+    }
+
+    fn begin_with_optional_id(
+        inner: &'a Arc<SwMobileHandleInner>,
+        kind: &'static str,
+        requested_op_id: Option<u64>,
+    ) -> Result<Self, (Option<u64>, SynthesisError)> {
+        let op_id = match requested_op_id.filter(|&id| id > 0) {
+            Some(req_id) => {
+                inner
+                    .next_op_id
+                    .fetch_max(req_id.saturating_add(1), Ordering::SeqCst);
+                let already_active = {
+                    let active = inner.active_ops.lock().unwrap_or_else(|e| e.into_inner());
+                    active.contains_key(&req_id)
+                };
+                if already_active {
+                    inner.next_op_id.fetch_add(1, Ordering::SeqCst)
+                } else {
+                    req_id
+                }
+            }
+            None => inner.next_op_id.fetch_add(1, Ordering::SeqCst),
+        };
         let start_epoch = inner.cancel_epoch.load(Ordering::SeqCst);
         if inner.destroying.load(Ordering::SeqCst) {
             return Err((Some(op_id), SynthesisError::HandleDestroying));
@@ -13405,10 +13852,25 @@ pub unsafe extern "C" fn sw_mobile_confirm_export_encrypted_backup_json(
         let now_unix = now_ms / 1000;
 
         let trimmed_proof_raw = proof_raw_opt.map(str::trim).unwrap_or("");
-        if trimmed_proof_raw.is_empty()
-            || trimmed_proof_raw == "{}"
-            || trimmed_proof_raw.eq_ignore_ascii_case("null")
-        {
+        let has_arg_proof = !trimmed_proof_raw.is_empty()
+            && trimmed_proof_raw != "{}"
+            && !trimmed_proof_raw.eq_ignore_ascii_case("null");
+        let inline_req_proof_val = req
+            .get("biometric_proof")
+            .or_else(|| req.get("biometric_receipt"))
+            .filter(|v| !v.is_null() && !v.as_object().is_some_and(|o| o.is_empty()));
+        let req_nonce_opt = req
+            .get("confirmation_nonce")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        state
+            .verified_biometric_grants
+            .retain(|g| now_ms <= g.expires_at_ms);
+
+        if !has_arg_proof && inline_req_proof_val.is_none() && req_nonce_opt.is_none() {
             // Issue a core-tracked CSPRNG single-use preview challenge bound to this exact backup digest
             // and fail closed with `"biometric_receipt_required"` (ZERO backup files written!).
             let issued_nonce = BiometricIntentChallengeStore::generate_csprng_nonce();
@@ -13457,26 +13919,37 @@ pub unsafe extern "C" fn sw_mobile_confirm_export_encrypted_backup_json(
             }));
         }
 
-        let proof: BiometricApprovalProof = match serde_json::from_str(trimmed_proof_raw) {
-            Ok(p) => p,
-            Err(e) => {
-                return Ok(json!({
-                    "ok": false,
-                    "error_code": "biometric_signature_invalid",
-                    "error": format!("invalid BiometricApprovalProof JSON: {e}"),
-                    "cloud_egress_bytes": 0,
-                }));
-            }
-        };
-
         // Mobile P2 #6 (`:11940`): Require core-issued preview `confirmation_nonce` in request;
         // NEVER default `expected_nonce` to `proof.challenge_nonce`!
-        let Some(expected_nonce) = req
-            .get("confirmation_nonce")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
+        let parsed_proof_opt: Option<BiometricApprovalProof> = if has_arg_proof {
+            match serde_json::from_str(trimmed_proof_raw) {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    return Ok(json!({
+                        "ok": false,
+                        "error_code": "biometric_signature_invalid",
+                        "error": format!("invalid BiometricApprovalProof JSON: {e}"),
+                        "cloud_egress_bytes": 0,
+                    }));
+                }
+            }
+        } else if let Some(v) = inline_req_proof_val {
+            match serde_json::from_value::<BiometricApprovalProof>(v.clone()) {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    return Ok(json!({
+                        "ok": false,
+                        "error_code": "biometric_signature_invalid",
+                        "error": format!("invalid inline BiometricApprovalProof JSON: {e}"),
+                        "cloud_egress_bytes": 0,
+                    }));
+                }
+            }
+        } else {
+            None
+        };
+
+        let Some(expected_nonce_owned) = req_nonce_opt else {
             return Ok(json!({
                 "ok": false,
                 "error_code": "biometric_nonce_not_issued",
@@ -13484,6 +13957,7 @@ pub unsafe extern "C" fn sw_mobile_confirm_export_encrypted_backup_json(
                 "cloud_egress_bytes": 0,
             }));
         };
+        let expected_nonce = expected_nonce_owned.as_str();
 
         let expected_intent_sha256 = crate::vault_backup::compute_backup_intent_sha256(
             scope,
@@ -13509,29 +13983,87 @@ pub unsafe extern "C" fn sw_mobile_confirm_export_encrypted_backup_json(
             }
         };
 
-        let verified_receipt = match proof.validate_for_enrolled_intent(
-            &enrolled_key,
-            "export_encrypted_backup",
-            &mut state.biometric_challenges,
-            expected_nonce,
-            &expected_intent_sha256,
-            now_ms,
-            BIOMETRIC_RECEIPT_MAX_AGE_MS,
-        ) {
-            Ok(r) => {
-                state.pending_biometric_meta.remove(expected_nonce);
-                r
+        let (proof, verified_receipt) = if let Some(proof) = parsed_proof_opt {
+            match proof.validate_for_enrolled_intent(
+                &enrolled_key,
+                "export_encrypted_backup",
+                &mut state.biometric_challenges,
+                expected_nonce,
+                &expected_intent_sha256,
+                now_ms,
+                BIOMETRIC_RECEIPT_MAX_AGE_MS,
+            ) {
+                Ok(r) => {
+                    state.pending_biometric_meta.remove(expected_nonce);
+                    (
+                        proof.bind_verified_enrolled_receipt(
+                            &enrolled_key,
+                            "export_encrypted_backup",
+                        ),
+                        r,
+                    )
+                }
+                Err(err) => {
+                    return Ok(json!({
+                        "ok": false,
+                        "error_code": err
+                            .biometric_error_code()
+                            .unwrap_or("biometric_signature_invalid"),
+                        "error": err.to_string(),
+                        "cloud_egress_bytes": 0,
+                    }));
+                }
             }
-            Err(err) => {
+        } else if let Some(grant_idx) = state.verified_biometric_grants.iter().position(|g| {
+            g.intent_kind == "export_encrypted_backup"
+                && now_ms <= g.expires_at_ms
+                && g.receipt.challenge_nonce == expected_nonce
+                && ct_eq(
+                    g.payload_sha256.as_bytes(),
+                    expected_intent_sha256.as_bytes(),
+                )
+        }) {
+            let grant = state.verified_biometric_grants.remove(grant_idx);
+            let Some(grant_proof) = grant.proof else {
                 return Ok(json!({
                     "ok": false,
-                    "error_code": err
-                        .biometric_error_code()
-                        .unwrap_or("biometric_signature_invalid"),
-                    "error": err.to_string(),
+                    "error_code": "biometric_receipt_required",
+                    "error": "verified biometric grant did not retain signature proof payload",
                     "cloud_egress_bytes": 0,
                 }));
-            }
+            };
+            (grant_proof, grant.receipt)
+        } else if state.biometric_challenges.is_consumed(expected_nonce) {
+            return Ok(json!({
+                "ok": false,
+                "error_code": "biometric_receipt_replayed",
+                "error": format!("biometric confirmation nonce '{expected_nonce}' has already been consumed"),
+                "cloud_egress_bytes": 0,
+            }));
+        } else if state
+            .biometric_challenges
+            .peek_pending(expected_nonce)
+            .is_some()
+        {
+            return Ok(json!({
+                "ok": false,
+                "error_code": "biometric_receipt_required",
+                "error": "cryptographically signed enrolled-key biometric receipt required before sealing encrypted backup",
+                "intent_kind": "export_encrypted_backup",
+                "confirmation_nonce": expected_nonce,
+                "challenge_nonce": expected_nonce,
+                "payload_sha256": expected_intent_sha256,
+                "intent_sha256": expected_intent_sha256,
+                "requires_biometric_hsm": true,
+                "cloud_egress_bytes": 0,
+            }));
+        } else {
+            return Ok(json!({
+                "ok": false,
+                "error_code": "biometric_nonce_not_issued",
+                "error": format!("unknown or expired backup confirmation_nonce '{expected_nonce}'"),
+                "cloud_egress_bytes": 0,
+            }));
         };
 
         let (pq_identity, _) =
@@ -14028,12 +14560,16 @@ pub unsafe extern "C" fn sw_mobile_confirm_biometric_intent_json(
         while state.verified_biometric_grants.len() >= MAX_VERIFIED_BIOMETRIC_GRANTS {
             state.verified_biometric_grants.remove(0);
         }
+        let verified_at_unix = proof.verified_at_unix;
+        let bound_proof =
+            proof.bind_verified_enrolled_receipt(&enrolled_key, &verified_receipt.intent_kind);
         state
             .verified_biometric_grants
             .push(VerifiedBiometricGrant {
                 intent_kind: verified_receipt.intent_kind.clone(),
                 payload_sha256: verified_receipt.payload_sha256.clone(),
                 receipt: verified_receipt.clone(),
+                proof: Some(bound_proof),
                 expires_at_ms: now_ms.saturating_add(VERIFIED_BIOMETRIC_GRANT_TTL_MS),
             });
 
@@ -14050,8 +14586,9 @@ pub unsafe extern "C" fn sw_mobile_confirm_biometric_intent_json(
                 "selected_option": selected_option,
                 "hsm_posture": verified_receipt.hsm_posture,
                 "key_algorithm": verified_receipt.key_algorithm,
+                "public_key_hex": verified_receipt.public_key_hex,
                 "verified_at_ms": verified_receipt.verified_at_ms,
-                "verified_at_unix": proof.verified_at_unix,
+                "verified_at_unix": verified_at_unix,
             },
             "cloud_egress_bytes": 0,
         }))
@@ -14610,7 +15147,7 @@ fn execute_local_triggers_op(
         .to_ascii_lowercase();
     match op.as_str() {
         "list" => {
-            let rules = state.local_triggers.list();
+            let rules = state.local_triggers.list_with_fire_stats_json();
             Ok(json!({
                 "op": "list",
                 "count": rules.len(),
@@ -14742,7 +15279,8 @@ fn execute_local_triggers_op(
                 .local_triggers
                 .pause_rule(&state.vault, tid)
                 .map_err(|e| e.to_string())?;
-            Ok(json!({ "op": "pause", "rule": rule, "cloud_egress_bytes": 0 }))
+            let rule_json = state.local_triggers.rule_with_fire_stats_json(&rule);
+            Ok(json!({ "op": "pause", "rule": rule_json, "cloud_egress_bytes": 0 }))
         }
         "resume" => {
             let tid = args
@@ -14753,7 +15291,8 @@ fn execute_local_triggers_op(
                 .local_triggers
                 .resume_rule(&state.vault, tid)
                 .map_err(|e| e.to_string())?;
-            Ok(json!({ "op": "resume", "rule": rule, "cloud_egress_bytes": 0 }))
+            let rule_json = state.local_triggers.rule_with_fire_stats_json(&rule);
+            Ok(json!({ "op": "resume", "rule": rule_json, "cloud_egress_bytes": 0 }))
         }
         "delete" => {
             let tid = args
@@ -14770,11 +15309,12 @@ fn execute_local_triggers_op(
             let ev: crate::local_triggers::LocalTriggerSensorEvent =
                 serde_json::from_value(args.get("event").cloned().unwrap_or(Value::Null))
                     .map_err(|e| format!("invalid sensor event JSON: {e}"))?;
-            let fired = state.local_triggers.evaluate_sensor_event(
+            let now_ms = current_unix_ms().max(now_unix.saturating_mul(1_000));
+            let fired = state.local_triggers.evaluate_sensor_event_at_ms(
                 &ev,
                 &state.user_prefs,
                 &mut state.peripherals,
-                now_unix,
+                now_ms,
             );
             if !fired.is_empty() {
                 state
@@ -14851,22 +15391,53 @@ where
         Ok(Ok(val)) => val,
         Ok(Err(msg)) => {
             if msg.starts_with(FFI_MUTEX_POISONED_PREFIX) {
+                let code = ffi_mutex_poisoned_error_code();
                 json!({
                     "ok": false,
-                    "error_code": "mutex_poisoned",
-                    "error": msg,
+                    "error": code,
+                    "error_code": code,
+                    "detail": msg,
                 })
             } else {
                 json!({ "ok": false, "error": msg })
             }
         }
-        Err(_) => json!({
-            "ok": false,
-            "error_code": "mutex_poisoned",
-            "error": "internal panic caught at FFI boundary",
-        }),
+        Err(_) => {
+            let code = ffi_panic_caught_error_code();
+            json!({
+                "ok": false,
+                "error": code,
+                "error_code": code,
+                "panic_caught": true,
+                "detail": "internal panic caught at FFI boundary",
+            })
+        }
     };
     into_c_json(payload)
+}
+
+/// Execute the production `json_ffi_boundary` `catch_unwind` wrapper for integration and formal
+/// conformance verification, parsing the heap-allocated NUL-terminated JSON C string and freeing
+/// it via [`sw_mobile_free_string`].
+pub fn run_json_ffi_boundary_for_test<F>(f: F) -> Value
+where
+    F: FnOnce() -> Result<Value, String>,
+{
+    let ptr = json_ffi_boundary(f);
+    assert!(
+        !ptr.is_null(),
+        "json_ffi_boundary must never return NULL for JSON envelopes"
+    );
+    // SAFETY: `json_ffi_boundary` allocates a valid NUL-terminated C string via `into_c_json`
+    // and transfers ownership to the caller, which releases it via `sw_mobile_free_string`.
+    let raw_json = unsafe { CStr::from_ptr(ptr) }
+        .to_str()
+        .expect("json_ffi_boundary output must be valid UTF-8")
+        .to_owned();
+    unsafe {
+        sw_mobile_free_string(ptr);
+    }
+    serde_json::from_str(&raw_json).expect("json_ffi_boundary output must be valid JSON")
 }
 
 fn health_json_ffi_boundary<F>(f: F) -> *mut c_char
@@ -14885,8 +15456,9 @@ where
             if msg.starts_with(FFI_MUTEX_POISONED_PREFIX) {
                 json!({
                     "ok": false,
+                    "error": "mutex_poisoned",
                     "error_code": "mutex_poisoned",
-                    "error": msg,
+                    "detail": msg,
                     "egress_cloud_bytes": 0
                 })
             } else {
@@ -14899,8 +15471,10 @@ where
         }
         Err(_) => json!({
             "ok": false,
-            "error_code": "mutex_poisoned",
-            "error": "internal panic caught at FFI boundary",
+            "error": "ffi_panic_caught",
+            "error_code": "ffi_panic_caught",
+            "panic_caught": true,
+            "detail": "internal panic caught at FFI boundary",
             "egress_cloud_bytes": 0
         }),
     };
@@ -15747,6 +16321,217 @@ fn dispatch_substrate_voice_command(
                     "router_telemetry": route_outcome.telemetry,
                     "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
                 }));
+            }
+            if matches!(
+                op,
+                "export_recovery_key"
+                    | "pq_export_recovery_key"
+                    | "shred_identity"
+                    | "pq_shred_identity"
+                    | "split_shamir"
+                    | "pq_split_shamir"
+                    | "seal_backup"
+                    | "pq_seal_portable_backup"
+            ) {
+                let inline_proof_opt = match args
+                    .get("biometric_proof")
+                    .or_else(|| args.get("biometric_receipt"))
+                    .filter(|v| !v.is_null() && !v.as_object().is_some_and(|o| o.is_empty()))
+                {
+                    Some(v) => match serde_json::from_value::<BiometricApprovalProof>(v.clone()) {
+                        Ok(p) => Some(p),
+                        Err(e) => {
+                            return Ok(json!({
+                                "ok": false,
+                                "error_code": "biometric_signature_invalid",
+                                "error": format!("invalid BiometricApprovalProof JSON: {e}"),
+                                "cloud_egress_bytes": 0,
+                                "egress_cloud_bytes": 0,
+                            }));
+                        }
+                    },
+                    None => None,
+                };
+                match op {
+                    "export_recovery_key" | "pq_export_recovery_key" => {
+                        let existing_opt = PqIdentityMaterial::load_existing_in_vault(&state.vault)
+                            .map_err(|e| e.to_string())?;
+                        let current_fp_tag = existing_opt
+                            .as_ref()
+                            .map(|id| id.public().recovery_fingerprint_hex.as_str())
+                            .unwrap_or("unprovisioned");
+                        let payload_sha256 = compute_ffi_biometric_payload_sha256(&format!(
+                            "pq_export_recovery_key:{current_fp_tag}"
+                        ));
+                        let biometric_receipt = match authorize_or_issue_biometric_challenge(
+                            state,
+                            "pq_export_recovery_key",
+                            &payload_sha256,
+                            Some(current_fp_tag),
+                            inline_proof_opt.as_ref(),
+                        ) {
+                            Ok(r) => r,
+                            Err(denied_json) => return Ok(denied_json),
+                        };
+                        let identity = match existing_opt {
+                            Some(id) => id,
+                            None => {
+                                let (id, _) =
+                                    PqIdentityMaterial::load_or_create_in_vault(&state.vault)
+                                        .map_err(|e| e.to_string())?;
+                                id
+                            }
+                        };
+                        let swpq = identity.export_swpq_recovery_key();
+                        return Ok(json!({
+                            "ok": true,
+                            "tool": "pq_identity_wallet",
+                            "recovery_key_swpq1": &*swpq,
+                            "recovery_fingerprint_hex": identity.public().recovery_fingerprint_hex,
+                            "biometric_receipt": biometric_receipt,
+                            "cloud_egress_bytes": 0,
+                            "egress_cloud_bytes": 0,
+                        }));
+                    }
+                    "shred_identity" | "pq_shred_identity" => {
+                        let prev_fp = PqIdentityMaterial::load_existing_in_vault(&state.vault)
+                            .map_err(|e| e.to_string())?
+                            .map(|id| id.public().recovery_fingerprint_hex.clone());
+                        let target_tag = prev_fp.as_deref().unwrap_or("none");
+                        let payload_sha256 = compute_ffi_biometric_payload_sha256(&format!(
+                            "pq_shred_identity:{target_tag}"
+                        ));
+                        let biometric_receipt = match authorize_or_issue_biometric_challenge(
+                            state,
+                            "pq_shred_identity",
+                            &payload_sha256,
+                            Some(target_tag),
+                            inline_proof_opt.as_ref(),
+                        ) {
+                            Ok(r) => r,
+                            Err(denied_json) => return Ok(denied_json),
+                        };
+                        let social_wipe = state.social_airlock.panic_revoke_and_wipe();
+                        state.biometric_challenges.clear();
+                        state.pending_biometric_meta.clear();
+                        state.verified_biometric_grants.clear();
+                        state.chain_snapshots.clear();
+                        state.last_chain_snapshot_id = None;
+                        let _ = save_chain_journals(&state.vault, &state.chain_snapshots);
+                        let receipt =
+                            shred_pq_identity_in_vault(&state.vault).map_err(|e| e.to_string())?;
+                        return Ok(json!({
+                            "ok": true,
+                            "tool": "pq_identity_wallet",
+                            "receipt": receipt,
+                            "biometric_receipt": biometric_receipt,
+                            "social_panic_wipe": social_wipe,
+                            "cloud_egress_bytes": 0,
+                            "egress_cloud_bytes": 0,
+                        }));
+                    }
+                    "split_shamir" | "pq_split_shamir" => {
+                        let threshold_m =
+                            args.get("threshold_m").and_then(Value::as_u64).unwrap_or(2) as u8;
+                        let total_n =
+                            args.get("total_n").and_then(Value::as_u64).unwrap_or(3) as u8;
+                        if !(2..=7).contains(&total_n) || threshold_m < 2 || threshold_m > total_n {
+                            return Err(format!(
+                                "invalid Shamir M-of-N parameters: {threshold_m}-of-{total_n}"
+                            ));
+                        }
+                        let existing_opt = PqIdentityMaterial::load_existing_in_vault(&state.vault)
+                            .map_err(|e| e.to_string())?;
+                        let fp_tag = existing_opt
+                            .as_ref()
+                            .map(|id| id.public().recovery_fingerprint_hex.as_str())
+                            .unwrap_or("unprovisioned");
+                        let payload_sha256 = compute_ffi_biometric_payload_sha256(&format!(
+                            "pq_split_shamir:{fp_tag}:{threshold_m}:{total_n}"
+                        ));
+                        let biometric_receipt = match authorize_or_issue_biometric_challenge(
+                            state,
+                            "pq_split_shamir",
+                            &payload_sha256,
+                            Some(fp_tag),
+                            inline_proof_opt.as_ref(),
+                        ) {
+                            Ok(r) => r,
+                            Err(denied_json) => return Ok(denied_json),
+                        };
+                        let id = match existing_opt {
+                            Some(existing) => existing,
+                            None => {
+                                let (created, _) =
+                                    PqIdentityMaterial::load_or_create_in_vault(&state.vault)
+                                        .map_err(|e| e.to_string())?;
+                                created
+                            }
+                        };
+                        let swpq = id.export_swpq_recovery_key();
+                        let root = crate::pq_identity::decode_swpq_recovery_key(&swpq)
+                            .map_err(|e| e.to_string())?;
+                        let kit = crate::pq_identity::split_swpq_shamir_shares(
+                            &root,
+                            threshold_m,
+                            total_n,
+                        )
+                        .map_err(|e| e.to_string())?;
+                        return Ok(json!({
+                            "ok": true,
+                            "tool": "pq_identity_wallet",
+                            "kit": kit,
+                            "biometric_receipt": biometric_receipt,
+                            "cloud_egress_bytes": 0,
+                            "egress_cloud_bytes": 0,
+                        }));
+                    }
+                    _ => {
+                        let plaintext = args
+                            .get("plaintext")
+                            .or_else(|| args.get("payload"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("{}");
+                        let aad_label = args
+                            .get("aad_label")
+                            .and_then(Value::as_str)
+                            .unwrap_or("vault-snapshot");
+                        let plain_sha = compute_ffi_biometric_payload_sha256(plaintext);
+                        let payload_sha256 = compute_ffi_biometric_payload_sha256(&format!(
+                            "pq_seal_portable_backup:{aad_label}:{plain_sha}"
+                        ));
+                        let biometric_receipt = match authorize_or_issue_biometric_challenge(
+                            state,
+                            "pq_seal_portable_backup",
+                            &payload_sha256,
+                            Some(aad_label),
+                            inline_proof_opt.as_ref(),
+                        ) {
+                            Ok(r) => r,
+                            Err(denied_json) => return Ok(denied_json),
+                        };
+                        let (identity, _) =
+                            PqIdentityMaterial::load_or_create_in_vault(&state.vault)
+                                .map_err(|e| e.to_string())?;
+                        let ek = hex::decode(&identity.public().kem_public_key_hex)
+                            .map_err(|e| e.to_string())?;
+                        let envelope = seal_portable_backup(
+                            &ek,
+                            Some(&identity),
+                            plaintext.as_bytes(),
+                            aad_label,
+                        )
+                        .map_err(|e| e.to_string())?;
+                        return Ok(json!({
+                            "ok": true,
+                            "tool": "pq_identity_wallet",
+                            "envelope": envelope,
+                            "biometric_receipt": biometric_receipt,
+                            "cloud_egress_bytes": 0,
+                            "egress_cloud_bytes": 0,
+                        }));
+                    }
+                }
             }
             let pq_pub =
                 crate::pq_identity::PqIdentityMaterial::load_or_create_in_vault(&state.vault)
@@ -18493,14 +19278,24 @@ pub unsafe extern "C" fn sw_mobile_vault_migration_status_json(
     json_ffi_boundary(|| {
         if handle.is_null() {
             if let Some(diag) = sw_mobile_last_init_error() {
-                return Ok(json!({
+                let mut payload = json!({
                     "ok": false,
                     "error_code": diag.code.as_str(),
                     "init_error_code": diag.code.as_str(),
-                    "error": format!("{}: {}", diag.code.as_str(), diag.detail),
+                    "error": match diag.code {
+                        SwMobileInitErrorCode::FfiPanicCaught => "ffi_panic_caught".to_string(),
+                        SwMobileInitErrorCode::MutexPoisoned => "mutex_poisoned".to_string(),
+                        _ => format!("{}: {}", diag.code.as_str(), diag.detail),
+                    },
                     "detail": diag.detail,
                     "cloud_egress_bytes": 0,
-                }));
+                });
+                if diag.code == SwMobileInitErrorCode::FfiPanicCaught {
+                    if let Some(obj) = payload.as_object_mut() {
+                        obj.insert("panic_caught".to_string(), json!(true));
+                    }
+                }
+                return Ok(payload);
             }
         }
         let mut state = lock_handle(handle)?;
@@ -23513,6 +24308,7 @@ mod tests {
             true,
             false,
             true,
+            true,
             server_ts,
         );
         let decide_toctou_sig = hex_encode(&ed25519_sign(&desktop_sk, decide_toctou_tx.as_bytes()));
@@ -23609,5 +24405,913 @@ mod tests {
         }
 
         unsafe { sw_mobile_destroy(handle) };
+    }
+
+    #[test]
+    fn p0_1_record_network_outcome_accepts_swift_and_kotlin_split_header_body_payloads() {
+        let sb = FfiSandbox::new("p0_1_split_header_body_payloads");
+        let vault_c = CString::new(sb.dir.to_str().unwrap()).unwrap();
+        let key = [0xd1u8; 32];
+
+        // 0. Fresh SovereignDeviceOnly handle receiving `"unmeasured"` pre-connect block stays `"unmeasured"` with 0 TX/RX.
+        {
+            let sb_unm = FfiSandbox::new("p0_1_unmeasured_preconnect");
+            let unm_c = CString::new(sb_unm.dir.to_str().unwrap()).unwrap();
+            let h_unm = unsafe { sw_mobile_init(unm_c.as_ptr(), key.as_ptr(), 32, 0) };
+            assert!(!h_unm.is_null());
+            let unm_payload_c = CString::new(
+                r#"{"purpose":"lan_pairing","endpoint":"http://192.168.1.42:8888/api/mesh/poll","url":"http://192.168.1.42:8888/api/mesh/poll","method":"POST","tx_bytes":0,"rx_bytes":0,"lan_bytes_sent":0,"lan_bytes_received":0,"estimated_header_tx_bytes":0,"measured_body_tx_bytes":0,"tx_accounting_basis":"unmeasured","blocked":true,"egress_blocked":true,"hard_locked":false}"#,
+            )
+            .unwrap();
+            let unm_out = take_c_json(unsafe {
+                sw_mobile_record_network_outcome(h_unm, unm_payload_c.as_ptr())
+            });
+            assert_eq!(unm_out["ok"], true, "{unm_out}");
+            assert_eq!(unm_out["tx_accounting_basis"], "unmeasured");
+            assert_eq!(unm_out["ledger"]["tx_accounting_basis"], "unmeasured");
+            assert_eq!(unm_out["ledger"]["estimated_tx_bytes"], 0);
+            assert_eq!(unm_out["ledger"]["measured_tx_bytes"], 0);
+            assert_eq!(unm_out["ledger"]["egress_blocks"], 1);
+            unsafe { sw_mobile_destroy(h_unm) };
+        }
+
+        // 1. AllowPrivateLanPairing handle (`privacy_mode = 1`): feed exact Swift wire payload
+        //    (includes `"os_socket_measured": false` alongside split header/body bytes).
+        let handle = unsafe { sw_mobile_init(vault_c.as_ptr(), key.as_ptr(), 32, 1) };
+        assert!(!handle.is_null());
+
+        let swift_wire_c = CString::new(
+            r#"{"purpose":"lan_pairing","endpoint":"http://192.168.1.42:8888/api/mesh/poll","url":"http://192.168.1.42:8888/api/mesh/poll","method":"POST","tx_bytes":1336,"rx_bytes":256,"lan_bytes_sent":1336,"lan_bytes_received":256,"estimated_header_tx_bytes":312,"measured_body_tx_bytes":1024,"tx_accounting_basis":"estimated_headers_measured_body","os_socket_measured":false,"blocked":false,"egress_blocked":false,"hard_locked":false,"resolved_ip":"192.168.1.42","status_code":200}"#,
+        )
+        .unwrap();
+        let swift_out =
+            take_c_json(unsafe { sw_mobile_record_network_outcome(handle, swift_wire_c.as_ptr()) });
+        assert_eq!(swift_out["ok"], true, "{swift_out}");
+        assert_eq!(
+            swift_out["tx_accounting_basis"],
+            "estimated_headers_measured_body"
+        );
+        assert_eq!(
+            swift_out["ledger"]["tx_accounting_basis"],
+            "estimated_headers_measured_body"
+        );
+        assert_eq!(swift_out["estimated_tx_bytes"], 312);
+        assert_eq!(swift_out["measured_tx_bytes"], 1024);
+        assert_eq!(swift_out["ledger"]["estimated_tx_bytes"], 312);
+        assert_eq!(swift_out["ledger"]["measured_tx_bytes"], 1024);
+        assert_eq!(swift_out["ledger"]["lan_bytes_sent"], 1336);
+        assert_eq!(swift_out["ledger"]["lan_bytes_received"], 256);
+
+        // 2. Feed exact Kotlin wire payload (`"tx_accounting_basis": "estimated_headers_measured_body"`,
+        //    `"estimated_header_tx_bytes": 312`, `"measured_body_tx_bytes": 1024`).
+        let kotlin_wire_c = CString::new(
+            r#"{"purpose":"lan_pairing","endpoint":"http://192.168.1.42:8888/api/mesh/poll","url":"http://192.168.1.42:8888/api/mesh/poll","method":"POST","tx_bytes":1336,"rx_bytes":256,"lan_bytes_sent":1336,"lan_bytes_received":256,"estimated_header_tx_bytes":312,"measured_body_tx_bytes":1024,"tx_accounting_basis":"estimated_headers_measured_body","blocked":false,"egress_blocked":false,"hard_locked":false,"resolved_ip":"192.168.1.42","status_code":200}"#,
+        )
+        .unwrap();
+        let kotlin_out = take_c_json(unsafe {
+            sw_mobile_record_network_outcome(handle, kotlin_wire_c.as_ptr())
+        });
+        assert_eq!(kotlin_out["ok"], true, "{kotlin_out}");
+        assert_eq!(
+            kotlin_out["ledger"]["tx_accounting_basis"],
+            "estimated_headers_measured_body"
+        );
+        assert_eq!(kotlin_out["ledger"]["estimated_tx_bytes"], 624);
+        assert_eq!(kotlin_out["ledger"]["measured_tx_bytes"], 2048);
+        assert_eq!(kotlin_out["ledger"]["lan_bytes_sent"], 2672);
+        assert_eq!(kotlin_out["ledger"]["lan_bytes_received"], 512);
+
+        // 3. Split payload with `tx_bytes == 0` advances `lan_bytes_sent` by `effective_tx = 312 + 1024 = 1336`!
+        let split_zero_tx_c = CString::new(
+            r#"{"purpose":"lan_pairing","url":"http://192.168.1.42:8888/api/mesh/poll","tx_bytes":0,"rx_bytes":64,"estimated_header_tx_bytes":312,"measured_body_tx_bytes":1024,"tx_accounting_basis":"estimated_headers_measured_body","resolved_ip":"192.168.1.42","status_code":200}"#,
+        )
+        .unwrap();
+        let split_zero_out = take_c_json(unsafe {
+            sw_mobile_record_network_outcome(handle, split_zero_tx_c.as_ptr())
+        });
+        assert_eq!(split_zero_out["ok"], true, "{split_zero_out}");
+        assert_eq!(split_zero_out["ledger"]["estimated_tx_bytes"], 936);
+        assert_eq!(split_zero_out["ledger"]["measured_tx_bytes"], 3072);
+        assert_eq!(split_zero_out["ledger"]["lan_bytes_sent"], 4008);
+        assert_eq!(split_zero_out["ledger"]["lan_bytes_received"], 576);
+
+        // 4. Reload handle from disk and verify `"estimated_headers_measured_body"` and split counters survive intact!
+        unsafe { sw_mobile_destroy(handle) };
+        let reloaded = unsafe { sw_mobile_init(vault_c.as_ptr(), key.as_ptr(), 32, 1) };
+        assert!(!reloaded.is_null());
+        let snap = take_c_json(unsafe { sw_mobile_privacy_ledger_json(reloaded) });
+        assert_eq!(
+            snap["tx_accounting_basis"],
+            "estimated_headers_measured_body"
+        );
+        assert_eq!(
+            snap["ledger"]["tx_accounting_basis"],
+            "estimated_headers_measured_body"
+        );
+        assert_eq!(snap["estimated_tx_bytes"], 936);
+        assert_eq!(snap["measured_tx_bytes"], 3072);
+        assert_eq!(snap["ledger"]["lan_bytes_sent"], 4008);
+        unsafe { sw_mobile_destroy(reloaded) };
+    }
+
+    #[test]
+    fn p0_3_p256_biometric_pubkey_verification_2step_and_inline_proof_across_export_shred_shamir_and_backup(
+    ) {
+        use crate::ed25519_mesh::{
+            build_hardware_biometric_attestation_transcript, p256_encode_der_signature,
+            p256_public_key_uncompressed, p256_sign_sha256_rfc6979,
+            p256_spki_der_from_uncompressed,
+        };
+        use crate::pq_identity::build_biometric_intent_transcript;
+
+        let sb = FfiSandbox::new("p0_3_p256_biometric_pubkey_flows");
+        let vault_c = CString::new(sb.dir.to_str().unwrap()).unwrap();
+        let key = [0xd2u8; 32];
+        let handle = unsafe { sw_mobile_init(vault_c.as_ptr(), key.as_ptr(), 32, 0) };
+        assert!(!handle.is_null());
+
+        let init_id = take_c_json(unsafe { sw_mobile_pq_identity_get_or_create_json(handle) });
+        assert_eq!(init_id["ok"], true);
+
+        // Enroll trusted root + attested hardware P-256 biometric key.
+        let root_sk = [0x31u8; 32];
+        let root_pk = p256_public_key_uncompressed(&root_sk).unwrap();
+        let bio_sk = [0x42u8; 32];
+        let wrong_sk = [0x53u8; 32];
+        let bio_pk = p256_public_key_uncompressed(&bio_sk).unwrap();
+        let bio_pk_hex = hex_encode(&bio_pk);
+        let bio_spki_hex = hex_encode(&p256_spki_der_from_uncompressed(&bio_pk));
+        let wrong_pk_hex = hex_encode(&p256_public_key_uncompressed(&wrong_sk).unwrap());
+
+        {
+            let state = lock_handle(handle).unwrap();
+            save_trusted_attestation_roots(
+                &state.vault,
+                &VaultTrustedAttestationRoots {
+                    trusted_roots_p256_uncompressed_hex: vec![hex_encode(&root_pk)],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        let attest_tx =
+            build_hardware_biometric_attestation_transcript("ios-se-p03", "ios", &bio_pk_hex, true);
+        let attest_sig = p256_encode_der_signature(
+            &p256_sign_sha256_rfc6979(&root_sk, attest_tx.as_bytes()).unwrap(),
+        );
+        let enroll_cmd_c = CString::new("enroll_hardware_biometric").unwrap();
+        let enroll_payload_c = CString::new(
+            json!({
+                "device_id": "ios-se-p03",
+                "platform": "ios",
+                "hardware_attestation": {
+                    "algorithm": "p256_ecdsa_sha256",
+                    "biometric_pubkey_hex": bio_pk_hex,
+                    "attestation_root_pubkey_hex": hex_encode(&root_pk),
+                    "attestation_cert_signature_hex": hex_encode(&attest_sig),
+                    "key_provenance": "secure_enclave",
+                    "hardware_backed": true,
+                    "attestation_format": "p256_root_transcript_v1"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let enrolled = take_c_json(unsafe {
+            sw_mobile_confirm_biometric_intent_json(
+                handle,
+                enroll_cmd_c.as_ptr(),
+                ptr::null(),
+                enroll_payload_c.as_ptr(),
+            )
+        });
+        assert_eq!(enrolled["ok"], true, "{enrolled}");
+
+        let make_wire_proof_json = |sk: &[u8; 32],
+                                    pk_hex: &str,
+                                    intent_kind: &str,
+                                    nonce: &str,
+                                    sha: &str|
+         -> Value {
+            let ts = current_unix_ms();
+            let tx =
+                build_biometric_intent_transcript(intent_kind, nonce, sha, ts, "secure_enclave");
+            let der =
+                p256_encode_der_signature(&p256_sign_sha256_rfc6979(sk, tx.as_bytes()).unwrap());
+            json!({
+                "challenge_nonce": nonce,
+                "intent_sha256": sha,
+                "hsm_posture": "secure_enclave",
+                "public_key_hex": pk_hex,
+                "attestation_payload": hex_encode(&der),
+                "verified_at_unix": ts,
+            })
+        };
+
+        // 1. Export recovery key: out-of-range coordinate (`X = 0xff..ff >= p`) & wrong pubkey fail closed;
+        //    valid SPKI DER `public_key_hex` + canonical DER sig succeeds and returns normalized 130-hex `public_key_hex`!
+        let exp_ch = take_c_json(unsafe { sw_mobile_pq_export_recovery_key_json(handle) });
+        assert_eq!(exp_ch["ok"], false);
+        assert_eq!(exp_ch["error_code"], "biometric_receipt_required");
+        let exp_nonce = exp_ch["challenge_nonce"].as_str().unwrap();
+        let exp_sha = exp_ch["payload_sha256"].as_str().unwrap();
+        let exp_nonce_c = CString::new(exp_nonce).unwrap();
+
+        let mut bad_coord_pk = [0xffu8; 65];
+        bad_coord_pk[0] = 0x04;
+        let bad_coord_proof = make_wire_proof_json(
+            &bio_sk,
+            &hex_encode(&bad_coord_pk),
+            "pq_export_recovery_key",
+            exp_nonce,
+            exp_sha,
+        );
+        let bad_coord_c = CString::new(bad_coord_proof.to_string()).unwrap();
+        let bad_coord_out = take_c_json(unsafe {
+            sw_mobile_confirm_biometric_intent_json(
+                handle,
+                exp_nonce_c.as_ptr(),
+                ptr::null(),
+                bad_coord_c.as_ptr(),
+            )
+        });
+        assert_eq!(bad_coord_out["ok"], false, "{bad_coord_out}");
+
+        let wrong_pk_proof = make_wire_proof_json(
+            &wrong_sk,
+            &wrong_pk_hex,
+            "pq_export_recovery_key",
+            exp_nonce,
+            exp_sha,
+        );
+        let wrong_pk_c = CString::new(wrong_pk_proof.to_string()).unwrap();
+        let wrong_pk_out = take_c_json(unsafe {
+            sw_mobile_confirm_biometric_intent_json(
+                handle,
+                exp_nonce_c.as_ptr(),
+                ptr::null(),
+                wrong_pk_c.as_ptr(),
+            )
+        });
+        assert_eq!(wrong_pk_out["ok"], false, "{wrong_pk_out}");
+        assert_eq!(wrong_pk_out["error_code"], "biometric_signature_invalid");
+
+        let valid_spki_proof = make_wire_proof_json(
+            &bio_sk,
+            &bio_spki_hex,
+            "pq_export_recovery_key",
+            exp_nonce,
+            exp_sha,
+        );
+        let valid_spki_c = CString::new(valid_spki_proof.to_string()).unwrap();
+        let confirmed_exp = take_c_json(unsafe {
+            sw_mobile_confirm_biometric_intent_json(
+                handle,
+                exp_nonce_c.as_ptr(),
+                ptr::null(),
+                valid_spki_c.as_ptr(),
+            )
+        });
+        assert_eq!(confirmed_exp["ok"], true, "{confirmed_exp}");
+        assert_eq!(
+            confirmed_exp["intent_receipt"]["public_key_hex"],
+            bio_pk_hex
+        );
+        let exported = take_c_json(unsafe { sw_mobile_pq_export_recovery_key_json(handle) });
+        assert_eq!(exported["ok"], true, "{exported}");
+        assert_eq!(exported["biometric_receipt"]["public_key_hex"], bio_pk_hex);
+
+        // 2. Encrypted backup export (`sw_mobile_confirm_export_encrypted_backup_json`):
+        //    BOTH 2-step grant flow AND inline `request["biometric_proof"]` work and fail closed when forged!
+        let bkp_req_1 = json!({
+            "scope": "all",
+            "include_preferences": true,
+            "destination": "local_vault_exports",
+            "archive_id": "swbk_p03_2step"
+        });
+        let bkp_req_1_c = CString::new(bkp_req_1.to_string()).unwrap();
+        let empty_c = CString::new("{}").unwrap();
+        let bkp_ch1 = take_c_json(unsafe {
+            sw_mobile_confirm_export_encrypted_backup_json(
+                handle,
+                bkp_req_1_c.as_ptr(),
+                empty_c.as_ptr(),
+            )
+        });
+        assert_eq!(bkp_ch1["ok"], false);
+        assert_eq!(bkp_ch1["error_code"], "biometric_receipt_required");
+        let bkp_nonce1 = bkp_ch1["confirmation_nonce"].as_str().unwrap();
+        let bkp_sha1 = bkp_ch1["intent_sha256"].as_str().unwrap();
+        let bkp_nonce1_c = CString::new(bkp_nonce1).unwrap();
+        let bkp_proof1 = make_wire_proof_json(
+            &bio_sk,
+            &bio_pk_hex,
+            "export_encrypted_backup",
+            bkp_nonce1,
+            bkp_sha1,
+        );
+        let bkp_proof1_c = CString::new(bkp_proof1.to_string()).unwrap();
+        let bkp_grant_ok = take_c_json(unsafe {
+            sw_mobile_confirm_biometric_intent_json(
+                handle,
+                bkp_nonce1_c.as_ptr(),
+                ptr::null(),
+                bkp_proof1_c.as_ptr(),
+            )
+        });
+        assert_eq!(bkp_grant_ok["ok"], true, "{bkp_grant_ok}");
+
+        let bkp_exec_1_c = CString::new(
+            json!({
+                "scope": "all",
+                "include_preferences": true,
+                "destination": "local_vault_exports",
+                "archive_id": "swbk_p03_2step",
+                "confirmation_nonce": bkp_nonce1
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let bkp_sealed_2step = take_c_json(unsafe {
+            sw_mobile_confirm_export_encrypted_backup_json(
+                handle,
+                bkp_exec_1_c.as_ptr(),
+                ptr::null(),
+            )
+        });
+        assert_eq!(bkp_sealed_2step["ok"], true, "{bkp_sealed_2step}");
+        assert_eq!(
+            bkp_sealed_2step["biometric_receipt"]["public_key_hex"],
+            bio_pk_hex
+        );
+
+        // 2b. Inline `biometric_proof` inside `request_json_utf8` (with `biometric_proof_json_utf8 = NULL`).
+        let bkp_req_2_c = CString::new(
+            json!({
+                "scope": "all",
+                "include_preferences": true,
+                "destination": "local_vault_exports",
+                "archive_id": "swbk_p03_inline"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let bkp_ch2 = take_c_json(unsafe {
+            sw_mobile_confirm_export_encrypted_backup_json(
+                handle,
+                bkp_req_2_c.as_ptr(),
+                ptr::null(),
+            )
+        });
+        assert_eq!(bkp_ch2["ok"], false);
+        let bkp_nonce2 = bkp_ch2["confirmation_nonce"].as_str().unwrap();
+        let bkp_sha2 = bkp_ch2["intent_sha256"].as_str().unwrap();
+        let bkp_inline_forged_c = CString::new(
+            json!({
+                "scope": "all",
+                "include_preferences": true,
+                "destination": "local_vault_exports",
+                "archive_id": "swbk_p03_inline",
+                "confirmation_nonce": bkp_nonce2,
+                "biometric_proof": make_wire_proof_json(
+                    &wrong_sk,
+                    &wrong_pk_hex,
+                    "export_encrypted_backup",
+                    bkp_nonce2,
+                    bkp_sha2,
+                )
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let bkp_forged_res = take_c_json(unsafe {
+            sw_mobile_confirm_export_encrypted_backup_json(
+                handle,
+                bkp_inline_forged_c.as_ptr(),
+                ptr::null(),
+            )
+        });
+        assert_eq!(bkp_forged_res["ok"], false, "{bkp_forged_res}");
+        assert!(!sb.dir.join("exports/swbk_p03_inline.swbk1.json").exists());
+
+        let bkp_inline_valid_c = CString::new(
+            json!({
+                "scope": "all",
+                "include_preferences": true,
+                "destination": "local_vault_exports",
+                "archive_id": "swbk_p03_inline",
+                "confirmation_nonce": bkp_nonce2,
+                "biometric_proof": make_wire_proof_json(
+                    &bio_sk,
+                    &bio_spki_hex,
+                    "export_encrypted_backup",
+                    bkp_nonce2,
+                    bkp_sha2,
+                )
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let bkp_inline_ok = take_c_json(unsafe {
+            sw_mobile_confirm_export_encrypted_backup_json(
+                handle,
+                bkp_inline_valid_c.as_ptr(),
+                ptr::null(),
+            )
+        });
+        assert_eq!(bkp_inline_ok["ok"], true, "{bkp_inline_ok}");
+        assert_eq!(
+            bkp_inline_ok["biometric_receipt"]["public_key_hex"],
+            bio_pk_hex
+        );
+        assert!(sb.dir.join("exports/swbk_p03_inline.swbk1.json").exists());
+
+        // 3. Portable SWMV v2 backup sealing (`sw_mobile_pq_seal_backup_json`) with biometric gate + inline `biometric_proof`.
+        let seal_plain_c = CString::new(r#"{"vault":"portable-p03"}"#).unwrap();
+        let seal_gate_opts_c = CString::new(
+            json!({
+                "aad_label": "bio-swmv2",
+                "require_biometric": true
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let seal_ch = take_c_json(unsafe {
+            sw_mobile_pq_seal_backup_json(handle, seal_plain_c.as_ptr(), seal_gate_opts_c.as_ptr())
+        });
+        assert_eq!(seal_ch["ok"], false, "{seal_ch}");
+        assert_eq!(seal_ch["error_code"], "biometric_receipt_required");
+        let seal_nonce = seal_ch["challenge_nonce"].as_str().unwrap();
+        let seal_sha = seal_ch["payload_sha256"].as_str().unwrap();
+        let seal_inline_opts_c = CString::new(
+            json!({
+                "aad_label": "bio-swmv2",
+                "require_biometric": true,
+                "biometric_proof": make_wire_proof_json(
+                    &bio_sk,
+                    &bio_pk_hex,
+                    "pq_seal_portable_backup",
+                    seal_nonce,
+                    seal_sha,
+                )
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let seal_ok = take_c_json(unsafe {
+            sw_mobile_pq_seal_backup_json(
+                handle,
+                seal_plain_c.as_ptr(),
+                seal_inline_opts_c.as_ptr(),
+            )
+        });
+        assert_eq!(seal_ok["ok"], true, "{seal_ok}");
+        assert_eq!(seal_ok["biometric_receipt"]["public_key_hex"], bio_pk_hex);
+
+        // 4. Shamir split & Identity shred verify hardware P-256 pubkey and fail closed when missing.
+        let shamir_ch = take_c_json(unsafe { sw_mobile_pq_split_shamir_json(handle, 2, 3) });
+        assert_eq!(shamir_ch["ok"], false);
+        let sh_nonce = shamir_ch["challenge_nonce"].as_str().unwrap();
+        let sh_sha = shamir_ch["payload_sha256"].as_str().unwrap();
+        let sh_nonce_c = CString::new(sh_nonce).unwrap();
+        let sh_proof_c = CString::new(
+            make_wire_proof_json(&bio_sk, &bio_pk_hex, "pq_split_shamir", sh_nonce, sh_sha)
+                .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            take_c_json(unsafe {
+                sw_mobile_confirm_biometric_intent_json(
+                    handle,
+                    sh_nonce_c.as_ptr(),
+                    ptr::null(),
+                    sh_proof_c.as_ptr(),
+                )
+            })["ok"],
+            true
+        );
+        let shamir_ok = take_c_json(unsafe { sw_mobile_pq_split_shamir_json(handle, 2, 3) });
+        assert_eq!(shamir_ok["ok"], true, "{shamir_ok}");
+        assert_eq!(shamir_ok["biometric_receipt"]["public_key_hex"], bio_pk_hex);
+
+        let shred_ch = take_c_json(unsafe { sw_mobile_pq_shred_identity_json(handle) });
+        assert_eq!(shred_ch["ok"], false);
+        let shred_nonce = shred_ch["challenge_nonce"].as_str().unwrap();
+        let shred_sha = shred_ch["payload_sha256"].as_str().unwrap();
+        let shred_nonce_c = CString::new(shred_nonce).unwrap();
+        let shred_proof_c = CString::new(
+            make_wire_proof_json(
+                &bio_sk,
+                &bio_pk_hex,
+                "pq_shred_identity",
+                shred_nonce,
+                shred_sha,
+            )
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            take_c_json(unsafe {
+                sw_mobile_confirm_biometric_intent_json(
+                    handle,
+                    shred_nonce_c.as_ptr(),
+                    ptr::null(),
+                    shred_proof_c.as_ptr(),
+                )
+            })["ok"],
+            true
+        );
+        let shred_ok = take_c_json(unsafe { sw_mobile_pq_shred_identity_json(handle) });
+        assert_eq!(shred_ok["ok"], true, "{shred_ok}");
+        assert_eq!(shred_ok["biometric_receipt"]["public_key_hex"], bio_pk_hex);
+
+        unsafe { sw_mobile_destroy(handle) };
+    }
+
+    #[test]
+    fn m5_lock_free_health_interact_concurrent_cancel_operation_without_mutex_deadlock() {
+        use sha2::Digest as _;
+        use std::sync::Barrier;
+
+        let sb = FfiSandbox::new("m5_lock_free_health_cancel");
+        let vault_c = CString::new(sb.dir.to_str().unwrap()).unwrap();
+        let key = [0xd3u8; 32];
+        let handle = unsafe { sw_mobile_init(vault_c.as_ptr(), key.as_ptr(), 32, 0) };
+        assert!(!handle.is_null());
+
+        // Write a tiny verified synthetic Gemma 4 GGUF and load it onto `MobileNeuralRuntime`.
+        let gguf_bytes = crate::neural::tests::build_synthetic_gemma4_health_gguf_bytes(false);
+        let gguf_sha = hex::encode(sha2::Sha256::digest(&gguf_bytes));
+        let gguf_path = sb.dir.join("synthetic_medgemma_m5.gguf");
+        std::fs::write(&gguf_path, &gguf_bytes).expect("write synthetic medgemma gguf");
+
+        let entered_decode = Arc::new(Barrier::new(2));
+        let release_decode = Arc::new(Barrier::new(2));
+        {
+            let mut state = lock_handle(handle).expect("lock handle for synthetic setup");
+            state.device_profile.total_ram_mb = 8_192;
+            state.device_profile.available_ram_mb = 6_144;
+            state.device_profile.ram_measured = true;
+            state.device_profile.thermal_state = ThermalState::Nominal;
+            state.device_profile.thermal_measured = true;
+            let MobileRuntimeState {
+                ref device_profile,
+                ref mut ledger,
+                ref mut neural_slot,
+                ..
+            } = *state;
+            let neural = neural_slot.as_mut().expect("neural slot");
+            neural
+                .load_medgemma_e4b_from_path(
+                    &gguf_path,
+                    Some((&gguf_sha, gguf_bytes.len() as u64)),
+                    ledger,
+                    device_profile,
+                )
+                .expect("load verified synthetic medgemma");
+            let entered_hook = Arc::clone(&entered_decode);
+            let release_hook = Arc::clone(&release_decode);
+            neural.set_health_decode_step_hook(Some(Arc::new(move |step| {
+                if step == 1 {
+                    entered_hook.wait();
+                    release_hook.wait();
+                }
+            })));
+            state.refresh_neural_caches();
+        }
+
+        let target_op_id: u64 = 8842;
+        let handle_usize = handle as usize;
+        let worker = std::thread::spawn(move || {
+            let h = handle_usize as *mut SwMobileHandle;
+            let req_c = CString::new(
+                json!({
+                    "operation_id": target_op_id,
+                    "persistence_mode": "ephemeral_burn",
+                    "prompt": "Summarize general hydration tips for mild fatigue after exercise.",
+                    "enable_thinking": false
+                })
+                .to_string(),
+            )
+            .unwrap();
+            take_c_json(unsafe { sw_mobile_health_interact_json(h, req_c.as_ptr()) })
+        });
+
+        // Wait until worker thread is actively inside token decode step #1.
+        entered_decode.wait();
+
+        // CRITICAL PROOF 1: `state: Mutex<MobileRuntimeState>` MUST be unlocked while health decode is running!
+        {
+            let op_guard = ScopedFfiOpGuard::from_mut_handle(handle).expect("live handle");
+            let try_guard = op_guard.inner.state.try_lock().expect(
+                "state: Mutex MUST NOT be held during sw_mobile_health_interact_json decode",
+            );
+            assert!(
+                try_guard.neural_slot.is_none(),
+                "MobileNeuralRuntime must be checked out while decoding"
+            );
+            drop(try_guard);
+            let active = op_guard.inner.active_ops.lock().unwrap();
+            assert!(
+                active.contains_key(&target_op_id),
+                "operation_id {target_op_id} must be registered in active_ops before/during decode"
+            );
+        }
+
+        // CRITICAL PROOF 2: Sibling read FFI (`sw_mobile_privacy_ledger_json`) AND `sw_mobile_cancel_operation`
+        // complete immediately without deadlocking on `state: Mutex`!
+        let concurrent_ledger = take_c_json(unsafe { sw_mobile_privacy_ledger_json(handle) });
+        assert_eq!(concurrent_ledger["ok"], true, "{concurrent_ledger}");
+        assert_eq!(
+            unsafe { sw_mobile_cancel_operation(handle, target_op_id) },
+            0
+        );
+
+        // Release decode step #1 so step #2 observes `cancel_flag == true` and aborts immediately!
+        release_decode.wait();
+        let cancelled_out = worker.join().expect("join health worker");
+        assert_eq!(cancelled_out["ok"], false, "{cancelled_out}");
+        assert_eq!(cancelled_out["cancelled"], true, "{cancelled_out}");
+        assert_eq!(cancelled_out["error"], "cancelled", "{cancelled_out}");
+        assert_eq!(cancelled_out["error_code"], "cancelled", "{cancelled_out}");
+        assert_eq!(
+            cancelled_out["operation_id"].as_u64(),
+            Some(target_op_id),
+            "{cancelled_out}"
+        );
+        assert_eq!(cancelled_out["phase"], "decode", "{cancelled_out}");
+        assert_eq!(
+            cancelled_out["completed_tokens"].as_u64(),
+            Some(1),
+            "decode must abort immediately on the very next token step after cancel: {cancelled_out}"
+        );
+
+        // Clear test hook and verify a subsequent uncancelled health turn succeeds and returns `operation_id`!
+        {
+            let mut state = lock_handle(handle).expect("relock handle");
+            state
+                .neural_slot
+                .as_mut()
+                .unwrap()
+                .set_health_decode_step_hook(None);
+        }
+        let follow_req_c = CString::new(
+            json!({
+                "persistence_mode": "ephemeral_burn",
+                "prompt": "General sleep hygiene reminders.",
+                "enable_thinking": false
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let follow_ok =
+            take_c_json(unsafe { sw_mobile_health_interact_json(handle, follow_req_c.as_ptr()) });
+        assert_eq!(follow_ok["ok"], true, "{follow_ok}");
+        assert!(
+            follow_ok["operation_id"].as_u64().unwrap_or(0) > target_op_id,
+            "uncancelled turn must include monotonic operation_id: {follow_ok}"
+        );
+
+        unsafe { sw_mobile_destroy(handle) };
+    }
+
+    #[test]
+    fn m6_ffi_panic_caught_is_strictly_split_from_real_mutex_poisoned() {
+        // 1. Simulated unwinds caught by `json_ffi_boundary` and `health_json_ffi_boundary` MUST report
+        //    `"error": "ffi_panic_caught"`, `"error_code": "ffi_panic_caught"`, `"panic_caught": true`
+        //    (NEVER `"mutex_poisoned"`!).
+        let caught_json = take_c_json(json_ffi_boundary(|| -> Result<Value, String> {
+            panic!("simulated panic inside json_ffi_boundary");
+        }));
+        assert_eq!(caught_json["ok"], false, "{caught_json}");
+        assert_eq!(caught_json["error"], "ffi_panic_caught", "{caught_json}");
+        assert_eq!(
+            caught_json["error_code"], "ffi_panic_caught",
+            "{caught_json}"
+        );
+        assert_eq!(caught_json["panic_caught"], true, "{caught_json}");
+
+        let caught_health = take_c_json(health_json_ffi_boundary(|| -> Result<Value, String> {
+            panic!("simulated panic inside health_json_ffi_boundary");
+        }));
+        assert_eq!(caught_health["ok"], false, "{caught_health}");
+        assert_eq!(
+            caught_health["error"], "ffi_panic_caught",
+            "{caught_health}"
+        );
+        assert_eq!(
+            caught_health["error_code"], "ffi_panic_caught",
+            "{caught_health}"
+        );
+        assert_eq!(caught_health["panic_caught"], true, "{caught_health}");
+        assert_eq!(caught_health["egress_cloud_bytes"], 0, "{caught_health}");
+
+        // 2. `SwMobileInitErrorCode::FfiPanicCaught` surfaces `"ffi_panic_caught"` (not `"mutex_poisoned"`).
+        record_init_diagnostic(Some(SwMobileInitDiagnostic::new(
+            SwMobileInitErrorCode::FfiPanicCaught,
+            "simulated sw_mobile_init unwind",
+        )));
+        assert_eq!(
+            sw_mobile_last_init_error().unwrap().code,
+            SwMobileInitErrorCode::FfiPanicCaught
+        );
+        let init_status =
+            take_c_json(unsafe { sw_mobile_vault_migration_status_json(ptr::null_mut()) });
+        assert_eq!(init_status["ok"], false, "{init_status}");
+        assert_eq!(init_status["error"], "ffi_panic_caught", "{init_status}");
+        assert_eq!(
+            init_status["error_code"], "ffi_panic_caught",
+            "{init_status}"
+        );
+        assert_eq!(init_status["panic_caught"], true, "{init_status}");
+        record_init_diagnostic(None);
+
+        // 3. Real `PoisonError` on `inner.state` reports `"error": "mutex_poisoned"`,
+        //    `"error_code": "mutex_poisoned"`, and no `"panic_caught"` flag!
+        let sb = FfiSandbox::new("m6_real_mutex_poison");
+        let vault_c = CString::new(sb.dir.to_str().unwrap()).unwrap();
+        let key = [0xd4u8; 32];
+        let hp = unsafe { sw_mobile_init(vault_c.as_ptr(), key.as_ptr(), 32, 0) };
+        assert!(!hp.is_null());
+        let inner = {
+            let reg = live_handles_registry()
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            Arc::clone(reg.get(&(hp as usize)).unwrap())
+        };
+        let inner_for_poison = Arc::clone(&inner);
+        let _ = std::thread::spawn(move || {
+            let _g = inner_for_poison.state.lock().unwrap();
+            panic!("poisoning runtime state mutex");
+        })
+        .join();
+        assert!(inner.state.is_poisoned());
+
+        let poisoned_json = take_c_json(unsafe { sw_mobile_probe_device_json(hp) });
+        assert_eq!(poisoned_json["ok"], false, "{poisoned_json}");
+        assert_eq!(poisoned_json["error"], "mutex_poisoned", "{poisoned_json}");
+        assert_eq!(
+            poisoned_json["error_code"], "mutex_poisoned",
+            "{poisoned_json}"
+        );
+        assert!(poisoned_json.get("panic_caught").is_none());
+
+        let poisoned_health = take_c_json(unsafe { sw_mobile_health_capability_json(hp) });
+        assert_eq!(poisoned_health["ok"], false, "{poisoned_health}");
+        assert_eq!(
+            poisoned_health["error"], "mutex_poisoned",
+            "{poisoned_health}"
+        );
+        assert_eq!(
+            poisoned_health["error_code"], "mutex_poisoned",
+            "{poisoned_health}"
+        );
+        assert!(poisoned_health.get("panic_caught").is_none());
+
+        unsafe { sw_mobile_destroy(hp) };
+    }
+
+    #[test]
+    fn task2_blocked_and_zero_outcomes_without_os_socket_witness_never_advance_basis_to_measured() {
+        let sb = FfiSandbox::new("task2_blocked_and_zero_without_os_witness");
+        let vault_c = CString::new(sb.dir.to_str().unwrap()).unwrap();
+        let key = [0xd5u8; 32];
+        let handle = unsafe { sw_mobile_init(vault_c.as_ptr(), key.as_ptr(), 32, 0) };
+        assert!(!handle.is_null());
+
+        for (label, payload) in [
+            (
+                "explicit_measured_blocked_no_witness",
+                json!({
+                    "purpose": "lan_pairing",
+                    "url": "http://192.168.1.42:8888/api/mesh/poll",
+                    "tx_bytes": 0,
+                    "rx_bytes": 0,
+                    "tx_accounting_basis": "measured",
+                    "blocked": true,
+                    "os_socket_measured": false
+                }),
+            ),
+            (
+                "explicit_measured_blocked_omitted_os_flag",
+                json!({
+                    "purpose": "lan_pairing",
+                    "url": "http://192.168.1.42:8888/api/mesh/poll",
+                    "tx_bytes": 0,
+                    "rx_bytes": 0,
+                    "tx_accounting_basis": "measured",
+                    "blocked": true
+                }),
+            ),
+            (
+                "explicit_unmeasured_blocked_no_witness",
+                json!({
+                    "purpose": "lan_pairing",
+                    "url": "http://192.168.1.42:8888/api/mesh/poll",
+                    "tx_bytes": 0,
+                    "rx_bytes": 0,
+                    "tx_accounting_basis": "unmeasured",
+                    "blocked": true,
+                    "egress_blocked": true,
+                    "os_socket_measured": false
+                }),
+            ),
+            (
+                "explicit_measured_zero_unblocked_no_witness",
+                json!({
+                    "purpose": "lan_pairing",
+                    "url": "http://192.168.1.42:8888/api/mesh/poll",
+                    "tx_bytes": 0,
+                    "rx_bytes": 0,
+                    "tx_accounting_basis": "measured",
+                    "blocked": false,
+                    "os_socket_measured": false
+                }),
+            ),
+            (
+                "omitted_basis_blocked_no_witness",
+                json!({
+                    "purpose": "lan_pairing",
+                    "url": "http://192.168.1.42:8888/api/mesh/poll",
+                    "tx_bytes": 0,
+                    "rx_bytes": 0,
+                    "blocked": true,
+                    "os_socket_measured": false
+                }),
+            ),
+        ] {
+            let outcome_c = CString::new(payload.to_string()).unwrap();
+            let rec_out = take_c_json(unsafe {
+                sw_mobile_record_network_outcome(handle, outcome_c.as_ptr())
+            });
+            assert_eq!(rec_out["ok"], true, "{label}: {rec_out}");
+            assert_eq!(
+                rec_out["sample_tx_accounting_basis"], "unmeasured",
+                "{label} must downgrade sample basis to unmeasured: {rec_out}"
+            );
+            assert_eq!(
+                rec_out["tx_accounting_basis"], "unmeasured",
+                "{label} must keep ledger tx_accounting_basis unmeasured: {rec_out}"
+            );
+            assert_eq!(
+                rec_out["os_socket_posture"], "unmeasured",
+                "{label} must keep os_socket_posture unmeasured: {rec_out}"
+            );
+
+            let ledger_json = take_c_json(unsafe { sw_mobile_privacy_ledger_json(handle) });
+            assert_eq!(ledger_json["ok"], true, "{label}: {ledger_json}");
+            assert_eq!(
+                ledger_json["tx_accounting_basis"], "unmeasured",
+                "{label}: {ledger_json}"
+            );
+            assert_eq!(
+                ledger_json["ledger"]["tx_accounting_basis"], "unmeasured",
+                "{label}: {ledger_json}"
+            );
+            assert_eq!(
+                ledger_json["os_socket_posture"], "unmeasured",
+                "{label}: {ledger_json}"
+            );
+            assert_eq!(
+                ledger_json["ledger"]["os_socket_posture"], "unmeasured",
+                "{label}: {ledger_json}"
+            );
+            assert_eq!(
+                ledger_json["whole_app_zero_egress_verified"], false,
+                "{label}: {ledger_json}"
+            );
+        }
+
+        // Reload handle from disk and confirm `unmeasured` basis + posture persisted honestly.
+        unsafe { sw_mobile_destroy(handle) };
+        let reloaded = unsafe { sw_mobile_init(vault_c.as_ptr(), key.as_ptr(), 32, 0) };
+        assert!(!reloaded.is_null());
+        let snap = take_c_json(unsafe { sw_mobile_privacy_ledger_json(reloaded) });
+        assert_eq!(snap["tx_accounting_basis"], "unmeasured", "{snap}");
+        assert_eq!(
+            snap["ledger"]["tx_accounting_basis"], "unmeasured",
+            "{snap}"
+        );
+        assert_eq!(snap["os_socket_posture"], "unmeasured", "{snap}");
+        assert_eq!(snap["ledger"]["os_socket_posture"], "unmeasured", "{snap}");
+
+        // Positive control: an authoritative `os_socket_measured_zero: true` witness advances both.
+        let witness_c = CString::new(
+            json!({
+                "tx_bytes": 0,
+                "rx_bytes": 0,
+                "os_socket_measured": true,
+                "os_socket_measured_zero": true
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let witness_out =
+            take_c_json(unsafe { sw_mobile_record_network_outcome(reloaded, witness_c.as_ptr()) });
+        assert_eq!(witness_out["ok"], true, "{witness_out}");
+        assert_eq!(witness_out["tx_accounting_basis"], "measured");
+        assert_eq!(witness_out["os_socket_posture"], "measured_zero");
+
+        unsafe { sw_mobile_destroy(reloaded) };
     }
 }

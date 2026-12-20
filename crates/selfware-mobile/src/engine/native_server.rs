@@ -2486,8 +2486,12 @@ pub fn tokenizer_has_functiongemma_special_tokens(
 const FG_CALL_HEADER: &[u8] = b"<start_function_call>call:";
 const FG_END_TAG: &[u8] = b"<end_function_call>";
 const FG_ESCAPE_TAG: &[u8] = b"<escape>";
-const MAX_FG_DEPTH: usize = 32;
-const MAX_FG_IDENT_LEN: usize = 64;
+/// Maximum nested `{}` / `[]` container depth tracked by [`FunctionGemmaCallGrammarMask`] (`32`).
+pub const MAX_FG_DEPTH: usize = 32;
+/// Canonical public alias for the FunctionGemma nested container depth ceiling (`32`).
+pub const MAX_FG_CONTAINER_DEPTH: usize = MAX_FG_DEPTH;
+/// Maximum FunctionGemma tool/key identifier byte length enforced by [`FunctionGemmaCallGrammarMask`] (`64`).
+pub const MAX_FG_IDENT_LEN: usize = 64;
 const FG_RECENT_TAIL_CAP: usize = 32;
 
 const FG_FLAG_EOG: u8 = 1 << 0;

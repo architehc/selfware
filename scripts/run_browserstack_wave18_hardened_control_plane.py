@@ -21,15 +21,19 @@ In-memory BrowserStack credentials only; zero secret persistence.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
 import hashlib
 import json
 import os
 import pathlib
+import re
+import struct
 import subprocess
 import sys
 import tempfile
 import time
+import zlib
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
@@ -43,7 +47,15 @@ import run_browserstack_wave12_frontier_shield_and_care as wave12  # noqa: E402
 import verify_mobile_artifact_bound_evidence as ms8  # noqa: E402
 
 SCHEMA_VERSION = "selfware-bs-wave18-hardened-control-plane/1.0"
+RECEIPT_SCHEMA_VERSION = "selfware-device-tool-receipt/1.0"
 SUITE_NAME = "browserstack_wave18_hardened_control_plane"
+DEVICE_ACTIONS: Tuple[str, ...] = (
+    "deploy",
+    "capture",
+    "dom_inspect",
+    "visual_diff",
+    "logs",
+)
 RECEIPT_MARKER = "SELFWARE_WAVE18_RECEIPT:"
 RECEIPT_PART_MARKER = "SELFWARE_WAVE18_RECEIPT_PART:"
 MASTER_BOARD_FILENAME = "wave18_hardened_control_plane_board.png"
@@ -147,6 +159,90 @@ WAVE18_SLOTS: Tuple[tour.TourDeviceSlot, ...] = (
         min_os_major=17,
     ),
 )
+
+
+_GENERIC_SECRET_PATTERNS: Tuple[Tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(
+            r"-----BEGIN(?:\s+[A-Z0-9]+)?\s+PRIVATE\s+KEY-----[\s\S]*?(?:-----END(?:\s+[A-Z0-9]+)?\s+PRIVATE\s+KEY-----|\Z)"
+        ),
+        "[REDACTED_PRIVATE_KEY]",
+    ),
+    (
+        re.compile(r"(?<![A-Za-z0-9])(Bearer)\s+[A-Za-z0-9._+/=-]{8,}", re.IGNORECASE),
+        r"\1 [REDACTED_AUTH]",
+    ),
+    (
+        re.compile(r"(?<![A-Za-z0-9])AKIA[A-Z0-9]{16}(?![A-Za-z0-9])"),
+        "[REDACTED_SECRET]",
+    ),
+    (
+        re.compile(r"(?<![A-Za-z0-9])gh[pousr]_[A-Za-z0-9_]{8,}(?![A-Za-z0-9])"),
+        "[REDACTED_SECRET]",
+    ),
+    (
+        re.compile(r"(?<![A-Za-z0-9])github_pat_[A-Za-z0-9_]{12,}(?![A-Za-z0-9])"),
+        "[REDACTED_SECRET]",
+    ),
+    (
+        re.compile(r"(?<![A-Za-z])sk-[A-Za-z0-9_-]{8,}"),
+        "[REDACTED_SECRET]",
+    ),
+    (
+        re.compile(r"(?<![A-Za-z0-9])swpq1q[A-Za-z0-9]{6,}(?![A-Za-z0-9])", re.IGNORECASE),
+        "[REDACTED_SECRET]",
+    ),
+)
+
+
+def sanitize_wave18_text(
+    text: str,
+    user: str = "",
+    key: str = "",
+    extra_secrets: Sequence[str] = (),
+) -> str:
+    """Scrub BrowserStack credentials and generic secrets (`sk-*`, `ghp_*`, `AKIA*`, `swpq1q*`, `Bearer *`, PEM keys)."""
+    if not text:
+        return text
+    env_secrets: List[str] = list(extra_secrets)
+    bs_user = user or os.environ.get("BROWSERSTACK_USERNAME", "").strip()
+    bs_key = key or os.environ.get("BROWSERSTACK_ACCESS_KEY", "").strip()
+    for env_name in ("SELFWARE_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"):
+        val = os.environ.get(env_name, "").strip()
+        if val:
+            env_secrets.append(val)
+    out = wave12.sanitize_text(text, user=bs_user, key=bs_key, extra_secrets=env_secrets)
+    for pat, repl in _GENERIC_SECRET_PATTERNS:
+        out = pat.sub(repl, out)
+    return out
+
+
+def sanitize_wave18_obj(
+    obj: Any,
+    user: str = "",
+    key: str = "",
+    extra_secrets: Sequence[str] = (),
+) -> Any:
+    """Recursively scrub every string inside a JSON-compatible Python structure."""
+    if isinstance(obj, str):
+        return sanitize_wave18_text(obj, user=user, key=key, extra_secrets=extra_secrets)
+    if isinstance(obj, list):
+        return [sanitize_wave18_obj(item, user=user, key=key, extra_secrets=extra_secrets) for item in obj]
+    if isinstance(obj, tuple):
+        return [sanitize_wave18_obj(item, user=user, key=key, extra_secrets=extra_secrets) for item in obj]
+    if isinstance(obj, Mapping):
+        return {
+            sanitize_wave18_text(str(k), user=user, key=key, extra_secrets=extra_secrets): sanitize_wave18_obj(
+                v, user=user, key=key, extra_secrets=extra_secrets
+            )
+            for k, v in obj.items()
+        }
+    return obj
+
+
+def _emit_progress(msg: str, *, use_stderr: bool = False) -> None:
+    stream = sys.stderr if use_stderr else sys.stdout
+    print(msg, file=stream, flush=True)
 
 
 def clamp_batch_size(batch_size: int) -> int:
@@ -494,10 +590,40 @@ def analyze_wave18_frame(
     min_status_bar_contrast: float = MIN_STATUS_BAR_CONTRAST,
 ) -> Dict[str, Any]:
     """Run pure-stdlib PNG decoding, pillarbox crop, luma, status-bar contrast & SHA-256."""
-    raw = png_path.read_bytes()
-    sha256_hex = hashlib.sha256(raw).hexdigest()
-    decoded = wave9.decode_png_bytes(raw)
-    cropped = wave9.crop_black_pillarbox(decoded) if crop_pillarbox else decoded
+    raw = b""
+    try:
+        raw = png_path.read_bytes()
+        sha256_hex = hashlib.sha256(raw).hexdigest()
+        if not raw:
+            raise ValueError("empty_zero_byte_png")
+        decoded = wave9.decode_png_bytes(raw)
+        if decoded.width <= 0 or decoded.height <= 0:
+            raise ValueError(f"invalid_png_dimensions:{decoded.width}x{decoded.height}")
+        cropped = wave9.crop_black_pillarbox(decoded) if crop_pillarbox else decoded
+    except (ValueError, zlib.error, struct.error, OSError) as exc:
+        sha256_hex = hashlib.sha256(raw).hexdigest() if raw else hashlib.sha256(b"").hexdigest()
+        return {
+            "name": png_path.stem,
+            "path": str(png_path),
+            "sha256": sha256_hex,
+            "width_px": 0,
+            "height_px": 0,
+            "cropped_width_px": 0,
+            "cropped_height_px": 0,
+            "aspect_ratio": 0.0,
+            "mean_luminance": 0.0,
+            "std_luminance": 0.0,
+            "top_zone_luminance": 0.0,
+            "center_zone_luminance": 0.0,
+            "bottom_zone_luminance": 0.0,
+            "p95_p05_contrast_ratio": 1.0,
+            "status_bar_contrast": 1.0,
+            "status_bar_contrast_ok": False,
+            "non_blank_healthy": False,
+            "blank_frame_detected": True,
+            "corrupt_png_frame": True,
+            "decode_error": str(exc),
+        }
 
     w, h = cropped.width, cropped.height
     step_x = max(1, w // 48)
@@ -871,11 +997,16 @@ def inspect_video_frame_by_frame(
                 crop_pillarbox=crop_pillarbox,
                 min_status_bar_contrast=min_status_bar_contrast,
             )
-            cur_img = wave9.decode_png_bytes(fp.read_bytes())
-            if crop_pillarbox:
-                cur_img = wave9.crop_black_pillarbox(cur_img)
+            cur_img: Optional[wave9.DecodedImage] = None
+            if not audit.get("corrupt_png_frame"):
+                try:
+                    cur_img = wave9.decode_png_bytes(fp.read_bytes())
+                    if crop_pillarbox:
+                        cur_img = wave9.crop_black_pillarbox(cur_img)
+                except (ValueError, zlib.error, struct.error, OSError):
+                    cur_img = None
             adj_delta: Optional[float] = None
-            if prev_img is not None:
+            if prev_img is not None and cur_img is not None:
                 adj_delta = compute_frame_pixel_delta(prev_img, cur_img)
                 deltas.append(adj_delta)
             prev_img = cur_img
@@ -1465,12 +1596,22 @@ def build_wave18_summary(
             "executed_log_sha256": ios_log_sha256,
         }
 
+    total_cloud_egress = 0
+    for r in records:
+        eg_val = r.get("ambient_egress_bytes")
+        if isinstance(eg_val, (int, float)) and not isinstance(eg_val, bool) and eg_val > 0:
+            total_cloud_egress += int(eg_val)
+
+    verification_plane = "browserstack_cloud" if mode == "live" else "local_fixture_dry_run"
+
     summary_out: Dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "suite": SUITE_NAME,
         "timestamp_utc": ts,
         "git_sha": resolved_git_sha,
         "mode": mode,
+        "verification_plane": verification_plane,
+        "cloud_egress_bytes": total_cloud_egress,
         "trust_state": trust,
         "browserstack_outcome": bs_outcome,
         "android_tests_passed": android_passed if android_recs else (mode == "audit" and all_ok),
@@ -1500,7 +1641,7 @@ def build_wave18_summary(
     }
     if apk_cert_sha:
         summary_out["apk_signing_cert_sha256"] = apk_cert_sha
-    return summary_out
+    return sanitize_wave18_obj(summary_out)
 
 
 def render_wave18_report_markdown(summary: Mapping[str, Any]) -> str:
@@ -1674,9 +1815,13 @@ def _evaluate_device_artifacts(
             f"captured_named_frames={named_count}_expected_{len(EXPECTED_WAVE18_MILESTONES)}"
         )
     for a in audits:
-        if a.get("blank_frame_detected"):
+        if a.get("corrupt_png_frame"):
+            violations.append(
+                f"corrupt_png_frame:{a.get('name')}:{a.get('decode_error') or 'decode_failed'}"
+            )
+        elif a.get("blank_frame_detected"):
             violations.append(f"blank_milestone_frame:{a.get('name')}")
-        if not a.get("status_bar_contrast_ok"):
+        if not a.get("corrupt_png_frame") and not a.get("status_bar_contrast_ok"):
             violations.append(
                 f"low_status_bar_contrast:{a.get('name')}={a.get('status_bar_contrast')}"
             )
@@ -1918,27 +2063,35 @@ def run_audit_dir_mode(
         output_dir / MASTER_BOARD_FILENAME,
         mode="audit",
     )
-    summary = build_wave18_summary(
-        mode="audit",
-        batch_size=MAX_CONCURRENT_SESSIONS,
-        resolved_slots=[],
-        builds=[],
-        records=records,
-        artifact_sha256_digests=detailed_digests,
-        canonical_artifacts=canonical_artifacts,
-        catalog_source=f"offline_audit_dir:{audit_dir}",
-        master_board_meta=board_meta,
-        git_sha=git_sha,
-        android_log_sha256=_hash_nonempty_logs(android_audit_logs),
-        ios_log_sha256=_hash_nonempty_logs(ios_audit_logs),
-        upstream_receipt=upstream_receipt,
+    summary = sanitize_wave18_obj(
+        build_wave18_summary(
+            mode="audit",
+            batch_size=MAX_CONCURRENT_SESSIONS,
+            resolved_slots=[],
+            builds=[],
+            records=records,
+            artifact_sha256_digests=detailed_digests,
+            canonical_artifacts=canonical_artifacts,
+            catalog_source=f"offline_audit_dir:{audit_dir}",
+            master_board_meta=board_meta,
+            git_sha=git_sha,
+            android_log_sha256=_hash_nonempty_logs(android_audit_logs),
+            ios_log_sha256=_hash_nonempty_logs(ios_audit_logs),
+            upstream_receipt=upstream_receipt,
+        )
     )
+    if combined_manifest is not None:
+        combined_manifest = sanitize_wave18_obj(combined_manifest)
+        (output_dir / FRAME_MANIFEST_FILENAME).write_text(
+            json.dumps(combined_manifest, indent=2) + newline,
+            encoding="utf-8",
+        )
     (output_dir / "summary.json").write_text(
-        json.dumps(summary, indent=2) + newline,
+        sanitize_wave18_text(json.dumps(summary, indent=2)) + newline,
         encoding="utf-8",
     )
     (output_dir / "report.md").write_text(
-        render_wave18_report_markdown(summary) + newline,
+        sanitize_wave18_text(render_wave18_report_markdown(summary)) + newline,
         encoding="utf-8",
     )
     return summary, combined_manifest
@@ -2125,7 +2278,7 @@ def _execute_platform(
                     timeout=90,
                 )
                 detail = json.loads(dbody) if cd == 200 and dbody.strip() else {}
-                sanitized_detail = wave12.sanitize_text(json.dumps(detail, indent=2), user, key)
+                sanitized_detail = sanitize_wave18_text(json.dumps(detail, indent=2), user, key)
                 (dev_dir / "session_detail.json").write_text(
                     sanitized_detail + newline,
                     encoding="utf-8",
@@ -2220,12 +2373,12 @@ def _execute_platform(
                 v_copy["slot_id"] = slot.get("slot_id")
                 v_copy["device_key"] = dkey
                 (dev_dir / FRAME_MANIFEST_FILENAME).write_text(
-                    wave12.sanitize_text(json.dumps(v_copy, indent=2), user, key) + newline,
+                    sanitize_wave18_text(json.dumps(v_copy, indent=2), user, key) + newline,
                     encoding="utf-8",
                 )
                 video_manifests.append(v_copy)
 
-            sanitized_rec = wave12.sanitize_text(json.dumps(rec_entry, indent=2), user, key)
+            sanitized_rec = sanitize_wave18_text(json.dumps(rec_entry, indent=2), user, key)
             (dev_dir / "parsed_receipt.json").write_text(
                 sanitized_rec + newline,
                 encoding="utf-8",
@@ -2233,6 +2386,226 @@ def _execute_platform(
             records.append(rec_entry)
 
     return builds, records, video_manifests
+
+
+def _collect_log_digests_from_dir(
+    search_dirs: Sequence[pathlib.Path],
+    summary: Mapping[str, Any],
+) -> List[Dict[str, Any]]:
+    digests: List[Dict[str, Any]] = []
+    seen_sources: Set[str] = set()
+    for dpath in search_dirs:
+        if not dpath.is_dir():
+            continue
+        for fp in sorted(dpath.rglob("*")):
+            if not fp.is_file() or fp.is_symlink():
+                continue
+            if fp.suffix.lower() not in (".log", ".txt"):
+                continue
+            try:
+                raw_bytes = fp.read_bytes()
+            except OSError:
+                continue
+            rel = fp.name
+            src_name = f"{fp.parent.name}_{rel}" if fp.parent != dpath else rel
+            if src_name in seen_sources:
+                continue
+            seen_sources.add(src_name)
+            text = raw_bytes.decode("utf-8", errors="replace")
+            digests.append(
+                {
+                    "source": src_name,
+                    "sha256": hashlib.sha256(raw_bytes).hexdigest(),
+                    "byte_len": len(raw_bytes),
+                    "line_count": len(text.splitlines()),
+                }
+            )
+    if not digests:
+        suites = summary.get("suites")
+        if isinstance(suites, Mapping):
+            for suite_name, suite_obj in suites.items():
+                if isinstance(suite_obj, Mapping) and suite_obj.get("executed_log_sha256"):
+                    digests.append(
+                        {
+                            "source": str(suite_name),
+                            "sha256": str(suite_obj["executed_log_sha256"]),
+                            "byte_len": 0,
+                            "line_count": 0,
+                        }
+                    )
+    return digests
+
+
+def build_device_tool_receipt(
+    summary: Mapping[str, Any],
+    *,
+    device_action: Optional[str] = None,
+    audit_dir: Optional[pathlib.Path] = None,
+    output_dir: Optional[pathlib.Path] = None,
+    user: str = "",
+    key: str = "",
+) -> Dict[str, Any]:
+    """Build a scrubbed `selfware-device-tool-receipt/1.0` JSON object from a Wave 18 summary."""
+    trust_state = str(summary.get("trust_state") or "fail_closed")
+    mode = str(summary.get("mode") or "dry_run")
+    verification_plane = str(
+        summary.get("verification_plane")
+        or ("browserstack_cloud" if mode == "live" else "local_fixture_dry_run")
+    )
+    devices = [d for d in (summary.get("devices") or []) if isinstance(d, Mapping)]
+    builds = [b for b in (summary.get("builds") or []) if isinstance(b, Mapping)]
+
+    tool_name = f"device_{device_action}" if device_action else "browserstack_wave18_control_plane"
+
+    build_ids = [str(b.get("build_id")) for b in builds if b.get("build_id")]
+    if build_ids:
+        run_id = ",".join(build_ids)
+    else:
+        seed = json.dumps(
+            {
+                "ts": summary.get("timestamp_utc"),
+                "mode": mode,
+                "devices": [d.get("slot_id") for d in devices],
+            },
+            sort_keys=True,
+        )
+        run_id = "run_" + hashlib.sha256(seed.encode("utf-8")).hexdigest()[:16]
+
+    session_ids = [str(d.get("session_id")) for d in devices if d.get("session_id")]
+    if session_ids:
+        session_id = ",".join(session_ids)
+    elif devices:
+        session_id = str(devices[0].get("slot_id") or "local_session")
+    else:
+        session_id = "local_session"
+
+    if len(devices) == 1:
+        device_id = str(devices[0].get("device_key") or devices[0].get("slot_id") or "unknown")
+    elif devices:
+        device_id = f"multi_device_{len(devices)}"
+    else:
+        device_id = "unassigned"
+
+    plats = {str(d.get("platform") or "").lower() for d in devices if d.get("platform")}
+    if len(plats) == 1:
+        platform = next(iter(plats))
+    elif not plats:
+        platform = "multi"
+    else:
+        platform = "multi"
+
+    artifact_hashes: List[Dict[str, Any]] = []
+    digests_map = summary.get("artifact_sha256_digests")
+    if isinstance(digests_map, Mapping):
+        for art_key, art_meta in digests_map.items():
+            if isinstance(art_meta, Mapping) and art_meta.get("sha256"):
+                artifact_hashes.append(
+                    {
+                        "artifact_key": str(art_key),
+                        "kind": str(art_meta.get("kind") or "file"),
+                        "size_bytes": int(art_meta.get("size_bytes") or 0),
+                        "sha256": str(art_meta["sha256"]),
+                    }
+                )
+    for d in devices:
+        slot_id = str(d.get("slot_id") or "device")
+        for shot_audit in d.get("screenshot_audits") or []:
+            if isinstance(shot_audit, Mapping) and shot_audit.get("sha256"):
+                shot_path = pathlib.Path(str(shot_audit.get("path") or ""))
+                shot_size = shot_path.stat().st_size if shot_path.is_file() else 0
+                artifact_hashes.append(
+                    {
+                        "artifact_key": f"screenshot:{slot_id}:{shot_audit.get('name')}",
+                        "kind": "screenshot_png",
+                        "size_bytes": int(shot_size),
+                        "sha256": str(shot_audit["sha256"]),
+                    }
+                )
+    board_meta = summary.get("master_contact_sheet")
+    if isinstance(board_meta, Mapping) and board_meta.get("sha256"):
+        artifact_hashes.append(
+            {
+                "artifact_key": "master_contact_sheet",
+                "kind": "screenshot_png",
+                "size_bytes": int(board_meta.get("size_bytes") or 0),
+                "sha256": str(board_meta["sha256"]),
+            }
+        )
+
+    search_dirs: List[pathlib.Path] = []
+    if audit_dir is not None:
+        search_dirs.append(audit_dir)
+    if output_dir is not None:
+        search_dirs.append(output_dir)
+    log_digests = _collect_log_digests_from_dir(search_dirs, summary)
+
+    violations: List[str] = []
+    for d in devices:
+        for v in d.get("violations") or []:
+            violations.append(f"{d.get('slot_id')}:{v}")
+
+    # AGENTS.md Rule 3: NEVER mark dry_run_plan_only as passed=True.
+    if trust_state == "dry_run_plan_only":
+        passed = False
+    else:
+        passed = bool(
+            trust_state in ("local_audit_verified", "live_real_device_verified")
+            and not violations
+        )
+
+    cloud_egress_bytes = int(summary.get("cloud_egress_bytes") or 0)
+    payload: Dict[str, Any] = {
+        "device_action": device_action,
+        "mode": mode,
+        "devices_total": int(summary.get("devices_total") or 0),
+        "devices_passing": int(summary.get("devices_passing") or 0),
+        "devices_zero_egress_verified": int(summary.get("devices_zero_egress_verified") or 0),
+        "total_screenshots_pulled": int(summary.get("total_screenshots_pulled") or 0),
+        "total_healthy_frames": int(summary.get("total_healthy_frames") or 0),
+        "ipad_findings_abc_verified": summary.get("ipad_findings_abc_verified"),
+        "sessions": summary.get("sessions") or [],
+    }
+    if device_action == "visual_diff":
+        payload["frame_audits"] = [
+            {
+                "slot_id": d.get("slot_id"),
+                "healthy_frames_count": d.get("healthy_frames_count"),
+                "frozen_ui_detected": d.get("frozen_ui_detected"),
+                "luminance_span": d.get("luminance_span"),
+            }
+            for d in devices
+        ]
+    elif device_action == "dom_inspect":
+        payload["assertions"] = [
+            {
+                "slot_id": d.get("slot_id"),
+                "all_wave18_assertions_verified": d.get("all_wave18_assertions_verified"),
+                "assertions": d.get("assertions") or {},
+            }
+            for d in devices
+        ]
+
+    receipt = {
+        "schema_version": RECEIPT_SCHEMA_VERSION,
+        "tool_name": tool_name,
+        "run_id": run_id,
+        "session_id": session_id,
+        "device_id": device_id,
+        "platform": platform,
+        "verification_plane": verification_plane,
+        "trust_state": trust_state,
+        "passed": passed,
+        "artifact_hashes": artifact_hashes,
+        "log_digests": log_digests,
+        "cloud_egress_bytes": cloud_egress_bytes,
+        "timestamp_utc": str(
+            summary.get("timestamp_utc")
+            or dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        ),
+        "violations": violations,
+        "payload": payload,
+    }
+    return sanitize_wave18_obj(receipt, user=user, key=key)
 
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
@@ -2265,354 +2638,550 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--xcframework", type=pathlib.Path, default=DEFAULT_XCFRAMEWORK)
     parser.add_argument("--output-dir", type=pathlib.Path, default=DEFAULT_OUTPUT_DIR)
     parser.add_argument("--mcp-config", type=pathlib.Path, default=None)
+    parser.add_argument(
+        "--emit-receipt-json",
+        action="store_true",
+        help="Emit strictly one scrubbed JSON receipt object on stdout and route progress to stderr.",
+    )
+    parser.add_argument(
+        "--device-action",
+        choices=DEVICE_ACTIONS,
+        default=None,
+        help="Optional device-loop tool action (deploy, capture, dom_inspect, visual_diff, logs).",
+    )
+    parser.add_argument(
+        "--opt-in-cloud",
+        action="store_true",
+        help="Explicitly opt into BrowserStack cloud execution for --live/--execute-*.",
+    )
     return parser.parse_args(argv)
+
+
+def _emit_receipt_stdout(
+    stream: Any,
+    payload: Mapping[str, Any],
+    *,
+    user: str = "",
+    key: str = "",
+) -> None:
+    scrubbed = sanitize_wave18_obj(dict(payload), user=user, key=key)
+    stream.write(sanitize_wave18_text(json.dumps(scrubbed, sort_keys=True), user=user, key=key) + "\n")
+    stream.flush()
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parse_args(argv)
-    batch_size = clamp_batch_size(args.batch_size)
-    args.output_dir.mkdir(parents=True, exist_ok=True)
+    real_stdout = sys.stdout
+    emit_json = bool(args.emit_receipt_json)
     newline = "\n"
+    active_creds: List[str] = ["", ""]
 
-    if args.audit_dir is not None:
-        summary, _ = run_audit_dir_mode(
-            args.audit_dir,
-            args.output_dir,
-            inspect_video=args.inspect_video,
-            sample_fps=args.sample_fps,
-            max_frames=args.max_frames,
+    def _run_inner() -> int:
+        batch_size = clamp_batch_size(args.batch_size)
+        args.output_dir.mkdir(parents=True, exist_ok=True)
+
+        run_all = bool(args.live or args.execute_all)
+        run_android = bool(args.execute_android or run_all)
+        run_ios = bool(args.execute_ios or run_all)
+        cloud_requested = bool((run_android or run_ios) and not args.dry_run and args.audit_dir is None)
+
+        if cloud_requested and (emit_json or args.device_action is not None) and not args.opt_in_cloud:
+            ts = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            tool_name = (
+                f"device_{args.device_action}"
+                if args.device_action
+                else "browserstack_wave18_control_plane"
+            )
+            err_payload = {
+                "ok": False,
+                "error": "browserstack_opt_in_required",
+                "message": "BrowserStack cloud execution (--live/--execute-*) requires explicit --opt-in-cloud.",
+                "schema_version": RECEIPT_SCHEMA_VERSION,
+                "tool_name": tool_name,
+                "run_id": "run_opt_in_blocked",
+                "session_id": "blocked",
+                "device_id": "blocked",
+                "platform": "multi",
+                "verification_plane": "local_fixture_dry_run",
+                "trust_state": "opt_in_required_blocked",
+                "passed": False,
+                "artifact_hashes": [],
+                "log_digests": [],
+                "cloud_egress_bytes": 0,
+                "timestamp_utc": ts,
+                "violations": ["browserstack_opt_in_required"],
+                "payload": {"device_action": args.device_action},
+            }
+            if emit_json:
+                _emit_receipt_stdout(real_stdout, err_payload)
+            else:
+                _emit_progress(json.dumps(err_payload), use_stderr=True)
+            return 2
+
+        if args.audit_dir is not None:
+            summary, _ = run_audit_dir_mode(
+                args.audit_dir,
+                args.output_dir,
+                inspect_video=args.inspect_video,
+                sample_fps=args.sample_fps,
+                max_frames=args.max_frames,
+                android_apk=args.android_apk,
+                android_test_apk=args.android_test_apk,
+                ios_ipa=args.ios_ipa,
+                ios_runner_zip=args.ios_runner_zip,
+                xcframework=args.xcframework,
+            )
+            _emit_progress(
+                f"[audit] trust_state={summary['trust_state']} "
+                f"devices={summary['devices_passing']}/{summary['devices_total']} "
+                f"frames={summary['total_screenshots_pulled']}",
+                use_stderr=emit_json,
+            )
+            if emit_json:
+                receipt = build_device_tool_receipt(
+                    summary,
+                    device_action=args.device_action,
+                    audit_dir=args.audit_dir,
+                    output_dir=args.output_dir,
+                )
+                _emit_receipt_stdout(real_stdout, receipt)
+            return 0 if summary["trust_state"] == "local_audit_verified" else 1
+
+        if args.inspect_video is not None and not (
+            args.dry_run or args.live or args.execute_all or args.execute_android or args.execute_ios
+        ):
+            manifest = sanitize_wave18_obj(
+                inspect_video_frame_by_frame(
+                    args.inspect_video,
+                    sample_fps=args.sample_fps,
+                    max_frames=args.max_frames,
+                    frames_dir=args.output_dir / "video_frames",
+                )
+            )
+            (args.output_dir / FRAME_MANIFEST_FILENAME).write_text(
+                sanitize_wave18_text(json.dumps(manifest, indent=2)) + newline,
+                encoding="utf-8",
+            )
+            _emit_progress(
+                f"[video] frames={manifest['frames_extracted_count']} "
+                f"healthy={manifest['all_frames_healthy']} "
+                f"frozen={manifest['frozen_ui_detected']}",
+                use_stderr=emit_json,
+            )
+            if emit_json:
+                vid_ok = bool(manifest.get("all_frames_healthy"))
+                vid_sha = (
+                    _sha256_regular_file(args.inspect_video)[0]
+                    if args.inspect_video.is_file()
+                    else ""
+                )
+                vid_size = args.inspect_video.stat().st_size if args.inspect_video.is_file() else 0
+                receipt = {
+                    "schema_version": RECEIPT_SCHEMA_VERSION,
+                    "tool_name": (
+                        f"device_{args.device_action}"
+                        if args.device_action
+                        else "browserstack_wave18_control_plane"
+                    ),
+                    "run_id": "run_video_" + (vid_sha[:12] if vid_sha else "missing"),
+                    "session_id": "local_video_inspect",
+                    "device_id": "local_video",
+                    "platform": "multi",
+                    "verification_plane": "local_fixture_dry_run",
+                    "trust_state": "local_audit_verified" if vid_ok else "fail_closed",
+                    "passed": vid_ok,
+                    "artifact_hashes": (
+                        [
+                            {
+                                "artifact_key": "inspect_video",
+                                "kind": "file",
+                                "size_bytes": int(vid_size),
+                                "sha256": vid_sha,
+                            }
+                        ]
+                        if vid_sha
+                        else []
+                    ),
+                    "log_digests": [],
+                    "cloud_egress_bytes": 0,
+                    "timestamp_utc": str(
+                        manifest.get("timestamp_utc")
+                        or dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    ),
+                    "violations": list(manifest.get("violations") or []),
+                    "payload": {
+                        "device_action": args.device_action,
+                        "frames_extracted_count": manifest.get("frames_extracted_count"),
+                        "all_frames_healthy": vid_ok,
+                        "frozen_ui_detected": manifest.get("frozen_ui_detected"),
+                    },
+                }
+                _emit_receipt_stdout(real_stdout, receipt)
+            return 0 if manifest["all_frames_healthy"] else 1
+
+        slot_filter = {s.strip() for s in str(args.slots or "").split(",") if s.strip()}
+
+        detailed_digests, canonical_artifacts = collect_wave18_artifact_digests(
             android_apk=args.android_apk,
             android_test_apk=args.android_test_apk,
             ios_ipa=args.ios_ipa,
             ios_runner_zip=args.ios_runner_zip,
             xcframework=args.xcframework,
         )
-        print(
-            f"[audit] trust_state={summary['trust_state']} "
-            f"devices={summary['devices_passing']}/{summary['devices_total']} "
-            f"frames={summary['total_screenshots_pulled']}",
-            flush=True,
-        )
-        return 0 if summary["trust_state"] == "local_audit_verified" else 1
 
-    if args.inspect_video is not None and not (
-        args.dry_run or args.live or args.execute_all or args.execute_android or args.execute_ios
-    ):
-        manifest = inspect_video_frame_by_frame(
-            args.inspect_video,
-            sample_fps=args.sample_fps,
-            max_frames=args.max_frames,
-            frames_dir=args.output_dir / "video_frames",
-        )
-        (args.output_dir / FRAME_MANIFEST_FILENAME).write_text(
-            json.dumps(manifest, indent=2) + newline,
-            encoding="utf-8",
-        )
-        print(
-            f"[video] frames={manifest['frames_extracted_count']} "
-            f"healthy={manifest['all_frames_healthy']} "
-            f"frozen={manifest['frozen_ui_detected']}",
-            flush=True,
-        )
-        return 0 if manifest["all_frames_healthy"] else 1
-
-    run_all = bool(args.live or args.execute_all)
-    run_android = bool(args.execute_android or run_all)
-    run_ios = bool(args.execute_ios or run_all)
-    slot_filter = {s.strip() for s in str(args.slots or "").split(",") if s.strip()}
-
-    detailed_digests, canonical_artifacts = collect_wave18_artifact_digests(
-        android_apk=args.android_apk,
-        android_test_apk=args.android_test_apk,
-        ios_ipa=args.ios_ipa,
-        ios_runner_zip=args.ios_runner_zip,
-        xcframework=args.xcframework,
-    )
-
-    if args.dry_run or not (run_android or run_ios):
-        selected_dry = [
-            s for s in WAVE18_SLOTS if not slot_filter or s.slot_id in slot_filter
-        ]
-        catalog_dry: Optional[List[wave9.CatalogDevice]] = None
-        catalog_source = "offline_plan"
-        if args.catalog_file is not None:
-            raw_cat = json.loads(args.catalog_file.read_text(encoding="utf-8"))
-            catalog_dry = wave9.parse_devices_catalog(raw_cat)
-            catalog_source = f"offline_file:{args.catalog_file}"
-        elif args.resolve_live_catalog:
-            try:
-                cfg_paths = (args.mcp_config,) if args.mcp_config else tour.DEFAULT_MCP_CONFIG_PATHS
-                user, key = wave12.load_browserstack_credentials(cfg_paths, allow_mcp_fallback=True)
-                catalog_dry, catalog_source = wave9.fetch_devices_live(user, key)
-            except Exception:
-                if not args.allow_unverified:
-                    raise
-                catalog_dry = None
-                catalog_source = "offline_fallback_allow_unverified"
-
-        resolved_dry = resolve_wave18_slots(
-            selected_dry,
-            catalog_dry,
-            allow_unverified=True if catalog_dry is None else bool(args.allow_unverified),
-        )
-        batch_plan = {
-            "android_batches": [
-                [str(s.get("resolved_device")) for s in b]
-                for b in plan_wave18_batches(resolved_dry, "android", batch_size=batch_size)
-            ],
-            "ios_batches": [
-                [str(s.get("resolved_device")) for s in b]
-                for b in plan_wave18_batches(resolved_dry, "ios", batch_size=batch_size)
-            ],
-        }
-        dry_records = [
-            {
-                "slot_id": r["slot_id"],
-                "platform": r["platform"],
-                "role": r["role"],
-                "form_factor": r["form_factor"],
-                "device_group": r["device_group"],
-                "device_key": r["resolved_device"],
-                "session_status": "planned",
-                "zero_egress_verified": False,
-                "all_wave18_assertions_verified": False,
-                "ipad_findings_abc_verified": None,
-                "named_wave18_frames_count": 0,
-                "healthy_frames_count": 0,
-                "screenshot_paths": [],
-            }
-            for r in resolved_dry
-        ]
-        board_meta = render_wave18_master_board(
-            dry_records,
-            args.output_dir / MASTER_BOARD_FILENAME,
-            mode="dry_run",
-        )
-        summary = build_wave18_summary(
-            mode="dry_run",
-            batch_size=batch_size,
-            resolved_slots=resolved_dry,
-            builds=[],
-            records=dry_records,
-            artifact_sha256_digests=detailed_digests,
-            canonical_artifacts=canonical_artifacts,
-            catalog_source=catalog_source,
-            master_board_meta=board_meta,
-            batch_plan=batch_plan,
-        )
-        (args.output_dir / "summary.json").write_text(
-            json.dumps(summary, indent=2) + newline,
-            encoding="utf-8",
-        )
-        (args.output_dir / "report.md").write_text(
-            render_wave18_report_markdown(summary) + newline,
-            encoding="utf-8",
-        )
-        return 0
-
-    cfg_paths = (args.mcp_config,) if args.mcp_config else tour.DEFAULT_MCP_CONFIG_PATHS
-    user, key = wave12.load_browserstack_credentials(cfg_paths, allow_mcp_fallback=True)
-    preflight_queue = check_browserstack_queue_quiescent(user, key, wait_timeout_sec=180.0)
-    print(
-        f"[preflight] BrowserStack queue quiescent={preflight_queue['quiescent']} "
-        f"running_or_queued={preflight_queue['running_or_queued_count']}",
-        flush=True,
-    )
-    if not preflight_queue["quiescent"]:
-        raise RuntimeError(
-            "BrowserStack queue is not empty; refusing to launch concurrent sessions."
-        )
-
-    catalog, catalog_source = wave9.fetch_devices_live(user, key)
-    excluded_norm = {
-        wave9.normalize_device_key(x)
-        for x in str(args.exclude_devices or "").split(",")
-        if x.strip()
-    }
-    if excluded_norm:
-        catalog = [
-            d
-            for d in catalog
-            if wave9.normalize_device_key(d.device_key) not in excluded_norm
-        ]
-
-    existing_records: Dict[str, Dict[str, Any]] = {}
-    existing_builds: List[Dict[str, Any]] = []
-    existing_resolutions: Dict[str, Dict[str, Any]] = {}
-    sum_fp = args.output_dir / "summary.json"
-    if args.preserve_passing and sum_fp.is_file():
-        try:
-            prev = json.loads(sum_fp.read_text(encoding="utf-8"))
-            for res_row in prev.get("device_resolution") or []:
-                if isinstance(res_row, dict) and res_row.get("slot_id"):
-                    existing_resolutions[str(res_row["slot_id"])] = res_row
-            for rec in prev.get("devices") or []:
-                is_ipad = (
-                    str(rec.get("platform") or "").lower() == "ios"
-                    and str(rec.get("form_factor") or "").lower() == "tablet"
-                )
-                ipad_ok = (not is_ipad) or (rec.get("ipad_findings_abc_verified") is True)
-                if (
-                    isinstance(rec, dict)
-                    and rec.get("slot_id")
-                    and rec.get("session_status") == "passed"
-                    and rec.get("zero_egress_verified") is True
-                    and rec.get("all_wave18_assertions_verified") is True
-                    and ipad_ok
-                    and int(rec.get("named_wave18_frames_count") or 0)
-                    == len(EXPECTED_WAVE18_MILESTONES)
-                ):
-                    existing_records[str(rec["slot_id"])] = rec
-            preserved_build_ids = {
-                str(r.get("build_id")) for r in existing_records.values() if r.get("build_id")
-            }
-            existing_builds = [
-                b
-                for b in (prev.get("builds") or [])
-                if isinstance(b, dict) and str(b.get("build_id")) in preserved_build_ids
+        if args.dry_run or not (run_android or run_ios):
+            selected_dry = [
+                s for s in WAVE18_SLOTS if not slot_filter or s.slot_id in slot_filter
             ]
-        except (OSError, ValueError):
-            pass
-
-    selected = [
-        s
-        for s in WAVE18_SLOTS
-        if ((s.platform == "android" and run_android) or (s.platform == "ios" and run_ios))
-        and (not slot_filter or s.slot_id in slot_filter)
-        and s.slot_id not in existing_records
-    ]
-    resolved = (
-        resolve_wave18_slots(selected, catalog, allow_unverified=False) if selected else []
-    )
-
-    new_builds: List[Dict[str, Any]] = []
-    new_records: List[Dict[str, Any]] = []
-    video_manifests: List[Dict[str, Any]] = []
-    for _, prec in existing_records.items():
-        plat_p = str(prec.get("platform") or "").lower()
-        dkey_p = str(prec.get("device_key") or "")
-        if plat_p and dkey_p:
-            vm_fp = args.output_dir / f"{plat_p}_{wave9.slugify(dkey_p)}" / FRAME_MANIFEST_FILENAME
-            if vm_fp.is_file():
+            catalog_dry: Optional[List[wave9.CatalogDevice]] = None
+            catalog_source = "offline_plan"
+            if args.catalog_file is not None:
+                raw_cat = json.loads(args.catalog_file.read_text(encoding="utf-8"))
+                catalog_dry = wave9.parse_devices_catalog(raw_cat)
+                catalog_source = f"offline_file:{args.catalog_file}"
+            elif args.resolve_live_catalog:
                 try:
-                    vm_data = json.loads(vm_fp.read_text(encoding="utf-8"))
-                    if isinstance(vm_data, dict):
-                        video_manifests.append(vm_data)
-                except (OSError, ValueError):
-                    pass
+                    cfg_paths = (args.mcp_config,) if args.mcp_config else tour.DEFAULT_MCP_CONFIG_PATHS
+                    user, key = wave12.load_browserstack_credentials(cfg_paths, allow_mcp_fallback=True)
+                    catalog_dry, catalog_source = wave9.fetch_devices_live(user, key)
+                except Exception:
+                    if not args.allow_unverified:
+                        raise
+                    catalog_dry = None
+                    catalog_source = "offline_fallback_allow_unverified"
 
-    if run_android and any(s.get("platform") == "android" for s in resolved):
-        b_a, r_a, vm_a = _execute_platform(
-            platform="android",
-            app_artifact=args.android_apk,
-            test_artifact=args.android_test_apk,
-            resolved_slots=resolved,
-            output_dir=args.output_dir,
-            user=user,
-            key=key,
-            batch_size=batch_size,
-            omit_network_profile=bool(args.no_network_profile),
-            sample_fps=args.sample_fps,
-            max_frames=args.max_frames,
+            resolved_dry = resolve_wave18_slots(
+                selected_dry,
+                catalog_dry,
+                allow_unverified=True if catalog_dry is None else bool(args.allow_unverified),
+            )
+            batch_plan = {
+                "android_batches": [
+                    [str(s.get("resolved_device")) for s in b]
+                    for b in plan_wave18_batches(resolved_dry, "android", batch_size=batch_size)
+                ],
+                "ios_batches": [
+                    [str(s.get("resolved_device")) for s in b]
+                    for b in plan_wave18_batches(resolved_dry, "ios", batch_size=batch_size)
+                ],
+            }
+            dry_records = [
+                {
+                    "slot_id": r["slot_id"],
+                    "platform": r["platform"],
+                    "role": r["role"],
+                    "form_factor": r["form_factor"],
+                    "device_group": r["device_group"],
+                    "device_key": r["resolved_device"],
+                    "session_status": "planned",
+                    "zero_egress_verified": False,
+                    "all_wave18_assertions_verified": False,
+                    "ipad_findings_abc_verified": None,
+                    "named_wave18_frames_count": 0,
+                    "healthy_frames_count": 0,
+                    "screenshot_paths": [],
+                }
+                for r in resolved_dry
+            ]
+            board_meta = render_wave18_master_board(
+                dry_records,
+                args.output_dir / MASTER_BOARD_FILENAME,
+                mode="dry_run",
+            )
+            summary = sanitize_wave18_obj(
+                build_wave18_summary(
+                    mode="dry_run",
+                    batch_size=batch_size,
+                    resolved_slots=resolved_dry,
+                    builds=[],
+                    records=dry_records,
+                    artifact_sha256_digests=detailed_digests,
+                    canonical_artifacts=canonical_artifacts,
+                    catalog_source=catalog_source,
+                    master_board_meta=board_meta,
+                    batch_plan=batch_plan,
+                )
+            )
+            (args.output_dir / "summary.json").write_text(
+                sanitize_wave18_text(json.dumps(summary, indent=2)) + newline,
+                encoding="utf-8",
+            )
+            (args.output_dir / "report.md").write_text(
+                sanitize_wave18_text(render_wave18_report_markdown(summary)) + newline,
+                encoding="utf-8",
+            )
+            if emit_json:
+                receipt = build_device_tool_receipt(
+                    summary,
+                    device_action=args.device_action,
+                    output_dir=args.output_dir,
+                )
+                _emit_receipt_stdout(real_stdout, receipt)
+            return 0
+
+        cfg_paths = (args.mcp_config,) if args.mcp_config else tour.DEFAULT_MCP_CONFIG_PATHS
+        user, key = wave12.load_browserstack_credentials(cfg_paths, allow_mcp_fallback=True)
+        active_creds[0] = user
+        active_creds[1] = key
+        preflight_queue = check_browserstack_queue_quiescent(user, key, wait_timeout_sec=180.0)
+        _emit_progress(
+            f"[preflight] BrowserStack queue quiescent={preflight_queue['quiescent']} "
+            f"running_or_queued={preflight_queue['running_or_queued_count']}",
+            use_stderr=emit_json,
         )
-        new_builds.extend(b_a)
-        new_records.extend(r_a)
-        video_manifests.extend(vm_a)
+        if not preflight_queue["quiescent"]:
+            raise RuntimeError(
+                "BrowserStack queue is not empty; refusing to launch concurrent sessions."
+            )
 
-    if run_ios and any(s.get("platform") == "ios" for s in resolved):
-        b_i, r_i, vm_i = _execute_platform(
-            platform="ios",
-            app_artifact=args.ios_ipa,
-            test_artifact=args.ios_runner_zip,
-            resolved_slots=resolved,
-            output_dir=args.output_dir,
-            user=user,
-            key=key,
-            batch_size=batch_size,
-            omit_network_profile=bool(args.no_network_profile),
-            sample_fps=args.sample_fps,
-            max_frames=args.max_frames,
-        )
-        new_builds.extend(b_i)
-        new_records.extend(r_i)
-        video_manifests.extend(vm_i)
-
-    merged_by_slot = dict(existing_records)
-    for rec in new_records:
-        merged_by_slot[str(rec["slot_id"])] = rec
-    ordered_recs = [
-        merged_by_slot[s.slot_id] for s in WAVE18_SLOTS if s.slot_id in merged_by_slot
-    ]
-
-    merged_res_by_slot = dict(existing_resolutions)
-    for res_row in resolved:
-        merged_res_by_slot[str(res_row["slot_id"])] = dict(res_row)
-    ordered_res = [
-        merged_res_by_slot[s.slot_id]
-        for s in WAVE18_SLOTS
-        if s.slot_id in merged_res_by_slot
-    ]
-
-    if video_manifests:
-        top_vm = {
-            "schema_version": SCHEMA_VERSION,
-            "timestamp_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "videos_count": len(video_manifests),
-            "all_frames_healthy": all(vm.get("all_frames_healthy") for vm in video_manifests),
-            "frozen_ui_detected": any(vm.get("frozen_ui_detected") for vm in video_manifests),
-            "videos": video_manifests,
+        catalog, catalog_source = wave9.fetch_devices_live(user, key)
+        excluded_norm = {
+            wave9.normalize_device_key(x)
+            for x in str(args.exclude_devices or "").split(",")
+            if x.strip()
         }
-        (args.output_dir / FRAME_MANIFEST_FILENAME).write_text(
-            wave12.sanitize_text(json.dumps(top_vm, indent=2), user, key) + newline,
+        if excluded_norm:
+            catalog = [
+                d
+                for d in catalog
+                if wave9.normalize_device_key(d.device_key) not in excluded_norm
+            ]
+
+        existing_records: Dict[str, Dict[str, Any]] = {}
+        existing_builds: List[Dict[str, Any]] = []
+        existing_resolutions: Dict[str, Dict[str, Any]] = {}
+        sum_fp = args.output_dir / "summary.json"
+        if args.preserve_passing and sum_fp.is_file():
+            try:
+                prev = json.loads(sum_fp.read_text(encoding="utf-8"))
+                for res_row in prev.get("device_resolution") or []:
+                    if isinstance(res_row, dict) and res_row.get("slot_id"):
+                        existing_resolutions[str(res_row["slot_id"])] = res_row
+                for rec in prev.get("devices") or []:
+                    is_ipad = (
+                        str(rec.get("platform") or "").lower() == "ios"
+                        and str(rec.get("form_factor") or "").lower() == "tablet"
+                    )
+                    ipad_ok = (not is_ipad) or (rec.get("ipad_findings_abc_verified") is True)
+                    if (
+                        isinstance(rec, dict)
+                        and rec.get("slot_id")
+                        and rec.get("session_status") == "passed"
+                        and rec.get("zero_egress_verified") is True
+                        and rec.get("all_wave18_assertions_verified") is True
+                        and ipad_ok
+                        and int(rec.get("named_wave18_frames_count") or 0)
+                        == len(EXPECTED_WAVE18_MILESTONES)
+                    ):
+                        existing_records[str(rec["slot_id"])] = rec
+                preserved_build_ids = {
+                    str(r.get("build_id")) for r in existing_records.values() if r.get("build_id")
+                }
+                existing_builds = [
+                    b
+                    for b in (prev.get("builds") or [])
+                    if isinstance(b, dict) and str(b.get("build_id")) in preserved_build_ids
+                ]
+            except (OSError, ValueError):
+                pass
+
+        selected = [
+            s
+            for s in WAVE18_SLOTS
+            if ((s.platform == "android" and run_android) or (s.platform == "ios" and run_ios))
+            and (not slot_filter or s.slot_id in slot_filter)
+            and s.slot_id not in existing_records
+        ]
+        resolved = (
+            resolve_wave18_slots(selected, catalog, allow_unverified=False) if selected else []
+        )
+
+        new_builds: List[Dict[str, Any]] = []
+        new_records: List[Dict[str, Any]] = []
+        video_manifests: List[Dict[str, Any]] = []
+        for _, prec in existing_records.items():
+            plat_p = str(prec.get("platform") or "").lower()
+            dkey_p = str(prec.get("device_key") or "")
+            if plat_p and dkey_p:
+                vm_fp = args.output_dir / f"{plat_p}_{wave9.slugify(dkey_p)}" / FRAME_MANIFEST_FILENAME
+                if vm_fp.is_file():
+                    try:
+                        vm_data = json.loads(vm_fp.read_text(encoding="utf-8"))
+                        if isinstance(vm_data, dict):
+                            video_manifests.append(vm_data)
+                    except (OSError, ValueError):
+                        pass
+
+        if run_android and any(s.get("platform") == "android" for s in resolved):
+            b_a, r_a, vm_a = _execute_platform(
+                platform="android",
+                app_artifact=args.android_apk,
+                test_artifact=args.android_test_apk,
+                resolved_slots=resolved,
+                output_dir=args.output_dir,
+                user=user,
+                key=key,
+                batch_size=batch_size,
+                omit_network_profile=bool(args.no_network_profile),
+                sample_fps=args.sample_fps,
+                max_frames=args.max_frames,
+            )
+            new_builds.extend(b_a)
+            new_records.extend(r_a)
+            video_manifests.extend(vm_a)
+
+        if run_ios and any(s.get("platform") == "ios" for s in resolved):
+            b_i, r_i, vm_i = _execute_platform(
+                platform="ios",
+                app_artifact=args.ios_ipa,
+                test_artifact=args.ios_runner_zip,
+                resolved_slots=resolved,
+                output_dir=args.output_dir,
+                user=user,
+                key=key,
+                batch_size=batch_size,
+                omit_network_profile=bool(args.no_network_profile),
+                sample_fps=args.sample_fps,
+                max_frames=args.max_frames,
+            )
+            new_builds.extend(b_i)
+            new_records.extend(r_i)
+            video_manifests.extend(vm_i)
+
+        merged_by_slot = dict(existing_records)
+        for rec in new_records:
+            merged_by_slot[str(rec["slot_id"])] = rec
+        ordered_recs = [
+            merged_by_slot[s.slot_id] for s in WAVE18_SLOTS if s.slot_id in merged_by_slot
+        ]
+
+        merged_res_by_slot = dict(existing_resolutions)
+        for res_row in resolved:
+            merged_res_by_slot[str(res_row["slot_id"])] = dict(res_row)
+        ordered_res = [
+            merged_res_by_slot[s.slot_id]
+            for s in WAVE18_SLOTS
+            if s.slot_id in merged_res_by_slot
+        ]
+
+        if video_manifests:
+            top_vm = {
+                "schema_version": SCHEMA_VERSION,
+                "timestamp_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "videos_count": len(video_manifests),
+                "all_frames_healthy": all(vm.get("all_frames_healthy") for vm in video_manifests),
+                "frozen_ui_detected": any(vm.get("frozen_ui_detected") for vm in video_manifests),
+                "videos": video_manifests,
+            }
+            (args.output_dir / FRAME_MANIFEST_FILENAME).write_text(
+                sanitize_wave18_text(json.dumps(top_vm, indent=2), user, key) + newline,
+                encoding="utf-8",
+            )
+
+        detailed_digests, canonical_artifacts = collect_wave18_artifact_digests(
+            android_apk=args.android_apk,
+            android_test_apk=args.android_test_apk,
+            ios_ipa=args.ios_ipa,
+            ios_runner_zip=args.ios_runner_zip,
+            xcframework=args.xcframework,
+        )
+        board_meta = render_wave18_master_board(
+            ordered_recs,
+            args.output_dir / MASTER_BOARD_FILENAME,
+            mode="live",
+        )
+        summary = sanitize_wave18_obj(
+            build_wave18_summary(
+                mode="live",
+                batch_size=batch_size,
+                resolved_slots=ordered_res,
+                builds=existing_builds + new_builds,
+                records=ordered_recs,
+                artifact_sha256_digests=detailed_digests,
+                canonical_artifacts=canonical_artifacts,
+                catalog_source=catalog_source,
+                master_board_meta=board_meta,
+                preflight_queue_check=preflight_queue,
+            ),
+            user=user,
+            key=key,
+        )
+        sanitized_summary = sanitize_wave18_text(json.dumps(summary, indent=2), user, key)
+        (args.output_dir / "summary.json").write_text(
+            sanitized_summary + newline,
+            encoding="utf-8",
+        )
+        sanitized_report = sanitize_wave18_text(render_wave18_report_markdown(summary), user, key)
+        (args.output_dir / "report.md").write_text(
+            sanitized_report + newline,
             encoding="utf-8",
         )
 
-    detailed_digests, canonical_artifacts = collect_wave18_artifact_digests(
-        android_apk=args.android_apk,
-        android_test_apk=args.android_test_apk,
-        ios_ipa=args.ios_ipa,
-        ios_runner_zip=args.ios_runner_zip,
-        xcframework=args.xcframework,
-    )
-    board_meta = render_wave18_master_board(
-        ordered_recs,
-        args.output_dir / MASTER_BOARD_FILENAME,
-        mode="live",
-    )
-    summary = build_wave18_summary(
-        mode="live",
-        batch_size=batch_size,
-        resolved_slots=ordered_res,
-        builds=existing_builds + new_builds,
-        records=ordered_recs,
-        artifact_sha256_digests=detailed_digests,
-        canonical_artifacts=canonical_artifacts,
-        catalog_source=catalog_source,
-        master_board_meta=board_meta,
-        preflight_queue_check=preflight_queue,
-    )
-    sanitized_summary = wave12.sanitize_text(json.dumps(summary, indent=2), user, key)
-    (args.output_dir / "summary.json").write_text(
-        sanitized_summary + newline,
-        encoding="utf-8",
-    )
-    sanitized_report = wave12.sanitize_text(render_wave18_report_markdown(summary), user, key)
-    (args.output_dir / "report.md").write_text(
-        sanitized_report + newline,
-        encoding="utf-8",
-    )
+        passing = summary["devices_passing"]
+        tot = summary["devices_total"]
+        zero_eg = summary["devices_zero_egress_verified"]
+        frames = summary["total_screenshots_pulled"]
+        trust = summary["trust_state"]
+        _emit_progress(
+            f"[complete] trust_state={trust} {passing}/{tot} PASS | frames={frames}/24 | "
+            f"ipad_abc={summary['ipad_findings_abc_verified']} | 0 B egress {zero_eg}/{tot}",
+            use_stderr=emit_json,
+        )
+        if emit_json:
+            receipt = build_device_tool_receipt(
+                summary,
+                device_action=args.device_action,
+                output_dir=args.output_dir,
+                user=user,
+                key=key,
+            )
+            _emit_receipt_stdout(real_stdout, receipt)
+        return 0 if trust == "live_real_device_verified" else 1
 
-    passing = summary["devices_passing"]
-    tot = summary["devices_total"]
-    zero_eg = summary["devices_zero_egress_verified"]
-    frames = summary["total_screenshots_pulled"]
-    trust = summary["trust_state"]
-    print(
-        f"[complete] trust_state={trust} {passing}/{tot} PASS | frames={frames}/24 | "
-        f"ipad_abc={summary['ipad_findings_abc_verified']} | 0 B egress {zero_eg}/{tot}",
-        flush=True,
-    )
-    return 0 if trust == "live_real_device_verified" else 1
+    if emit_json:
+        try:
+            with contextlib.redirect_stdout(sys.stderr):
+                return _run_inner()
+        except Exception as exc:
+            err_user, err_key = active_creds[0], active_creds[1]
+            if not err_user and not err_key:
+                try:
+                    cfg_paths = (
+                        (args.mcp_config,) if args.mcp_config else tour.DEFAULT_MCP_CONFIG_PATHS
+                    )
+                    err_user, err_key = wave12.load_browserstack_credentials(
+                        cfg_paths, allow_mcp_fallback=True
+                    )
+                except Exception:
+                    err_user, err_key = "", ""
+            err_msg = sanitize_wave18_text(str(exc), user=err_user, key=err_key)
+            err_receipt = {
+                "ok": False,
+                "error": "control_plane_execution_failed",
+                "message": err_msg,
+                "schema_version": RECEIPT_SCHEMA_VERSION,
+                "tool_name": (
+                    f"device_{args.device_action}"
+                    if args.device_action
+                    else "browserstack_wave18_control_plane"
+                ),
+                "run_id": "run_error",
+                "session_id": "error",
+                "device_id": "unknown",
+                "platform": "multi",
+                "verification_plane": "local_fixture_dry_run",
+                "trust_state": "fail_closed",
+                "passed": False,
+                "artifact_hashes": [],
+                "log_digests": [],
+                "cloud_egress_bytes": 0,
+                "timestamp_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "violations": [f"exception:{err_msg}"],
+                "payload": {"device_action": args.device_action},
+            }
+            _emit_receipt_stdout(real_stdout, err_receipt, user=err_user, key=err_key)
+            return 1
+    return _run_inner()
 
 
 if __name__ == "__main__":

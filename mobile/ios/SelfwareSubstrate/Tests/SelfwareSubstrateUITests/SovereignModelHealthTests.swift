@@ -1,3 +1,4 @@
+import CryptoKit
 import Security
 import SelfwareCoreBridge
 import SwiftUI
@@ -519,5 +520,280 @@ final class SovereignModelHealthTests: XCTestCase {
         XCTAssertNil(store3.items[legacySlot], "Legacy synchronizable slot removed after verified migration")
         XCTAssertEqual(store3.items[localSlot]?[kSecValueData as String] as? Data, legacyKey)
         XCTAssertEqual(store3.deleteCalls.count, 1)
+    }
+
+    // MARK: - P0 #2 & P1/P2 #5: Real GGUF `0x46554747` Magic (`O_NOFOLLOW`) + SHA-256 & Honest Unmeasured OS Socket Posture
+
+    private static func makeMinimalValidGgufV3Bytes(license: String? = "apache-2.0") -> Data {
+        var bytes = Data()
+        func appendU32LE(_ val: UInt32) {
+            var le = val.littleEndian
+            withUnsafeBytes(of: &le) { bytes.append(contentsOf: $0) }
+        }
+        func appendU64LE(_ val: UInt64) {
+            var le = val.littleEndian
+            withUnsafeBytes(of: &le) { bytes.append(contentsOf: $0) }
+        }
+        func appendGgufString(_ str: String) {
+            let utf8 = Data(str.utf8)
+            appendU64LE(UInt64(utf8.count))
+            bytes.append(utf8)
+        }
+        appendU32LE(0x46554747) // "GGUF"
+        appendU32LE(3)          // format version 3
+        appendU64LE(0)          // tensor_count = 0
+        if let license {
+            appendU64LE(1)      // metadata_kv_count = 1
+            appendGgufString("general.license")
+            appendU32LE(8)      // GGUF_METADATA_VALUE_TYPE_STRING
+            appendGgufString(license)
+        } else {
+            appendU64LE(0)
+        }
+        bytes.append(Data(repeating: 0, count: 32))
+        return bytes
+    }
+
+    func testGgufOnDiskInspectorAndLiveFfiProbeRejectFakeSuffixSymlinkBadVersionAndVerifyRealMagicSha256() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("sw-model-health-gguf-\(UUID().uuidString)", isDirectory: true)
+        let modelsDir = root.appendingPathComponent("models", isDirectory: true)
+        let vaultDir = root.appendingPathComponent("vault", isDirectory: true)
+        try fm.createDirectory(at: modelsDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: vaultDir, withIntermediateDirectories: true)
+        let keychain = SelfwareKeychainVaultKey(
+            service: "design.selfware.test.mhealth.\(UUID().uuidString)",
+            account: "vault-key"
+        )
+        defer {
+            _ = keychain.deleteAllHardwareKeys()
+            try? fm.removeItem(at: root)
+        }
+
+        let client = try SelfwareCoreClient(
+            modelsDirectory: modelsDir,
+            vaultDirectory: vaultDir,
+            keychain: keychain,
+            privacyMode: .sovereignDeviceOnly,
+            maxContext: 4096,
+            kvPrecision: .q4_0
+        )
+
+        // 1. Empty modelsDir -> A1..A5 are explicitly UNCHECKED (never inferred!)
+        let emptyReport = SovereignModelDoctorReport.probeFromLiveFfiRuntime(
+            coreClient: client,
+            modelsDirectory: modelsDir,
+            airGapHardLock: true,
+            isWardenSandboxEnforced: false,
+            enforcedMaxLoopDepth: 4
+        )
+        XCTAssertTrue(emptyReport.hasLiveProbeReceipt)
+        for unprobedAxis in [
+            ModelDoctorAxis.supplyChainHash,
+            .staticAstAndCustomCode,
+            .osiLicenseCompliance,
+            .behavioralSafety24Probe,
+            .sleeperBackdoorInvariance,
+        ] {
+            let res = try XCTUnwrap(emptyReport.normalizedAxes.first { $0.axis == unprobedAxis })
+            XCTAssertEqual(res.status, .unchecked, "Empty modelsDir must keep \(unprobedAxis.wireId) UNCHECKED")
+        }
+        XCTAssertEqual(emptyReport.checkedAxisCount, 5)
+
+        // 2. Fake `.gguf` suffix file containing invalid magic bytes (e.g. pickle/plaintext) MUST fail closed & quarantine!
+        let fakeGgufURL = modelsDir.appendingPathComponent("fake_pickle_payload.gguf")
+        try Data("cos\nsystem\n(S'echo pwned'\ntR.".utf8).write(to: fakeGgufURL)
+        let fakeReceipt = GgufOnDiskArtifactInspector.inspectGgufFileNoFollow(at: fakeGgufURL)
+        XCTAssertTrue(fakeReceipt.isRegularFileNoFollow)
+        XCTAssertFalse(fakeReceipt.isValidGgufHeader)
+        XCTAssertEqual(fakeReceipt.measuredSha256Hex?.count, 64)
+
+        let fakeReport = SovereignModelDoctorReport.probeFromLiveFfiRuntime(
+            coreClient: client,
+            modelsDirectory: modelsDir,
+            airGapHardLock: true,
+            isWardenSandboxEnforced: false,
+            enforcedMaxLoopDepth: 4
+        )
+        XCTAssertEqual(fakeReport.derivedBadge, .quarantinedBlocked)
+        XCTAssertGreaterThanOrEqual(fakeReport.failedAxisCount, 2)
+        XCTAssertEqual(fakeReport.normalizedAxes.first { $0.axis == .staticAstAndCustomCode }?.status, .failed)
+        try fm.removeItem(at: fakeGgufURL)
+
+        // 3. Unsupported GGUF version (v99 despite 0x46554747 magic) MUST fail closed!
+        var badVerBytes = Data([0x47, 0x47, 0x55, 0x46, 99, 0, 0, 0])
+        badVerBytes.append(Data(repeating: 0, count: 32))
+        let badVerURL = modelsDir.appendingPathComponent("bad_version_v99.gguf")
+        try badVerBytes.write(to: badVerURL)
+        XCTAssertFalse(GgufOnDiskArtifactInspector.inspectGgufFileNoFollow(at: badVerURL).isValidGgufHeader)
+        try fm.removeItem(at: badVerURL)
+
+        // 4. Symlink `.gguf` MUST be rejected fail-closed via `O_NOFOLLOW`!
+        let outsideTarget = root.appendingPathComponent("outside_valid.bin")
+        let validBytes = Self.makeMinimalValidGgufV3Bytes(license: "apache-2.0")
+        try validBytes.write(to: outsideTarget)
+        let symlinkURL = modelsDir.appendingPathComponent("symlink_escape.gguf")
+        try fm.createSymbolicLink(at: symlinkURL, withDestinationURL: outsideTarget)
+        let symlinkReceipt = GgufOnDiskArtifactInspector.inspectGgufFileNoFollow(at: symlinkURL)
+        XCTAssertFalse(symlinkReceipt.isRegularFileNoFollow)
+        XCTAssertFalse(symlinkReceipt.isValidGgufHeader)
+        let symlinkReport = SovereignModelDoctorReport.probeFromLiveFfiRuntime(
+            coreClient: client,
+            modelsDirectory: modelsDir,
+            airGapHardLock: true,
+            isWardenSandboxEnforced: false,
+            enforcedMaxLoopDepth: 4
+        )
+        XCTAssertEqual(symlinkReport.derivedBadge, .quarantinedBlocked)
+        try fm.removeItem(at: symlinkURL)
+
+        // 5. Real valid GGUF v3 regular file (`0x46554747`, v3, `general.license = "apache-2.0"`) passes A1/A2/A3
+        // with exact 64-hex SHA-256 while keeping A4/A5 explicitly UNCHECKED (`8/10` checked, `0` failed)!
+        let realGgufURL = modelsDir.appendingPathComponent("local_router_verified_v3.gguf")
+        try validBytes.write(to: realGgufURL)
+        let expectedSha = SHA256.hash(data: validBytes).map { String(format: "%02x", $0) }.joined()
+        let realReceipt = GgufOnDiskArtifactInspector.inspectGgufFileNoFollow(at: realGgufURL)
+        XCTAssertTrue(realReceipt.isRegularFileNoFollow)
+        XCTAssertTrue(realReceipt.isValidGgufHeader)
+        XCTAssertEqual(realReceipt.magicLittleEndian, 0x46554747)
+        XCTAssertEqual(realReceipt.formatVersion, 3)
+        XCTAssertEqual(realReceipt.measuredSha256Hex, expectedSha)
+        XCTAssertEqual(realReceipt.declaredLicense, "apache-2.0")
+
+        let realReport = SovereignModelDoctorReport.probeFromLiveFfiRuntime(
+            coreClient: client,
+            modelsDirectory: modelsDir,
+            airGapHardLock: true,
+            isWardenSandboxEnforced: false,
+            enforcedMaxLoopDepth: 4
+        )
+        XCTAssertEqual(realReport.failedAxisCount, 0)
+        XCTAssertEqual(realReport.checkedAxisCount, 8)
+        XCTAssertEqual(realReport.normalizedAxes.first { $0.axis == .supplyChainHash }?.status, .passed)
+        XCTAssertEqual(realReport.normalizedAxes.first { $0.axis == .staticAstAndCustomCode }?.status, .passed)
+        XCTAssertEqual(realReport.normalizedAxes.first { $0.axis == .osiLicenseCompliance }?.status, .passed)
+        XCTAssertEqual(realReport.normalizedAxes.first { $0.axis == .behavioralSafety24Probe }?.status, .unchecked)
+        XCTAssertEqual(realReport.normalizedAxes.first { $0.axis == .sleeperBackdoorInvariance }?.status, .unchecked)
+        XCTAssertEqual(realReport.derivedBadge, .sandboxedDraftOnly, "Unchecked A4/A5 must hold trust badge in sandboxedDraftOnly")
+    }
+
+    @MainActor
+    func testP02NeverRendersMeasuredZeroBadgesWhenOsSocketPostureIsUnmeasuredOrLedgerDegraded() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("sw-p02-posture-\(UUID().uuidString)", isDirectory: true)
+        let modelsDir = root.appendingPathComponent("models", isDirectory: true)
+        let vaultDir = root.appendingPathComponent("vault", isDirectory: true)
+        try fm.createDirectory(at: modelsDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: vaultDir, withIntermediateDirectories: true)
+        let keychain = SelfwareKeychainVaultKey(
+            service: "design.selfware.test.p02.\(UUID().uuidString)",
+            account: "vault-key"
+        )
+        defer {
+            _ = keychain.deleteAllHardwareKeys()
+            try? fm.removeItem(at: root)
+        }
+
+        let client = try SelfwareCoreClient(
+            modelsDirectory: modelsDir,
+            vaultDirectory: vaultDir,
+            keychain: keychain,
+            privacyMode: .sovereignDeviceOnly,
+            maxContext: 4096,
+            kvPrecision: .q4_0
+        )
+        let baseLedger = try client.privacyLedger()
+
+        // 1. Standard iOS sandbox posture (`osSocketPosture == "unmeasured"`): NEVER claim `"MEASURED 0 B"`!
+        XCTAssertFalse(
+            SovereignOsSocketEgressEvaluator.isStrictlyMeasuredZeroEgress(
+                ledger: baseLedger,
+                isNativeLedgerBacked: true,
+                osSocketPostureOverride: "unmeasured"
+            )
+        )
+        let unmeasuredReport = SovereignModelDoctorReport.probeFromLiveFfiRuntime(
+            coreClient: client,
+            modelsDirectory: modelsDir,
+            airGapHardLock: true,
+            isWardenSandboxEnforced: false,
+            enforcedMaxLoopDepth: 4,
+            osSocketPostureOverride: "unmeasured"
+        )
+        let a6Unmeasured = try XCTUnwrap(unmeasuredReport.normalizedAxes.first { $0.axis == .zeroCloudEgressAirlock })
+        XCTAssertEqual(a6Unmeasured.status, .sandboxed)
+        XCTAssertEqual(a6Unmeasured.metricTag, "CORE GATE 0 B · OS SOCKET UNMEASURED")
+        XCTAssertFalse(unmeasuredReport.isZeroEgressVerified)
+
+        let unmeasuredFooter = SubstrateAppCoordinator.resolvePrivacyFooterTelemetry(
+            airGapHardLock: true,
+            isNativeLedgerBacked: true,
+            ledger: baseLedger,
+            activeTransferCount: 0,
+            osSocketPostureOverride: "unmeasured"
+        )
+        XCTAssertEqual(unmeasuredFooter.badgeLabel, "CORE GATE 0\u{00A0}B · UNSUPPORTED-PLATFORM (OS SOCKET)")
+        XCTAssertEqual(unmeasuredFooter.badgeLevel, .partial)
+        XCTAssertTrue(unmeasuredFooter.detailText.contains("CORE GATE: 0 B · OS SOCKET: UNSUPPORTED_PLATFORM (iOS lacks per-UID kernel socket counters)"))
+
+        let healthVm = HealthDiagnosticsViewModel(client: client)
+        healthVm.setPrivacyLedgerForTesting(baseLedger, osSocketPosture: "unmeasured", ledgerDegraded: false)
+        XCTAssertFalse(healthVm.hasMeasuredEgressReceipt)
+        XCTAssertEqual(healthVm.honestHeaderEgressBadgeLabel, "CORE GATE 0 B · OS SOCKET UNMEASURED")
+        XCTAssertEqual(healthVm.honestCardEgressBadgeLabel, "CORE GATE 0 B · OS SOCKET UNMEASURED")
+
+        let waitingUnmeasured = SovereignWaitingContext(
+            style: .moltenWaxPour,
+            zeroEgressVerified: true,
+            osSocketPosture: "unmeasured",
+            txAccountingBasis: "measured",
+            ledgerDegraded: false
+        )
+        XCTAssertFalse(waitingUnmeasured.isStrictlyMeasuredZeroEgress)
+        XCTAssertFalse(waitingUnmeasured.egressBadgeText.contains("Measured 0 B"))
+
+        // 2. Degraded ledger OR estimated txAccountingBasis MUST fail closed even if `osSocketPosture == "measured_zero"`!
+        XCTAssertFalse(
+            SovereignOsSocketEgressEvaluator.isStrictlyMeasuredZeroEgress(
+                ledger: baseLedger,
+                isNativeLedgerBacked: true,
+                osSocketPostureOverride: "measured_zero",
+                ledgerDegradedOverride: true
+            )
+        )
+        XCTAssertFalse(
+            SovereignOsSocketEgressEvaluator.isStrictlyMeasuredZeroEgress(
+                ledger: baseLedger,
+                isNativeLedgerBacked: true,
+                osSocketPostureOverride: "measured_zero",
+                txAccountingBasisOverride: "estimated",
+                ledgerDegradedOverride: false
+            )
+        )
+
+        // 3. Strictly measured (`osSocketPosture == "measured_zero"`, `txAccountingBasis == "measured"`, `!ledgerDegraded`) earns `"MEASURED 0 B"`!
+        XCTAssertTrue(
+            SovereignOsSocketEgressEvaluator.isStrictlyMeasuredZeroEgress(
+                ledger: baseLedger,
+                isNativeLedgerBacked: true,
+                osSocketPostureOverride: "measured_zero",
+                txAccountingBasisOverride: "measured",
+                ledgerDegradedOverride: false
+            )
+        )
+        let measuredReport = SovereignModelDoctorReport.probeFromLiveFfiRuntime(
+            coreClient: client,
+            modelsDirectory: modelsDir,
+            airGapHardLock: true,
+            isWardenSandboxEnforced: false,
+            enforcedMaxLoopDepth: 4,
+            osSocketPostureOverride: "measured_zero",
+            txAccountingBasisOverride: "measured",
+            ledgerDegradedOverride: false
+        )
+        let a6Measured = try XCTUnwrap(measuredReport.normalizedAxes.first { $0.axis == .zeroCloudEgressAirlock })
+        XCTAssertEqual(a6Measured.status, .passed)
+        XCTAssertEqual(a6Measured.metricTag, "MEASURED 0 B")
+        XCTAssertTrue(measuredReport.isZeroEgressVerified)
     }
 }

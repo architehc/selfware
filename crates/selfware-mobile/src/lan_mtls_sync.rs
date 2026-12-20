@@ -829,7 +829,8 @@ const fn is_ipv6_link_local(v6: Ipv6Addr) -> bool {
     (v6.segments()[0] & 0xffc0) == 0xfe80
 }
 
-/// Detects whitespace, ASCII controls, zero-width characters, or Unicode BiDi override scalars.
+/// Detects whitespace, ASCII controls, zero-width characters, CGJ, invisible fillers,
+/// variation selectors, or Unicode BiDi override scalars.
 fn contains_forbidden_control_or_bidi(s: &str) -> bool {
     s.chars().any(|ch| {
         let cp = ch as u32;
@@ -838,12 +839,20 @@ fn contains_forbidden_control_or_bidi(s: &str) -> bool {
             || matches!(
                 cp,
                 0x00AD
+                    | 0x034F
+                    | 0x061C
+                    | 0x115F..=0x1160
+                    | 0x17B4..=0x17B5
+                    | 0x180E
                     | 0x200B..=0x200F
                     | 0x202A..=0x202E
-                    | 0x2066..=0x2069
+                    | 0x2060..=0x206F
+                    | 0x3164
                     | 0xFE00..=0xFE0F
                     | 0xFEFF
+                    | 0xFFA0
                     | 0xE0000..=0xE007F
+                    | 0xE0100..=0xE01EF
             )
     })
 }
@@ -1984,6 +1993,26 @@ mod tests {
             imds_http,
             LanSyncError::CloudMetadataImdsBlocked { .. }
         ));
+
+        // CGJ, Hangul fillers, and variation selectors are rejected in host/URI.
+        for smuggled in [
+            "192.168.1.42\u{034F}",
+            "192.168.1.42\u{115F}",
+            "192.168.1.42\u{3164}",
+            "192.168.1.42\u{FFA0}",
+            "192.168.1.42\u{FE00}",
+            "192.168.1.42\u{E0100}",
+        ] {
+            assert!(matches!(
+                validate_private_lan_ip(smuggled),
+                Err(LanSyncError::MalformedEndpoint { .. })
+            ));
+            let uri = format!("mtls://{smuggled}:8443");
+            assert!(matches!(
+                LanPeerEndpoint::parse_uri(&uri, "Mac", true),
+                Err(LanSyncError::MalformedEndpoint { .. })
+            ));
+        }
     }
 
     #[test]

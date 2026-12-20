@@ -410,6 +410,9 @@ private final class SpySubstrateClient: SelfwareSubstrateManaging, @unchecked Se
             airGapLocked: false,
             cloudBytesSent: 0,
             lanBytesSent: lanSent,
+            cloudBytesMeasured: true,
+            lanBytesMeasured: true,
+            securityStatus: .measured,
             egressBlocks: blocks,
             activeModels: []
         )
@@ -431,7 +434,7 @@ private final class SpySubstrateClient: SelfwareSubstrateManaging, @unchecked Se
         if let hw = hardwareEnrollment, !hw.provenance.isAllowedForRemoteApprovalRelease {
             throw SelfwareCoreError.untrustedKeyProvenance(hw.provenance.rawValue)
         }
-        let endpoint = "http://192.168.1.42:7777"
+        let endpoint = "https://192.168.1.42:7777"
         let ts = timestampMs > 0 ? timestampMs : 1_760_000_000_000
         let jsonObj: [String: Any] = [
             "endpoint": endpoint,
@@ -716,7 +719,7 @@ final class DesignSystemAccessibilityTests: XCTestCase {
         )
 
         let qrPinnedUri =
-            "selfware://mesh/pair?v=1&ep=http%3A%2F%2F192.168.1.42%3A7777&pk=\(spy.desktopPubHex)&sec=\(String(repeating: "a5", count: 32))&fp=\(spy.desktopFingerprintHex)"
+            "selfware://mesh/pair?v=1&ep=https%3A%2F%2F192.168.1.42%3A7777&pk=\(spy.desktopPubHex)&sec=\(String(repeating: "a5", count: 32))&fp=\(spy.desktopFingerprintHex)"
 
         // 0. Unpinned QR URI (missing `ep` / `pk`) MUST fail closed before enrollment/network!
         let unpinnedPair = await store.pairDesktopNode(pairingUri: "selfware://mesh/pair?v=1")
@@ -791,7 +794,7 @@ final class DesignSystemAccessibilityTests: XCTestCase {
             XCTFail("Expected valid HTTP 200 + Ed25519 ack to pair cleanly: \(validPair)")
             return
         }
-        XCTAssertEqual(store.pairedEndpoint, "http://192.168.1.42:7777")
+        XCTAssertEqual(store.pairedEndpoint, "https://192.168.1.42:7777")
         XCTAssertTrue(store.isPairedOverLan)
         XCTAssertTrue(store.hasVerifiedQrPinnedSession)
 
@@ -1074,20 +1077,21 @@ final class DesignSystemAccessibilityTests: XCTestCase {
         )
         rebindController.setLanControlAllowed(true)
 
-        XCTAssertThrowsError(try rebindController.resolveAndPinMeshUrl(URL(string: "http://rebind.local:7777/api/mesh/approvals")!)) { err in
+        XCTAssertThrowsError(try rebindController.resolveAndPinMeshUrl(URL(string: "https://rebind.local:7777/api/mesh/approvals")!)) { err in
             XCTAssertEqual(err as? AirGapNetworkError, .disallowedResolvedIp(host: "rebind.local", ip: "8.8.8.8"))
         }
-        XCTAssertThrowsError(try rebindController.resolveAndPinMeshUrl(URL(string: "http://imds.local:7777/api/mesh/approvals")!))
-        XCTAssertThrowsError(try rebindController.resolveAndPinMeshUrl(URL(string: "http://aws-v6.local:7777/api/mesh/approvals")!))
+        XCTAssertThrowsError(try rebindController.resolveAndPinMeshUrl(URL(string: "https://imds.local:7777/api/mesh/approvals")!))
+        XCTAssertThrowsError(try rebindController.resolveAndPinMeshUrl(URL(string: "https://aws-v6.local:7777/api/mesh/approvals")!))
 
-        let pinned = try rebindController.resolveAndPinMeshUrl(URL(string: "http://studio.local:7777/api/mesh/approvals")!)
-        XCTAssertEqual(pinned.pinnedUrl.absoluteString, "http://192.168.1.88:7777/api/mesh/approvals")
+        let pinned = try rebindController.resolveAndPinMeshUrl(URL(string: "https://studio.local:7777/api/mesh/approvals")!)
+        XCTAssertEqual(pinned.pinnedUrl.absoluteString, "https://studio.local:7777/api/mesh/approvals")
         XCTAssertEqual(pinned.hostHeader, "studio.local:7777")
         XCTAssertEqual(pinned.resolvedIp, "192.168.1.88")
 
         // 3. Zero HTTP redirects permitted (302 blocked)
         MockAirGapURLProtocol.install { req in
-            XCTAssertEqual(req.value(forHTTPHeaderField: "Host"), "studio.local:7777")
+            XCTAssertEqual(req.url?.host, "studio.local")
+            XCTAssertEqual(req.url?.port, 7777)
             let resp = HTTPURLResponse(
                 url: req.url!,
                 statusCode: 302,
@@ -1098,7 +1102,7 @@ final class DesignSystemAccessibilityTests: XCTestCase {
         }
         do {
             _ = try await rebindController.performMeshRequest(
-                url: URL(string: "http://studio.local:7777/api/mesh/approvals")!,
+                url: URL(string: "https://studio.local:7777/api/mesh/approvals")!,
                 method: "GET",
                 purpose: "mesh_poll"
             )
@@ -1116,7 +1120,7 @@ final class DesignSystemAccessibilityTests: XCTestCase {
         }
         do {
             _ = try await rebindController.performMeshRequest(
-                url: URL(string: "http://192.168.1.88:7777/api/mesh/approvals")!,
+                url: URL(string: "https://192.168.1.88:7777/api/mesh/approvals")!,
                 method: "GET",
                 purpose: "mesh_poll"
             )
@@ -1136,7 +1140,7 @@ final class DesignSystemAccessibilityTests: XCTestCase {
 
         let meshTask = Task {
             try await rebindController.performMeshRequest(
-                url: URL(string: "http://192.168.1.88:7777/api/mesh/approvals")!,
+                url: URL(string: "https://192.168.1.88:7777/api/mesh/approvals")!,
                 method: "GET",
                 purpose: "mesh_poll"
             )

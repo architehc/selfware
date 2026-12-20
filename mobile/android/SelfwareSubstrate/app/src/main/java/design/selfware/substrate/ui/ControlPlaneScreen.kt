@@ -100,7 +100,7 @@ enum class ExecutionMode(
     val badgeLevel: HonestStatusLevel
 ) {
     ASK_FIRST("Ask-First", "Confirms shell, file writes & path guards", SelfwareColors.StateRunning, HonestStatusLevel.INFO),
-    AUTO_EDIT("Auto-Edit", "Auto-applies file edits; confirms commands", SelfwareColors.StateVerified, HonestStatusLevel.VERIFIED),
+    AUTO_EDIT("Auto-Edit", "Auto-applies file edits; confirms commands", SelfwareColors.StateRunning, HonestStatusLevel.INFO),
     SAFE("Safe", "Read-only inspection & dry-run planning", SelfwareColors.StateApproval, HonestStatusLevel.PARTIAL),
     YOLO("YOLO", "Autonomous loop (remote YOLO still blocked 403)", SelfwareColors.StateGuardrail, HonestStatusLevel.BLOCKED)
 }
@@ -1699,18 +1699,22 @@ fun ControlPlaneScreen(
                             }
                         }
 
+                        val hasPinnedLanSession = isPaired &&
+                            !expectedDesktopPubkeyHex.isNullOrBlank() &&
+                            (onPollLiveApprovals != null || lanSessionKey != null)
                         HonestStatusBadge(
                             label = when {
                                 previewMode -> "PREVIEW SANDBOX"
-                                isPaired && (onPollLiveApprovals != null || lanSessionKey != null) -> "LAN PAIRED · PINNED"
-                                isPaired -> "LAN PAIRED"
-                                airGapHardLock -> "AIR-GAP · LOCKED"
+                                hasPinnedLanSession -> "LAN PAIRED · PINNED"
+                                isPaired -> "LAN CONFIGURED (UNPINNED)"
+                                airGapHardLock -> "AIR-GAP · CONFIGURED"
                                 else -> "UNPAIRED"
                             },
                             level = when {
                                 previewMode -> HonestStatusLevel.PARTIAL
-                                isPaired -> HonestStatusLevel.VERIFIED
-                                else -> HonestStatusLevel.PARTIAL
+                                hasPinnedLanSession -> HonestStatusLevel.VERIFIED
+                                isPaired -> HonestStatusLevel.PARTIAL
+                                else -> HonestStatusLevel.INFO
                             }
                         )
 

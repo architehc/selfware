@@ -26,12 +26,14 @@ private enum MacPreviewPaths {
             return URL(fileURLWithPath: expanded, isDirectory: true)
         }
 
+        #if os(macOS)
         let defaultBootDir = fm.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/selfware/boot", isDirectory: true)
         var isDir: ObjCBool = false
         if fm.fileExists(atPath: defaultBootDir.path, isDirectory: &isDir), isDir.boolValue {
             return defaultBootDir
         }
+        #endif
 
         let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? fm.temporaryDirectory
@@ -95,7 +97,9 @@ struct SelfwareSubstrateMacApp: App {
             SelfwareSubstrateRootView(coordinator: coordinator)
                 .frame(minWidth: 820, minHeight: 620)
         }
+        #if os(macOS)
         .defaultSize(width: 1040, height: 780)
+        #endif
         .commands {
             CommandMenu("Substrate") {
                 Button("New Voice Morph Canvas") {

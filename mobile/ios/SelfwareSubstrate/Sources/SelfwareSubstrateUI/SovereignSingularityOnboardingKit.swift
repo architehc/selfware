@@ -381,39 +381,106 @@ public enum FirstBreathStepOutcome: String, CaseIterable, Codable, Hashable, Sen
     case pending = "pending"
     case completed = "completed"
     case skipped = "skipped"
+    case unsupportedPlatform = "unsupported_platform"
 }
 
 /// Real non-error health/persistence/artifact receipt required before a First-Breath onboarding step
 /// may advance to `.completed` / `"Verified"` (`AGENTS.md` Rules 3 & 4).
+/// Steps gated on OS-level per-UID socket counters (`sealYourBubble`) report `verified == false`
+/// and `platformUnsupported == true` (`statusLabel == "UNSUPPORTED_PLATFORM"`) on iOS where
+/// kernel socket counters do not exist, NEVER fabricating `measured_zero`.
 public struct FirstBreathStepEvidenceReceipt: Equatable, Hashable, Codable, Sendable {
     public let step: FirstBreathOnboardingStep
     public let verified: Bool
     public let receiptId: String
     public let evidenceKind: String
     public let errorDetail: String?
+    public let platformUnsupported: Bool
+    public let statusLabel: String
+
+    public var postureStatus: String { statusLabel }
+    public var isCompleted: Bool { verified && !platformUnsupported }
+
+    enum CodingKeys: String, CodingKey {
+        case step
+        case verified
+        case receiptId
+        case evidenceKind
+        case errorDetail
+        case platformUnsupported
+        case statusLabel
+    }
 
     public init(
         step: FirstBreathOnboardingStep,
         verified: Bool,
         receiptId: String,
         evidenceKind: String,
-        errorDetail: String? = nil
+        errorDetail: String? = nil,
+        platformUnsupported: Bool = false,
+        statusLabel: String? = nil
     ) {
         self.step = step
-        self.verified = verified
+        let effectiveVerified = platformUnsupported ? false : verified
+        self.verified = effectiveVerified
         self.receiptId = receiptId
         self.evidenceKind = evidenceKind
         self.errorDetail = errorDetail
+        self.platformUnsupported = platformUnsupported
+        if let explicit = statusLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
+            self.statusLabel = explicit
+        } else if platformUnsupported {
+            self.statusLabel = "UNSUPPORTED_PLATFORM"
+        } else if effectiveVerified {
+            self.statusLabel = "VERIFIED"
+        } else {
+            self.statusLabel = "UNCHECKED"
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedStep = try c.decode(FirstBreathOnboardingStep.self, forKey: .step)
+        let decodedVerified = try c.decode(Bool.self, forKey: .verified)
+        let decodedReceiptId = try c.decode(String.self, forKey: .receiptId)
+        let decodedEvidenceKind = try c.decode(String.self, forKey: .evidenceKind)
+        let decodedErrorDetail = try c.decodeIfPresent(String.self, forKey: .errorDetail)
+        let decodedUnsupported = (try? c.decodeIfPresent(Bool.self, forKey: .platformUnsupported)) ?? false
+        let decodedStatusLabel = try? c.decodeIfPresent(String.self, forKey: .statusLabel)
+        self.init(
+            step: decodedStep,
+            verified: decodedVerified,
+            receiptId: decodedReceiptId,
+            evidenceKind: decodedEvidenceKind,
+            errorDetail: decodedErrorDetail,
+            platformUnsupported: decodedUnsupported,
+            statusLabel: decodedStatusLabel
+        )
     }
 
     public func isValid(for targetStep: FirstBreathOnboardingStep) -> Bool {
+        if platformUnsupported {
+            return false
+        }
         let cleanId = receiptId.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanKind = evidenceKind.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanErr = (errorDetail ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let lowerId = cleanId.lowercased()
+        let lowerKind = cleanKind.lowercased()
+        if lowerId.contains("unsupported_platform") || lowerKind.contains("unsupported_platform") {
+            return false
+        }
+        if targetStep == .sealYourBubble {
+            if lowerId.contains("unmeasured") || lowerId.contains("degraded")
+                || lowerKind.contains("unmeasured") || lowerKind.contains("degraded")
+            {
+                return false
+            }
+        }
         return step == targetStep
             && verified
             && !cleanId.isEmpty
-            && !cleanId.lowercased().hasPrefix("preset_")
+            && !lowerId.hasPrefix("preset_")
             && !cleanKind.isEmpty
             && cleanErr.isEmpty
     }
@@ -431,13 +498,95 @@ public struct FirstBreathStepEvidenceReceipt: Equatable, Hashable, Codable, Send
     }
 }
 
+/// Structured live verification receipt for `UnlockQuestKind` (`Task 1`, `AGENTS.md` Rules 3 & 4).
+/// Never allows `verified == true` when `platformUnsupported == true`.
+public struct UnlockQuestEvidenceReceipt: Equatable, Hashable, Codable, Sendable {
+    public let kind: UnlockQuestKind
+    public let verified: Bool
+    public let platformUnsupported: Bool
+    public let statusLabel: String
+    public let evidenceKind: String
+    public let detailReceipt: String?
+    public let errorDetail: String?
+
+    public var postureStatus: String { statusLabel }
+    public var isCompleted: Bool { verified && !platformUnsupported }
+
+    public init(
+        kind: UnlockQuestKind,
+        verified: Bool,
+        platformUnsupported: Bool = false,
+        statusLabel: String? = nil,
+        evidenceKind: String,
+        detailReceipt: String? = nil,
+        errorDetail: String? = nil
+    ) {
+        self.kind = kind
+        let effectiveVerified = platformUnsupported ? false : verified
+        self.verified = effectiveVerified
+        self.platformUnsupported = platformUnsupported
+        if let explicit = statusLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
+            self.statusLabel = explicit
+        } else if platformUnsupported {
+            self.statusLabel = "UNSUPPORTED_PLATFORM"
+        } else if effectiveVerified {
+            self.statusLabel = "VERIFIED"
+        } else {
+            self.statusLabel = "UNCHECKED"
+        }
+        self.evidenceKind = evidenceKind
+        self.detailReceipt = detailReceipt
+        self.errorDetail = errorDetail
+    }
+}
+
 public enum FirstBreathEvidenceEvaluator {
+    /// Honest receipt label for `.verifyTenAxisDoctor` (`P1/P2 #5`, `AGENTS.md` Rule 3):
+    /// - Returns `nil` (fail-closed) when `!hasLiveProbeReceipt`, `hasQuarantineRisk`, `failedAxisCount > 0`, or `checkedAxisCount < 8`.
+    /// - Explicitly names `"8/10 Axes Verified (A4/A5 Unchecked — No Model Loaded)"` when A4/A5 remain `.unchecked`.
+    /// - Emits `"10/10 Axes Verified (All 10 Measured Receipts Passing)"` ONLY when all 10 axes have real measured passing receipts.
+    public static func modelDoctorVerificationReceiptSummary(
+        for report: SovereignModelDoctorReport
+    ) -> String? {
+        guard report.hasLiveProbeReceipt,
+              !report.hasQuarantineRisk,
+              report.failedAxisCount == 0,
+              report.checkedAxisCount >= 8
+        else {
+            return nil
+        }
+        let total = ModelDoctorAxis.allCases.count
+        if report.checkedAxisCount == total && report.passedAxisCount == total {
+            return "10/10 Axes Verified (All 10 Measured Receipts Passing)"
+        }
+        let a4Status = report.normalizedAxes.first(where: { $0.axis == .behavioralSafety24Probe })?.status
+        let a5Status = report.normalizedAxes.first(where: { $0.axis == .sleeperBackdoorInvariance })?.status
+        if a4Status == .unchecked && a5Status == .unchecked {
+            return "\(report.checkedAxisCount)/10 Axes Verified (A4/A5 Unchecked — No Model Loaded)"
+        }
+        let uncheckedLabels = report.normalizedAxes
+            .filter { $0.status == .unchecked }
+            .map(\.axis.shortCode)
+            .joined(separator: "/")
+        if !uncheckedLabels.isEmpty {
+            return "\(report.checkedAxisCount)/10 Axes Verified (\(uncheckedLabels) Unchecked)"
+        }
+        return "\(report.checkedAxisCount)/10 Axes Verified (\(report.passedAxisCount)/10 Passing)"
+    }
+
     /// Probes real FFI health/persistence/artifact receipts for a First-Breath onboarding step.
+    /// Onboarding bubble quests (`sealYourBubble`) NEVER pass on unmeasured `"MEASURED 0 B"` claims (`P0 #2`, `Task 1`):
+    /// on real iOS devices (`os_socket_posture == "unmeasured"`), marks `verified: false, platformUnsupported: true`
+    /// (`statusLabel: "UNSUPPORTED_PLATFORM"`, `evidenceKind: "unsupported_platform_os_socket"`).
+    /// Requires explicit runtime `airGapHardLock` boolean (no `airGapHardLock: Bool = true` default!).
     public static func verifyLiveStepEvidence(
         for step: FirstBreathOnboardingStep,
         client: SelfwareCoreClient?,
-        airGapHardLock: Bool = true,
-        isNativeLedgerBacked: Bool = false
+        airGapHardLock: Bool,
+        isNativeLedgerBacked: Bool = false,
+        osSocketPostureOverride: String? = nil,
+        txAccountingBasisOverride: String? = nil,
+        ledgerDegradedOverride: Bool? = nil
     ) -> FirstBreathStepEvidenceReceipt {
         guard let client else {
             return FirstBreathStepEvidenceReceipt(
@@ -452,24 +601,50 @@ public enum FirstBreathEvidenceEvaluator {
         case .sealYourBubble:
             do {
                 let ledger = try client.privacyLedger()
-                guard isNativeLedgerBacked,
-                      ledger.hasVerifiedMeasuredZeroCloudEgress,
-                      ledger.airGapLocked,
-                      airGapHardLock
-                else {
+                let strictlyMeasuredZero = SovereignOsSocketEgressEvaluator.isStrictlyMeasuredZeroEgress(
+                    ledger: ledger,
+                    isNativeLedgerBacked: isNativeLedgerBacked,
+                    osSocketPostureOverride: osSocketPostureOverride,
+                    txAccountingBasisOverride: txAccountingBasisOverride,
+                    ledgerDegradedOverride: ledgerDegradedOverride
+                )
+                if isNativeLedgerBacked && strictlyMeasuredZero && ledger.airGapLocked && airGapHardLock {
+                    return FirstBreathStepEvidenceReceipt(
+                        step: step,
+                        verified: true,
+                        receiptId: "ffi_ledger:os_socket=measured_zero:tx_basis=measured:cloud=0B:lan=\(ledger.lanBytesSent)B",
+                        evidenceKind: "health_ledger_receipt",
+                        platformUnsupported: false,
+                        statusLabel: "VERIFIED"
+                    )
+                }
+                let isPlatformUnsupported = airGapHardLock
+                    && ledger.airGapLocked
+                    && SovereignOsSocketEgressEvaluator.isIosOsSocketMeasurementUnsupported(
+                        ledger: ledger,
+                        isNativeLedgerBacked: isNativeLedgerBacked,
+                        osSocketPostureOverride: osSocketPostureOverride,
+                        ledgerDegradedOverride: ledgerDegradedOverride
+                    )
+                if isPlatformUnsupported {
                     return FirstBreathStepEvidenceReceipt(
                         step: step,
                         verified: false,
                         receiptId: "",
-                        evidenceKind: "health_ledger_receipt",
-                        errorDetail: "Air-Gap measured 0 B native ledger receipt is not active or unmeasured"
+                        evidenceKind: "unsupported_platform_os_socket",
+                        errorDetail: "\(SovereignOsSocketEgressEvaluator.unsupportedPlatformOnboardingBadge) — iOS lacks per-UID kernel socket byte counters; core gate verified 0 B while OS socket remains unmeasured",
+                        platformUnsupported: true,
+                        statusLabel: "UNSUPPORTED_PLATFORM"
                     )
                 }
                 return FirstBreathStepEvidenceReceipt(
                     step: step,
-                    verified: true,
-                    receiptId: "ffi_ledger:cloud=0B:lan=\(ledger.lanBytesSent)B",
-                    evidenceKind: "health_ledger_receipt"
+                    verified: false,
+                    receiptId: "",
+                    evidenceKind: "health_ledger_receipt",
+                    errorDetail: "\(SovereignOsSocketEgressEvaluator.coreGateUnmeasuredBadge) — requires airGapHardLock=true, os_socket_posture=measured_zero, tx_accounting_basis=measured, and non-degraded native ledger",
+                    platformUnsupported: false,
+                    statusLabel: "UNCHECKED"
                 )
             } catch {
                 return FirstBreathStepEvidenceReceipt(
@@ -540,160 +715,371 @@ public enum FirstBreathEvidenceEvaluator {
         }
     }
 
-    /// Verifies quest-specific live runtime/persistence evidence for every one of the 14
-    /// `UnlockQuestKind` cases without any `default:` or `probeDevice() != nil` shortcut (`AGENTS.md` Rule 3).
-    /// Fails closed (`false`) whenever the specific quest domain artifact/receipt has not been earned.
-    public static func verifyLiveQuestEvidence(
+    /// Evaluates structured quest-specific live runtime/persistence evidence (`UnlockQuestEvidenceReceipt`)
+    /// for every one of the 14 `UnlockQuestKind` cases without any `default:` or `probeDevice() != nil` shortcut (`AGENTS.md` Rule 3).
+    /// - Requires explicit `airGapHardLock: Bool` (no `= true` default!).
+    /// - For OS-socket-required quests (`.sealFirstCloudBubble`, `.resealZeroEgressBubble`), returns
+    ///   `verified == false` and `platformUnsupported == true` (`statusLabel == "UNSUPPORTED_PLATFORM"`,
+    ///   `evidenceKind == "unsupported_platform_os_socket"`) on iOS where OS socket posture is `"unmeasured"`.
+    public static func evaluateLiveQuestEvidence(
         for kind: UnlockQuestKind,
         client: SelfwareCoreClient?,
-        airGapHardLock: Bool = true,
+        airGapHardLock: Bool,
         isNativeLedgerBacked: Bool = false,
-        latestModelDoctorReport: SovereignModelDoctorReport? = nil
-    ) -> Bool {
-        guard let client else { return false }
+        latestModelDoctorReport: SovereignModelDoctorReport? = nil,
+        osSocketPostureOverride: String? = nil,
+        txAccountingBasisOverride: String? = nil,
+        ledgerDegradedOverride: Bool? = nil
+    ) -> UnlockQuestEvidenceReceipt {
+        guard let client else {
+            return UnlockQuestEvidenceReceipt(
+                kind: kind,
+                verified: false,
+                platformUnsupported: false,
+                statusLabel: "UNCHECKED",
+                evidenceKind: "missing_ffi_client",
+                errorDetail: "Native FFI runtime client unavailable; cannot verify \(kind.wireId)"
+            )
+        }
         switch kind {
-        case .sealFirstCloudBubble:
-            return verifyLiveStepEvidence(
+        case .sealFirstCloudBubble, .resealZeroEgressBubble:
+            let stepReceipt = verifyLiveStepEvidence(
                 for: .sealYourBubble,
                 client: client,
                 airGapHardLock: airGapHardLock,
-                isNativeLedgerBacked: isNativeLedgerBacked
-            ).isValid(for: .sealYourBubble)
-
-        case .resealZeroEgressBubble:
-            return verifyLiveStepEvidence(
-                for: .sealYourBubble,
-                client: client,
-                airGapHardLock: airGapHardLock,
-                isNativeLedgerBacked: isNativeLedgerBacked
-            ).isValid(for: .sealYourBubble)
+                isNativeLedgerBacked: isNativeLedgerBacked,
+                osSocketPostureOverride: osSocketPostureOverride,
+                txAccountingBasisOverride: txAccountingBasisOverride,
+                ledgerDegradedOverride: ledgerDegradedOverride
+            )
+            let isVerified = stepReceipt.isValid(for: .sealYourBubble)
+            return UnlockQuestEvidenceReceipt(
+                kind: kind,
+                verified: isVerified,
+                platformUnsupported: stepReceipt.platformUnsupported,
+                statusLabel: stepReceipt.statusLabel,
+                evidenceKind: stepReceipt.evidenceKind,
+                detailReceipt: isVerified ? stepReceipt.receiptId : nil,
+                errorDetail: stepReceipt.errorDetail
+            )
 
         case .speakFirstMicroApp:
-            return verifyLiveStepEvidence(
+            let stepReceipt = verifyLiveStepEvidence(
                 for: .speakYourFirstApp,
                 client: client,
                 airGapHardLock: airGapHardLock,
-                isNativeLedgerBacked: isNativeLedgerBacked
-            ).isValid(for: .speakYourFirstApp)
+                isNativeLedgerBacked: isNativeLedgerBacked,
+                osSocketPostureOverride: osSocketPostureOverride,
+                txAccountingBasisOverride: txAccountingBasisOverride,
+                ledgerDegradedOverride: ledgerDegradedOverride
+            )
+            let isVerified = stepReceipt.isValid(for: .speakYourFirstApp)
+            return UnlockQuestEvidenceReceipt(
+                kind: kind,
+                verified: isVerified,
+                platformUnsupported: false,
+                statusLabel: isVerified ? "VERIFIED" : "UNCHECKED",
+                evidenceKind: stepReceipt.evidenceKind,
+                detailReceipt: isVerified ? stepReceipt.receiptId : nil,
+                errorDetail: stepReceipt.errorDetail
+            )
 
         case .stampPqFoxSeal:
-            let pqVaultPath = client.vaultDirectory.appendingPathComponent("pq_identity.enc").path
-            guard FileManager.default.fileExists(atPath: pqVaultPath),
+            let pqVaultPathV1 = client.vaultDirectory.appendingPathComponent("pq_identity.enc").path
+            let pqVaultPathV2 = client.vaultDirectory.appendingPathComponent("identity/pq_root_v2.enc").path
+            guard FileManager.default.fileExists(atPath: pqVaultPathV1)
+                    || FileManager.default.fileExists(atPath: pqVaultPathV2),
                   let pq = try? client.getOrCreatePqIdentity(),
                   pq.ok,
                   !pq.identity.recovery_fingerprint_hex.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                   let sig = try? client.signPqChallenge(message: "fox-wax-seal-v1"),
                   sig.signature_bytes >= 3309
             else {
-                return false
+                return UnlockQuestEvidenceReceipt(
+                    kind: kind,
+                    verified: false,
+                    evidenceKind: "pq_identity_persistence_receipt",
+                    errorDetail: "Missing persisted ML-DSA-65 swpoh1 identity or >=3309 B challenge signature"
+                )
             }
-            return true
+            return UnlockQuestEvidenceReceipt(
+                kind: kind,
+                verified: true,
+                evidenceKind: "pq_identity_persistence_receipt",
+                detailReceipt: "swpoh1_pq_seal:\(pq.identity.recovery_fingerprint_hex.prefix(16))"
+            )
 
         case .containQuarantinedModel:
             guard let ledger = try? client.privacyLedger(),
                   !ledger.isFailClosedBlocked,
                   !ledger.activeModels.isEmpty
             else {
-                return false
+                return UnlockQuestEvidenceReceipt(
+                    kind: kind,
+                    verified: false,
+                    evidenceKind: "warden_sandbox_receipt",
+                    errorDetail: "No active verified model in non-blocked privacy ledger"
+                )
             }
-            let report = latestModelDoctorReport ?? SovereignModelDoctorReport.probeFromLiveFfiRuntime(client: client)
-            return report.hasLiveProbeReceipt
+            let report = latestModelDoctorReport ?? SovereignModelDoctorReport.probeFromLiveFfiRuntime(
+                coreClient: client,
+                modelsDirectory: client.modelsDirectory,
+                airGapHardLock: airGapHardLock,
+                isWardenSandboxEnforced: false,
+                enforcedMaxLoopDepth: 4,
+                osSocketPostureOverride: osSocketPostureOverride,
+                txAccountingBasisOverride: txAccountingBasisOverride,
+                ledgerDegradedOverride: ledgerDegradedOverride
+            )
+            let ok = report.hasLiveProbeReceipt
                 && !report.hasQuarantineRisk
                 && (report.isWardenSandboxForced
                     || report.derivedBadge == .sandboxedDraftOnly
                     || report.derivedBadge == .verifiedFullAuto)
+            return UnlockQuestEvidenceReceipt(
+                kind: kind,
+                verified: ok,
+                evidenceKind: "warden_sandbox_receipt"
+            )
 
         case .verifyTenAxisDoctor:
-            let report = latestModelDoctorReport ?? SovereignModelDoctorReport.probeFromLiveFfiRuntime(client: client)
-            return report.hasLiveProbeReceipt
-                && report.passedAxisCount == ModelDoctorAxis.allCases.count
-                && report.derivedBadge == .verifiedFullAuto
+            let report = latestModelDoctorReport ?? SovereignModelDoctorReport.probeFromLiveFfiRuntime(
+                coreClient: client,
+                modelsDirectory: client.modelsDirectory,
+                airGapHardLock: airGapHardLock,
+                isWardenSandboxEnforced: false,
+                enforcedMaxLoopDepth: 4,
+                osSocketPostureOverride: osSocketPostureOverride,
+                txAccountingBasisOverride: txAccountingBasisOverride,
+                ledgerDegradedOverride: ledgerDegradedOverride
+            )
+            let summary = modelDoctorVerificationReceiptSummary(for: report)
+            return UnlockQuestEvidenceReceipt(
+                kind: kind,
+                verified: summary != nil,
+                evidenceKind: "model_doctor_receipt",
+                detailReceipt: summary
+            )
 
         case .sculptLiveInterface:
-            guard let apps = try? client.listMicroApps() else { return false }
-            return apps.count >= 2 || apps.contains(where: { $0.version >= 2 })
+            let ok: Bool = {
+                guard let apps = try? client.listMicroApps() else { return false }
+                return apps.count >= 2 || apps.contains(where: { $0.version >= 2 })
+            }()
+            return UnlockQuestEvidenceReceipt(
+                kind: kind,
+                verified: ok,
+                evidenceKind: "live_ui_sculpt_receipt"
+            )
 
         case .bindEnclavePasskey:
-            guard let mig = try? client.vaultMigrationStatus(),
-                  mig.ok,
-                  !mig.health.downgradeBlocked,
-                  mig.health.unreadableStores.isEmpty
-            else {
-                return false
-            }
-            return mig.health.keyEpoch >= 2
-
-        case .activateBurnablePersona:
-            guard let threads = try? client.listAssistantThreads(),
-                  threads.ok
-            else {
-                return false
-            }
-            return threads.threads.contains(where: { $0.mode == .burnable })
-
-        case .unlockFullSiliconRuntime:
-            guard let ledger = try? client.privacyLedger(),
-                  !ledger.isFailClosedBlocked,
-                  !ledger.activeModels.isEmpty
-            else {
-                return false
-            }
-            return ledger.activeModels.allSatisfy {
-                !$0.sha256.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            }
-
-        case .linkHardwarePeripheral:
-            guard let toggles = try? client.getInterfaceToggles(),
-                  toggles.ok
-            else {
-                return false
-            }
-            return toggles.interfaces.contains(where: {
-                $0.granted && $0.userEnabled && !$0.globallyDisabled && !$0.appDisabled
-            })
-
-        case .encryptHundredLoraVault:
-            guard let ledger = try? client.privacyLedger(),
-                  !ledger.isFailClosedBlocked,
-                  ledger.vaultEncrypted == true,
-                  let mig = try? client.vaultMigrationStatus(),
-                  mig.ok,
-                  mig.health.unreadableStores.isEmpty,
-                  let apps = try? client.listMicroApps()
-            else {
-                return false
-            }
-            return ledger.activeModels.count >= 2 || apps.count >= 4
-
-        case .runSelfEvolutionGate:
-            guard let wsList = try? client.listWorkspaces(),
-                  wsList.ok
-            else {
-                return false
-            }
-            return wsList.workspaces.contains(where: { ws in
-                guard let chain = try? client.verifyWorkspacePqChain(workspaceId: ws.id) else {
+            let ok: Bool = {
+                guard let mig = try? client.vaultMigrationStatus(),
+                      mig.ok,
+                      !mig.health.downgradeBlocked,
+                      mig.health.unreadableStores.isEmpty
+                else {
                     return false
                 }
-                return chain.valid && chain.pqSignedCommits >= 1 && chain.commitsChecked >= 2
-            })
+                return mig.health.keyEpoch >= 2
+            }()
+            return UnlockQuestEvidenceReceipt(
+                kind: kind,
+                verified: ok,
+                evidenceKind: "enclave_passkey_epoch_receipt"
+            )
+
+        case .activateBurnablePersona:
+            let ok: Bool = {
+                guard let threads = try? client.listAssistantThreads(),
+                      threads.ok
+                else {
+                    return false
+                }
+                return threads.threads.contains(where: { $0.mode == .burnable })
+            }()
+            return UnlockQuestEvidenceReceipt(
+                kind: kind,
+                verified: ok,
+                evidenceKind: "burnable_persona_receipt"
+            )
+
+        case .unlockFullSiliconRuntime:
+            let ok: Bool = {
+                guard let ledger = try? client.privacyLedger(),
+                      !ledger.isFailClosedBlocked,
+                      !ledger.activeModels.isEmpty
+                else {
+                    return false
+                }
+                return ledger.activeModels.allSatisfy {
+                    !$0.sha256.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                }
+            }()
+            return UnlockQuestEvidenceReceipt(
+                kind: kind,
+                verified: ok,
+                evidenceKind: "full_silicon_runtime_receipt"
+            )
+
+        case .linkHardwarePeripheral:
+            let ok: Bool = {
+                guard let toggles = try? client.getInterfaceToggles(),
+                      toggles.ok
+                else {
+                    return false
+                }
+                return toggles.interfaces.contains(where: {
+                    $0.granted && $0.userEnabled && !$0.globallyDisabled && !$0.appDisabled
+                })
+            }()
+            return UnlockQuestEvidenceReceipt(
+                kind: kind,
+                verified: ok,
+                evidenceKind: "hardware_peripheral_receipt"
+            )
+
+        case .encryptHundredLoraVault:
+            let ok: Bool = {
+                guard let ledger = try? client.privacyLedger(),
+                      !ledger.isFailClosedBlocked,
+                      ledger.vaultEncrypted == true,
+                      let mig = try? client.vaultMigrationStatus(),
+                      mig.ok,
+                      mig.health.unreadableStores.isEmpty,
+                      let apps = try? client.listMicroApps()
+                else {
+                    return false
+                }
+                return ledger.activeModels.count >= 2 || apps.count >= 4
+            }()
+            return UnlockQuestEvidenceReceipt(
+                kind: kind,
+                verified: ok,
+                evidenceKind: "lora_vault_encryption_receipt"
+            )
+
+        case .runSelfEvolutionGate:
+            let ok: Bool = {
+                guard let wsList = try? client.listWorkspaces(),
+                      wsList.ok
+                else {
+                    return false
+                }
+                return wsList.workspaces.contains(where: { ws in
+                    guard let chain = try? client.verifyWorkspacePqChain(workspaceId: ws.id) else {
+                        return false
+                    }
+                    return chain.valid && chain.pqSignedCommits >= 1 && chain.commitsChecked >= 2
+                })
+            }()
+            return UnlockQuestEvidenceReceipt(
+                kind: kind,
+                verified: ok,
+                evidenceKind: "self_evolution_pq_chain_receipt"
+            )
 
         case .stewardshipSnapshot:
-            let pqVaultPath = client.vaultDirectory.appendingPathComponent("pq_identity.enc").path
-            guard FileManager.default.fileExists(atPath: pqVaultPath),
+            // P0 #2 & P0 #3: Never silently export raw unauthenticated `swpq1` secret recovery keys without
+            // biometric proof, and never accept unmeasured OS socket posture. Verify persisted PQ identity,
+            // strictly measured 0 B ledger, non-empty micro-apps, and a biometric-sealed `.swbk1.json` snapshot in `<vault>/exports/`.
+            let pqVaultPathV1 = client.vaultDirectory.appendingPathComponent("pq_identity.enc").path
+            let pqVaultPathV2 = client.vaultDirectory.appendingPathComponent("identity/pq_root_v2.enc").path
+            let exportsDir = client.vaultDirectory.appendingPathComponent("exports", isDirectory: true)
+            let hasSealedBackupArtifact: Bool = {
+                guard let files = try? FileManager.default.contentsOfDirectory(
+                    at: exportsDir,
+                    includingPropertiesForKeys: [.fileSizeKey],
+                    options: [.skipsHiddenFiles]
+                ) else {
+                    return false
+                }
+                return files.contains { url in
+                    let name = url.lastPathComponent.lowercased()
+                    guard name.hasSuffix(".swbk1.json") || name.hasSuffix(".swmv.json") else { return false }
+                    let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                    return size > 64
+                }
+            }()
+            guard FileManager.default.fileExists(atPath: pqVaultPathV1)
+                    || FileManager.default.fileExists(atPath: pqVaultPathV2),
+                  hasSealedBackupArtifact,
                   isNativeLedgerBacked,
                   let ledger = try? client.privacyLedger(),
-                  ledger.hasVerifiedMeasuredZeroCloudEgress,
-                  let exported = try? client.exportPqRecoveryKey(),
-                  exported.ok,
-                  exported.recovery_key_swpq1.hasPrefix("swpq1"),
+                  let pq = try? client.getOrCreatePqIdentity(),
+                  pq.ok,
+                  !pq.identity.recovery_fingerprint_hex.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                   let apps = try? client.listMicroApps(),
                   !apps.isEmpty
             else {
-                return false
+                return UnlockQuestEvidenceReceipt(
+                    kind: kind,
+                    verified: false,
+                    evidenceKind: "stewardship_snapshot_receipt",
+                    errorDetail: "Missing persisted PQ identity, sealed snapshot artifact, or micro-app inventory"
+                )
             }
-            return true
+            if airGapHardLock && ledger.airGapLocked && SovereignOsSocketEgressEvaluator.isStrictlyMeasuredZeroEgress(
+                ledger: ledger,
+                isNativeLedgerBacked: isNativeLedgerBacked,
+                osSocketPostureOverride: osSocketPostureOverride,
+                txAccountingBasisOverride: txAccountingBasisOverride,
+                ledgerDegradedOverride: ledgerDegradedOverride
+            ) {
+                return UnlockQuestEvidenceReceipt(
+                    kind: kind,
+                    verified: true,
+                    evidenceKind: "stewardship_snapshot_receipt"
+                )
+            }
+            if airGapHardLock && ledger.airGapLocked && SovereignOsSocketEgressEvaluator.isIosOsSocketMeasurementUnsupported(
+                ledger: ledger,
+                isNativeLedgerBacked: isNativeLedgerBacked,
+                osSocketPostureOverride: osSocketPostureOverride,
+                ledgerDegradedOverride: ledgerDegradedOverride
+            ) {
+                return UnlockQuestEvidenceReceipt(
+                    kind: kind,
+                    verified: false,
+                    platformUnsupported: true,
+                    statusLabel: "UNSUPPORTED_PLATFORM",
+                    evidenceKind: "unsupported_platform_os_socket",
+                    errorDetail: "\(SovereignOsSocketEgressEvaluator.unsupportedPlatformOnboardingBadge) — iOS lacks per-UID kernel socket byte counters"
+                )
+            }
+            return UnlockQuestEvidenceReceipt(
+                kind: kind,
+                verified: false,
+                evidenceKind: "stewardship_snapshot_receipt",
+                errorDetail: "Requires airGapHardLock=true and strictly measured 0 B OS socket posture"
+            )
         }
+    }
+
+    /// Verifies quest-specific live runtime/persistence evidence for every one of the 14
+    /// `UnlockQuestKind` cases without any `default:` or `probeDevice() != nil` shortcut (`AGENTS.md` Rule 3).
+    /// Fails closed (`false`) whenever the specific quest domain artifact/receipt has not been earned
+    /// or when `platformUnsupported == true` (NEVER fabricates `measured_zero` on iOS!).
+    public static func verifyLiveQuestEvidence(
+        for kind: UnlockQuestKind,
+        client: SelfwareCoreClient?,
+        airGapHardLock: Bool,
+        isNativeLedgerBacked: Bool = false,
+        latestModelDoctorReport: SovereignModelDoctorReport? = nil,
+        osSocketPostureOverride: String? = nil,
+        txAccountingBasisOverride: String? = nil,
+        ledgerDegradedOverride: Bool? = nil
+    ) -> Bool {
+        evaluateLiveQuestEvidence(
+            for: kind,
+            client: client,
+            airGapHardLock: airGapHardLock,
+            isNativeLedgerBacked: isNativeLedgerBacked,
+            latestModelDoctorReport: latestModelDoctorReport,
+            osSocketPostureOverride: osSocketPostureOverride,
+            txAccountingBasisOverride: txAccountingBasisOverride,
+            ledgerDegradedOverride: ledgerDegradedOverride
+        ).isCompleted
     }
 }
 
@@ -761,9 +1147,13 @@ public struct FirstBreathOnboardingState: Equatable, Hashable, Codable, Sendable
         FirstBreathOnboardingStep.allCases.filter { outcomes[$0] == .skipped }.count
     }
 
+    public var unsupportedCount: Int {
+        FirstBreathOnboardingStep.allCases.filter { isStepPlatformUnsupported($0) }.count
+    }
+
     public var isFlowFinished: Bool {
         FirstBreathOnboardingStep.allCases.allSatisfy { step in
-            isStepVerifiedCompleted(step) || outcomes[step] == .skipped
+            isStepVerifiedCompleted(step) || isStepPlatformUnsupported(step) || outcomes[step] == .skipped
         }
     }
 
@@ -776,6 +1166,10 @@ public struct FirstBreathOnboardingState: Equatable, Hashable, Codable, Sendable
         return receipt.isValid(for: step)
     }
 
+    public func isStepPlatformUnsupported(_ step: FirstBreathOnboardingStep) -> Bool {
+        outcomes[step] == .unsupportedPlatform || (verifiedReceipts[step]?.platformUnsupported == true)
+    }
+
     public func outcome(for step: FirstBreathOnboardingStep) -> FirstBreathStepOutcome {
         let raw = outcomes[step] ?? .pending
         if raw == .completed && !isStepVerifiedCompleted(step) {
@@ -785,8 +1179,14 @@ public struct FirstBreathOnboardingState: Equatable, Hashable, Codable, Sendable
     }
 
     /// Advances the active step to `.completed` STRICTLY when `receipt` is a valid non-error
-    /// health/persistence/artifact receipt for `activeStep`. Without a valid receipt, holds the step
-    /// `.pending` and records `lastEvidenceRejection` honestly (`AGENTS.md` Rules 3 & 4).
+    /// health/persistence/artifact receipt for `activeStep`.
+    /// - When `receipt.platformUnsupported == true` (e.g. `.sealYourBubble` on iOS where OS-socket
+    ///   counters are unavailable), marks the step `.unsupportedPlatform` (`verified == false`,
+    ///   `isStepVerifiedCompleted == false`) and advances `activeStep` to the next pending step so
+    ///   non-OS-socket steps (`.speakYourFirstApp`, `.stampYourFoxWaxSeal`) advance independently
+    ///   without deadlock while NEVER inflating `zeroCloudBubbleSealed` (`Task 1`, `AGENTS.md` Rules 3 & 4).
+    /// - Without a valid receipt (and not platform-unsupported), holds the step `.pending` and records
+    ///   `lastEvidenceRejection` honestly.
     public func completingCurrentStep(
         with receipt: FirstBreathStepEvidenceReceipt? = nil
     ) -> FirstBreathOnboardingState {
@@ -797,6 +1197,27 @@ public struct FirstBreathOnboardingState: Equatable, Hashable, Codable, Sendable
             verifiedReceipts: verifiedReceipts,
             lastEvidenceRejection: lastEvidenceRejection
         )
+        if let receipt, receipt.platformUnsupported {
+            var updatedOutcomes = outcomes
+            updatedOutcomes[activeStep] = .unsupportedPlatform
+            var updatedReceipts = verifiedReceipts
+            updatedReceipts[activeStep] = receipt
+            let nextStep = FirstBreathOnboardingStep.allCases.first { step in
+                let o = updatedOutcomes[step] ?? .pending
+                return o == .pending
+            } ?? activeStep
+            let reason = receipt.errorDetail?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let detail = (reason?.isEmpty == false)
+                ? reason!
+                : SovereignOsSocketEgressEvaluator.unsupportedPlatformOnboardingBadge
+            return FirstBreathOnboardingState(
+                outcomes: updatedOutcomes,
+                activeStep: nextStep,
+                history: history + [snapshot],
+                verifiedReceipts: updatedReceipts,
+                lastEvidenceRejection: "UNSUPPORTED_PLATFORM[\(activeStep.wireId)] · \(detail)"
+            )
+        }
         guard let receipt, receipt.isValid(for: activeStep) else {
             let reason = receipt?.errorDetail?.trimmingCharacters(in: .whitespacesAndNewlines)
             let detail = (reason?.isEmpty == false)
@@ -1254,11 +1675,11 @@ public enum NextBestUnlockRecommender {
         if !milestones.modelDoctorTenAxisVerified && quests.count < 3 {
             quests.append(NextBestUnlockQuest(
                 kind: .verifyTenAxisDoctor,
-                title: "Run 15s Local Model Doctor",
-                guidanceText: "Verify all 10 local safety, quantization, and thermal bounds on CPU with zero network calls.",
+                title: "Run Local Model Doctor",
+                guidanceText: "Verify >=8/10 local GGUF magic/SHA-256, DH2 KV, airlock, and thermal axes via FFI (A4/A5 stay Unchecked until live weights load).",
                 axisBadge: "PRIVACY SHIELD",
                 pointsGainLabel: "+15 Privacy",
-                ctaTitle: "Verify 10 Axes"
+                ctaTitle: "Verify Model Doctor"
             ))
         }
         if milestones.liveUiSculptedCount < 4 && quests.count < 3 {
@@ -1708,8 +2129,10 @@ public struct SovereignSingularityJourneySheet: View {
     public let client: SelfwareCoreClient?
     public let airGapHardLock: Bool
     public let isNativeLedgerBacked: Bool
+    public let latestModelDoctorReport: SovereignModelDoctorReport?
     public let evidenceVerifier: ((FirstBreathOnboardingStep) -> FirstBreathStepEvidenceReceipt?)?
     public let questEvidenceVerifier: ((UnlockQuestKind) -> Bool)?
+    public let questReceiptVerifier: ((UnlockQuestKind) -> UnlockQuestEvidenceReceipt)?
     public let onMilestonesChanged: ((SovereigntyMilestones) -> Void)?
     public let onClose: (() -> Void)?
 
@@ -1731,10 +2154,12 @@ public struct SovereignSingularityJourneySheet: View {
         initialPreset: SovereignJourneyPreset = .freshAwakenedGuest,
         availablePresets: [SovereignJourneyPreset] = SovereignJourneyPreset.builtInPresets,
         client: SelfwareCoreClient? = nil,
-        airGapHardLock: Bool = true,
+        airGapHardLock: Bool,
         isNativeLedgerBacked: Bool = false,
+        latestModelDoctorReport: SovereignModelDoctorReport? = nil,
         evidenceVerifier: ((FirstBreathOnboardingStep) -> FirstBreathStepEvidenceReceipt?)? = nil,
         questEvidenceVerifier: ((UnlockQuestKind) -> Bool)? = nil,
+        questReceiptVerifier: ((UnlockQuestKind) -> UnlockQuestEvidenceReceipt)? = nil,
         onMilestonesChanged: ((SovereigntyMilestones) -> Void)? = nil,
         onClose: (() -> Void)? = nil
     ) {
@@ -1743,8 +2168,10 @@ public struct SovereignSingularityJourneySheet: View {
         self.client = client
         self.airGapHardLock = airGapHardLock
         self.isNativeLedgerBacked = isNativeLedgerBacked
+        self.latestModelDoctorReport = latestModelDoctorReport
         self.evidenceVerifier = evidenceVerifier
         self.questEvidenceVerifier = questEvidenceVerifier
+        self.questReceiptVerifier = questReceiptVerifier
         self.onMilestonesChanged = onMilestonesChanged
         self.onClose = onClose
         self._activePresetId = State(initialValue: initialPreset.presetId)
@@ -1756,6 +2183,17 @@ public struct SovereignSingularityJourneySheet: View {
         self._isUnverifiedSimulationPreset = State(
             initialValue: initialPreset.presetId != SovereignJourneyPreset.freshAwakenedGuest.presetId
         )
+    }
+
+    public var isIosOsSocketPlatformUnsupported: Bool {
+        guard isNativeLedgerBacked, airGapHardLock, let client, let ledger = try? client.privacyLedger() else {
+            return false
+        }
+        return ledger.airGapLocked
+            && SovereignOsSocketEgressEvaluator.isIosOsSocketMeasurementUnsupported(
+                ledger: ledger,
+                isNativeLedgerBacked: isNativeLedgerBacked
+            )
     }
 
     private func resolveStepReceiptAsync(_ step: FirstBreathOnboardingStep) async -> FirstBreathStepEvidenceReceipt? {
@@ -1775,85 +2213,88 @@ public struct SovereignSingularityJourneySheet: View {
         }.value
     }
 
-    public func verifyQuestReceipt(_ kind: UnlockQuestKind) -> Bool {
-        if let questEvidenceVerifier {
-            return questEvidenceVerifier(kind)
+    public func evaluateQuestReceipt(_ kind: UnlockQuestKind) -> UnlockQuestEvidenceReceipt {
+        if let questReceiptVerifier {
+            return questReceiptVerifier(kind)
         }
-        switch kind {
-        case .sealFirstCloudBubble, .resealZeroEgressBubble:
-            if let evidenceVerifier {
-                return evidenceVerifier(.sealYourBubble)?.isValid(for: .sealYourBubble) == true
-            }
-            return FirstBreathEvidenceEvaluator.verifyLiveQuestEvidence(
-                for: kind,
-                client: client,
-                airGapHardLock: airGapHardLock,
-                isNativeLedgerBacked: isNativeLedgerBacked
-            )
-        case .speakFirstMicroApp:
-            if let evidenceVerifier {
-                return evidenceVerifier(.speakYourFirstApp)?.isValid(for: .speakYourFirstApp) == true
-            }
-            return FirstBreathEvidenceEvaluator.verifyLiveQuestEvidence(
-                for: kind,
-                client: client,
-                airGapHardLock: airGapHardLock,
-                isNativeLedgerBacked: isNativeLedgerBacked
-            )
-        case .stampPqFoxSeal:
-            if let evidenceVerifier {
-                return evidenceVerifier(.stampYourFoxWaxSeal)?.isValid(for: .stampYourFoxWaxSeal) == true
-            }
-            return FirstBreathEvidenceEvaluator.verifyLiveQuestEvidence(
-                for: kind,
-                client: client,
-                airGapHardLock: airGapHardLock,
-                isNativeLedgerBacked: isNativeLedgerBacked
-            )
-        case .containQuarantinedModel,
-             .verifyTenAxisDoctor,
-             .sculptLiveInterface,
-             .bindEnclavePasskey,
-             .activateBurnablePersona,
-             .unlockFullSiliconRuntime,
-             .linkHardwarePeripheral,
-             .encryptHundredLoraVault,
-             .runSelfEvolutionGate,
-             .stewardshipSnapshot:
-            return FirstBreathEvidenceEvaluator.verifyLiveQuestEvidence(
-                for: kind,
-                client: client,
-                airGapHardLock: airGapHardLock,
-                isNativeLedgerBacked: isNativeLedgerBacked
-            )
-        }
-    }
-
-    private func verifyQuestReceiptAsync(_ kind: UnlockQuestKind) async -> Bool {
         if let questEvidenceVerifier {
-            return questEvidenceVerifier(kind)
+            let ok = questEvidenceVerifier(kind)
+            let summary = (ok && kind == .verifyTenAxisDoctor)
+                ? latestModelDoctorReport.flatMap { FirstBreathEvidenceEvaluator.modelDoctorVerificationReceiptSummary(for: $0) }
+                : nil
+            return UnlockQuestEvidenceReceipt(
+                kind: kind,
+                verified: ok,
+                evidenceKind: "custom_quest_verifier",
+                detailReceipt: summary
+            )
         }
         if let evidenceVerifier {
             switch kind {
             case .sealFirstCloudBubble, .resealZeroEgressBubble:
-                return evidenceVerifier(.sealYourBubble)?.isValid(for: .sealYourBubble) == true
+                let r = evidenceVerifier(.sealYourBubble)
+                let ok = r?.isValid(for: .sealYourBubble) == true
+                return UnlockQuestEvidenceReceipt(
+                    kind: kind,
+                    verified: ok,
+                    platformUnsupported: r?.platformUnsupported == true,
+                    statusLabel: r?.statusLabel,
+                    evidenceKind: r?.evidenceKind ?? "custom_step_verifier",
+                    detailReceipt: ok ? r?.receiptId : nil,
+                    errorDetail: r?.errorDetail
+                )
             case .speakFirstMicroApp:
-                return evidenceVerifier(.speakYourFirstApp)?.isValid(for: .speakYourFirstApp) == true
+                let r = evidenceVerifier(.speakYourFirstApp)
+                let ok = r?.isValid(for: .speakYourFirstApp) == true
+                return UnlockQuestEvidenceReceipt(
+                    kind: kind,
+                    verified: ok,
+                    evidenceKind: r?.evidenceKind ?? "custom_step_verifier",
+                    detailReceipt: ok ? r?.receiptId : nil,
+                    errorDetail: r?.errorDetail
+                )
             case .stampPqFoxSeal:
-                return evidenceVerifier(.stampYourFoxWaxSeal)?.isValid(for: .stampYourFoxWaxSeal) == true
+                let r = evidenceVerifier(.stampYourFoxWaxSeal)
+                let ok = r?.isValid(for: .stampYourFoxWaxSeal) == true
+                return UnlockQuestEvidenceReceipt(
+                    kind: kind,
+                    verified: ok,
+                    evidenceKind: r?.evidenceKind ?? "custom_step_verifier",
+                    detailReceipt: ok ? r?.receiptId : nil,
+                    errorDetail: r?.errorDetail
+                )
             default:
                 break
             }
         }
+        return FirstBreathEvidenceEvaluator.evaluateLiveQuestEvidence(
+            for: kind,
+            client: client,
+            airGapHardLock: airGapHardLock,
+            isNativeLedgerBacked: isNativeLedgerBacked,
+            latestModelDoctorReport: latestModelDoctorReport
+        )
+    }
+
+    public func verifyQuestReceipt(_ kind: UnlockQuestKind) -> Bool {
+        evaluateQuestReceipt(kind).isCompleted
+    }
+
+    private func verifyQuestReceiptAsync(_ kind: UnlockQuestKind) async -> UnlockQuestEvidenceReceipt {
+        if questReceiptVerifier != nil || questEvidenceVerifier != nil || evidenceVerifier != nil {
+            return evaluateQuestReceipt(kind)
+        }
         let capturedClient = client
         let capturedHardLock = airGapHardLock
         let capturedNativeBacked = isNativeLedgerBacked
+        let capturedReport = latestModelDoctorReport
         return await Task.detached(priority: .userInitiated) {
-            FirstBreathEvidenceEvaluator.verifyLiveQuestEvidence(
+            FirstBreathEvidenceEvaluator.evaluateLiveQuestEvidence(
                 for: kind,
                 client: capturedClient,
                 airGapHardLock: capturedHardLock,
-                isNativeLedgerBacked: capturedNativeBacked
+                isNativeLedgerBacked: capturedNativeBacked,
+                latestModelDoctorReport: capturedReport
             )
         }.value
     }
@@ -1987,10 +2428,10 @@ public struct SovereignSingularityJourneySheet: View {
                     triggerHaptic()
                     isVerifyingEvidenceAsync = true
                     Task {
-                        let verified = await verifyQuestReceiptAsync(.stampPqFoxSeal)
+                        let outcome = await verifyQuestReceiptAsync(.stampPqFoxSeal)
                         await MainActor.run {
                             isVerifyingEvidenceAsync = false
-                            if verified {
+                            if outcome.verified {
                                 lastQuestGateNotice = nil
                                 let updated = activeMilestones.applyingQuest(.stampPqFoxSeal)
                                 baseMilestones = updated
@@ -2033,6 +2474,32 @@ public struct SovereignSingularityJourneySheet: View {
 
     private var firstBreathOnboardingCard: some View {
         let step = onboardingState.activeStep
+        let activeStepUnsupportedOnIos = (step == .sealYourBubble && isIosOsSocketPlatformUnsupported)
+            || onboardingState.isStepPlatformUnsupported(step)
+        let firstBreathBadgeLabel: String = {
+            if onboardingState.isFlowFinished {
+                if onboardingState.unsupportedCount > 0 {
+                    return "\(onboardingState.completedCount)/3 VERIFIED · \(SovereignOsSocketEgressEvaluator.unsupportedPlatformOnboardingBadge)"
+                }
+                return "\(onboardingState.completedCount)/3 DONE"
+            }
+            if activeStepUnsupportedOnIos {
+                return SovereignOsSocketEgressEvaluator.unsupportedPlatformOnboardingBadge
+            }
+            if onboardingState.lastEvidenceRejection != nil {
+                return "UNVERIFIED · RECEIPT REQUIRED"
+            }
+            return step.proofBadgeLabel
+        }()
+        let firstBreathBadgeLevel: HonestStatusBadge.Level = {
+            if onboardingState.completedCount == 3 {
+                return .verified
+            }
+            if onboardingState.unsupportedCount > 0 || activeStepUnsupportedOnIos || onboardingState.lastEvidenceRejection != nil {
+                return .partial
+            }
+            return .info
+        }()
         return VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Text("First-Breath 60s Calm Setup")
@@ -2041,12 +2508,8 @@ public struct SovereignSingularityJourneySheet: View {
                     .accessibilityAddTraits(.isHeader)
                 Spacer()
                 HonestStatusBadge(
-                    onboardingState.isFlowFinished
-                        ? "\(onboardingState.completedCount)/3 DONE"
-                        : (onboardingState.lastEvidenceRejection != nil ? "UNVERIFIED · RECEIPT REQUIRED" : step.proofBadgeLabel),
-                    level: onboardingState.completedCount == 3
-                        ? .verified
-                        : (onboardingState.lastEvidenceRejection != nil ? .partial : .info)
+                    firstBreathBadgeLabel,
+                    level: firstBreathBadgeLevel
                 )
             }
 
@@ -2055,7 +2518,11 @@ public struct SovereignSingularityJourneySheet: View {
                     let outcome = onboardingState.outcome(for: item)
                     let fill: Color = outcome == .completed
                         ? SelfwarePalette.statusVerified
-                        : (outcome == .skipped ? SelfwarePalette.statusPartial.opacity(0.45) : (item == step && !onboardingState.isFlowFinished ? SelfwarePalette.chromeAccent : SelfwarePalette.hairline))
+                        : (outcome == .unsupportedPlatform
+                            ? SelfwarePalette.statusPartial
+                            : (outcome == .skipped
+                                ? SelfwarePalette.statusPartial.opacity(0.45)
+                                : (item == step && !onboardingState.isFlowFinished ? SelfwarePalette.chromeAccent : SelfwarePalette.hairline)))
                     RoundedRectangle(cornerRadius: 4, style: .continuous)
                         .fill(fill)
                         .frame(height: 6)
@@ -2063,9 +2530,15 @@ public struct SovereignSingularityJourneySheet: View {
             }
 
             if onboardingState.isFlowFinished {
-                Text("Calm setup complete (\(onboardingState.completedCount) sealed, \(onboardingState.skippedCount) skipped). You can undo any step in one tap.")
-                    .font(.caption)
-                    .foregroundStyle(SelfwarePalette.textSecondary)
+                if onboardingState.unsupportedCount > 0 {
+                    Text("Calm setup complete (\(onboardingState.completedCount) verified, \(onboardingState.unsupportedCount) platform-unsupported [\(SovereignOsSocketEgressEvaluator.unsupportedPlatformOnboardingBadge)], \(onboardingState.skippedCount) skipped). You can undo any step in one tap.")
+                        .font(.caption)
+                        .foregroundStyle(SelfwarePalette.textSecondary)
+                } else {
+                    Text("Calm setup complete (\(onboardingState.completedCount) sealed, \(onboardingState.skippedCount) skipped). You can undo any step in one tap.")
+                        .font(.caption)
+                        .foregroundStyle(SelfwarePalette.textSecondary)
+                }
             } else {
                 Text(step.title)
                     .font(.callout.weight(.bold))
@@ -2346,15 +2819,24 @@ public struct SovereignSingularityJourneySheet: View {
             }
 
             ForEach(quests) { quest in
+                let isQuestOsSocketUnsupported = (quest.kind == .sealFirstCloudBubble || quest.kind == .resealZeroEgressBubble)
+                    && isIosOsSocketPlatformUnsupported
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
                         Text(quest.axisBadge)
                             .font(.caption2.monospaced().weight(.bold))
                             .foregroundStyle(SelfwarePalette.chromeAccentInk)
                         Spacer()
-                        Text(quest.pointsGainLabel)
-                            .font(.caption2.monospaced().weight(.semibold))
-                            .foregroundStyle(SelfwarePalette.statusVerifiedInk)
+                        if isQuestOsSocketUnsupported {
+                            HonestStatusBadge(
+                                SovereignOsSocketEgressEvaluator.unsupportedPlatformOnboardingBadge,
+                                level: .partial
+                            )
+                        } else {
+                            Text(quest.pointsGainLabel)
+                                .font(.caption2.monospaced().weight(.semibold))
+                                .foregroundStyle(SelfwarePalette.statusVerifiedInk)
+                        }
                     }
                     Text(quest.title)
                         .font(.callout.weight(.bold))
@@ -2371,14 +2853,16 @@ public struct SovereignSingularityJourneySheet: View {
                         let questKind = quest.kind
                         let questTitle = quest.title
                         Task {
-                            let verified = await verifyQuestReceiptAsync(questKind)
+                            let outcome = await verifyQuestReceiptAsync(questKind)
                             await MainActor.run {
                                 isVerifyingEvidenceAsync = false
-                                if verified {
-                                    lastQuestGateNotice = nil
+                                if outcome.isCompleted {
+                                    lastQuestGateNotice = outcome.detailReceipt.map { "VERIFIED · \($0)" }
                                     baseMilestones = activeMilestones.applyingQuest(questKind)
                                     activeMilestones = onboardingState.applying(to: baseMilestones)
                                     onMilestonesChanged?(activeMilestones)
+                                } else if outcome.platformUnsupported {
+                                    lastQuestGateNotice = "UNSUPPORTED_PLATFORM · \(outcome.errorDetail ?? SovereignOsSocketEgressEvaluator.unsupportedPlatformOnboardingBadge)"
                                 } else {
                                     lastQuestGateNotice = "UNVERIFIED · Missing non-error runtime/persistence receipt for '\(questTitle)'."
                                 }

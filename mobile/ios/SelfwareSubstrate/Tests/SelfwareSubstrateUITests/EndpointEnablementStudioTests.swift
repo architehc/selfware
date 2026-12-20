@@ -375,7 +375,7 @@ final class EndpointEnablementStudioTests: XCTestCase {
         // Render EndpointEnablementStudioSheet across 360pt, 375pt (iPhone 16e), 704pt (iPad .page sheet), and 1024pt (13" iPad Air)
         for scheme in [ColorScheme.light, ColorScheme.dark] {
             for widthPt in [360.0, 375.0, 704.0, 1024.0] {
-                let view = EndpointEnablementStudioSheet(initialState: vm.state)
+                let view = EndpointEnablementStudioSheet(initialState: vm.state, airGapHardLock: vm.state.airGapLocked)
                     .selfwareAdaptivePageSheetSizing()
                     .environment(\.colorScheme, scheme)
                     .frame(width: widthPt, height: 920)
@@ -387,7 +387,10 @@ final class EndpointEnablementStudioTests: XCTestCase {
         }
 
         // Also verify P2 + P4 polished Singularity Journey (Lv.1 0/100) and Model Health sheets render cleanly at 375pt Light Mode
-        let singularityLight = SovereignSingularityJourneySheet(initialPreset: .freshAwakenedGuest)
+        let singularityLight = SovereignSingularityJourneySheet(
+            initialPreset: .freshAwakenedGuest,
+            airGapHardLock: false
+        )
             .environment(\.colorScheme, .light)
             .frame(width: 375.0, height: 860.0)
         let singRenderer = ImageRenderer(content: singularityLight)

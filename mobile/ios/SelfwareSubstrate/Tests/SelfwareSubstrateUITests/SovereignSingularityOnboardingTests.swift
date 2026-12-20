@@ -1,3 +1,4 @@
+import SelfwareCoreBridge
 import SwiftUI
 import XCTest
 @testable import SelfwareSubstrateUI
@@ -333,8 +334,190 @@ final class SovereignSingularityOnboardingTests: XCTestCase {
             let encoded = try encoder.encode(preset)
             let decoded = try decoder.decode(SovereignJourneyPreset.self, from: encoded)
             XCTAssertEqual(decoded, preset)
-            let sheet = SovereignSingularityJourneySheet(initialPreset: preset)
+            let sheet = SovereignSingularityJourneySheet(initialPreset: preset, airGapHardLock: false)
             XCTAssertEqual(sheet.availablePresets.count, 5)
         }
+    }
+
+    private static func makeValidApache2GgufV3Payload() -> Data {
+        var bytes = Data()
+        func appendU32LE(_ val: UInt32) {
+            var le = val.littleEndian
+            withUnsafeBytes(of: &le) { bytes.append(contentsOf: $0) }
+        }
+        func appendU64LE(_ val: UInt64) {
+            var le = val.littleEndian
+            withUnsafeBytes(of: &le) { bytes.append(contentsOf: $0) }
+        }
+        func appendStr(_ str: String) {
+            let utf8 = Data(str.utf8)
+            appendU64LE(UInt64(utf8.count))
+            bytes.append(utf8)
+        }
+        appendU32LE(0x46554747)
+        appendU32LE(3)
+        appendU64LE(0)
+        appendU64LE(1)
+        appendStr("general.license")
+        appendU32LE(8)
+        appendStr("apache-2.0")
+        bytes.append(Data(repeating: 0, count: 32))
+        return bytes
+    }
+
+    func testVerifyTenAxisDoctorIsHonestlyReachableViaLiveFfiAndOnboardingBubbleRejectsUnmeasuredSocketPosture() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("sw-onboard-honesty-\(UUID().uuidString)", isDirectory: true)
+        let modelsDir = root.appendingPathComponent("models", isDirectory: true)
+        let vaultDir = root.appendingPathComponent("vault", isDirectory: true)
+        try fm.createDirectory(at: modelsDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: vaultDir, withIntermediateDirectories: true)
+        let keychain = SelfwareKeychainVaultKey(
+            service: "design.selfware.test.onboard.\(UUID().uuidString)",
+            account: "vault-key"
+        )
+        defer {
+            _ = keychain.deleteAllHardwareKeys()
+            try? fm.removeItem(at: root)
+        }
+
+        let client = try SelfwareCoreClient(
+            modelsDirectory: modelsDir,
+            vaultDirectory: vaultDir,
+            keychain: keychain,
+            privacyMode: .sovereignDeviceOnly,
+            maxContext: 4096,
+            kvPrecision: .q4_0
+        )
+
+        // 1. Onboarding bubble quests MUST fail closed when `osSocketPosture == "unmeasured"` (standard iOS sandbox posture)
+        let unmeasuredStep1 = FirstBreathEvidenceEvaluator.verifyLiveStepEvidence(
+            for: .sealYourBubble,
+            client: client,
+            airGapHardLock: true,
+            isNativeLedgerBacked: true,
+            osSocketPostureOverride: "unmeasured"
+        )
+        XCTAssertFalse(unmeasuredStep1.verified)
+        XCTAssertTrue(unmeasuredStep1.platformUnsupported)
+        XCTAssertEqual(unmeasuredStep1.statusLabel, "UNSUPPORTED_PLATFORM")
+        XCTAssertFalse(unmeasuredStep1.isValid(for: .sealYourBubble))
+        XCTAssertFalse(
+            FirstBreathEvidenceEvaluator.verifyLiveQuestEvidence(
+                for: .sealFirstCloudBubble,
+                client: client,
+                airGapHardLock: true,
+                isNativeLedgerBacked: true,
+                osSocketPostureOverride: "unmeasured"
+            )
+        )
+        XCTAssertFalse(
+            FirstBreathEvidenceEvaluator.verifyLiveQuestEvidence(
+                for: .resealZeroEgressBubble,
+                client: client,
+                airGapHardLock: true,
+                isNativeLedgerBacked: true,
+                osSocketPostureOverride: "unmeasured"
+            )
+        )
+
+        // Degraded ledger also fails closed even if `osSocketPosture == "measured_zero"`
+        XCTAssertFalse(
+            FirstBreathEvidenceEvaluator.verifyLiveQuestEvidence(
+                for: .sealFirstCloudBubble,
+                client: client,
+                airGapHardLock: true,
+                isNativeLedgerBacked: true,
+                osSocketPostureOverride: "measured_zero",
+                ledgerDegradedOverride: true
+            )
+        )
+
+        // Strictly measured `osSocketPosture == "measured_zero"` + `txAccountingBasis == "measured"` + `!ledgerDegraded` passes honestly
+        let measuredStep1 = FirstBreathEvidenceEvaluator.verifyLiveStepEvidence(
+            for: .sealYourBubble,
+            client: client,
+            airGapHardLock: true,
+            isNativeLedgerBacked: true,
+            osSocketPostureOverride: "measured_zero",
+            txAccountingBasisOverride: "measured",
+            ledgerDegradedOverride: false
+        )
+        XCTAssertTrue(measuredStep1.verified)
+        XCTAssertFalse(measuredStep1.platformUnsupported)
+        XCTAssertTrue(measuredStep1.isValid(for: .sealYourBubble))
+
+        // 2. Empty modelsDir has only 5/10 checked axes (< 8) -> `.verifyTenAxisDoctor` MUST fail closed (`false`)
+        XCTAssertFalse(
+            FirstBreathEvidenceEvaluator.verifyLiveQuestEvidence(
+                for: .verifyTenAxisDoctor,
+                client: client,
+                airGapHardLock: true,
+                isNativeLedgerBacked: true
+            )
+        )
+
+        // 3. Fake `.gguf` suffix file with invalid magic bytes MUST fail closed (`false`)
+        let fakeURL = modelsDir.appendingPathComponent("not_really_a_gguf.gguf")
+        try Data("FAKE_MAGIC_HEADER_000000000000000000000000".utf8).write(to: fakeURL)
+        XCTAssertFalse(
+            FirstBreathEvidenceEvaluator.verifyLiveQuestEvidence(
+                for: .verifyTenAxisDoctor,
+                client: client,
+                airGapHardLock: true,
+                isNativeLedgerBacked: true
+            )
+        )
+        try fm.removeItem(at: fakeURL)
+
+        // 4. Real GGUF v3 binary header (`0x46554747`, v3, `apache-2.0`) reaches `checkedAxisCount == 8` with 0 failed axes
+        // and A4/A5 explicitly `UNCHECKED` -> `.verifyTenAxisDoctor` is honestly reachable (`true`) with exact `"8/10"` receipt!
+        let validGgufURL = modelsDir.appendingPathComponent("router_tier0_v3.gguf")
+        try Self.makeValidApache2GgufV3Payload().write(to: validGgufURL)
+
+        let liveDoctorReport = SovereignModelDoctorReport.probeFromLiveFfiRuntime(
+            coreClient: client,
+            modelsDirectory: modelsDir,
+            airGapHardLock: true,
+            isWardenSandboxEnforced: false,
+            enforcedMaxLoopDepth: 4
+        )
+        XCTAssertEqual(liveDoctorReport.checkedAxisCount, 8)
+        XCTAssertEqual(liveDoctorReport.failedAxisCount, 0)
+        XCTAssertEqual(
+            FirstBreathEvidenceEvaluator.modelDoctorVerificationReceiptSummary(for: liveDoctorReport),
+            "8/10 Axes Verified (A4/A5 Unchecked — No Model Loaded)"
+        )
+        XCTAssertTrue(
+            FirstBreathEvidenceEvaluator.verifyLiveQuestEvidence(
+                for: .verifyTenAxisDoctor,
+                client: client,
+                airGapHardLock: true,
+                isNativeLedgerBacked: true
+            )
+        )
+
+        // `"10/10"` receipt is emitted ONLY when all 10 axes carry real passing receipts
+        let allTenAxes = ModelDoctorAxis.allCases.map { axis in
+            ModelDoctorAxisResult(axis: axis, status: .passed, metricTag: "PASS", summary: "Measured \(axis.wireId)")
+        }
+        let fullTenReport = SovereignModelDoctorReport(
+            profileId: "full_10_measured",
+            modelName: "Full 10 Measured",
+            architectureTag: "Test",
+            licenseLabel: "Apache-2.0",
+            quantSummary: "Q4_0",
+            runtimePlacement: "Local",
+            axisResults: allTenAxes,
+            loopTelemetry: SovereignModelDoctorReport.functionGemma270mV5_1.loopTelemetry,
+            circuitBreakerLedger: [],
+            lastDoctorDurationSeconds: 0.25,
+            doctorRunCount: 1,
+            hasLiveProbeReceipt: true
+        )
+        XCTAssertEqual(
+            FirstBreathEvidenceEvaluator.modelDoctorVerificationReceiptSummary(for: fullTenReport),
+            "10/10 Axes Verified (All 10 Measured Receipts Passing)"
+        )
     }
 }

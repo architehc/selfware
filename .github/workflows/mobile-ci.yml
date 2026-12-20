@@ -382,11 +382,11 @@ jobs:
             for f in Package.swift Sources/*/*.swift Tests/*/*.swift; do
               swiftc -parse "$f"
             done
-            swift package dump-package > /dev/null
-            SELFWARE_MOBILE_LIB_DIR="${SELFWARE_MOBILE_LIB_DIR}" swift build
-            SELFWARE_MOBILE_LIB_DIR="${SELFWARE_MOBILE_LIB_DIR}" swift test 2>&1 | tee "$SWIFTPM_TEST_LOG"
-            rm -rf .build
           )
+          swift package --package-path mobile/ios/SelfwareSubstrate dump-package > /dev/null
+          SELFWARE_MOBILE_LIB_DIR="${SELFWARE_MOBILE_LIB_DIR}" swift build --package-path mobile/ios/SelfwareSubstrate
+          SELFWARE_MOBILE_LIB_DIR="${SELFWARE_MOBILE_LIB_DIR}" swift test --package-path mobile/ios/SelfwareSubstrate 2>&1 | tee "$SWIFTPM_TEST_LOG"
+          rm -rf mobile/ios/SelfwareSubstrate/.build
           SWIFTPM_EXECUTED_COUNT="$(python3 - "$SWIFTPM_TEST_LOG" <<'PY'
           import pathlib, re, sys
           log = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
@@ -885,6 +885,36 @@ jobs:
         with:
           gradle-version: "8.10.2"
 
+      - name: Build Linux x86_64 Host-JNI libraries for :app:testDebugUnitTest
+        run: |
+          set -euo pipefail
+          HOST_JNI_DIR="/tmp/selfware-host-jni"
+          rm -rf "$HOST_JNI_DIR"
+          mkdir -p "$HOST_JNI_DIR"
+          cargo build --locked -p selfware-mobile
+          cp target/debug/libselfware_mobile.so "$HOST_JNI_DIR/libselfware_mobile.so"
+          HOST_CC="${CC:-cc}"
+          if ! command -v "$HOST_CC" >/dev/null 2>&1; then
+            HOST_CC="clang"
+          fi
+          "$HOST_CC" -std=c99 -Wall -Wextra -Werror -shared -fPIC \
+            -I "${JAVA_HOME}/include" \
+            -I "${JAVA_HOME}/include/linux" \
+            -I crates/selfware-mobile/include \
+            mobile/android/SelfwareSubstrate/app/src/main/cpp/selfware_jni.c \
+            -L "$HOST_JNI_DIR" \
+            -lselfware_mobile \
+            -ldl \
+            -Wl,-rpath,'$ORIGIN' \
+            -Wl,-rpath,"${GITHUB_WORKSPACE:-$PWD}/target/debug" \
+            -o "$HOST_JNI_DIR/libselfware_mobile_jni.so"
+          test -f "$HOST_JNI_DIR/libselfware_mobile.so"
+          test -f "$HOST_JNI_DIR/libselfware_mobile_jni.so"
+          HOST_JNI_EXPORT_COUNT="$(nm -D --defined-only "$HOST_JNI_DIR/libselfware_mobile_jni.so" | grep -cE "[[:space:]]Java_design_selfware_substrate_bridge_SelfwareCoreJni_native")"
+          test "$HOST_JNI_EXPORT_COUNT" -eq 110
+          echo "SELFWARE_HOST_JNI_DIR=$HOST_JNI_DIR" >> "$GITHUB_ENV"
+          echo "SELFWARE_REQUIRE_HOST_JNI=1" >> "$GITHUB_ENV"
+
       - name: Run Android JVM unit tests and assemble arm64-v8a debug + androidTest APKs
         run: |
           set -euo pipefail
@@ -896,9 +926,15 @@ jobs:
             cd mobile/android/SelfwareSubstrate
             rm -rf app/build/test-results/testDebugUnitTest
             if [ -x ./gradlew ]; then
-              ./gradlew :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest --no-daemon --stacktrace 2>&1 | tee "$ANDROID_UNIT_LOG"
+              ./gradlew :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest \
+                -Dselfware.host.jni.dir="${SELFWARE_HOST_JNI_DIR}" \
+                -Dselfware.require.host.jni=true \
+                --no-daemon --stacktrace 2>&1 | tee "$ANDROID_UNIT_LOG"
             else
-              gradle :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest --no-daemon --stacktrace 2>&1 | tee "$ANDROID_UNIT_LOG"
+              gradle :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest \
+                -Dselfware.host.jni.dir="${SELFWARE_HOST_JNI_DIR}" \
+                -Dselfware.require.host.jni=true \
+                --no-daemon --stacktrace 2>&1 | tee "$ANDROID_UNIT_LOG"
             fi
           )
           python3 - <<'PY'

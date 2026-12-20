@@ -9,6 +9,125 @@ import java.security.Signature
 import java.security.spec.X509EncodedKeySpec
 import java.util.Locale
 
+/**
+ * Typed fail-closed exception thrown when `sw_mobile_record_network_outcome` (or preflight
+ * outcome schema validation) fails, marking `ledgerDegraded = true` instead of swallowing errors (`P0 #1` / `P0 #2`).
+ */
+class PrivacyLedgerOutcomeException(
+    val errorCode: String = "ledger_outcome_failed",
+    message: String,
+    cause: Throwable? = null
+) : IllegalStateException(message, cause)
+
+/** Base typed exception for fatal native FFI error envelopes (`M6`). */
+open class NativeBridgeFatalException(
+    val errorCode: String,
+    message: String,
+    cause: Throwable? = null
+) : IllegalStateException(message, cause)
+
+/** Thrown distinctly when native Rust `catch_unwind` reports `error_code == "ffi_panic_caught"` (`M6`). */
+class NativeFfiPanicException(
+    message: String = "Native Rust FFI panic caught at C ABI boundary",
+    val detail: String? = null,
+    cause: Throwable? = null
+) : NativeBridgeFatalException(
+    errorCode = ERROR_CODE_FFI_PANIC_CAUGHT,
+    message = message,
+    cause = cause
+) {
+    companion object {
+        const val ERROR_CODE_FFI_PANIC_CAUGHT: String = "ffi_panic_caught"
+    }
+}
+
+/** Thrown distinctly when native Rust reports `error_code == "mutex_poisoned"` (`M6`). */
+class NativeMutexPoisonedException(
+    message: String = "Native Rust runtime state mutex is poisoned",
+    val detail: String? = null,
+    cause: Throwable? = null
+) : NativeBridgeFatalException(
+    errorCode = ERROR_CODE_MUTEX_POISONED,
+    message = message,
+    cause = cause
+) {
+    companion object {
+        const val ERROR_CODE_MUTEX_POISONED: String = "mutex_poisoned"
+    }
+}
+
+/**
+ * Honest Android Keystore key provenance classification (`P0 #3`, `AGENTS.md` Rule 3).
+ * Rejects software keys (`"software_untrusted_blocked"`) fail-closed for all hardware-gated operations.
+ */
+enum class HonestKeystoreKeyProvenance(
+    val wireLabel: String,
+    val rustHsmPosture: String,
+    val isTrustedHardware: Boolean
+) {
+    STRONGBOX_HARDWARE("strongbox_hardware", "strongbox", true),
+    TEE_HARDWARE("tee_hardware", "hardware_tee", true),
+    SOFTWARE_UNTRUSTED_BLOCKED("software_untrusted_blocked", "software_untrusted_blocked", false);
+
+    fun requireTrustedHardwareOrThrow(operation: String): HonestKeystoreKeyProvenance {
+        if (!isTrustedHardware) {
+            throw SecurityException(
+                "Blocked hardware-gated operation '$operation': untrusted key provenance '$wireLabel' (StrongBox or Hardware TEE required)"
+            )
+        }
+        return this
+    }
+
+    companion object {
+        fun fromKeystoreSecurityLevel(
+            securityLevel: StrongBoxKeystoreManager.KeystoreSecurityLevel,
+            insideSecureHardwareFallback: Boolean = false
+        ): HonestKeystoreKeyProvenance = when (securityLevel) {
+            StrongBoxKeystoreManager.KeystoreSecurityLevel.STRONGBOX -> STRONGBOX_HARDWARE
+            StrongBoxKeystoreManager.KeystoreSecurityLevel.TRUSTED_ENVIRONMENT -> TEE_HARDWARE
+            StrongBoxKeystoreManager.KeystoreSecurityLevel.SECURE_HARDWARE_UNCLASSIFIED ->
+                if (insideSecureHardwareFallback) TEE_HARDWARE else SOFTWARE_UNTRUSTED_BLOCKED
+            StrongBoxKeystoreManager.KeystoreSecurityLevel.SOFTWARE,
+            StrongBoxKeystoreManager.KeystoreSecurityLevel.UNMEASURED -> SOFTWARE_UNTRUSTED_BLOCKED
+        }
+
+        fun fromKeyProvenance(provenance: StrongBoxKeystoreManager.KeyProvenance): HonestKeystoreKeyProvenance =
+            when (provenance) {
+                StrongBoxKeystoreManager.KeyProvenance.HARDWARE_STRONGBOX -> STRONGBOX_HARDWARE
+                StrongBoxKeystoreManager.KeyProvenance.HARDWARE_TEE -> TEE_HARDWARE
+                StrongBoxKeystoreManager.KeyProvenance.LEGACY_UNATTESTED,
+                StrongBoxKeystoreManager.KeyProvenance.LEGACY_MIGRATED,
+                StrongBoxKeystoreManager.KeyProvenance.SOFTWARE_FALLBACK -> SOFTWARE_UNTRUSTED_BLOCKED
+            }
+
+        fun canonicalizeTrustedRustHsmPostureOrNull(raw: String?): String? =
+            when (raw?.trim()?.lowercase(Locale.US)) {
+                "strongbox", "strongbox_hardware", "android_strongbox", "strongbox_keystore" -> "strongbox"
+                "hardware_tee", "tee_hardware", "tee", "android_tee", "trustzone" -> "hardware_tee"
+                "secure_enclave", "ios_secure_enclave", "apple_secure_enclave", "sep" -> "secure_enclave"
+                "seed_vault", "solana_seed_vault", "seeker_seed_vault" -> "seed_vault"
+                else -> null
+            }
+    }
+}
+
+/** Single-use core-issued biometric challenge for PQ export, shred, Shamir split & vault backup (`P0 #3`). */
+data class BiometricIntentChallenge(
+    val intentKind: String,
+    val challengeNonce: String,
+    val payloadSha256: String,
+    val issuedAtMs: Long = 0L,
+    val expiresAtMs: Long = 0L
+)
+
+/**
+ * Injectable hardware P-256 ECDSA biometric proof signer registered on [SelfwareSubstrateClient]
+ * so PQ export, shred, Shamir split, recovery, and backup sealing require real hardware-signed proofs (`P0 #3`).
+ */
+fun interface BiometricIntentSigner {
+    fun signBiometricIntent(challenge: BiometricIntentChallenge): BiometricApprovalProofModel?
+}
+
 /** Safe `#RRGGBB` hex parser falling back deterministically to Selfware Amber (`#E07A24`). */
 object HexColor {
     const val AMBER_HEX: String = "#E07A24"
@@ -640,25 +759,39 @@ enum class LedgerSecurityStatus(val wireValue: String, val displayBadge: String)
 }
 
 data class PrivacyLedger(
-    val privacyMode: PrivacyMode,
-    val airGapLocked: Boolean,
-    val cloudBytesSent: Long,
-    val lanBytesSent: Long,
+    val privacyMode: PrivacyMode = PrivacyMode.SOVEREIGN_DEVICE_ONLY,
+    val airGapLocked: Boolean = true,
+    val cloudBytesSent: Long = 0L,
+    val lanBytesSent: Long = 0L,
     val kvPrecision: KvPrecision? = null,
     val kvCacheBytes: Long? = null,
     val kvCompressionRatio: Double? = null,
     val vaultEncrypted: Boolean? = null,
-    val activeModels: List<VerifiedModelEntry>,
+    val activeModels: List<VerifiedModelEntry> = emptyList(),
     val lastAuditTimestamp: String? = null,
-    val cloudBytesMeasured: Boolean = true,
-    val lanBytesMeasured: Boolean = true,
+    val cloudBytesMeasured: Boolean = false,
+    val lanBytesMeasured: Boolean = false,
     val egressBlocks: Long = 0L,
     val consentBlocks: Long = 0L,
-    val securityStatus: LedgerSecurityStatus = LedgerSecurityStatus.MEASURED
+    val securityStatus: LedgerSecurityStatus = LedgerSecurityStatus.UNKNOWN_BLOCKED,
+    val txAccountingBasis: String = NetworkSocketOutcome.TX_ACCOUNTING_BASIS_UNMEASURED,
+    val osSocketPosture: String = OS_SOCKET_POSTURE_UNMEASURED,
+    val ledgerDegraded: Boolean = false
 ) {
     val isFailClosedBlocked: Boolean
         get() = securityStatus == LedgerSecurityStatus.UNKNOWN_BLOCKED ||
+            ledgerDegraded ||
+            cloudBytesSent < 0L ||
+            lanBytesSent < 0L ||
             !cloudBytesMeasured ||
+            !lanBytesMeasured
+
+    /** True when telemetry schema validation failed or the runtime bridge latched `ledgerDegraded`. */
+    val isTelemetrySchemaOrBridgeBlocked: Boolean
+        get() = securityStatus == LedgerSecurityStatus.UNKNOWN_BLOCKED ||
+            ledgerDegraded ||
+            cloudBytesSent < 0L ||
+            lanBytesSent < 0L ||
             !lanBytesMeasured
 
     val cloudBytesDisplay: String
@@ -674,6 +807,13 @@ data class PrivacyLedger(
         } else {
             "$lanBytesSent B"
         }
+
+    companion object {
+        const val OS_SOCKET_POSTURE_UNMEASURED: String = "unmeasured"
+        const val OS_SOCKET_POSTURE_MEASURED_ZERO: String = "measured_zero"
+        const val OS_SOCKET_POSTURE_MEASURED_LAN_OR_PINNED_ONLY: String = "measured_lan_or_pinned_only"
+        const val OS_SOCKET_POSTURE_MEASURED_CLOUD_NON_ZERO: String = "measured_cloud_non_zero"
+    }
 }
 
 data class VoiceIntentResult(
@@ -1015,7 +1155,8 @@ data class MeshParsedPairingUri(
     val fingerprintVerified: Boolean,
     val privacyTier: String,
     val totpCode: String,
-    val timestampMs: Long
+    val timestampMs: Long,
+    val tlsCertFingerprintSha256Hex: String? = null
 )
 
 /** Signed pairing handshake returned by `sw_mobile_pair_lan_node`. */
@@ -1177,6 +1318,23 @@ object MeshWireValidator {
         return "selfware-mesh-approvals-list:v1:${hubId.trim()}:${deviceId.trim()}:$requestTimestampMs:$cardsDigestLower"
     }
 
+    val CANONICAL_TOCTOU_MODES: Set<String> = setOf(
+        "workspace_files",
+        "closure",
+        "none"
+    )
+
+    fun validateCanonicalToctouModeOrThrow(raw: String?): String {
+        val cleaned = raw?.trim()?.lowercase(Locale.US)
+            ?: throw SecurityException("Missing required toctou_mode")
+        if (cleaned !in CANONICAL_TOCTOU_MODES) {
+            throw SecurityException(
+                "Unsupported mesh toctou_mode '$raw' (strictly expected 'workspace_files', 'closure', or 'none')"
+            )
+        }
+        return cleaned
+    }
+
     /**
      * Canonical desktop v1 `/decide` acknowledgement transcript signed by the desktop hub's Ed25519 key
      * (`src/evolve/server/device_mesh.rs:683-701`).
@@ -1195,6 +1353,62 @@ object MeshWireValidator {
         val nonceLower = biometricChallengeNonce.trim().lowercase(Locale.US)
         return "selfware-mesh-approval-decide-ack:v1:${hubId.trim()}:${approvalId.trim()}:${deviceId.trim()}:$canonicalDecisionLower:$payloadDigestLower:$nonceLower:$serverCommitTimestampMs"
     }
+
+    /**
+     * Locked 6-boolean canonical TOCTOU transcript (`M3` — 1:1 across Desktop, Mobile Rust, Swift, and Android):
+     * `selfware-mesh-approval-decide-ack-toctou:v1:{hub_id}:{approval_id}:{device_id}:{dec}:{digest}:{nonce}:{toctou_mode}:{toctou_verified}:{workspace_toctou_verified}:{closure_toctou_verified}:{biometric_verified}:{hardware_attestation_verified}:{server_commit_timestamp_ms}`
+     */
+    fun buildApprovalDecideAckToctouTranscript(
+        hubId: String,
+        approvalId: String,
+        deviceId: String,
+        decision: String,
+        payloadSha256: String,
+        biometricChallengeNonce: String,
+        toctouMode: String,
+        toctouVerified: Boolean,
+        workspaceToctouVerified: Boolean,
+        closureToctouVerified: Boolean,
+        biometricVerified: Boolean,
+        hardwareAttestationVerified: Boolean,
+        serverCommitTimestampMs: Long
+    ): String {
+        val dec = normalizeCanonicalApprovalDecision(decision)
+        val digest = payloadSha256.trim().lowercase(Locale.US)
+        val nonce = biometricChallengeNonce.trim().lowercase(Locale.US)
+        val mode = validateCanonicalToctouModeOrThrow(toctouMode)
+        return "selfware-mesh-approval-decide-ack-toctou:v1:${hubId.trim()}:${approvalId.trim()}:${deviceId.trim()}:$dec:$digest:$nonce:$mode:$toctouVerified:$workspaceToctouVerified:$closureToctouVerified:$biometricVerified:$hardwareAttestationVerified:$serverCommitTimestampMs"
+    }
+
+    fun buildApprovalDecideAckToctouTranscriptV1(
+        hubId: String,
+        approvalId: String,
+        deviceId: String,
+        decision: String,
+        payloadSha256: String,
+        biometricChallengeNonce: String,
+        toctouMode: String,
+        toctouVerified: Boolean,
+        workspaceToctouVerified: Boolean,
+        closureToctouVerified: Boolean,
+        biometricVerified: Boolean,
+        hardwareAttestationVerified: Boolean,
+        serverCommitTimestampMs: Long
+    ): String = buildApprovalDecideAckToctouTranscript(
+        hubId = hubId,
+        approvalId = approvalId,
+        deviceId = deviceId,
+        decision = decision,
+        payloadSha256 = payloadSha256,
+        biometricChallengeNonce = biometricChallengeNonce,
+        toctouMode = toctouMode,
+        toctouVerified = toctouVerified,
+        workspaceToctouVerified = workspaceToctouVerified,
+        closureToctouVerified = closureToctouVerified,
+        biometricVerified = biometricVerified,
+        hardwareAttestationVerified = hardwareAttestationVerified,
+        serverCommitTimestampMs = serverCommitTimestampMs
+    )
 
     fun buildBiometricAssertionTranscript(
         deviceId: String,
@@ -1531,7 +1745,8 @@ data class MeshRemoteApprovalCard(
             MeshWireValidator.isValidMeshSlug(approvalId, 4, 64) &&
             toolName.isNotBlank() &&
             MeshWireValidator.isValidHex(payloadSha256, 32) &&
-            MeshWireValidator.isValidMeshSlug(biometricChallengeNonce, 8, 128)
+            MeshWireValidator.isValidMeshSlug(biometricChallengeNonce, 8, 128) &&
+            toctouMode.trim().lowercase(Locale.US) in MeshWireValidator.CANONICAL_TOCTOU_MODES
 }
 
 /** Decoded `{ approvals: [...], count: Int, cloud_bytes_sent: 0 }` envelope from `GET /api/mesh/approvals`. */
@@ -1561,11 +1776,11 @@ data class MeshPairServerAck(
 )
 
 /**
- * Verified desktop response envelope from `POST /api/mesh/approvals/{id}/decide` (`P0 #2`).
+ * Verified desktop response envelope from `POST /api/mesh/approvals/{id}/decide` (`P0 #2`, `P1 #4`, `M3`).
  *
  * Refuses to commit/remove any pending approval card unless `toctouVerified == true`,
- * time windows (`approvalExpiresAtUnixMs`, `expiresAtUnixMs`, `decidedAtUnixMs` skew) are valid,
- * and hardware attestation flags hold on `"once"`.
+ * `toctouMode` is canonical (`"workspace_files"` or `"closure"`), time windows are valid,
+ * and `biometricVerified && hardwareAttestationVerified` hold across ALL decisions (`"once"` and `"deny"`).
  */
 data class MeshDecideAckEnvelope(
     val status: String,
@@ -1580,7 +1795,12 @@ data class MeshDecideAckEnvelope(
     val cloudBytesSent: Long,
     val decidedAtUnixMs: Long? = null,
     val expiresAtUnixMs: Long? = null,
-    val receipt: String? = null
+    val receipt: String? = null,
+    val toctouMode: String = "workspace_files",
+    val workspaceToctouVerified: Boolean = toctouVerified,
+    val closureToctouVerified: Boolean = false,
+    val desktopSignatureHex: String = "",
+    val desktopToctouSignatureHex: String = ""
 ) {
     fun verifyForCommit(
         expectedApprovalId: String,
@@ -1589,7 +1809,8 @@ data class MeshDecideAckEnvelope(
         approvalExpiresAtUnixMs: Long? = null,
         approvalCreatedAtUnixMs: Long? = null,
         nowUnixMs: Long = System.currentTimeMillis(),
-        maxDecidedAtSkewMs: Long = DEFAULT_MAX_DECIDED_AT_SKEW_MS
+        maxDecidedAtSkewMs: Long = DEFAULT_MAX_DECIDED_AT_SKEW_MS,
+        expectedToctouMode: String? = null
     ): MeshDecideAckEnvelope {
         val canonicalRequested = when (requestedDecision.trim().lowercase(Locale.US)) {
             "once", "approve_once" -> "once"
@@ -1622,10 +1843,50 @@ data class MeshDecideAckEnvelope(
         if (cloudBytesSent != 0L) {
             throw IllegalStateException("Desktop decision ack reported non-zero cloud_bytes_sent ($cloudBytesSent)")
         }
+        if (!biometricVerified || !hardwareAttestationVerified || !biometricKeySignatureValid) {
+            throw SecurityException(
+                "Desktop hub did not confirm biometric_verified == true && hardware_attestation_verified == true for '$canonicalRequested' decision; keeping approval pending"
+            )
+        }
+        val cleanMode = MeshWireValidator.validateCanonicalToctouModeOrThrow(toctouMode)
+        if (cleanMode == "none") {
+            throw SecurityException(
+                "Desktop decide ack reported unverified toctou_mode 'none'; keeping approval pending"
+            )
+        }
+        if (!expectedToctouMode.isNullOrBlank()) {
+            val cleanExpectedMode = MeshWireValidator.validateCanonicalToctouModeOrThrow(expectedToctouMode)
+            if (cleanExpectedMode != "none" && cleanMode != cleanExpectedMode) {
+                throw SecurityException(
+                    "Desktop decide ack toctou_mode '$cleanMode' mismatches verified approval card toctou_mode '$cleanExpectedMode'"
+                )
+            }
+        }
         if (!toctouVerified) {
             throw IllegalStateException(
                 "Desktop hub reported toctou_verified == false; keeping approval pending"
             )
+        }
+        when (cleanMode) {
+            "workspace_files" -> {
+                if (!workspaceToctouVerified) {
+                    throw SecurityException(
+                        "Desktop decide ack toctou_mode 'workspace_files' requires workspace_toctou_verified == true"
+                    )
+                }
+            }
+            "closure" -> {
+                if (workspaceToctouVerified) {
+                    throw SecurityException(
+                        "Dishonest desktop decide ack: toctou_mode 'closure' must not claim workspace_toctou_verified == true"
+                    )
+                }
+                if (!closureToctouVerified) {
+                    throw SecurityException(
+                        "Desktop decide ack toctou_mode 'closure' requires closure_toctou_verified == true"
+                    )
+                }
+            }
         }
         if (expiresAtUnixMs != null && expiresAtUnixMs <= nowUnixMs) {
             throw IllegalStateException(
@@ -1651,13 +1912,6 @@ data class MeshDecideAckEnvelope(
                 )
             }
         }
-        if (canonicalRequested == "once") {
-            if (!biometricKeySignatureValid || !hardwareAttestationVerified || !biometricVerified) {
-                throw IllegalStateException(
-                    "Desktop hub did not confirm hardware_attestation_verified == true for 'once' decision; keeping approval pending"
-                )
-            }
-        }
         return this
     }
 
@@ -1668,7 +1922,7 @@ data class MeshDecideAckEnvelope(
 
 typealias MeshDecisionServerAck = MeshDecideAckEnvelope
 
-/** Measured socket outcome recorded via `sw_mobile_record_network_outcome`. */
+/** Measured socket outcome recorded via `sw_mobile_record_network_outcome` (`P0 #1` & `P1 #4`). */
 data class NetworkSocketOutcome(
     val purpose: String,
     val url: String,
@@ -1688,23 +1942,87 @@ data class NetworkSocketOutcome(
     val desktopSignatureHex: String? = null,
     val estimatedHeaderTxBytes: Long = 0L,
     val measuredBodyTxBytes: Long = (txBytes - estimatedHeaderTxBytes).coerceAtLeast(0L),
-    val txAccountingBasis: String = TX_ACCOUNTING_BASIS_ESTIMATED_HEADERS_MEASURED_BODY
+    val txAccountingBasis: String = if (estimatedHeaderTxBytes > 0L) {
+        TX_ACCOUNTING_BASIS_ESTIMATED_HEADERS_MEASURED_BODY
+    } else {
+        TX_ACCOUNTING_BASIS_UNMEASURED
+    },
+    val decideResponseJson: String? = null,
+    val expectedApprovalId: String? = null,
+    val expectedDecision: String? = null,
+    val expectedPayloadSha256: String? = null,
+    val approvalCardsJson: String? = null,
+    val osSocketMeasuredZero: Boolean? = null
 ) {
+    val effectiveTxBytes: Long
+        get() = if (txBytes == 0L && (estimatedHeaderTxBytes > 0L || measuredBodyTxBytes > 0L)) {
+            estimatedHeaderTxBytes + measuredBodyTxBytes
+        } else {
+            txBytes
+        }
+
+    fun validateForRecordOrThrow() {
+        val cleanBasis = txAccountingBasis.trim()
+        if (cleanBasis !in CANONICAL_TX_ACCOUNTING_BASES) {
+            throw PrivacyLedgerOutcomeException(
+                errorCode = "invalid_tx_accounting_basis",
+                message = "Invalid tx_accounting_basis '$txAccountingBasis' (expected one of $CANONICAL_TX_ACCOUNTING_BASES)"
+            )
+        }
+        if (txBytes < 0L || rxBytes < 0L || estimatedHeaderTxBytes < 0L || measuredBodyTxBytes < 0L) {
+            throw PrivacyLedgerOutcomeException(
+                errorCode = "negative_socket_bytes",
+                message = "Negative byte counter in NetworkSocketOutcome (tx=$txBytes, rx=$rxBytes, estHeader=$estimatedHeaderTxBytes, measBody=$measuredBodyTxBytes)"
+            )
+        }
+        if (cleanBasis == TX_ACCOUNTING_BASIS_MEASURED && estimatedHeaderTxBytes > 0L) {
+            throw PrivacyLedgerOutcomeException(
+                errorCode = "contradictory_measured_basis",
+                message = "Contradictory network outcome: tx_accounting_basis='measured' cannot carry estimated_header_tx_bytes=$estimatedHeaderTxBytes"
+            )
+        }
+        val splitSum = estimatedHeaderTxBytes + measuredBodyTxBytes
+        if (txBytes > 0L && (estimatedHeaderTxBytes > 0L || measuredBodyTxBytes > 0L) && txBytes != splitSum) {
+            throw PrivacyLedgerOutcomeException(
+                errorCode = "inconsistent_split_tx_bytes",
+                message = "Inconsistent tx_bytes ($txBytes) vs estimated_header_tx_bytes + measured_body_tx_bytes ($splitSum)"
+            )
+        }
+        if (!decideResponseJson.isNullOrBlank()) {
+            try {
+                JSONObject(decideResponseJson)
+            } catch (err: Exception) {
+                throw PrivacyLedgerOutcomeException(
+                    errorCode = "invalid_decide_response_json",
+                    message = "Malformed decide_response_json in NetworkSocketOutcome: ${err.message}",
+                    cause = err
+                )
+            }
+        }
+    }
+
     fun toJsonString(): String = JSONObject().apply {
+        val resolvedTx = effectiveTxBytes
         put("purpose", purpose)
         put("endpoint", url)
         put("url", url)
         put("method", method)
-        put("tx_bytes", txBytes.coerceAtLeast(0L))
-        put("rx_bytes", rxBytes.coerceAtLeast(0L))
-        put("lan_bytes_sent", txBytes.coerceAtLeast(0L))
-        put("lan_bytes_received", rxBytes.coerceAtLeast(0L))
-        put("estimated_header_tx_bytes", estimatedHeaderTxBytes.coerceAtLeast(0L))
-        put("measured_body_tx_bytes", measuredBodyTxBytes.coerceAtLeast(0L))
+        put("tx_bytes", resolvedTx)
+        put("rx_bytes", rxBytes)
+        put("lan_bytes_sent", resolvedTx)
+        put("lan_bytes_received", rxBytes)
+        put("estimated_header_tx_bytes", estimatedHeaderTxBytes)
+        put("measured_body_tx_bytes", measuredBodyTxBytes)
         put("tx_accounting_basis", txAccountingBasis)
         put("blocked", blocked)
         put("egress_blocked", blocked)
         put("hard_locked", hardLocked)
+        if (osSocketMeasuredZero != null) {
+            put("os_socket_measured_zero", osSocketMeasuredZero)
+            if (osSocketMeasuredZero && resolvedTx == 0L && rxBytes == 0L) {
+                put("os_socket_measured", true)
+            }
+        }
         if (!resolvedIp.isNullOrBlank()) put("resolved_ip", resolvedIp)
         if (statusCode != null) put("status_code", statusCode)
         if (!blockReason.isNullOrBlank()) put("block_reason", blockReason)
@@ -1714,13 +2032,32 @@ data class NetworkSocketOutcome(
         if (!desktopPublicKeyHex.isNullOrBlank()) put("desktop_public_key_hex", desktopPublicKeyHex)
         if (!desktopFingerprintHex.isNullOrBlank()) put("desktop_fingerprint_hex", desktopFingerprintHex)
         if (!desktopSignatureHex.isNullOrBlank()) put("desktop_signature_hex", desktopSignatureHex)
+        if (!decideResponseJson.isNullOrBlank()) {
+            put("decide_response_json", decideResponseJson)
+        }
+        if (!expectedApprovalId.isNullOrBlank()) put("expected_approval_id", expectedApprovalId)
+        if (!expectedDecision.isNullOrBlank()) put("expected_decision", expectedDecision)
+        if (!expectedPayloadSha256.isNullOrBlank()) put("expected_payload_sha256", expectedPayloadSha256)
+        if (!approvalCardsJson.isNullOrBlank()) {
+            val parsedArr = runCatching { JSONArray(approvalCardsJson) }.getOrNull()
+            put("approval_cards_json", parsedArr ?: approvalCardsJson)
+        }
     }.toString()
 
     companion object {
+        const val TX_ACCOUNTING_BASIS_UNMEASURED: String = "unmeasured"
+        const val TX_ACCOUNTING_BASIS_MEASURED: String = "measured"
+        const val TX_ACCOUNTING_BASIS_ESTIMATED: String = "estimated"
         const val TX_ACCOUNTING_BASIS_ESTIMATED_HEADERS_MEASURED_BODY: String =
             "estimated_headers_measured_body"
-        const val TX_ACCOUNTING_BASIS_ZERO_BLOCKED: String =
-            "zero_egress_blocked"
+        const val TX_ACCOUNTING_BASIS_ZERO_BLOCKED: String = TX_ACCOUNTING_BASIS_UNMEASURED
+
+        val CANONICAL_TX_ACCOUNTING_BASES: Set<String> = setOf(
+            TX_ACCOUNTING_BASIS_UNMEASURED,
+            TX_ACCOUNTING_BASIS_MEASURED,
+            TX_ACCOUNTING_BASIS_ESTIMATED,
+            TX_ACCOUNTING_BASIS_ESTIMATED_HEADERS_MEASURED_BODY
+        )
     }
 }
 
@@ -2875,7 +3212,7 @@ object SelfwareJsonParser {
     }
 
     fun parseLoadedModelsReport(json: String): LoadedModelsReport {
-        val root = JSONObject(json)
+        val root = throwIfNativePanicOrMutexPoisoned(json)
         val src = root.optJSONObject("report") ?: root
         val models = mutableListOf<VerifiedModelEntry>()
         val rawModels = root.optJSONArray("verified_models")
@@ -2979,7 +3316,7 @@ object SelfwareJsonParser {
     }
 
     fun parseVoiceCommandResult(json: String): VoiceCommandResult {
-        val obj = JSONObject(json)
+        val obj = throwIfNativePanicOrMutexPoisoned(json)
         val renderedState = (obj.optJSONObject("rendered_state") ?: obj.optJSONObject("renderedState"))
             ?.let { parseRenderedAppStateObject(it) }
         val snapVersions = obj.optJSONArray("snapshot_versions")?.let { arr ->
@@ -3179,7 +3516,7 @@ object SelfwareJsonParser {
     }
 
     fun parseModelBenchmarkRecord(json: String): ModelBenchmarkRecord {
-        val root = JSONObject(json)
+        val root = throwIfNativePanicOrMutexPoisoned(json)
         val obj = root.optJSONObject("record") ?: root
         val status = obj.firstNonBlankString("status") ?: "unsupported"
         val isMeasured = status == "measured"
@@ -3212,7 +3549,7 @@ object SelfwareJsonParser {
     }
 
     fun parseActionDispatchResult(json: String): ActionDispatchResult {
-        val obj = JSONObject(json)
+        val obj = throwIfNativePanicOrMutexPoisoned(json)
         val inner = obj.optJSONObject("result")
         val renderedObj = obj.optJSONObject("rendered_state")
             ?: obj.optJSONObject("renderedState")
@@ -3265,8 +3602,40 @@ object SelfwareJsonParser {
         return payload.toString()
     }
 
+    /**
+     * M6: Branches distinctly on `"ffi_panic_caught"` (throwing [NativeFfiPanicException]) vs
+     * `"mutex_poisoned"` (throwing [NativeMutexPoisonedException]).
+     */
+    fun throwIfNativePanicOrMutexPoisoned(rawJson: String): JSONObject {
+        val root = JSONObject(rawJson)
+        throwIfNativePanicOrMutexPoisoned(root)
+        return root
+    }
+
+    fun throwIfNativePanicOrMutexPoisoned(root: JSONObject) {
+        val errorCode = root.firstNonBlankString("error_code", "errorCode")
+            ?.trim()
+            ?.lowercase(Locale.US)
+        val errDetail = root.firstNonBlankString("error", "detail")
+        when {
+            errorCode == NativeFfiPanicException.ERROR_CODE_FFI_PANIC_CAUGHT -> {
+                throw NativeFfiPanicException(
+                    message = errDetail ?: "Native Rust FFI panic caught at C ABI boundary",
+                    detail = errDetail
+                )
+            }
+            errorCode == NativeMutexPoisonedException.ERROR_CODE_MUTEX_POISONED ||
+                (errorCode == null && errDetail?.startsWith("mutex_poisoned:") == true) -> {
+                throw NativeMutexPoisonedException(
+                    message = errDetail ?: "Native Rust runtime state mutex is poisoned",
+                    detail = errDetail
+                )
+            }
+        }
+    }
+
     fun parsePrivacyLedger(json: String): PrivacyLedger {
-        val root = JSONObject(json)
+        val root = throwIfNativePanicOrMutexPoisoned(json)
         val obj = root.optJSONObject("ledger") ?: root
         return parsePrivacyLedgerObject(root, obj)
     }
@@ -3321,7 +3690,26 @@ object SelfwareJsonParser {
 
         val egressBlocks = obj.firstNullableLong("egress_blocks", "egressBlocks")?.coerceAtLeast(0L) ?: 0L
         val consentBlocks = obj.firstNullableLong("consent_blocks", "consentBlocks")?.coerceAtLeast(0L) ?: 0L
-        val allSecurityFieldsValid = strictMode != null && strictCloudBytes != null && strictLanBytes != null
+        val strictSnapshot = root.optJSONObject("strict_snapshot")
+        val ledgerDegraded = obj.firstNullableBool("ledger_degraded", "ledgerDegraded")
+            ?: root.firstNullableBool("ledger_degraded", "ledgerDegraded")
+            ?: strictSnapshot?.firstNullableBool("ledger_degraded", "ledgerDegraded")
+            ?: (root.has("ok") && !root.optBoolean("ok", true))
+        val rawPosture = obj.firstNonBlankString("os_socket_posture", "osSocketPosture")
+            ?: strictSnapshot?.firstNonBlankString("os_socket_posture", "osSocketPosture")
+            ?: root.firstNonBlankString("os_socket_posture", "osSocketPosture")
+        val osSocketPosture = rawPosture?.trim()?.lowercase(Locale.US)
+            ?.takeIf { it.isNotEmpty() }
+            ?: PrivacyLedger.OS_SOCKET_POSTURE_UNMEASURED
+        val rawBasis = root.firstNonBlankString("tx_accounting_basis", "txAccountingBasis")
+            ?: obj.firstNonBlankString("tx_accounting_basis", "txAccountingBasis")
+            ?: strictSnapshot?.firstNonBlankString("tx_accounting_basis", "txAccountingBasis")
+        val txAccountingBasis = rawBasis?.trim()?.lowercase(Locale.US)
+            ?.takeIf { it in NetworkSocketOutcome.CANONICAL_TX_ACCOUNTING_BASES }
+            ?: NetworkSocketOutcome.TX_ACCOUNTING_BASIS_UNMEASURED
+
+        val allSecurityFieldsValid = strictMode != null && strictCloudBytes != null && strictLanBytes != null &&
+            !(root.has("ok") && !root.optBoolean("ok", true))
 
         if (!allSecurityFieldsValid) {
             return PrivacyLedger(
@@ -3335,11 +3723,14 @@ object SelfwareJsonParser {
                 vaultEncrypted = obj.firstNullableBool("vault_encrypted", "vaultEncrypted"),
                 activeModels = models,
                 lastAuditTimestamp = obj.firstString("last_audit_timestamp", "lastAuditTimestamp"),
-                cloudBytesMeasured = strictCloudBytes != null,
-                lanBytesMeasured = strictLanBytes != null,
+                cloudBytesMeasured = false,
+                lanBytesMeasured = false,
                 egressBlocks = egressBlocks,
                 consentBlocks = consentBlocks,
-                securityStatus = LedgerSecurityStatus.UNKNOWN_BLOCKED
+                securityStatus = LedgerSecurityStatus.UNKNOWN_BLOCKED,
+                txAccountingBasis = txAccountingBasis,
+                osSocketPosture = osSocketPosture,
+                ledgerDegraded = true
             )
         }
 
@@ -3347,6 +3738,9 @@ object SelfwareJsonParser {
         val airGapLocked = root.firstNullableBool("airgapped")
             ?: obj.firstNullableBool("air_gap_locked", "airGapLocked")
             ?: (resolvedMode == PrivacyMode.SOVEREIGN_DEVICE_ONLY)
+        val cloudBytesMeasured = !ledgerDegraded &&
+            osSocketPosture == PrivacyLedger.OS_SOCKET_POSTURE_MEASURED_ZERO &&
+            txAccountingBasis == NetworkSocketOutcome.TX_ACCOUNTING_BASIS_MEASURED
 
         return PrivacyLedger(
             privacyMode = resolvedMode,
@@ -3359,11 +3753,18 @@ object SelfwareJsonParser {
             vaultEncrypted = obj.firstNullableBool("vault_encrypted", "vaultEncrypted"),
             activeModels = models,
             lastAuditTimestamp = obj.firstString("last_audit_timestamp", "lastAuditTimestamp"),
-            cloudBytesMeasured = true,
-            lanBytesMeasured = true,
+            cloudBytesMeasured = cloudBytesMeasured,
+            lanBytesMeasured = !ledgerDegraded,
             egressBlocks = egressBlocks,
             consentBlocks = consentBlocks,
-            securityStatus = LedgerSecurityStatus.MEASURED
+            securityStatus = if (ledgerDegraded) {
+                LedgerSecurityStatus.UNKNOWN_BLOCKED
+            } else {
+                LedgerSecurityStatus.MEASURED
+            },
+            txAccountingBasis = txAccountingBasis,
+            osSocketPosture = osSocketPosture,
+            ledgerDegraded = ledgerDegraded
         )
     }
 
@@ -3393,7 +3794,7 @@ object SelfwareJsonParser {
     }
 
     fun parseVoiceIntentResult(json: String): VoiceIntentResult {
-        val root = JSONObject(json)
+        val root = throwIfNativePanicOrMutexPoisoned(json)
         val obj = root.optJSONObject("command") ?: root
         val args = obj.optJSONObject("arguments")
         return VoiceIntentResult(
@@ -3408,7 +3809,7 @@ object SelfwareJsonParser {
     }
 
     fun parseDeviceProbeReport(json: String): DeviceProbeReport {
-        val obj = JSONObject(json)
+        val obj = throwIfNativePanicOrMutexPoisoned(json)
         val ok = obj.optBoolean("ok", true)
         val errMsg = obj.firstNonBlankString("error", "detail")
         val hardware = obj.optJSONObject("hardware")
@@ -3458,7 +3859,7 @@ object SelfwareJsonParser {
     }
 
     fun parseCapabilityPromptBudget(json: String): CapabilityPromptBudget {
-        val root = JSONObject(json)
+        val root = throwIfNativePanicOrMutexPoisoned(json)
         if (root.has("ok") && !root.optBoolean("ok", true)) {
             val err = root.firstNonBlankString("error") ?: "capability prompt error"
             throw IllegalArgumentException("sw_mobile_build_capability_prompt_json failed: $err")
@@ -3489,7 +3890,7 @@ object SelfwareJsonParser {
     }
 
     fun parseSetKvPrecisionResponse(json: String): SetKvPrecisionResponse {
-        val root = JSONObject(json)
+        val root = throwIfNativePanicOrMutexPoisoned(json)
         val rawKv = root.firstNonNullAny("kv_precision", "kvPrecision", "kv_precision_cli")
         val cli = root.firstNonBlankString("kv_precision_cli", "kvPrecisionCli", "kv_precision") ?: "rotated_q4_0"
         return SetKvPrecisionResponse(
@@ -3521,7 +3922,7 @@ object SelfwareJsonParser {
     }
 
     fun parsePersonasList(json: String): List<PersonaProfile> {
-        val root = JSONObject(json)
+        val root = throwIfNativePanicOrMutexPoisoned(json)
         if (root.has("ok") && !root.optBoolean("ok", true)) {
             throw IllegalStateException(root.optString("error", "Rust mobile core returned error"))
         }
@@ -3535,7 +3936,7 @@ object SelfwareJsonParser {
     }
 
     fun parseSetPersonaResponse(json: String): PersonaProfile {
-        val root = JSONObject(json)
+        val root = throwIfNativePanicOrMutexPoisoned(json)
         if (root.has("ok") && !root.optBoolean("ok", true)) {
             throw IllegalStateException(root.optString("error", "Rust mobile core returned error"))
         }
@@ -3566,7 +3967,7 @@ object SelfwareJsonParser {
     }
 
     fun parsePersonaCopyOutput(json: String): PersonaCopyOutput {
-        val root = JSONObject(json)
+        val root = throwIfNativePanicOrMutexPoisoned(json)
         if (root.has("ok") && !root.optBoolean("ok", true)) {
             throw IllegalStateException(root.optString("error", "Rust mobile core returned error"))
         }
@@ -3589,7 +3990,7 @@ object SelfwareJsonParser {
 
 
     fun parseJepaPredictionReport(json: String): JepaPredictionReport {
-        val root = JSONObject(json)
+        val root = throwIfNativePanicOrMutexPoisoned(json)
         if (root.has("ok") && !root.optBoolean("ok", true)) {
             throw IllegalStateException(root.optString("error", "sw_mobile_jepa_suggest_next_steps failed"))
         }
@@ -3640,7 +4041,7 @@ object SelfwareJsonParser {
     }
 
     fun parseAirlockShareReport(json: String): AirlockShareReport {
-        val root = JSONObject(json)
+        val root = throwIfNativePanicOrMutexPoisoned(json)
         if (root.has("ok") && !root.optBoolean("ok", true)) {
             throw IllegalStateException(root.optString("error", "sw_mobile_airlock_sanitize_outbound_share failed"))
         }
@@ -3707,7 +4108,7 @@ object SelfwareJsonParser {
     }
 
     fun parseSeekerTxPreflightReport(json: String): SeekerTxPreflightReport {
-        val root = JSONObject(json)
+        val root = throwIfNativePanicOrMutexPoisoned(json)
         if (root.has("ok") && !root.optBoolean("ok", true)) {
             throw IllegalStateException(root.optString("error", "sw_mobile_seeker_tx_preflight failed"))
         }
@@ -3762,7 +4163,7 @@ object SelfwareJsonParser {
     }
 
     fun parseMeshPairingUriReport(json: String): MeshParsedPairingUri {
-        val root = JSONObject(json)
+        val root = throwIfNativePanicOrMutexPoisoned(json)
         if (root.has("ok") && !root.optBoolean("ok", true)) {
             throw IllegalStateException(root.optString("error", "sw_mobile_mesh_parse_pairing_uri failed"))
         }
@@ -3774,12 +4175,18 @@ object SelfwareJsonParser {
             fingerprintVerified = root.firstBool("fingerprint_verified", "fingerprintVerified", defaultValue = false),
             privacyTier = root.firstString("privacy_tier", "privacyTier") ?: "private_lan_compute",
             totpCode = root.firstString("totp_code", "totpCode") ?: "",
-            timestampMs = root.firstLong("timestamp_ms", "timestampMs", defaultValue = 0L)
+            timestampMs = root.firstLong("timestamp_ms", "timestampMs", defaultValue = 0L),
+            tlsCertFingerprintSha256Hex = root.firstNonBlankString(
+                "tls_fp",
+                "tls_fingerprint",
+                "tls_cert_fingerprint_sha256_hex",
+                "tlsCertFingerprintSha256Hex"
+            )?.lowercase(Locale.US)
         )
     }
 
     fun parseMeshPairHandshakeBundle(json: String): MeshPairHandshakeBundle {
-        val root = JSONObject(json)
+        val root = throwIfNativePanicOrMutexPoisoned(json)
         if (root.has("ok") && !root.optBoolean("ok", true)) {
             throw IllegalStateException(root.optString("error", "sw_mobile_pair_lan_node failed"))
         }
@@ -3800,7 +4207,7 @@ object SelfwareJsonParser {
     }
 
     fun parseMeshApprovalDecisionBundle(json: String): MeshApprovalDecisionBundle {
-        val root = JSONObject(json)
+        val root = throwIfNativePanicOrMutexPoisoned(json)
         if (root.has("ok") && !root.optBoolean("ok", true)) {
             val err = root.firstNonBlankString("error") ?: "sw_mobile_decide_remote_approval failed"
             val detail = root.firstNonBlankString("detail")
@@ -3826,7 +4233,7 @@ object SelfwareJsonParser {
     }
 
     fun parseMeshSignedPollHeaders(json: String): MeshSignedPollHeaders {
-        val root = JSONObject(json)
+        val root = throwIfNativePanicOrMutexPoisoned(json)
         if (root.has("ok") && !root.optBoolean("ok", true)) {
             val err = root.firstNonBlankString("error") ?: "sw_mobile_sign_mesh_poll_headers failed"
             val detail = root.firstNonBlankString("detail")
@@ -3856,7 +4263,7 @@ object SelfwareJsonParser {
         expectedRequestTimestampMs: Long? = null,
         requireDesktopSignatures: Boolean = true
     ): MeshPollApprovalsEnvelope {
-        val root = JSONObject(json)
+        val root = throwIfNativePanicOrMutexPoisoned(json)
         if (root.has("error") && !root.isNull("error") && !root.has("approvals")) {
             val err = root.firstNonBlankString("error") ?: "mesh_poll_error"
             val detail = root.firstNonBlankString("detail")
@@ -3938,7 +4345,8 @@ object SelfwareJsonParser {
                 c.has("diffOrPreview") && !c.isNull("diffOrPreview") -> c.optString("diffOrPreview", "")
                 else -> ""
             }
-            val toctouMode = (c.firstNonBlankString("toctou_mode", "toctouMode") ?: "none").trim()
+            val rawToctouMode = c.firstNonBlankString("toctou_mode", "toctouMode") ?: "none"
+            val toctouMode = MeshWireValidator.validateCanonicalToctouModeOrThrow(rawToctouMode)
             val createdAtMs = c.firstLong("created_at_ms", "createdAtMs", defaultValue = 0L)
             val expiresAtMs = c.firstLong("expires_at_ms", "expiresAtMs", defaultValue = 0L)
             val cardHubId = (c.firstNonBlankString("hub_id", "hubId") ?: envelopeHubId).trim()
@@ -3960,6 +4368,12 @@ object SelfwareJsonParser {
                 cardSigHex.isNotEmpty() ||
                 cardDesktopPkHex.isNotEmpty() ||
                 cardTxSha.isNotEmpty()
+
+            if (shouldVerifyCardSig && toctouMode == "none") {
+                throw SecurityException(
+                    "Approval card '$approvalId' missing verified toctou_mode ('workspace_files' or 'closure' required)"
+                )
+            }
 
             val cardTx = MeshWireValidator.buildApprovalCardTranscriptV1(
                 hubId = cardHubId,
@@ -4025,10 +4439,10 @@ object SelfwareJsonParser {
             )
         }
 
-        val shouldVerifyEnvelopeSig = (expectedDesktopPkBytes != null &&
-            !expectedDeviceId.isNullOrBlank() &&
-            expectedRequestTimestampMs != null) ||
+        val shouldVerifyEnvelopeSig = requireDesktopSignatures ||
+            expectedDesktopPkBytes != null ||
             envelopeSigHex.isNotEmpty() ||
+            envelopeDesktopPkHex.isNotEmpty() ||
             envelopeTxSha.isNotEmpty()
 
         if (shouldVerifyEnvelopeSig) {
@@ -4090,7 +4504,7 @@ object SelfwareJsonParser {
         expectedHandshake: MeshPairHandshakeBundle,
         requireJcaSignatureIfNoNative: Boolean = true
     ): MeshPairServerAck {
-        val root = JSONObject(json)
+        val root = throwIfNativePanicOrMutexPoisoned(json)
         val status = root.firstNonBlankString("status")
             ?: throw IllegalStateException("Desktop pairing response missing 'status'")
         if (status != "paired") {
@@ -4177,7 +4591,8 @@ object SelfwareJsonParser {
         expectedDesktopPubkeyHex: String? = null,
         expectedDeviceId: String? = null,
         expectedChallengeNonce: String? = null,
-        requireDesktopSignature: Boolean = true
+        requireDesktopSignature: Boolean = true,
+        expectedToctouMode: String? = null
     ): MeshDecideAckEnvelope = parseAndVerifyMeshDecisionServerAck(
         json = json,
         expectedApprovalId = expectedApprovalId,
@@ -4190,7 +4605,8 @@ object SelfwareJsonParser {
         expectedDesktopPubkeyHex = expectedDesktopPubkeyHex,
         expectedDeviceId = expectedDeviceId,
         expectedChallengeNonce = expectedChallengeNonce,
-        requireDesktopSignature = requireDesktopSignature
+        requireDesktopSignature = requireDesktopSignature,
+        expectedToctouMode = expectedToctouMode
     )
 
     fun parseAndVerifyMeshDecisionServerAck(
@@ -4205,10 +4621,11 @@ object SelfwareJsonParser {
         expectedDesktopPubkeyHex: String? = null,
         expectedDeviceId: String? = null,
         expectedChallengeNonce: String? = null,
-        requireDesktopSignature: Boolean = true
+        requireDesktopSignature: Boolean = true,
+        expectedToctouMode: String? = null
     ): MeshDecisionServerAck {
         val canonicalRequested = MeshWireValidator.normalizeCanonicalApprovalDecision(requestedDecision)
-        val root = JSONObject(json)
+        val root = throwIfNativePanicOrMutexPoisoned(json)
         val status = root.firstNonBlankString("status")
             ?: throw IllegalStateException("Desktop decision response missing 'status'")
         if (status != "decided") {
@@ -4231,10 +4648,17 @@ object SelfwareJsonParser {
         } else {
             0L
         }
-        val bioSigValid = root.firstNullableBool("biometric_key_signature_valid", "biometricKeySignatureValid") ?: false
         val hwAttested = root.firstNullableBool("hardware_attestation_verified", "hardwareAttestationVerified") ?: false
-        val bioVerified = root.firstNullableBool("biometric_verified", "biometricVerified") ?: hwAttested
+        val bioVerified = root.firstNullableBool("biometric_verified", "biometricVerified") ?: false
+        val bioSigValid = root.firstNullableBool("biometric_key_signature_valid", "biometricKeySignatureValid")
+            ?: (bioVerified && hwAttested)
         val toctouVerified = root.firstNullableBool("toctou_verified", "toctouVerified") ?: false
+        val rawToctouMode = root.firstNonBlankString("toctou_mode", "toctouMode") ?: "none"
+        val toctouMode = MeshWireValidator.validateCanonicalToctouModeOrThrow(rawToctouMode)
+        val workspaceToctouVerified =
+            root.firstNullableBool("workspace_toctou_verified", "workspaceToctouVerified") ?: false
+        val closureToctouVerified =
+            root.firstNullableBool("closure_toctou_verified", "closureToctouVerified") ?: false
         val commitTimestampMs = root.firstNullableLong("server_commit_timestamp_ms", "serverCommitTimestampMs")
         val decidedAtUnixMs = root.firstNullableLong(
             "decided_at_unix_ms",
@@ -4259,7 +4683,7 @@ object SelfwareJsonParser {
         val ackDeviceId = root.firstNonBlankString("decided_by_device_id", "decidedByDeviceId", "device_id", "deviceId")
             ?.trim()
             .orEmpty()
-        val ackNonce = root.firstNonBlankString("biometric_challenge_nonce", "biometricChallengeNonce", "server_nonce")
+        val ackNonce = root.firstNonBlankString("biometric_challenge_nonce", "biometricChallengeNonce", "server_nonce", "challenge_nonce")
             ?.trim()
             ?.lowercase(Locale.US)
             .orEmpty()
@@ -4271,39 +4695,45 @@ object SelfwareJsonParser {
             ?.trim()
             ?.lowercase(Locale.US)
             .orEmpty()
+        val ackToctouSigHex = root.firstNonBlankString("desktop_toctou_signature_hex", "desktopToctouSignatureHex")
+            ?.trim()
+            ?.lowercase(Locale.US)
+            .orEmpty()
 
         val shouldVerifySig = requireDesktopSignature ||
             expectedDesktopPkBytes != null ||
             ackSigHex.isNotEmpty() ||
+            ackToctouSigHex.isNotEmpty() ||
             ackDesktopPkHex.isNotEmpty() ||
             ackTxSha.isNotEmpty()
 
         if (shouldVerifySig) {
-            if (ackHubId.isEmpty()) {
-                throw SecurityException("Desktop decide ack missing hub_id for v1 signature verification")
+            if (ackHubId.isEmpty() || ackHubId.contains(':')) {
+                throw SecurityException("Desktop decide ack missing or colon-tainted hub_id for v1 signature verification")
             }
             val ackPkBytes = MeshWireValidator.decodeHexOrNull(ackDesktopPkHex, 32)
+                ?: expectedDesktopPkBytes
                 ?: throw SecurityException("Desktop decide ack missing or malformed 32-byte desktop_public_key_hex")
-            if (expectedDesktopPkBytes != null &&
+            if (ackDesktopPkHex.isNotEmpty() && expectedDesktopPkBytes != null &&
                 !MeshWireValidator.constantTimeEquals(ackPkBytes, expectedDesktopPkBytes)
             ) {
                 throw SecurityException("Desktop decide ack desktop_public_key_hex diverged from enrolled desktop key")
             }
-            if (ackDeviceId.isEmpty()) {
-                throw SecurityException("Desktop decide ack missing decided_by_device_id for v1 signature verification")
+            if (ackDeviceId.isEmpty() || ackDeviceId.contains(':')) {
+                throw SecurityException("Desktop decide ack missing or colon-tainted decided_by_device_id for v1 signature verification")
             }
             if (!expectedDeviceId.isNullOrBlank() && ackDeviceId != expectedDeviceId.trim()) {
                 throw SecurityException("Desktop decide ack decided_by_device_id '$ackDeviceId' != expected '${expectedDeviceId.trim()}'")
             }
-            if (ackNonce.isEmpty()) {
-                throw SecurityException("Desktop decide ack missing biometric_challenge_nonce for v1 signature verification")
+            if (ackNonce.length !in 8..128 || ackNonce.contains(':')) {
+                throw SecurityException("Desktop decide ack missing or invalid biometric_challenge_nonce for v1 signature verification")
             }
             if (!expectedChallengeNonce.isNullOrBlank() &&
                 !MeshWireValidator.constantTimeHexEquals(ackNonce, expectedChallengeNonce)
             ) {
                 throw SecurityException("Desktop decide ack biometric_challenge_nonce diverged from approval card nonce")
             }
-            val serverCommitTs = commitTimestampMs
+            val serverCommitTs = commitTimestampMs ?: decidedAtUnixMs
                 ?: throw SecurityException("Desktop decide ack missing server_commit_timestamp_ms for v1 signature verification")
             if (serverCommitTs <= 0L) {
                 throw SecurityException("Desktop decide ack contained invalid server_commit_timestamp_ms ($serverCommitTs)")
@@ -4334,6 +4764,37 @@ object SelfwareJsonParser {
             ) {
                 throw SecurityException("Desktop decide ack failed desktop Ed25519 v1 signature verification")
             }
+
+            // M3: Require desktop_toctou_signature_hex binding toctou_mode + all 5 verification/attestation booleans!
+            val toctouSigBytes = MeshWireValidator.decodeHexOrNull(ackToctouSigHex, 64)
+                ?: throw SecurityException(
+                    "Desktop decide ack missing or malformed required 64-byte desktop_toctou_signature_hex"
+                )
+            val toctouTx = MeshWireValidator.buildApprovalDecideAckToctouTranscript(
+                hubId = ackHubId,
+                approvalId = approvalId,
+                deviceId = ackDeviceId,
+                decision = decision,
+                payloadSha256 = payloadSha,
+                biometricChallengeNonce = ackNonce,
+                toctouMode = toctouMode,
+                toctouVerified = toctouVerified,
+                workspaceToctouVerified = workspaceToctouVerified,
+                closureToctouVerified = closureToctouVerified,
+                biometricVerified = bioVerified,
+                hardwareAttestationVerified = hwAttested,
+                serverCommitTimestampMs = serverCommitTs
+            )
+            if (!MeshWireValidator.verifyEd25519Signature(
+                    publicKey32 = verifyKey,
+                    messageUtf8 = toctouTx.toByteArray(StandardCharsets.UTF_8),
+                    signature64 = toctouSigBytes
+                )
+            ) {
+                throw SecurityException(
+                    "Desktop decide ack failed Ed25519 desktop_toctou_signature_hex verification over canonical 6-boolean TOCTOU transcript"
+                )
+            }
         }
 
         val envelope = MeshDecideAckEnvelope(
@@ -4349,7 +4810,12 @@ object SelfwareJsonParser {
             cloudBytesSent = cloudBytes,
             decidedAtUnixMs = decidedAtUnixMs,
             expiresAtUnixMs = expiresAtUnixMs,
-            receipt = receipt
+            receipt = receipt,
+            toctouMode = toctouMode,
+            workspaceToctouVerified = workspaceToctouVerified,
+            closureToctouVerified = closureToctouVerified,
+            desktopSignatureHex = ackSigHex,
+            desktopToctouSignatureHex = ackToctouSigHex
         )
         return envelope.verifyForCommit(
             expectedApprovalId = expectedApprovalId,
@@ -4358,7 +4824,8 @@ object SelfwareJsonParser {
             approvalExpiresAtUnixMs = approvalExpiresAtUnixMs,
             approvalCreatedAtUnixMs = approvalCreatedAtUnixMs,
             nowUnixMs = nowUnixMs,
-            maxDecidedAtSkewMs = maxDecidedAtSkewMs
+            maxDecidedAtSkewMs = maxDecidedAtSkewMs,
+            expectedToctouMode = expectedToctouMode
         )
     }
 
@@ -4737,6 +5204,30 @@ object StrictPrivacySnapshotParser {
             ?: (obj.opt("lastAuditTimestamp") as? String))
             ?.takeIf { it.isNotBlank() }
 
+        val strictSnapshot = root.optJSONObject("strict_snapshot")
+        val ledgerDegraded = parseStrictBoolean(obj, "ledger_degraded", "ledgerDegraded")
+            ?: parseStrictBoolean(root, "ledger_degraded", "ledgerDegraded")
+            ?: (strictSnapshot?.let { parseStrictBoolean(it, "ledger_degraded", "ledgerDegraded") })
+            ?: false
+        val osSocketPosture = ((obj.opt("os_socket_posture") as? String)
+            ?: (obj.opt("osSocketPosture") as? String)
+            ?: (strictSnapshot?.opt("os_socket_posture") as? String)
+            ?: (root.opt("os_socket_posture") as? String))
+            ?.trim()
+            ?.lowercase(Locale.US)
+            ?.takeIf { it.isNotEmpty() }
+            ?: PrivacyLedger.OS_SOCKET_POSTURE_UNMEASURED
+        val txAccountingBasis = ((root.opt("tx_accounting_basis") as? String)
+            ?: (obj.opt("tx_accounting_basis") as? String)
+            ?: (strictSnapshot?.opt("tx_accounting_basis") as? String))
+            ?.trim()
+            ?.lowercase(Locale.US)
+            ?.takeIf { it in NetworkSocketOutcome.CANONICAL_TX_ACCOUNTING_BASES }
+            ?: NetworkSocketOutcome.TX_ACCOUNTING_BASIS_UNMEASURED
+        val cloudBytesMeasured = !ledgerDegraded &&
+            osSocketPosture == PrivacyLedger.OS_SOCKET_POSTURE_MEASURED_ZERO &&
+            txAccountingBasis == NetworkSocketOutcome.TX_ACCOUNTING_BASIS_MEASURED
+
         return PrivacyDecodeState.Verified(
             ledger = PrivacyLedger(
                 privacyMode = parsedMode,
@@ -4748,7 +5239,17 @@ object StrictPrivacySnapshotParser {
                 kvCompressionRatio = kvRatio,
                 vaultEncrypted = parsedVaultEncrypted ?: false,
                 activeModels = models,
-                lastAuditTimestamp = auditTs
+                lastAuditTimestamp = auditTs,
+                cloudBytesMeasured = cloudBytesMeasured,
+                lanBytesMeasured = !ledgerDegraded,
+                securityStatus = if (ledgerDegraded) {
+                    LedgerSecurityStatus.UNKNOWN_BLOCKED
+                } else {
+                    LedgerSecurityStatus.MEASURED
+                },
+                txAccountingBasis = txAccountingBasis,
+                osSocketPosture = osSocketPosture,
+                ledgerDegraded = ledgerDegraded
             )
         )
     }

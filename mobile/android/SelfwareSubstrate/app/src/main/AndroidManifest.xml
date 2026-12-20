@@ -18,13 +18,9 @@
     <!-- Android 13+ (API 33+) runtime notification permission for local-only timer, habit, and GGUF download completion alerts. -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
-    <!-- Legacy Android 10-11 (API 29-30) Bluetooth adapter access without location permissions (zero ACCESS_FINE_LOCATION / ACCESS_COARSE_LOCATION). -->
-    <uses-permission
-        android:name="android.permission.BLUETOOTH"
-        android:maxSdkVersion="30" />
-    <uses-permission
-        android:name="android.permission.BLUETOOTH_ADMIN"
-        android:maxSdkVersion="30" />
+    <!-- Legacy Android 10-11 (API 29-30) BLE GATT discovery & adapter access without GPS/location permissions (P1/P2 #5). -->
+    <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
+    <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30" />
 
     <!-- Android 12+ (API 31+) local BLE GATT scanning with neverForLocation so OS never forces GPS location for peripheral discovery. -->
     <uses-permission
@@ -41,7 +37,7 @@
     <!--
         INTERNET permission is strictly gated in code behind explicit user opt-in for:
           1. Resumable SHA-256 verified GGUF model download in ModelManagerScreen, OR
-          2. Optional Sovereign LAN Pairing (RFC-1918 LAN Ed25519 + Hardware-Attested Pairing workstation sync).
+          2. Optional Sovereign LAN Pairing (M4: https:// TLS to Desktop tokio-rustls PinnedLanTlsIdentity verified via PinnedTlsSocketFactory certificate/SPKI SHA-256 pinning; cleartext http:// restricted strictly to 127.0.0.1 / localhost / ::1 loopback).
         When Air-Gap Hard Lock (PrivacyMode.SOVEREIGN_DEVICE_ONLY) is enabled, zero sockets are opened
         and TrafficStats.getUidTxBytes(Process.myUid()) stays strictly at 0 B.
     -->

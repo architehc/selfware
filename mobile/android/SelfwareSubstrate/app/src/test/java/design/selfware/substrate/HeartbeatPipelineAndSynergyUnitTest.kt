@@ -9,6 +9,7 @@ import design.selfware.substrate.ui.HeartbeatSpatialMode
 import design.selfware.substrate.ui.HeartbeatStudioPixelMetrics
 import design.selfware.substrate.ui.HeartbeatStudioTab
 import design.selfware.substrate.ui.HeartbeatStudioTokens
+import design.selfware.substrate.ui.HonestStatusLevel
 import design.selfware.substrate.ui.PipelineDemoPreset
 import design.selfware.substrate.ui.SovereignHeartbeatContext
 import design.selfware.substrate.ui.SovereignHeartbeatEvaluator
@@ -16,9 +17,13 @@ import design.selfware.substrate.ui.SovereignHeartbeatOutcome
 import design.selfware.substrate.ui.SynergyPolymorphicViewMode
 import design.selfware.substrate.ui.SynergyTaintState
 import design.selfware.substrate.ui.VerifiedEtlPipelineEngine
+import design.selfware.substrate.ui.VerifiedHeartbeatBiometricReceipt
 import design.selfware.substrate.ui.VerifiedPipelineDecision
 import design.selfware.substrate.ui.VerifiedPipelineLedger
 import design.selfware.substrate.ui.VerifiedPipelineRecord
+import java.security.KeyPair
+import java.security.KeyPairGenerator
+import java.security.spec.ECGenParameterSpec
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -40,6 +45,11 @@ class HeartbeatPipelineAndSynergyUnitTest {
     companion object {
         private const val GOLDEN_GROCERY_RECEIPT_SHA256 =
             "47785be177995cd258845be41b06006a7b7ff54afc757b664617fd1e1c498fa9"
+
+        private fun generateTestP256KeyPair(): KeyPair =
+            KeyPairGenerator.getInstance("EC").apply {
+                initialize(ECGenParameterSpec("secp256r1"))
+            }.generateKeyPair()
     }
 
     @Test
@@ -159,12 +169,20 @@ class HeartbeatPipelineAndSynergyUnitTest {
         assertEquals(0, taintedL1.llmTokensUsed)
         assertFalse(taintedL1.mutatedLocalState)
 
+        val p256KeyPair = generateTestP256KeyPair()
+        val validP256Receipt = VerifiedHeartbeatBiometricReceipt.signWithP256KeyPair(
+            blueprintId = VerifiedHeartbeatBiometricReceipt.DEFAULT_BLUEPRINT_ID,
+            nonce = "a1b2c3d4e5f60718293a4b5c6d7e8f90",
+            timestampMs = 1_760_000_000_000L,
+            keyPair = p256KeyPair
+        )
+
         val taintedL3Bio = SovereignHeartbeatEvaluator.evaluate(
             SovereignHeartbeatContext(
                 inActiveHours = true, thermalState = 0, batteryPct = 90, pluggedIn = false,
                 prefilterDeltaDetected = true, taintPresent = true,
                 requestedLevel = HeartbeatAutonomyLevel.L3_IRREVERSIBLE_OR_VALUE,
-                liveHumanBiometricApproved = true, llmTokenCap = 256
+                biometricReceipt = validP256Receipt, llmTokenCap = 256
             )
         )
         assertEquals(SovereignHeartbeatOutcome.BLOCKED_TAINT_INJECTION, taintedL3Bio.outcome)
@@ -213,7 +231,7 @@ class HeartbeatPipelineAndSynergyUnitTest {
                 inActiveHours = true, thermalState = 0, batteryPct = 90, pluggedIn = false,
                 prefilterDeltaDetected = true, taintPresent = false,
                 requestedLevel = HeartbeatAutonomyLevel.L3_IRREVERSIBLE_OR_VALUE,
-                liveHumanBiometricApproved = true, llmTokenCap = 256
+                biometricReceipt = validP256Receipt, llmTokenCap = 256
             )
         )
         assertEquals(SovereignHeartbeatOutcome.EXECUTED_LOCAL_ZERO_EGRESS, liveBioL3.outcome)
@@ -407,5 +425,102 @@ class HeartbeatPipelineAndSynergyUnitTest {
         assertEquals(1, tabletSplit.leftBudget.columns)
         assertEquals(656, tabletSplit.rightBudget.containerWidth)
         assertEquals(3, tabletSplit.rightBudget.columns)
+    }
+
+    @Test
+    fun m2BooleanToggleNeverUnlocksL3WhileGenuineP256ReceiptVerifiesAndTamperingFailsClosed() {
+        val blueprintId = "hb_vault_l3_sign_v1"
+        val nonce = "0123456789abcdef0123456789abcdef"
+        val timestampMs = 1_765_000_000_000L
+
+        assertEquals(
+            "selfware-heartbeat-l3:v1:hb_vault_l3_sign_v1:0123456789abcdef0123456789abcdef:1765000000000",
+            VerifiedHeartbeatBiometricReceipt.canonicalTranscript(blueprintId, nonce, timestampMs)
+        )
+
+        // 1. Boolean state alone (liveHumanBiometricApproved = true, biometricReceipt = null) MUST NEVER unlock L3
+        val booleanOnlyCtx = SovereignHeartbeatContext(
+            inActiveHours = true,
+            thermalState = 0,
+            batteryPct = 95,
+            pluggedIn = true,
+            prefilterDeltaDetected = true,
+            taintPresent = false,
+            requestedLevel = HeartbeatAutonomyLevel.L3_IRREVERSIBLE_OR_VALUE,
+            liveHumanBiometricApproved = true,
+            blueprintId = blueprintId,
+            biometricReceipt = null,
+            llmTokenCap = 256
+        )
+        assertFalse(booleanOnlyCtx.hasVerifiedBiometricReceipt)
+        val booleanOnlyRes = SovereignHeartbeatEvaluator.evaluate(booleanOnlyCtx)
+        assertEquals(SovereignHeartbeatOutcome.BLOCKED_AUTONOMOUS_L3, booleanOnlyRes.outcome)
+        assertEquals(HonestStatusLevel.BLOCKED, booleanOnlyRes.outcome.badgeLevel)
+        assertNotEquals(HonestStatusLevel.VERIFIED, booleanOnlyRes.outcome.badgeLevel)
+        assertFalse(booleanOnlyRes.executedL3)
+        assertFalse(booleanOnlyRes.mutatedLocalState)
+        assertEquals(0, booleanOnlyRes.llmTokensUsed)
+        val booleanOnlyMd = SovereignHeartbeatEvaluator.renderHeartbeatMarkdownSpec(booleanOnlyCtx, booleanOnlyRes)
+        assertTrue(booleanOnlyMd.contains("LOCKED_NO_HEADLESS_L3"))
+        assertFalse(booleanOnlyMd.contains("LIVE_HUMAN_APPROVED"))
+
+        // 2. Genuine NIST P-256 ECDSA-SHA256 DER signature verifies cleanly and unlocks untainted L3
+        val p256KeyPair = generateTestP256KeyPair()
+        val genuineReceipt = VerifiedHeartbeatBiometricReceipt.signWithP256KeyPair(
+            blueprintId = blueprintId,
+            nonce = nonce,
+            timestampMs = timestampMs,
+            keyPair = p256KeyPair
+        )
+        assertTrue(genuineReceipt.verify(expectedBlueprintId = blueprintId, nowEpochMs = timestampMs + 5_000L))
+
+        val verifiedL3Ctx = booleanOnlyCtx.copy(
+            liveHumanBiometricApproved = false,
+            biometricReceipt = genuineReceipt
+        )
+        assertTrue(verifiedL3Ctx.hasVerifiedBiometricReceipt)
+        val verifiedL3Res = SovereignHeartbeatEvaluator.evaluate(verifiedL3Ctx)
+        assertEquals(SovereignHeartbeatOutcome.EXECUTED_LOCAL_ZERO_EGRESS, verifiedL3Res.outcome)
+        assertTrue(verifiedL3Res.executedL3)
+        assertTrue(verifiedL3Res.mutatedLocalState)
+        val verifiedMd = SovereignHeartbeatEvaluator.renderHeartbeatMarkdownSpec(verifiedL3Ctx, verifiedL3Res)
+        assertTrue(verifiedMd.contains("P256_RECEIPT_VERIFIED"))
+
+        // 3. Forged / wrong-key / wrong-blueprint / wrong-timestamp / short-nonce receipts all fail closed
+        val attackerKeyPair = generateTestP256KeyPair()
+        val wrongKeyReceipt = genuineReceipt.copy(
+            publicKeySpkiDerHex = VerifiedHeartbeatBiometricReceipt.encodeHex(attackerKeyPair.public.encoded)
+        )
+        assertFalse(wrongKeyReceipt.verify(expectedBlueprintId = blueprintId))
+
+        val flippedLastNibble = if (genuineReceipt.signatureDerHex.endsWith("0")) "1" else "0"
+        val tamperedSigReceipt = genuineReceipt.copy(
+            signatureDerHex = genuineReceipt.signatureDerHex.dropLast(1) + flippedLastNibble
+        )
+        assertFalse(tamperedSigReceipt.verify(expectedBlueprintId = blueprintId))
+
+        assertFalse(genuineReceipt.verify(expectedBlueprintId = "different_blueprint_id"))
+        assertFalse(genuineReceipt.copy(timestampMs = timestampMs + 1L).verify(expectedBlueprintId = blueprintId))
+        assertFalse(
+            genuineReceipt.verify(
+                expectedBlueprintId = blueprintId,
+                nowEpochMs = timestampMs + VerifiedHeartbeatBiometricReceipt.MAX_RECEIPT_SKEW_MS + 1_000L
+            )
+        )
+
+        val shortNonceReceipt = VerifiedHeartbeatBiometricReceipt.signWithP256KeyPair(
+            blueprintId = blueprintId,
+            nonce = "shortnonce",
+            timestampMs = timestampMs,
+            keyPair = p256KeyPair
+        )
+        assertFalse(shortNonceReceipt.verify(expectedBlueprintId = blueprintId))
+
+        val tamperedRes = SovereignHeartbeatEvaluator.evaluate(
+            verifiedL3Ctx.copy(biometricReceipt = tamperedSigReceipt)
+        )
+        assertEquals(SovereignHeartbeatOutcome.BLOCKED_AUTONOMOUS_L3, tamperedRes.outcome)
+        assertFalse(tamperedRes.executedL3)
+        assertFalse(tamperedRes.mutatedLocalState)
     }
 }

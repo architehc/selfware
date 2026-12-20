@@ -665,11 +665,27 @@ class SovereignBackgroundSchedulerUnitTest {
         )
         assertEquals("https://192.168.1.42:8443", tlsLan.endpoint)
 
-        val emuLoopback = design.selfware.substrate.bridge.DeviceMeshHubClient.parseQrPinnedPendingSessionOrThrow(
-            pairingUri = "selfware://mesh/pair?v=1&ep=http%3A%2F%2F10.0.2.2%3A8787&pk=$pkHex",
+        val strictLoopback = design.selfware.substrate.bridge.DeviceMeshHubClient.parseQrPinnedPendingSessionOrThrow(
+            pairingUri = "selfware://mesh/pair?v=1&ep=http%3A%2F%2F127.0.0.1%3A8787&pk=$pkHex",
+            deviceId = "loopback-test"
+        )
+        assertEquals("http://127.0.0.1:8787", strictLoopback.endpoint)
+
+        val tlsEmulatorHost = design.selfware.substrate.bridge.DeviceMeshHubClient.parseQrPinnedPendingSessionOrThrow(
+            pairingUri = "selfware://mesh/pair?v=1&ep=https%3A%2F%2F10.0.2.2%3A8443&pk=$pkHex",
             deviceId = "emulator-test"
         )
-        assertEquals("http://10.0.2.2:8787", emuLoopback.endpoint)
+        assertEquals("https://10.0.2.2:8443", tlsEmulatorHost.endpoint)
+
+        try {
+            design.selfware.substrate.bridge.DeviceMeshHubClient.parseQrPinnedPendingSessionOrThrow(
+                pairingUri = "selfware://mesh/pair?v=1&ep=http%3A%2F%2F10.0.2.2%3A8787&pk=$pkHex",
+                deviceId = "emulator-test"
+            )
+            fail("Expected plain http://10.0.2.2 pairing to fail closed under M4 strict loopback policy")
+        } catch (expected: IllegalStateException) {
+            assertTrue(expected.message.orEmpty().contains("https://"))
+        }
 
         // AN-2: In-memory scheduler driver NEVER claims OS Armed or Executed
         val driver = InMemoryWorkManagerDriver()

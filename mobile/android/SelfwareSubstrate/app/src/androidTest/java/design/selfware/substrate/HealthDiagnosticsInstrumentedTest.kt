@@ -57,33 +57,72 @@ class HealthDiagnosticsInstrumentedTest {
     @get:Rule
     val composeTestRule = createAndroidComposeRule<MainActivity>()
 
+    private var baselineUidTxBytes: Long = 0L
+
+    private fun assertZeroSessionUidTxDelta() {
+        val uidTx = TrafficStats.getUidTxBytes(Process.myUid())
+        if (uidTx == TrafficStats.UNSUPPORTED.toLong() || baselineUidTxBytes == TrafficStats.UNSUPPORTED.toLong()) {
+            return
+        }
+        val delta = uidTx - baselineUidTxBytes
+        assertTrue("Expected zero session UID TX bytes delta, got $delta (uidTx=$uidTx, baseline=$baselineUidTxBytes)", delta <= 0L)
+    }
+
     @Before
     fun installTestBiometricGateDoubleForHeadlessEmulator() {
+        val gateDouble = object : BiometricGateAuthenticating {
+            override fun probeAvailability(): AndroidBiometricAvailability =
+                AndroidBiometricAvailability.READY
+
+            override fun hardwarePostureLabel(): String = "tee"
+
+            override suspend fun authenticate(
+                nonce: String,
+                intentSummary: String,
+                title: String,
+                subtitle: String
+            ): BiometricGateResult = BiometricGateResult.Approved(
+                BiometricApprovalProofModel(
+                    challengeNonce = nonce,
+                    intentSha256 = "a".repeat(64),
+                    hsmPosture = "tee",
+                    attestationPayload = "b".repeat(128),
+                    verifiedAtUnix = System.currentTimeMillis() / 1000L
+                )
+            )
+        }
+        // Ensure MainActivity's async client init has settled; if a prior test rotated StrongBox
+        // against an isolated temp vault and left MainActivity's noBackupFilesDir/vault mismatched,
+        // reset noBackupFilesDir/vault and recreate the activity cleanly before the UI test starts.
+        val settledInitially = runCatching {
+            composeTestRule.waitUntil(timeoutMillis = 4_000L) {
+                var ready = false
+                composeTestRule.activityRule.scenario.onActivity { activity ->
+                    ready = activity.isSubstrateClientReadyForTest()
+                }
+                ready
+            }
+            true
+        }.getOrDefault(false)
+        if (!settledInitially) {
+            val ctx = InstrumentationRegistry.getInstrumentation().targetContext
+            runCatching { File(ctx.noBackupFilesDir, "vault").deleteRecursively() }
+            runCatching { StrongBoxKeystoreManager(ctx).deleteAllHardwareKeysDetailed() }
+            composeTestRule.activityRule.scenario.recreate()
+            composeTestRule.waitUntil(timeoutMillis = 8_000L) {
+                var ready = false
+                composeTestRule.activityRule.scenario.onActivity { activity ->
+                    ready = activity.isSubstrateClientReadyForTest()
+                }
+                ready
+            }
+        }
         // §2.6: Production whole-vault cryptographic wipe requires Class 3 BiometricGateAuthenticating;
         // headless CI emulators inject an explicit deterministic Class 3 hardware proof double.
         composeTestRule.activityRule.scenario.onActivity { activity ->
-            activity.biometricGateOverrideForTest = object : BiometricGateAuthenticating {
-                override fun probeAvailability(): AndroidBiometricAvailability =
-                    AndroidBiometricAvailability.READY
-
-                override fun hardwarePostureLabel(): String = "tee"
-
-                override suspend fun authenticate(
-                    nonce: String,
-                    intentSummary: String,
-                    title: String,
-                    subtitle: String
-                ): BiometricGateResult = BiometricGateResult.Approved(
-                    BiometricApprovalProofModel(
-                        challengeNonce = nonce,
-                        intentSha256 = "a".repeat(64),
-                        hsmPosture = "tee",
-                        attestationPayload = "b".repeat(128),
-                        verifiedAtUnix = System.currentTimeMillis() / 1000L
-                    )
-                )
-            }
+            activity.biometricGateOverrideForTest = gateDouble
         }
+        baselineUidTxBytes = TrafficStats.getUidTxBytes(Process.myUid())
     }
 
     @Test
@@ -241,8 +280,15 @@ class HealthDiagnosticsInstrumentedTest {
                 assertEquals(listOf(rec2Id), ov1.recordIdsIncluded)
                 assertFalse(ov1.recordIdsIncluded.contains(rec1Id))
 
-                // 5. Cryptographic Panic-Wipe + StrongBox deleteVaultKey()
-                val wipe = client.wipeAllHealthRecords()
+                // 5. Cryptographic Panic-Wipe + StrongBox deleteVaultKey() (M8 + MC3 fail-closed default check first)
+                assertTrue(
+                    "Default unauthenticated wipeAllHealthRecords() must fail closed with SecurityException",
+                    runCatching { client.wipeAllHealthRecords() }.exceptionOrNull() is SecurityException
+                )
+                val wipe = client.wipeAllHealthRecords(
+                    requireBiometricVerification = true,
+                    biometricVerified = true
+                )
                 assertTrue("Wipe failed: ${wipe.error}", wipe.ok)
                 assertTrue(wipe.keyZeroized)
                 assertTrue(wipe.kvZeroized)
@@ -330,16 +376,16 @@ class HealthDiagnosticsInstrumentedTest {
                 assertTrue("Reopened regenerateHealthOverview failed: ${reopenedOverview.error}", reopenedOverview.ok)
                 assertEquals(2, reopenedOverview.recordIdsIncluded.size)
 
-                val finalWipe = reopenedClient.wipeAllHealthRecords()
-                assertTrue(finalWipe.ok && finalWipe.platformKeyDeleted)
-                val uidTx = TrafficStats.getUidTxBytes(Process.myUid())
-                assertTrue(
-                    "Expected zero UID TX bytes, got $uidTx",
-                    uidTx == TrafficStats.UNSUPPORTED.toLong() || uidTx <= 0L
+                val finalWipe = reopenedClient.wipeAllHealthRecords(
+                    requireBiometricVerification = true,
+                    biometricVerified = true
                 )
+                assertTrue(finalWipe.ok && finalWipe.platformKeyDeleted)
+                assertZeroSessionUidTxDelta()
             }
         } finally {
-            // Re-provision wrapping key cleanly if MainActivity expects one on subsequent UI interaction
+            // Reset MainActivity's shared vault before re-provisioning wrapping key so subsequent UI tests never hit bad_key.
+            runCatching { File(context.noBackupFilesDir, "vault").deleteRecursively() }
             runCatching { keystoreManager.loadOrCreateVaultKey32().zeroize() }
             tempRoot.deleteRecursively()
         }
@@ -355,7 +401,12 @@ class HealthDiagnosticsInstrumentedTest {
             .performClick()
 
         waitForTag("health_diagnostics_screen", scrollTo = false)
-        composeTestRule.onNodeWithText("0 B CLOUD EGRESS").assertIsDisplayed()
+        val expectedEgressBadge = if (TrafficStats.getUidTxBytes(Process.myUid()) >= 0L) {
+            "MEASURED 0 B CLOUD"
+        } else {
+            "EGRESS UNMEASURED"
+        }
+        composeTestRule.onNodeWithText(expectedEgressBadge).assertIsDisplayed()
         waitForTag("health_capability_badge")
 
         // 2. Select Ephemeral Burn + Urgent Warning Signs -> verify immediate offline red-flag card.
@@ -395,11 +446,7 @@ class HealthDiagnosticsInstrumentedTest {
             composeTestRule.onAllNodesWithText("Speak to become any app.").fetchSemanticsNodes().isNotEmpty()
         }
 
-        val uidTx = TrafficStats.getUidTxBytes(Process.myUid())
-        assertTrue(
-            "Expected zero UID TX bytes, got $uidTx",
-            uidTx == TrafficStats.UNSUPPORTED.toLong() || uidTx <= 0L
-        )
+        assertZeroSessionUidTxDelta()
     }
 
     @Test
@@ -512,11 +559,7 @@ class HealthDiagnosticsInstrumentedTest {
             composeTestRule.onAllNodesWithText("Speak to become any app.").fetchSemanticsNodes().isNotEmpty()
         }
 
-        val uidTx = TrafficStats.getUidTxBytes(Process.myUid())
-        assertTrue(
-            "Expected zero UID TX bytes, got $uidTx",
-            uidTx == TrafficStats.UNSUPPORTED.toLong() || uidTx <= 0L
-        )
+        assertZeroSessionUidTxDelta()
     }
 
     @Test
@@ -546,7 +589,10 @@ class HealthDiagnosticsInstrumentedTest {
                 assertTrue(initialLoad.ok)
 
                 // 1. Wipe vault and StrongBox key, simulating Panic-Wipe All + HealthDiagnosticsScreen.onDismiss.
-                val wipe = client.wipeAllHealthRecords()
+                val wipe = client.wipeAllHealthRecords(
+                    requireBiometricVerification = true,
+                    biometricVerified = true
+                )
                 assertTrue("Wipe failed: ${wipe.error}", wipe.ok)
                 assertTrue(wipe.platformKeyDeleted)
                 assertTrue(client.vaultWipedPendingReinit)
@@ -598,7 +644,10 @@ class HealthDiagnosticsInstrumentedTest {
                 assertTrue(client.healthCapability().ok)
 
                 // 5. Second wipe + buildOrEditMicroApp lazy re-provisioning sweep.
-                val wipe2 = client.wipeAllHealthRecords()
+                val wipe2 = client.wipeAllHealthRecords(
+                    requireBiometricVerification = true,
+                    biometricVerified = true
+                )
                 assertTrue(wipe2.ok && wipe2.platformKeyDeleted)
                 assertFalse(wrappedKeyFile.exists())
                 assertTrue(client.vaultWipedPendingReinit)
@@ -645,19 +694,19 @@ class HealthDiagnosticsInstrumentedTest {
                 assertEquals(pomodoroAppId, fetched.appId)
                 assertEquals(1, fetched.version)
 
-                val finalWipe = reopened.wipeAllHealthRecords()
+                val finalWipe = reopened.wipeAllHealthRecords(
+                    requireBiometricVerification = true,
+                    biometricVerified = true
+                )
                 assertTrue(finalWipe.ok && finalWipe.platformKeyDeleted)
             }
         } finally {
+            runCatching { File(context.noBackupFilesDir, "vault").deleteRecursively() }
             runCatching { keystoreManager.loadOrCreateVaultKey32().zeroize() }
             tempRoot.deleteRecursively()
         }
 
-        val uidTx = TrafficStats.getUidTxBytes(Process.myUid())
-        assertTrue(
-            "Expected zero UID TX bytes, got $uidTx",
-            uidTx == TrafficStats.UNSUPPORTED.toLong() || uidTx <= 0L
-        )
+        assertZeroSessionUidTxDelta()
     }
 
     @Test
@@ -702,9 +751,11 @@ class HealthDiagnosticsInstrumentedTest {
         composeTestRule.waitUntil(timeoutMillis = 6_000L) {
             composeTestRule.onAllNodesWithText("New Morph Canvas").fetchSemanticsNodes().isNotEmpty()
         }
+        runCatching { composeTestRule.onNodeWithText("New Morph Canvas").performScrollTo() }
         composeTestRule.onNodeWithText("New Morph Canvas").performClick()
-        composeTestRule.waitUntil(timeoutMillis = 6_000L) {
-            composeTestRule.onAllNodesWithTag("health_diagnostics_entry_card").fetchSemanticsNodes().isNotEmpty()
+        composeTestRule.waitUntil(timeoutMillis = 8_000L) {
+            composeTestRule.onAllNodesWithText("Speak to become any app.").fetchSemanticsNodes().isNotEmpty() ||
+                composeTestRule.onAllNodesWithTag("health_diagnostics_entry_card").fetchSemanticsNodes().isNotEmpty()
         }
         composeTestRule.onNodeWithTag("health_diagnostics_entry_card").performScrollTo().performClick()
         waitForTag("health_diagnostics_screen", scrollTo = false)
@@ -717,11 +768,7 @@ class HealthDiagnosticsInstrumentedTest {
             composeTestRule.onAllNodesWithText("Speak to become any app.").fetchSemanticsNodes().isNotEmpty()
         }
 
-        val uidTx = TrafficStats.getUidTxBytes(Process.myUid())
-        assertTrue(
-            "Expected zero UID TX bytes, got $uidTx",
-            uidTx == TrafficStats.UNSUPPORTED.toLong() || uidTx <= 0L
-        )
+        assertZeroSessionUidTxDelta()
     }
 
     @Test

@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Metal
 import SelfwareCoreBridge
@@ -288,16 +289,62 @@ public struct RealDeviceToolExecutionView: View {
             let readBack = try client.readWorkspaceFile(workspaceId: "ws_ios_e2e", relPath: "notes/plan.md")
             record("08_workspace_scm", "8. Encrypted Workspace SCM", readBack.content == "# iOS Plan\n0 B", "commit \(c1.commitHash.prefix(8))+branch+rollback OK")
 
-            // 9. Post-Quantum Cryptography (ML-KEM-768 + ML-DSA-65)
+            // 9. Post-Quantum Cryptography (ML-KEM-768 + ML-DSA-65) & 2-Step Biometric-Gated Export (`P0 #3`)
             let pqId = try client.getOrCreatePqIdentity()
-            let expKey = try client.exportPqRecoveryKey()
-            let verKey = try SelfwareCoreClient.verifyPqRecoveryKey(expKey.recovery_key_swpq1)
+            let biometricGate = AppleBiometricGateService()
+            // Step A: Disable implicit signer and verify raw unauthenticated PQ export fails closed (`SelfwareCoreError.biometricProofRequired`).
+            client.biometricProofSigner = nil
+            var unauthExportBlockedFailClosed = false
+            do {
+                _ = try client.exportPqRecoveryKey()
+            } catch SelfwareCoreError.biometricProofRequired {
+                unauthExportBlockedFailClosed = true
+            } catch {
+                unauthExportBlockedFailClosed = !error.localizedDescription.contains("swpq1")
+            }
+
+            // Step B: Wire explicit 2-step `challenge -> BiometricGateService P-256 sign -> sw_mobile_confirm_biometric_intent_json -> export/seal` ceremony.
+            let ceremonialKey = P256.Signing.PrivateKey()
+            _ = try client.enrollBiometricP256Key(
+                privateKey: ceremonialKey,
+                deviceId: "ios-toole2e-gate",
+                platform: "ios",
+                hsmPosture: AppleBiometricGateService.secureEnclavePosture,
+                installAsClientSigner: false
+            )
+            let explicitTwoStepSigner = AppleBiometricGateService.makeCoreBiometricProofSigner(
+                coreClient: client,
+                challengeSigner: { challenge in
+                    try AppleBiometricGateService.signCriticalIntentChallengeWithP256(
+                        privateKey: ceremonialKey,
+                        challenge: challenge,
+                        hsmPosture: AppleBiometricGateService.secureEnclavePosture
+                    )
+                }
+            )
+            let authedExp = try client.exportPqRecoveryKey(biometricProofSigner: explicitTwoStepSigner)
+            let verKey = try SelfwareCoreClient.verifyPqRecoveryKey(authedExp.recovery_key_swpq1)
             let sig = try client.signPqChallenge(message: "ios-real-device-attest")
+            let sigValid = try SelfwareCoreClient.verifyPqSignature(
+                verifyingKeyHex: sig.verifying_key_hex,
+                message: "ios-real-device-attest",
+                signatureHex: sig.signature_hex
+            )
             let secret = "Sovereign iOS PQ backup v0.9.17"
-            let env = try client.sealPqPortableBackup(plaintext: secret, aadLabel: "ios-e2e")
+            let env = try client.sealPqPortableBackup(
+                plaintext: secret,
+                aadLabel: "ios-e2e",
+                biometricProofSigner: explicitTwoStepSigner
+            )
             let opened = try client.openPqPortableBackup(env)
-            let pqOk = pqId.ok && verKey.valid && !sig.signature_hex.isEmpty && opened == secret
-            record("09_post_quantum", "9. Post-Quantum ML-KEM/DSA", pqOk, "prefix=\(expKey.recovery_key_swpq1.prefix(8)), roundtrip OK")
+            let pqOk = pqId.ok
+                && unauthExportBlockedFailClosed
+                && verKey.valid
+                && sigValid
+                && !sig.signature_hex.isEmpty
+                && opened == secret
+            let pqExportSummary = "unauth_blocked=\(unauthExportBlockedFailClosed) 2step_prefix=\(authedExp.recovery_key_swpq1.prefix(8)) host_posture=\(biometricGate.hardwarePostureIdentifier)"
+            record("09_post_quantum", "9. Post-Quantum ML-KEM/DSA", pqOk, "\(pqExportSummary), roundtrip OK")
 
             // 10. Social Airlock Outbound DLP Secret Block
             let dlp = try client.prepareOutboundShare(

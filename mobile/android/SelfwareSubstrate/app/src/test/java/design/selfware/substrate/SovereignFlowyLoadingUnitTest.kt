@@ -356,7 +356,7 @@ class SovereignFlowyLoadingUnitTest {
 
     @Test
     fun an1PairingTransportPolicyAndMeasuredZeroVsUnmeasuredBadges() {
-        val cleanLedger = PrivacyLedger(
+        val unmeasuredDefaultLedger = PrivacyLedger(
             privacyMode = PrivacyMode.SOVEREIGN_DEVICE_ONLY,
             airGapLocked = true,
             cloudBytesSent = 0L,
@@ -367,20 +367,39 @@ class SovereignFlowyLoadingUnitTest {
             vaultEncrypted = true,
             activeModels = emptyList()
         )
-        // Unprobed state (ledgerMeasuredFromCore == false) must NEVER report Measured 0 B
+        assertFalse(unmeasuredDefaultLedger.cloudBytesMeasured)
+        assertEquals("unmeasured", unmeasuredDefaultLedger.txAccountingBasis)
+        assertEquals("unmeasured", unmeasuredDefaultLedger.osSocketPosture)
+
+        // Unprobed or unmeasured ledger must NEVER report Measured 0 B
         assertFalse(
             MainActivity.isMeasuredZeroCloudEgress(
                 airGapHardLock = true,
                 ledgerMeasuredFromCore = false,
-                ledger = cleanLedger
+                ledger = unmeasuredDefaultLedger
             )
+        )
+        assertFalse(
+            MainActivity.isMeasuredZeroCloudEgress(
+                airGapHardLock = true,
+                ledgerMeasuredFromCore = true,
+                ledger = unmeasuredDefaultLedger
+            )
+        )
+
+        val measuredCleanLedger = unmeasuredDefaultLedger.copy(
+            cloudBytesMeasured = true,
+            lanBytesMeasured = true,
+            securityStatus = design.selfware.substrate.bridge.LedgerSecurityStatus.MEASURED,
+            txAccountingBasis = "measured",
+            osSocketPosture = "measured_zero"
         )
         // Active native ledger receipt measured at 0 B reports Measured 0 B
         assertTrue(
             MainActivity.isMeasuredZeroCloudEgress(
                 airGapHardLock = true,
                 ledgerMeasuredFromCore = true,
-                ledger = cleanLedger
+                ledger = measuredCleanLedger
             )
         )
         // Non-zero cloud bytes must fail closed
@@ -388,11 +407,11 @@ class SovereignFlowyLoadingUnitTest {
             MainActivity.isMeasuredZeroCloudEgress(
                 airGapHardLock = true,
                 ledgerMeasuredFromCore = true,
-                ledger = cleanLedger.copy(cloudBytesSent = 1L)
+                ledger = measuredCleanLedger.copy(cloudBytesSent = 1L)
             )
         )
 
-        // AN-1: https:// LAN & http://127.0.0.1 / 10.0.2.2 loopback permitted; plain http:// LAN rejected
+        // AN-1: https:// LAN & strict loopback (127.0.0.1, localhost, ::1) permitted; plain http:// 10.0.2.2 & LAN rejected
         assertEquals(
             "https://192.168.1.42:8443",
             DeviceMeshHubClient.validateAndroidPairingEndpointTransportOrThrow("https://192.168.1.42:8443")
@@ -402,9 +421,19 @@ class SovereignFlowyLoadingUnitTest {
             DeviceMeshHubClient.validateAndroidPairingEndpointTransportOrThrow("http://127.0.0.1:7777")
         )
         assertEquals(
-            "http://10.0.2.2:7777",
-            DeviceMeshHubClient.validateAndroidPairingEndpointTransportOrThrow("http://10.0.2.2:7777")
+            "http://localhost:7777",
+            DeviceMeshHubClient.validateAndroidPairingEndpointTransportOrThrow("http://localhost:7777")
         )
+        assertEquals(
+            "http://[::1]:7777",
+            DeviceMeshHubClient.validateAndroidPairingEndpointTransportOrThrow("http://[::1]:7777")
+        )
+        val emulatorCleartextErr = runCatching {
+            DeviceMeshHubClient.validateAndroidPairingEndpointTransportOrThrow("http://10.0.2.2:7777")
+        }.exceptionOrNull()
+        assertNotNull("Plain http://10.0.2.2 pairing must fail closed under strict loopback AN-1", emulatorCleartextErr)
+        assertTrue(emulatorCleartextErr!!.message.orEmpty().contains("https://"))
+
         val lanHttpErr = runCatching {
             DeviceMeshHubClient.validateAndroidPairingEndpointTransportOrThrow("http://192.168.1.42:7777")
         }.exceptionOrNull()

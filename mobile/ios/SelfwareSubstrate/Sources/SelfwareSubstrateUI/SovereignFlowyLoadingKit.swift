@@ -166,7 +166,8 @@ public enum SovereignLoadingCanvasStyle: String, CaseIterable, Codable, Identifi
     }
 }
 
-/// Honest waiting state contract: renders real measured byte progress OR explicit indeterminate status (never fake 0->99% timers).
+/// Honest waiting state contract: renders real measured byte progress OR explicit indeterminate status (never fake 0->99% timers),
+/// and NEVER renders `"Measured 0 B"` unless `osSocketPosture == "measured_zero"`, `txAccountingBasis == "measured"`, and `!ledgerDegraded` (`P0 #2`).
 public struct SovereignWaitingContext: Equatable, Hashable, Codable, Sendable {
     public let style: SovereignLoadingCanvasStyle
     public let phaseTitle: String
@@ -175,6 +176,9 @@ public struct SovereignWaitingContext: Equatable, Hashable, Codable, Sendable {
     public let totalMiB: Double?
     public let elapsedSeconds: Double?
     public let zeroEgressVerified: Bool
+    public let osSocketPosture: String
+    public let txAccountingBasis: String
+    public let ledgerDegraded: Bool
     public let isCancellable: Bool
 
     public init(
@@ -185,15 +189,32 @@ public struct SovereignWaitingContext: Equatable, Hashable, Codable, Sendable {
         totalMiB: Double? = nil,
         elapsedSeconds: Double? = nil,
         zeroEgressVerified: Bool = false,
+        osSocketPosture: String? = nil,
+        txAccountingBasis: String? = nil,
+        ledgerDegraded: Bool = false,
         isCancellable: Bool = false
     ) {
+        let resolvedPosture = SovereignOsSocketEgressEvaluator.normalizePosture(
+            osSocketPosture ?? (zeroEgressVerified ? "measured_zero" : "unmeasured")
+        )
+        let resolvedBasis = (txAccountingBasis ?? (zeroEgressVerified ? "measured" : "unmeasured"))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let strictlyMeasured = zeroEgressVerified
+            && resolvedPosture == "measured_zero"
+            && resolvedBasis == "measured"
+            && !ledgerDegraded
+
         self.style = style
         self.phaseTitle = phaseTitle ?? style.defaultPhaseTitle
         self.subtitle = subtitle ?? style.defaultSubtitle
         self.loadedMiB = loadedMiB
         self.totalMiB = totalMiB
         self.elapsedSeconds = elapsedSeconds
-        self.zeroEgressVerified = zeroEgressVerified
+        self.zeroEgressVerified = strictlyMeasured
+        self.osSocketPosture = resolvedPosture
+        self.txAccountingBasis = resolvedBasis
+        self.ledgerDegraded = ledgerDegraded
         self.isCancellable = isCancellable
     }
 
@@ -203,6 +224,9 @@ public struct SovereignWaitingContext: Equatable, Hashable, Codable, Sendable {
         totalMiB: Double? = nil,
         elapsedSeconds: Double? = nil,
         zeroEgressVerified: Bool = false,
+        osSocketPosture: String? = nil,
+        txAccountingBasis: String? = nil,
+        ledgerDegraded: Bool = false,
         isCancellable: Bool = false
     ) -> SovereignWaitingContext {
         SovereignWaitingContext(
@@ -211,8 +235,19 @@ public struct SovereignWaitingContext: Equatable, Hashable, Codable, Sendable {
             totalMiB: totalMiB,
             elapsedSeconds: elapsedSeconds,
             zeroEgressVerified: zeroEgressVerified,
+            osSocketPosture: osSocketPosture,
+            txAccountingBasis: txAccountingBasis,
+            ledgerDegraded: ledgerDegraded,
             isCancellable: isCancellable
         )
+    }
+
+    /// True strictly when `osSocketPosture == "measured_zero"`, `txAccountingBasis == "measured"`, and `!ledgerDegraded`.
+    public var isStrictlyMeasuredZeroEgress: Bool {
+        zeroEgressVerified
+            && osSocketPosture == "measured_zero"
+            && txAccountingBasis == "measured"
+            && !ledgerDegraded
     }
 
     /// True strictly when real non-negative `loadedMiB` and positive `totalMiB` have been measured.
@@ -239,10 +274,16 @@ public struct SovereignWaitingContext: Equatable, Hashable, Codable, Sendable {
         return "In progress · indeterminate"
     }
 
-    /// Honest egress badge text (`IO-7` / Mobile `#7`, `#11`: distinguishes `Measured 0 B` when a live byte
-    /// counter receipt is active from `Unmeasured` during loading or unprobed states).
+    /// Honest egress badge text (`P0 #2` / `IO-7`): NEVER renders `"Measured 0 B"` unless
+    /// `osSocketPosture == "measured_zero"`, `txAccountingBasis == "measured"`, and `!ledgerDegraded`.
     public var egressBadgeText: String {
-        zeroEgressVerified ? "Measured 0 B · Local" : "Unmeasured · Unverified"
+        if isStrictlyMeasuredZeroEgress {
+            return "Measured 0 B · Local"
+        }
+        if ledgerDegraded {
+            return "Ledger Degraded · Unverified"
+        }
+        return "Unmeasured · Unverified"
     }
 }
 
@@ -977,7 +1018,7 @@ public struct SovereignFlowyLoadingView: View {
             )
             telemetryPill(
                 text: context.egressBadgeText,
-                accent: context.zeroEgressVerified ? secondaryAccent : tertiaryAccent,
+                accent: context.isStrictlyMeasuredZeroEgress ? secondaryAccent : tertiaryAccent,
                 singleLine: singleLine
             )
             if reduceMotion {
@@ -1269,7 +1310,7 @@ public struct SovereignFlowyLoadingGalleryView: View {
                     Text(
                         zeroEgressVerified
                             ? "6 Live Native Waiting States · Measured 0\u{00A0}B Cloud"
-                            : "6 Live Native Waiting States · Egress Unmeasured"
+                            : "6 Live Native Waiting States · \(SovereignOsSocketEgressEvaluator.coreGateUnmeasuredBadge)"
                     )
                         .font(.caption.monospaced())
                         .foregroundStyle(SelfwarePalette.textSecondary)

@@ -1221,6 +1221,20 @@ public final class ControlPlaneStore: ObservableObject {
     @Published public var lastDecisionError: String? = nil
     @Published public private(set) var isSubmittingDecision: Bool = false
     @Published public private(set) var isPairingInFlight: Bool = false
+    @Published public private(set) var isPrivacyLedgerDegraded: Bool = false
+    public var ledgerDegraded: Bool {
+        get {
+            isPrivacyLedgerDegraded
+                || networkController.isPrivacyLedgerDegraded
+                || (client?.isPrivacyLedgerDegraded ?? false)
+        }
+        set {
+            isPrivacyLedgerDegraded = newValue
+            if newValue {
+                networkController.markPrivacyLedgerDegraded()
+            }
+        }
+    }
     @Published public var pdvrCards: [PdvrTraceCardModel] = []
     @Published public var checkpoints: [FrostCheckpointEntry] = []
 
@@ -1382,6 +1396,7 @@ public final class ControlPlaneStore: ObservableObject {
         self.pairedDesktopFingerprintHex = nil
         self.pairedSessionSecret = nil
         self.qrPinnedMeshSession = nil
+        self.networkController.setPinnedTlsCertSha256Hex(nil)
         (self.client as? SelfwareSubstrateClient)?.clearQrPinnedSession()
     }
 
@@ -1825,6 +1840,45 @@ public final class ControlPlaneStore: ObservableObject {
                     expectedHubId: pinnedSession.hubId ?? approval.hubId,
                     nowUnixMs: commitNowMs
                 )
+                if let client = self.client {
+                    guard let rawDecideJson = String(data: responseData, encoding: .utf8) else {
+                        throw SelfwareCoreError.decodingFailed(
+                            operation: "sw_mobile_record_network_outcome",
+                            detail: "Invalid UTF-8 in /decide response body"
+                        )
+                    }
+                    let estHdr = AirGapNetworkController.estimateHttpHeaderAndLineTxBytes(
+                        for: URLRequest(url: decideUrl)
+                    )
+                    let measBody = UInt64(max(0, bodyData.count))
+                    let decideOutcome = NetworkSocketOutcome(
+                        purpose: "mesh_decide",
+                        url: decideUrl.absoluteString,
+                        method: "POST",
+                        statusCode: 200,
+                        txBytes: estHdr + measBody,
+                        rxBytes: UInt64(responseData.count),
+                        estimatedHeaderTxBytes: estHdr,
+                        measuredBodyTxBytes: measBody,
+                        txAccountingBasis: NetworkSocketOutcome.estimatedHeadersMeasuredBodyBasis,
+                        blocked: false,
+                        hardLocked: false,
+                        deviceId: pairedDeviceId,
+                        decideResponseJson: rawDecideJson,
+                        expectedApprovalId: approval.approvalId,
+                        expectedDecision: canonicalDecision,
+                        expectedPayloadSha256: approval.payloadSha256
+                    )
+                    do {
+                        if let updatedLedger = try await backgroundExecutor.run({ try client.recordNetworkOutcome(decideOutcome) }) {
+                            onLedgerUpdated?(updatedLedger)
+                        }
+                    } catch {
+                        self.isPrivacyLedgerDegraded = true
+                        self.networkController.markPrivacyLedgerDegraded(error: error)
+                        throw error
+                    }
+                }
             } catch {
                 approvalSubmissionStates[approval.approvalId] = .serverRejected
                 lastApprovalErrorBanner = "SERVER REJECTED · \(error.localizedDescription)"
@@ -2023,8 +2077,16 @@ public final class ControlPlaneStore: ObservableObject {
             let envelopeHubId: String?
             do {
                 if let envelope = try? JSONDecoder().decode(MeshApprovalsPollEnvelope.self, from: data) {
+                    guard let envHub = envelope.hubId, !envHub.isEmpty,
+                          let envPk = envelope.desktopPublicKeyHex, !envPk.isEmpty,
+                          let envSig = envelope.desktopSignatureHex, !envSig.isEmpty
+                    else {
+                        SelfwareHaptics.milestoneGuardrail()
+                        meshStatusNote = "Blocked poll envelope missing mandatory desktop signature fields."
+                        return .failure(.networkFailure("Poll envelope missing mandatory desktop signature fields"))
+                    }
                     decoded = envelope.approvals
-                    envelopeHubId = envelope.hubId
+                    envelopeHubId = envHub
                 } else {
                     decoded = try JSONDecoder().decode([MobilePendingApproval].self, from: data)
                     envelopeHubId = nil
@@ -2130,15 +2192,19 @@ public final class ControlPlaneStore: ObservableObject {
                 )
             }
 
+            let resolvedTlsPin = parsedQr.pinnedTlsCertSha256Hex
+                ?? MeshParsedPairingUri.extractTlsFingerprintFromUri(pairingUri)
             let pendingSession = QrPinnedMeshSession(
                 endpoint: pinnedQrEndpoint,
                 desktopPubkeyHex: pinnedQrDesktopPk,
                 desktopFingerprintHex: parsedQr.fingerprint,
                 deviceId: deviceId,
                 pinnedAtUnixMs: nowMs,
-                desktopAckVerified: false
+                desktopAckVerified: false,
+                pinnedTlsCertSha256Hex: resolvedTlsPin
             )
             self.qrPinnedMeshSession = pendingSession
+            net.setPinnedTlsCertSha256Hex(resolvedTlsPin)
 
             let enrollment = try await signer.enrollHardwareBiometricKey(
                 deviceId: deviceId,
@@ -2208,26 +2274,35 @@ public final class ControlPlaneStore: ObservableObject {
                 method: "POST",
                 body: bodyData,
                 purpose: "lan_pairing",
+                pinnedTlsCertSha256Hex: resolvedTlsPin,
                 recordOutcomeOnCompletion: false
             )
 
             guard (200..<300).contains(response.statusCode) else {
                 let detail = Self.extractWireErrorDetail(from: response.body)
-                net.emitOutcome(
-                    NetworkSocketOutcome(
-                        purpose: "lan_pairing",
-                        url: pairUrl.absoluteString,
-                        resolvedIp: response.resolvedIp,
-                        method: "POST",
-                        statusCode: response.statusCode,
-                        txBytes: response.txBytes,
-                        rxBytes: response.rxBytes,
-                        txAccountingBasis: NetworkSocketOutcome.estimatedHeadersMeasuredBodyBasis,
-                        blocked: false,
-                        blockReason: "http_status_\(response.statusCode)",
-                        hardLocked: false
-                    )
-                )
+                do {
+                    _ = try await exec.run {
+                        try net.recordOutcome(
+                            NetworkSocketOutcome(
+                                purpose: "lan_pairing",
+                                url: pairUrl.absoluteString,
+                                resolvedIp: response.resolvedIp,
+                                method: "POST",
+                                statusCode: response.statusCode,
+                                txBytes: response.txBytes,
+                                rxBytes: response.rxBytes,
+                                estimatedHeaderTxBytes: response.estimatedHeaderTxBytes,
+                                measuredBodyTxBytes: response.measuredBodyTxBytes,
+                                txAccountingBasis: NetworkSocketOutcome.estimatedHeadersMeasuredBodyBasis,
+                                blocked: false,
+                                blockReason: "http_status_\(response.statusCode)",
+                                hardLocked: false
+                            )
+                        )
+                    }
+                } catch {
+                    self.isPrivacyLedgerDegraded = true
+                }
                 throw MeshProtocolError.httpStatusRejected(response.statusCode, detail: detail)
             }
 
@@ -2242,21 +2317,29 @@ public final class ControlPlaneStore: ObservableObject {
                 }
                 try ack.verifyDesktopAck(expectedHandshake: handshake)
             } catch {
-                net.emitOutcome(
-                    NetworkSocketOutcome(
-                        purpose: "lan_pairing",
-                        url: pairUrl.absoluteString,
-                        resolvedIp: response.resolvedIp,
-                        method: "POST",
-                        statusCode: response.statusCode,
-                        txBytes: response.txBytes,
-                        rxBytes: response.rxBytes,
-                        txAccountingBasis: NetworkSocketOutcome.estimatedHeadersMeasuredBodyBasis,
-                        blocked: true,
-                        blockReason: "invalid_desktop_ack",
-                        hardLocked: false
-                    )
-                )
+                do {
+                    _ = try await exec.run {
+                        try net.recordOutcome(
+                            NetworkSocketOutcome(
+                                purpose: "lan_pairing",
+                                url: pairUrl.absoluteString,
+                                resolvedIp: response.resolvedIp,
+                                method: "POST",
+                                statusCode: response.statusCode,
+                                txBytes: response.txBytes,
+                                rxBytes: response.rxBytes,
+                                estimatedHeaderTxBytes: response.estimatedHeaderTxBytes,
+                                measuredBodyTxBytes: response.measuredBodyTxBytes,
+                                txAccountingBasis: NetworkSocketOutcome.estimatedHeadersMeasuredBodyBasis,
+                                blocked: true,
+                                blockReason: "invalid_desktop_ack",
+                                hardLocked: false
+                            )
+                        )
+                    }
+                } catch {
+                    self.isPrivacyLedgerDegraded = true
+                }
                 throw error
             }
 
@@ -2268,6 +2351,8 @@ public final class ControlPlaneStore: ObservableObject {
                 statusCode: response.statusCode,
                 txBytes: response.txBytes,
                 rxBytes: response.rxBytes,
+                estimatedHeaderTxBytes: response.estimatedHeaderTxBytes,
+                measuredBodyTxBytes: response.measuredBodyTxBytes,
                 txAccountingBasis: NetworkSocketOutcome.estimatedHeadersMeasuredBodyBasis,
                 blocked: false,
                 hardLocked: false,
@@ -2278,8 +2363,18 @@ public final class ControlPlaneStore: ObservableObject {
                 desktopFingerprintHex: ack.desktopFingerprintHex,
                 desktopSignatureHex: ack.desktopSignatureHex
             )
-            net.emitOutcome(verifiedOutcome)
-            if let refreshedLedger = try? await exec.run({ try client.privacyLedger() }) {
+            let recordedLedger: PrivacyLedger?
+            do {
+                recordedLedger = try await exec.run {
+                    try net.recordOutcome(verifiedOutcome)
+                }
+            } catch {
+                self.isPrivacyLedgerDegraded = true
+                throw error
+            }
+            if let recordedLedger {
+                onLedgerUpdated?(recordedLedger)
+            } else if let refreshedLedger = try? await exec.run({ try client.privacyLedger() }) {
                 onLedgerUpdated?(refreshedLedger)
             }
 
@@ -2301,6 +2396,7 @@ public final class ControlPlaneStore: ObservableObject {
             self.pairedEndpoint = previousEndpoint
             self.pairedDesktopPublicKeyHex = previousPk
             self.pairedDesktopFingerprintHex = previousFp
+            net.setPinnedTlsCertSha256Hex(previousSession?.pinnedTlsCertSha256Hex)
             if previousSession == nil {
                 (client as? SelfwareSubstrateClient)?.clearQrPinnedSession()
             }
@@ -2395,10 +2491,35 @@ public final class ControlPlaneStore: ObservableObject {
                 method: "GET",
                 headers: signedHeaders.httpHeaders,
                 body: nil,
-                purpose: "mesh_poll"
+                purpose: "mesh_poll",
+                pinnedTlsCertSha256Hex: pinnedSession.pinnedTlsCertSha256Hex,
+                recordOutcomeOnCompletion: false
             )
             guard (200..<300).contains(response.statusCode) else {
                 let detail = Self.extractWireErrorDetail(from: response.body)
+                do {
+                    _ = try await exec.run {
+                        try net.recordOutcome(
+                            NetworkSocketOutcome(
+                                purpose: "mesh_poll",
+                                url: url.absoluteString,
+                                resolvedIp: response.resolvedIp,
+                                method: "GET",
+                                statusCode: response.statusCode,
+                                txBytes: response.txBytes,
+                                rxBytes: response.rxBytes,
+                                estimatedHeaderTxBytes: response.estimatedHeaderTxBytes,
+                                measuredBodyTxBytes: 0,
+                                txAccountingBasis: NetworkSocketOutcome.estimatedBasis,
+                                blocked: false,
+                                blockReason: "http_status_\(response.statusCode)",
+                                hardLocked: false
+                            )
+                        )
+                    }
+                } catch {
+                    self.isPrivacyLedgerDegraded = true
+                }
                 throw MeshProtocolError.httpStatusRejected(response.statusCode, detail: detail)
             }
 
@@ -2407,8 +2528,45 @@ public final class ControlPlaneStore: ObservableObject {
                 expectedDesktopPublicKeyHex: pinnedSession.desktopPubkeyHex,
                 expectedDeviceId: signedHeaders.deviceId,
                 requestTimestampMs: signedHeaders.timestampMs,
-                expectedHubId: pinnedSession.hubId
+                expectedHubId: pinnedSession.hubId,
+                requireEnvelopeSignature: true
             )
+            let cardsJsonStr: String? = {
+                guard !envelope.approvals.isEmpty,
+                      let rawObj = try? JSONSerialization.jsonObject(with: response.body) as? [String: Any],
+                      let rawCards = rawObj["approvals"],
+                      let cardsData = try? JSONSerialization.data(withJSONObject: rawCards)
+                else {
+                    return nil
+                }
+                return String(data: cardsData, encoding: .utf8)
+            }()
+            let pollOutcome = NetworkSocketOutcome(
+                purpose: "mesh_poll",
+                url: url.absoluteString,
+                resolvedIp: response.resolvedIp,
+                method: "GET",
+                statusCode: response.statusCode,
+                txBytes: response.txBytes,
+                rxBytes: response.rxBytes,
+                estimatedHeaderTxBytes: response.estimatedHeaderTxBytes,
+                measuredBodyTxBytes: 0,
+                txAccountingBasis: NetworkSocketOutcome.estimatedBasis,
+                blocked: false,
+                hardLocked: false,
+                deviceId: signedHeaders.deviceId,
+                timestampMs: signedHeaders.timestampMs,
+                approvalCardsJson: cardsJsonStr
+            )
+            let pollLedger: PrivacyLedger?
+            do {
+                pollLedger = try await exec.run {
+                    try net.recordOutcome(pollOutcome)
+                }
+            } catch {
+                self.isPrivacyLedgerDegraded = true
+                throw error
+            }
             let decodedApprovals = envelope.approvals
             let decodedCount = envelope.count
             self.pendingApprovals = decodedApprovals
@@ -2417,7 +2575,9 @@ public final class ControlPlaneStore: ObservableObject {
             }
             self.lastDecisionError = nil
             self.meshStatusNote = "Synced \(decodedCount) live approval(s) from \(url.host ?? "LAN")."
-            if let refreshedLedger = try? await exec.run({ try client.privacyLedger() }) {
+            if let pollLedger {
+                onLedgerUpdated?(pollLedger)
+            } else if let refreshedLedger = try? await exec.run({ try client.privacyLedger() }) {
                 onLedgerUpdated?(refreshedLedger)
             }
             if !decodedApprovals.isEmpty {
@@ -2595,10 +2755,35 @@ public final class ControlPlaneStore: ObservableObject {
                 url: decideUrl,
                 method: "POST",
                 body: bodyData,
-                purpose: "mesh_decide"
+                purpose: "mesh_decide",
+                pinnedTlsCertSha256Hex: pinnedSession.pinnedTlsCertSha256Hex,
+                recordOutcomeOnCompletion: false
             )
             guard (200..<300).contains(response.statusCode) else {
                 let detail = Self.extractWireErrorDetail(from: response.body)
+                do {
+                    _ = try await exec.run {
+                        try net.recordOutcome(
+                            NetworkSocketOutcome(
+                                purpose: "mesh_decide",
+                                url: decideUrl.absoluteString,
+                                resolvedIp: response.resolvedIp,
+                                method: "POST",
+                                statusCode: response.statusCode,
+                                txBytes: response.txBytes,
+                                rxBytes: response.rxBytes,
+                                estimatedHeaderTxBytes: response.estimatedHeaderTxBytes,
+                                measuredBodyTxBytes: response.measuredBodyTxBytes,
+                                txAccountingBasis: NetworkSocketOutcome.estimatedHeadersMeasuredBodyBasis,
+                                blocked: false,
+                                blockReason: "http_status_\(response.statusCode)",
+                                hardLocked: false
+                            )
+                        )
+                    }
+                } catch {
+                    self.isPrivacyLedgerDegraded = true
+                }
                 throw MeshProtocolError.httpStatusRejected(response.statusCode, detail: detail)
             }
 
@@ -2612,6 +2797,44 @@ public final class ControlPlaneStore: ObservableObject {
                 expectedHubId: pinnedSession.hubId ?? approval.hubId,
                 nowUnixMs: commitNowMs
             )
+
+            // P1 #4 / M3: Pass raw `decide_response_json` through `client.recordNetworkOutcome` (`sw_mobile_record_network_outcome`
+            // hardened FFI verifier) BEFORE mutating UI approval state (`pendingApprovals` / `activeApprovalSheet`)!
+            guard let rawDecideJson = String(data: response.body, encoding: .utf8) else {
+                throw SelfwareCoreError.decodingFailed(
+                    operation: "sw_mobile_record_network_outcome",
+                    detail: "Non-UTF-8 /decide response body"
+                )
+            }
+            let decideOutcome = NetworkSocketOutcome(
+                purpose: "mesh_decide",
+                url: decideUrl.absoluteString,
+                resolvedIp: response.resolvedIp,
+                method: "POST",
+                statusCode: response.statusCode,
+                txBytes: response.txBytes,
+                rxBytes: response.rxBytes,
+                estimatedHeaderTxBytes: response.estimatedHeaderTxBytes,
+                measuredBodyTxBytes: response.measuredBodyTxBytes,
+                txAccountingBasis: NetworkSocketOutcome.estimatedHeadersMeasuredBodyBasis,
+                blocked: false,
+                hardLocked: false,
+                deviceId: deviceId,
+                timestampMs: commitNowMs,
+                decideResponseJson: rawDecideJson,
+                expectedApprovalId: approval.approvalId,
+                expectedDecision: canonicalDecision,
+                expectedPayloadSha256: approval.payloadSha256
+            )
+            let decideLedger: PrivacyLedger?
+            do {
+                decideLedger = try await exec.run {
+                    try net.recordOutcome(decideOutcome)
+                }
+            } catch {
+                self.isPrivacyLedgerDegraded = true
+                throw error
+            }
 
             approvalSubmissionStates[approval.approvalId] = .verifiedAccepted
             pendingApprovals.removeAll { $0.approvalId == approval.approvalId }
@@ -2633,7 +2856,9 @@ public final class ControlPlaneStore: ObservableObject {
                 SelfwareVoiceOverAnnouncer.announce("Rejected approval for \(approval.toolName) on desktop hub.")
             }
 
-            if let refreshedLedger = try? await exec.run({ try client.privacyLedger() }) {
+            if let decideLedger {
+                onLedgerUpdated?(decideLedger)
+            } else if let refreshedLedger = try? await exec.run({ try client.privacyLedger() }) {
                 onLedgerUpdated?(refreshedLedger)
             }
             return .success(ack)

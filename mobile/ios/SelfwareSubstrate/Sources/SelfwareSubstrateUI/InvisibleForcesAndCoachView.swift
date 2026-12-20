@@ -75,7 +75,7 @@ public final class InvisibleForcesAndCoachViewModel: ObservableObject {
         conditions = InvisibleForcesDeviceConditionsBridge.probeRealWorldConditions()
     }
 
-    public func testAirGapApplePayGuard(airGapLocked: Bool = true) {
+    public func testAirGapApplePayGuard(airGapLocked: Bool) {
         applePayGuardResult = InvisibleForcesDeviceConditionsBridge.evaluateAirGappedPaymentIntent(
             amountCents: 4000,
             currency: currencyPref,
@@ -396,7 +396,7 @@ public struct InvisibleForcesAndCoachView: View {
 
     public init(
         client: SelfwareCoreClient? = nil,
-        airGapHardLock: Bool = true,
+        airGapHardLock: Bool,
         onClose: (() -> Void)? = nil
     ) {
         self._model = StateObject(wrappedValue: InvisibleForcesAndCoachViewModel(client: client))

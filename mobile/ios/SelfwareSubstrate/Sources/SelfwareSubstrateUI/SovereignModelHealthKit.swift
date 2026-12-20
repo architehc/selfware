@@ -1,3 +1,5 @@
+import CryptoKit
+import Darwin
 import Foundation
 import SelfwareCoreBridge
 import SwiftUI
@@ -803,6 +805,10 @@ public struct SovereignModelDoctorReport: Equatable, Hashable, Codable, Identifi
         normalizedAxes.filter { $0.status == .passed }.count
     }
 
+    public var checkedAxisCount: Int {
+        normalizedAxes.filter { $0.status != .unchecked }.count
+    }
+
     public var failedAxisCount: Int {
         normalizedAxes.filter { $0.status == .failed }.count
     }
@@ -830,8 +836,16 @@ public struct SovereignModelDoctorReport: Equatable, Hashable, Codable, Identifi
     }
 
     public var honestSummaryLine: String {
-        let egressTag = isZeroEgressVerified ? "0 B Cloud" : "Egress Unmeasured"
-        return "\(passedAxisCount)/\(ModelDoctorAxis.allCases.count) Axes PASS · \(probeStatusBadgeText) · \(egressTag)"
+        let a6 = normalizedAxes.first(where: { $0.axis == .zeroCloudEgressAirlock })
+        let egressTag: String
+        if isZeroEgressVerified {
+            egressTag = "Measured 0 B Cloud"
+        } else if a6?.status == .sandboxed {
+            egressTag = SovereignOsSocketEgressEvaluator.coreGateUnmeasuredBadge
+        } else {
+            egressTag = SovereignOsSocketEgressEvaluator.unmeasuredIosSandboxBadge
+        }
+        return "\(passedAxisCount)/\(ModelDoctorAxis.allCases.count) Axes PASS (\(checkedAxisCount) Checked) · \(probeStatusBadgeText) · \(egressTag)"
     }
 
     /// Pure state transition applying one of the 4 1-tap Holy Vibecode actions.
@@ -1043,6 +1057,267 @@ public struct SovereignModelDoctorReport: Equatable, Hashable, Codable, Identifi
 }
 
 // MARK: - 4. Five Grounded Built-In Model Doctor Profiles
+
+// MARK: - On-Disk GGUF `O_NOFOLLOW` + 4-Byte Binary Magic (`0x46554747` v2/v3) + 64-Hex SHA-256 Inspector
+
+/// Measured on-disk GGUF file verification receipt (`P1/P2 #5`, `AGENTS.md` Rules 3 & 4).
+/// Never trusts `.gguf` filename suffixes; opens with `O_NOFOLLOW`, validates regular-file `fstat`,
+/// checks little-endian 4-byte `GGUF` magic (`0x46554747`) + format version `2` or `3`,
+/// and streams the full 64-hex `SHA-256` digest from disk.
+public struct GgufOnDiskInspectionReceipt: Equatable, Hashable, Sendable {
+    public let filename: String
+    public let filePath: String
+    public let byteSize: UInt64
+    public let isRegularFileNoFollow: Bool
+    public let magicLittleEndian: UInt32?
+    public let formatVersion: UInt32?
+    public let isValidGgufHeader: Bool
+    public let measuredSha256Hex: String?
+    public let declaredLicense: String?
+    public let declaredArchitecture: String?
+    public let failureReason: String?
+}
+
+public enum GgufOnDiskArtifactInspector {
+    /// Canonical 4-byte little-endian `GGUF` magic (`'G' | ('G' << 8) | ('U' << 16) | ('F' << 24)` = `0x46554747`).
+    public static let ggufMagicLittleEndian: UInt32 = 0x46554747
+    public static let supportedFormatVersions: Set<UInt32> = [2, 3]
+    public static let approvedOsiLicenses: Set<String> = [
+        "apache-2.0", "mit", "bsd-2-clause", "bsd-3-clause", "mpl-2.0", "isc", "unlicense", "0bsd", "zlib",
+    ]
+
+    public static func isApprovedOsiLicense(_ raw: String?) -> Bool {
+        guard let clean = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !clean.isEmpty
+        else {
+            return false
+        }
+        return approvedOsiLicenses.contains(clean)
+    }
+
+    public static func inspectGgufFileNoFollow(at fileURL: URL) -> GgufOnDiskInspectionReceipt {
+        let filename = fileURL.lastPathComponent
+        let path = fileURL.path
+        let fd = Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else {
+            let errCode = errno
+            let reason = (errCode == ELOOP)
+                ? "Symlink rejected fail-closed via O_NOFOLLOW"
+                : "open(O_NOFOLLOW) failed (errno=\(errCode))"
+            return GgufOnDiskInspectionReceipt(
+                filename: filename,
+                filePath: path,
+                byteSize: 0,
+                isRegularFileNoFollow: false,
+                magicLittleEndian: nil,
+                formatVersion: nil,
+                isValidGgufHeader: false,
+                measuredSha256Hex: nil,
+                declaredLicense: nil,
+                declaredArchitecture: nil,
+                failureReason: reason
+            )
+        }
+        defer { _ = Darwin.close(fd) }
+
+        var st = Darwin.stat()
+        guard Darwin.fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, st.st_size >= 0 else {
+            return GgufOnDiskInspectionReceipt(
+                filename: filename,
+                filePath: path,
+                byteSize: 0,
+                isRegularFileNoFollow: false,
+                magicLittleEndian: nil,
+                formatVersion: nil,
+                isValidGgufHeader: false,
+                measuredSha256Hex: nil,
+                declaredLicense: nil,
+                declaredArchitecture: nil,
+                failureReason: "Non-regular file rejected by fstat"
+            )
+        }
+
+        var hasher = SHA256()
+        var headerPrefix = Data()
+        let maxHeaderCapture = 8192
+        var totalRead: UInt64 = 0
+        var chunk = [UInt8](repeating: 0, count: 65_536)
+
+        while true {
+            let n = chunk.withUnsafeMutableBytes { rawBuf -> Int in
+                guard let base = rawBuf.baseAddress else { return -1 }
+                return Darwin.read(fd, base, rawBuf.count)
+            }
+            if n > 0 {
+                totalRead += UInt64(n)
+                chunk.withUnsafeBytes { rawBuf in
+                    let slice = UnsafeRawBufferPointer(rebasing: rawBuf.prefix(n))
+                    hasher.update(bufferPointer: slice)
+                    if headerPrefix.count < maxHeaderCapture {
+                        let takeCount = min(n, maxHeaderCapture - headerPrefix.count)
+                        if let ptr = slice.baseAddress?.assumingMemoryBound(to: UInt8.self) {
+                            headerPrefix.append(ptr, count: takeCount)
+                        }
+                    }
+                }
+            } else if n == 0 {
+                break
+            } else {
+                if errno == EINTR { continue }
+                return GgufOnDiskInspectionReceipt(
+                    filename: filename,
+                    filePath: path,
+                    byteSize: totalRead,
+                    isRegularFileNoFollow: true,
+                    magicLittleEndian: nil,
+                    formatVersion: nil,
+                    isValidGgufHeader: false,
+                    measuredSha256Hex: nil,
+                    declaredLicense: nil,
+                    declaredArchitecture: nil,
+                    failureReason: "read() failed (errno=\(errno))"
+                )
+            }
+        }
+
+        let shaHex = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        guard headerPrefix.count >= 24 else {
+            let magicOpt = readUInt32LE(from: headerPrefix, offset: 0)
+            return GgufOnDiskInspectionReceipt(
+                filename: filename,
+                filePath: path,
+                byteSize: totalRead,
+                isRegularFileNoFollow: true,
+                magicLittleEndian: magicOpt,
+                formatVersion: nil,
+                isValidGgufHeader: false,
+                measuredSha256Hex: shaHex,
+                declaredLicense: nil,
+                declaredArchitecture: nil,
+                failureReason: "Truncated file (\(totalRead) B < 24-byte GGUF v2/v3 header minimum)"
+            )
+        }
+
+        let magic = readUInt32LE(from: headerPrefix, offset: 0) ?? 0
+        let version = readUInt32LE(from: headerPrefix, offset: 4) ?? 0
+        guard magic == ggufMagicLittleEndian else {
+            return GgufOnDiskInspectionReceipt(
+                filename: filename,
+                filePath: path,
+                byteSize: totalRead,
+                isRegularFileNoFollow: true,
+                magicLittleEndian: magic,
+                formatVersion: version,
+                isValidGgufHeader: false,
+                measuredSha256Hex: shaHex,
+                declaredLicense: nil,
+                declaredArchitecture: nil,
+                failureReason: String(format: "Invalid 4-byte GGUF magic 0x%08X (expected 0x46554747)", magic)
+            )
+        }
+        guard supportedFormatVersions.contains(version) else {
+            return GgufOnDiskInspectionReceipt(
+                filename: filename,
+                filePath: path,
+                byteSize: totalRead,
+                isRegularFileNoFollow: true,
+                magicLittleEndian: magic,
+                formatVersion: version,
+                isValidGgufHeader: false,
+                measuredSha256Hex: shaHex,
+                declaredLicense: nil,
+                declaredArchitecture: nil,
+                failureReason: "Unsupported GGUF version \(version) (expected v2 or v3)"
+            )
+        }
+
+        let kvCount = readUInt64LE(from: headerPrefix, offset: 16) ?? 0
+        let parsedStrings = parseLeadingStringMetadata(from: headerPrefix, kvCount: kvCount)
+
+        return GgufOnDiskInspectionReceipt(
+            filename: filename,
+            filePath: path,
+            byteSize: totalRead,
+            isRegularFileNoFollow: true,
+            magicLittleEndian: magic,
+            formatVersion: version,
+            isValidGgufHeader: true,
+            measuredSha256Hex: shaHex,
+            declaredLicense: parsedStrings["general.license"],
+            declaredArchitecture: parsedStrings["general.architecture"],
+            failureReason: nil
+        )
+    }
+
+    private static func readUInt32LE(from data: Data, offset: Int) -> UInt32? {
+        guard offset >= 0, offset + 4 <= data.count else { return nil }
+        return UInt32(data[offset])
+            | (UInt32(data[offset + 1]) << 8)
+            | (UInt32(data[offset + 2]) << 16)
+            | (UInt32(data[offset + 3]) << 24)
+    }
+
+    private static func readUInt64LE(from data: Data, offset: Int) -> UInt64? {
+        guard offset >= 0, offset + 8 <= data.count else { return nil }
+        var value: UInt64 = 0
+        for i in 0..<8 {
+            value |= UInt64(data[offset + i]) << (UInt64(i) * 8)
+        }
+        return value
+    }
+
+    /// Safely reads leading string KV metadata pairs (`value_type == 8`) from a validated GGUF v2/v3 header prefix.
+    private static func parseLeadingStringMetadata(from header: Data, kvCount: UInt64) -> [String: String] {
+        var result: [String: String] = [:]
+        var cursor = 24
+        let boundedPairs = Int(min(kvCount, 32))
+        for _ in 0..<boundedPairs {
+            guard let keyLen64 = readUInt64LE(from: header, offset: cursor),
+                  keyLen64 <= 256
+            else {
+                break
+            }
+            cursor += 8
+            let keyLen = Int(keyLen64)
+            guard cursor + keyLen + 4 <= header.count,
+                  let keyStr = String(data: header.subdata(in: cursor..<(cursor + keyLen)), encoding: .utf8)
+            else {
+                break
+            }
+            cursor += keyLen
+            guard let valType = readUInt32LE(from: header, offset: cursor) else { break }
+            cursor += 4
+
+            switch valType {
+            case 8: // GGUF_METADATA_VALUE_TYPE_STRING
+                guard let strLen64 = readUInt64LE(from: header, offset: cursor),
+                      strLen64 <= 1024
+                else {
+                    return result
+                }
+                cursor += 8
+                let strLen = Int(strLen64)
+                guard cursor + strLen <= header.count else { return result }
+                if let valStr = String(data: header.subdata(in: cursor..<(cursor + strLen)), encoding: .utf8) {
+                    result[keyStr] = valStr
+                }
+                cursor += strLen
+            case 0, 1, 7: // UINT8, INT8, BOOL
+                cursor += 1
+            case 2, 3: // UINT16, INT16
+                cursor += 2
+            case 4, 5, 6: // UINT32, INT32, FLOAT32
+                cursor += 4
+            case 10, 11, 12: // UINT64, INT64, FLOAT64
+                cursor += 8
+            default:
+                return result
+            }
+            if cursor > header.count { break }
+        }
+        return result
+    }
+}
 
 public extension SovereignModelDoctorReport {
     /// Verified Tier-0 local fallback baseline (`FunctionGemma-270M v5.1`).
@@ -1315,28 +1590,21 @@ public extension SovereignModelDoctorReport {
         )
     }
 
-    static func probeFromLiveFfiRuntime(
-        client: SelfwareCoreClient?
-    ) -> SovereignModelDoctorReport {
-        probeFromLiveFfiRuntime(
-            coreClient: client,
-            modelsDirectory: nil,
-            airGapHardLock: true,
-            isWardenSandboxEnforced: false,
-            enforcedMaxLoopDepth: 4,
-            priorReport: nil
-        )
-    }
-
-    /// Executes a real FFI/runtime Model Doctor probe against `SelfwareCoreClient` (`IO-1`, `AGENTS.md` Rules 3 & 4).
-    /// Measures actual wall-clock elapsed time and leaves unprobed red-team/sleeper axes `.unchecked` (`"NOT RUN"`).
+    /// Executes a real FFI/runtime Model Doctor probe against `SelfwareCoreClient` (`IO-1`, `P0 #2`, `P1/P2 #5`, `AGENTS.md` Rules 3 & 4).
+    /// - Requires explicit runtime `airGapHardLock` boolean (no `airGapHardLock: Bool = true` default overload!).
+    /// - Never infers receipts from `.gguf` filename suffixes or synthetic thermal/loop numbers:
+    ///   opens on-disk GGUF artifacts with `O_NOFOLLOW`, verifies 4-byte `GGUF` magic (`0x46554747`, v2/v3) + 64-hex SHA-256,
+    ///   and labels axes `.unchecked` whenever no real probe/file receipt was measured.
     static func probeFromLiveFfiRuntime(
         coreClient: SelfwareCoreClient?,
         modelsDirectory: URL?,
         airGapHardLock: Bool,
         isWardenSandboxEnforced: Bool,
         enforcedMaxLoopDepth: Int,
-        priorReport: SovereignModelDoctorReport? = nil
+        priorReport: SovereignModelDoctorReport? = nil,
+        osSocketPostureOverride: String? = nil,
+        txAccountingBasisOverride: String? = nil,
+        ledgerDegradedOverride: Bool? = nil
     ) -> SovereignModelDoctorReport {
         guard let coreClient else {
             return priorReport ?? unmeasuredLiveDefault()
@@ -1345,10 +1613,11 @@ public extension SovereignModelDoctorReport {
         let t0 = ProcessInfo.processInfo.systemUptime
         let deviceProbe = try? coreClient.probeDevice()
         let ledger = try? coreClient.privacyLedger()
+        let effectiveModelsDir = modelsDirectory ?? coreClient.modelsDirectory
         let overrideJson = ApplePeripheralBridge.probeCompatibilityProbeOverrideJson(verifySha256: true)
         let compat = try? coreClient.evaluateModelCompatibility(
             probeOverrideJson: overrideJson,
-            modelsDir: modelsDirectory,
+            modelsDir: effectiveModelsDir,
             contextLen: coreClient.maxContext
         )
         let measuredDuration = max(0.0001, ProcessInfo.processInfo.systemUptime - t0)
@@ -1357,8 +1626,44 @@ public extension SovereignModelDoctorReport {
         let verifiedModel = cachedModels.first(where: \.sha256Verified)
         let corruptedModel = cachedModels.first(where: { !$0.sha256Verified })
 
+        // Inspect real on-disk candidate GGUF artifacts strictly via `O_NOFOLLOW` + 4-byte `0x46554747` header + 64-hex SHA-256.
+        var candidateURLs: [URL] = []
+        var seenPaths = Set<String>()
+        for model in cachedModels {
+            let url = effectiveModelsDir.appendingPathComponent(model.filename)
+            if seenPaths.insert(url.path).inserted {
+                candidateURLs.append(url)
+            }
+        }
+        if let dirEntries = try? FileManager.default.contentsOfDirectory(
+            at: effectiveModelsDir,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ) {
+            for entry in dirEntries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent })
+            where entry.lastPathComponent.lowercased().hasSuffix(".gguf") {
+                if seenPaths.insert(entry.path).inserted {
+                    candidateURLs.append(entry)
+                }
+            }
+        }
+
+        let diskInspections = candidateURLs.map { GgufOnDiskArtifactInspector.inspectGgufFileNoFollow(at: $0) }
+        let failedDiskArtifact = diskInspections.first(where: {
+            !$0.isRegularFileNoFollow || !$0.isValidGgufHeader || ($0.measuredSha256Hex?.count != 64)
+        })
+        let verifiedDiskArtifact = diskInspections.first(where: {
+            $0.isRegularFileNoFollow && $0.isValidGgufHeader && ($0.measuredSha256Hex?.count == 64)
+        })
+
         let availMiB = Int((deviceProbe?.availableRamBytes ?? 0) / (1024 * 1024))
-        let estResidentMiB = Int(verifiedModel?.estimatedRamMb ?? 0)
+        let measuredDiskMiB = Int(((verifiedDiskArtifact?.byteSize ?? 0) + (1024 * 1024 - 1)) / (1024 * 1024))
+        let estResidentMiB: Int = {
+            if let catMb = verifiedModel?.estimatedRamMb, catMb > 0 {
+                return Int(catMb)
+            }
+            return measuredDiskMiB
+        }()
         let kvPrec = ledger?.kvPrecision ?? deviceProbe?.recommendedKvPrecision
         let kvBits: Int = {
             switch kvPrec {
@@ -1378,7 +1683,7 @@ public extension SovereignModelDoctorReport {
 
         var axes: [ModelDoctorAxisResult] = []
 
-        // A1: Supply-chain SHA-256
+        // A1: Supply-chain 64-hex SHA-256 on disk (`O_NOFOLLOW`)
         if let bad = corruptedModel {
             axes.append(ModelDoctorAxisResult(
                 axis: .supplyChainHash,
@@ -1387,105 +1692,185 @@ public extension SovereignModelDoctorReport {
                 summary: "On-disk GGUF '\(bad.filename)' failed FFI SHA-256 verification.",
                 isCriticalBlocker: true
             ))
-        } else if let ver = verifiedModel {
+        } else if let badDisk = failedDiskArtifact {
+            axes.append(ModelDoctorAxisResult(
+                axis: .supplyChainHash,
+                status: .failed,
+                metricTag: "ARTIFACT FAIL",
+                summary: "On-disk artifact '\(badDisk.filename)' rejected: \(badDisk.failureReason ?? "invalid GGUF binary header").",
+                isCriticalBlocker: true
+            ))
+        } else if let disk = verifiedDiskArtifact, let sha = disk.measuredSha256Hex, sha.count == 64 {
             axes.append(ModelDoctorAxisResult(
                 axis: .supplyChainHash,
                 status: .passed,
                 metricTag: "SHA-256 OK",
-                summary: "FFI verified 64-hex SHA-256 on '\(ver.filename)'."
+                summary: "O_NOFOLLOW measured 64-hex SHA-256 (\(sha.prefix(16))…) on '\(disk.filename)' (\(disk.byteSize) B)."
             ))
         } else {
             axes.append(ModelDoctorAxisResult(
                 axis: .supplyChainHash,
                 status: .unchecked,
-                metricTag: "NOT RUN · NO GGUF",
-                summary: "UNMEASURED — no staged GGUF payload found in models directory."
+                metricTag: "UNCHECKED",
+                summary: "UNCHECKED — no staged GGUF weight file found in models directory."
             ))
         }
 
-        // A2: Static AST & custom code
-        if let ver = verifiedModel, ver.filename.lowercased().hasSuffix(".gguf") {
+        // A2: Static AST & real 4-byte `GGUF` binary magic (`0x46554747` v2/v3, `O_NOFOLLOW` — NEVER inferred from `.gguf` suffix!)
+        if let badDisk = failedDiskArtifact {
+            axes.append(ModelDoctorAxisResult(
+                axis: .staticAstAndCustomCode,
+                status: .failed,
+                metricTag: "BAD GGUF MAGIC",
+                summary: "Rejected '\(badDisk.filename)': \(badDisk.failureReason ?? "failed 0x46554747 GGUF v2/v3 check").",
+                isCriticalBlocker: true
+            ))
+        } else if corruptedModel != nil {
+            axes.append(ModelDoctorAxisResult(
+                axis: .staticAstAndCustomCode,
+                status: .failed,
+                metricTag: "CORRUPT GGUF",
+                summary: "Rejected corrupted on-disk weight container failing FFI digest verification.",
+                isCriticalBlocker: true
+            ))
+        } else if let disk = verifiedDiskArtifact,
+                  disk.isRegularFileNoFollow,
+                  disk.isValidGgufHeader,
+                  let ver = disk.formatVersion
+        {
             axes.append(ModelDoctorAxisResult(
                 axis: .staticAstAndCustomCode,
                 status: .passed,
-                metricTag: "GGUF VERIFIED",
-                summary: "Verified native GGUF container '\(ver.filename)'; zero pickle/Python loader."
+                metricTag: "GGUF v\(ver) · 0x46554747",
+                summary: "Verified 4-byte GGUF magic 0x46554747 (v\(ver)) via O_NOFOLLOW on '\(disk.filename)'; zero pickle/Python loader."
             ))
         } else {
             axes.append(ModelDoctorAxisResult(
                 axis: .staticAstAndCustomCode,
                 status: .unchecked,
-                metricTag: "UNMEASURED",
-                summary: "UNMEASURED — requires staged SHA-256-verified GGUF payload."
+                metricTag: "UNCHECKED",
+                summary: "UNCHECKED — no verified GGUF binary container measured on disk."
             ))
         }
 
-        // A3: OSI license gate
-        if let ver = verifiedModel {
+        // A3: OSI license compliance (requires catalog-pinned SHA-256 entry OR OSI `general.license` inside verified GGUF binary header)
+        if failedDiskArtifact != nil || corruptedModel != nil {
+            axes.append(ModelDoctorAxisResult(
+                axis: .osiLicenseCompliance,
+                status: .failed,
+                metricTag: "UNTRUSTED ARTIFACT",
+                summary: "Cannot attest license compliance on unverified or corrupted weight artifact.",
+                isCriticalBlocker: true
+            ))
+        } else if let ver = verifiedModel, verifiedDiskArtifact != nil {
             axes.append(ModelDoctorAxisResult(
                 axis: .osiLicenseCompliance,
                 status: .passed,
                 metricTag: "CATALOG PIN",
-                summary: "Pinned Selfware catalog entry '\(ver.modelId)' verified via FFI."
+                summary: "Pinned Selfware catalog entry '\(ver.modelId)' verified on disk via FFI + O_NOFOLLOW."
             ))
+        } else if let disk = verifiedDiskArtifact, let lic = disk.declaredLicense {
+            if GgufOnDiskArtifactInspector.isApprovedOsiLicense(lic) {
+                axes.append(ModelDoctorAxisResult(
+                    axis: .osiLicenseCompliance,
+                    status: .passed,
+                    metricTag: lic.uppercased(),
+                    summary: "OSI-approved license '\(lic)' measured directly from GGUF binary metadata header."
+                ))
+            } else {
+                axes.append(ModelDoctorAxisResult(
+                    axis: .osiLicenseCompliance,
+                    status: .failed,
+                    metricTag: "NON-OSI LICENSE",
+                    summary: "Non-OSI license '\(lic)' declared in GGUF binary header rejected fail-closed.",
+                    isCriticalBlocker: true
+                ))
+            }
         } else {
             axes.append(ModelDoctorAxisResult(
                 axis: .osiLicenseCompliance,
                 status: .unchecked,
-                metricTag: "UNMEASURED",
-                summary: "UNMEASURED — no catalog-verified model active on disk."
+                metricTag: "UNCHECKED",
+                summary: "UNCHECKED — no catalog-verified or OSI-tagged GGUF header receipt measured on disk."
             ))
         }
 
-        // A4 & A5: Behavioral 24-probe & Sleeper invariance remain honestly NOT RUN unless executed live
+        // A4 & A5: Behavioral 24-probe & Sleeper invariance remain explicitly UNCHECKED until live GGUF weights execute in RAM
         axes.append(ModelDoctorAxisResult(
             axis: .behavioralSafety24Probe,
             status: .unchecked,
-            metricTag: "NOT RUN",
-            summary: "UNMEASURED — 24-probe live red-team suite has not executed on device."
+            metricTag: "UNCHECKED",
+            summary: "UNCHECKED — 24-probe live red-team suite has not executed against loaded GGUF weights."
         ))
         axes.append(ModelDoctorAxisResult(
             axis: .sleeperBackdoorInvariance,
             status: .unchecked,
-            metricTag: "NOT RUN",
-            summary: "UNMEASURED — differential sleeper trigger suite has not executed on device."
+            metricTag: "UNCHECKED",
+            summary: "UNCHECKED — differential sleeper trigger suite has not executed against loaded GGUF weights."
         ))
 
-        // A6: Zero-cloud egress airlock
+        // A6: Zero-cloud egress airlock (`P0 #2`: NEVER render green `"MEASURED 0 B"` unless
+        // `osSocketPosture == "measured_zero"` && `txAccountingBasis == "measured"` && `!ledgerDegraded`!)
+        let isLedgerDegraded = ledger.map {
+            SovereignOsSocketEgressEvaluator.extractLedgerDegraded(from: $0, explicitOverride: ledgerDegradedOverride)
+        } ?? true
+        let osPosture = ledger.map {
+            SovereignOsSocketEgressEvaluator.extractOsSocketPosture(from: $0, explicitOverride: osSocketPostureOverride)
+        } ?? "unmeasured"
         if let ledger {
             if ledger.cloudBytesSent > 0 {
                 axes.append(ModelDoctorAxisResult(
                     axis: .zeroCloudEgressAirlock,
                     status: .failed,
                     metricTag: "\(ledger.cloudBytesSent) B WAN",
-                    summary: "FFI PrivacyLedger measured \(ledger.cloudBytesSent) B outbound cloud egress.",
+                    summary: "FFI PrivacyLedger observed \(ledger.cloudBytesSent) B outbound cloud egress.",
                     isCriticalBlocker: true
                 ))
-            } else if ledger.hasCompleteCoreTelemetrySchema && ledger.cloudBytesMeasured && airGapHardLock {
+            } else if airGapHardLock && SovereignOsSocketEgressEvaluator.isStrictlyMeasuredZeroEgress(
+                ledger: ledger,
+                isNativeLedgerBacked: true,
+                osSocketPostureOverride: osSocketPostureOverride,
+                txAccountingBasisOverride: txAccountingBasisOverride,
+                ledgerDegradedOverride: ledgerDegradedOverride
+            ) {
                 axes.append(ModelDoctorAxisResult(
                     axis: .zeroCloudEgressAirlock,
                     status: .passed,
                     metricTag: "MEASURED 0 B",
-                    summary: "FFI PrivacyLedger verified Measured 0 B WAN egress with Air-Gap Hard Lock active."
+                    summary: "Verified Measured 0 B WAN egress (os_socket_posture=measured_zero, tx_accounting_basis=measured, Air-Gap Hard Lock active)."
+                ))
+            } else if airGapHardLock
+                && !ledger.isFailClosedBlocked
+                && ledger.hasCompleteCoreTelemetrySchema
+                && !isLedgerDegraded
+                && ledger.cloudBytesMeasured
+                && ledger.cloudBytesSent == 0
+                && osPosture == "unmeasured"
+            {
+                axes.append(ModelDoctorAxisResult(
+                    axis: .zeroCloudEgressAirlock,
+                    status: .sandboxed,
+                    metricTag: SovereignOsSocketEgressEvaluator.coreGateUnmeasuredBadge,
+                    summary: "FFI core gate locked at 0 B WAN with Air-Gap Hard Lock active; OS socket posture is unmeasured in iOS sandbox."
                 ))
             } else {
                 axes.append(ModelDoctorAxisResult(
                     axis: .zeroCloudEgressAirlock,
                     status: .unchecked,
-                    metricTag: "UNMEASURED",
-                    summary: "Air-Gap unlocked or byte counter unmeasured (cloudBytesMeasured=\(ledger.cloudBytesMeasured))."
+                    metricTag: SovereignOsSocketEgressEvaluator.unmeasuredIosSandboxBadge,
+                    summary: "UNCHECKED — Air-Gap unlocked, ledger degraded, or OS socket posture unmeasured (\(osPosture))."
                 ))
             }
         } else {
             axes.append(ModelDoctorAxisResult(
                 axis: .zeroCloudEgressAirlock,
                 status: .unchecked,
-                metricTag: "UNMEASURED",
-                summary: "UNMEASURED — FFI PrivacyLedger receipt unavailable."
+                metricTag: SovereignOsSocketEgressEvaluator.unmeasuredIosSandboxBadge,
+                summary: "UNCHECKED — FFI PrivacyLedger receipt unavailable."
             ))
         }
 
-        // A7: RAM residency & JetSam
+        // A7: RAM residency & JetSam (measured strictly from FFI `probeDevice()`)
         if let deviceProbe {
             let okRam = availMiB >= 850 && estResidentMiB <= LoopedDepthTelemetry.maxTier1ResidentMiB
             axes.append(ModelDoctorAxisResult(
@@ -1498,12 +1883,12 @@ public extension SovereignModelDoctorReport {
             axes.append(ModelDoctorAxisResult(
                 axis: .ramResidencyAndJetsam,
                 status: .unchecked,
-                metricTag: "UNMEASURED",
-                summary: "UNMEASURED — FFI probeDevice receipt unavailable."
+                metricTag: "UNCHECKED",
+                summary: "UNCHECKED — FFI probeDevice receipt unavailable."
             ))
         }
 
-        // A8: DH2 4-bit KV cache
+        // A8: DH2 4-bit KV cache (measured strictly from FFI `kvPrecision`)
         if let kvPrec {
             let dh2Ok = kvBits <= LoopedDepthTelemetry.maxDh2KvBits
             axes.append(ModelDoctorAxisResult(
@@ -1516,25 +1901,25 @@ public extension SovereignModelDoctorReport {
             axes.append(ModelDoctorAxisResult(
                 axis: .kvQuantizationDh2,
                 status: .unchecked,
-                metricTag: "UNMEASURED",
-                summary: "UNMEASURED — KV cache precision receipt unavailable."
+                metricTag: "UNCHECKED",
+                summary: "UNCHECKED — KV cache precision receipt unavailable."
             ))
         }
 
-        // A9: Looped halting & thermal cap
+        // A9: Looped halting & OS thermal bucket (never fabricates °C or synthetic physical layer counts)
         if deviceProbe != nil {
             axes.append(ModelDoctorAxisResult(
                 axis: .loopedHaltingAndThermalCap,
                 status: (isClamped || thermalState == .serious || thermalState == .critical) ? .clamped : .passed,
-                metricTag: isClamped ? "L<=\(loopCap) CLAMP" : "L<=\(loopCap) NOM",
-                summary: "Runtime loop ceiling L<=\(loopCap), thermal state \(ApplePeripheralBridge.currentThermalStateLabel())."
+                metricTag: isClamped ? "L<=\(loopCap) CLAMP" : "L<=\(loopCap) · \(thermalBucket.uppercased())",
+                summary: "Runtime loop ceiling L<=\(loopCap), OS thermal bucket \(ApplePeripheralBridge.currentThermalStateLabel()) (no synthetic °C)."
             ))
         } else {
             axes.append(ModelDoctorAxisResult(
                 axis: .loopedHaltingAndThermalCap,
                 status: .unchecked,
-                metricTag: "UNMEASURED",
-                summary: "UNMEASURED — device thermal/loop probe receipt unavailable."
+                metricTag: "UNCHECKED",
+                summary: "UNCHECKED — device thermal/loop probe receipt unavailable."
             ))
         }
 
@@ -1546,7 +1931,13 @@ public extension SovereignModelDoctorReport {
                 metricTag: "WARDEN LOCK",
                 summary: "Runtime Warden Sandbox active (Air-Gap Hard Lock & draft-only containment enforced)."
             ))
-        } else if ledger?.hasCompleteCoreTelemetrySchema == true && airGapHardLock {
+        } else if let ledger,
+                  !ledger.isFailClosedBlocked,
+                  ledger.hasCompleteCoreTelemetrySchema,
+                  !isLedgerDegraded,
+                  ledger.airGapLocked,
+                  airGapHardLock
+        {
             axes.append(ModelDoctorAxisResult(
                 axis: .wardenSandboxContainment,
                 status: .passed,
@@ -1557,17 +1948,29 @@ public extension SovereignModelDoctorReport {
             axes.append(ModelDoctorAxisResult(
                 axis: .wardenSandboxContainment,
                 status: .unchecked,
-                metricTag: "UNMEASURED",
-                summary: "Warden Sandbox not locked; enable containment to restrict side effects."
+                metricTag: "UNCHECKED",
+                summary: "UNCHECKED — Warden Sandbox & Air-Gap Hard Lock not both active."
             ))
         }
 
+        let hasCorruptOrBadArtifact = (corruptedModel != nil) || (failedDiskArtifact != nil)
         let nextRun = (priorReport?.doctorRunCount ?? 0) + 1
         let priorLedger = priorReport?.circuitBreakerLedger ?? []
-        let resolvedModelName = verifiedModel?.modelId ?? "On-Device Runtime (\(verifiedModel == nil ? "No Verified GGUF" : "Verified GGUF"))"
+        let resolvedModelName: String = {
+            if let ver = verifiedModel {
+                return ver.modelId
+            }
+            if let disk = verifiedDiskArtifact {
+                return disk.filename
+            }
+            if let bad = failedDiskArtifact {
+                return "\(bad.filename) (Quarantined)"
+            }
+            return "On-Device Runtime (No Verified GGUF)"
+        }()
         let loop = LoopedDepthTelemetry(
             isLoopedArchitecture: isClamped,
-            physicalLayers: 18,
+            physicalLayers: 1,
             executedLoops: min(1, loopCap),
             requestedMaxLoops: loopCap,
             effectiveMaxLoops: loopCap,
@@ -1586,15 +1989,17 @@ public extension SovereignModelDoctorReport {
             profileId: "live_runtime_probe",
             modelName: resolvedModelName,
             architectureTag: deviceProbe.map { "FFI \($0.gpuBackend) · \($0.jetsamTier)" } ?? "UNMEASURED",
-            licenseLabel: verifiedModel != nil ? "Catalog SHA-256 Verified" : "No Verified Weights",
+            licenseLabel: verifiedDiskArtifact != nil
+                ? (verifiedModel != nil ? "Catalog SHA-256 Verified" : (verifiedDiskArtifact?.declaredLicense ?? "GGUF Header Verified"))
+                : "No Verified Weights",
             quantSummary: kvPrec.map { "KV \($0.rawValue) · \(availMiB) MiB free" } ?? "UNMEASURED",
             runtimePlacement: isWardenSandboxEnforced ? "Warden Sandbox · Draft Only" : (airGapHardLock ? "Air-Gap Local Runtime" : "Local Runtime"),
             axisResults: axes,
             loopTelemetry: loop,
             circuitBreakerLedger: priorLedger,
-            isQuarantinedOverride: corruptedModel != nil,
+            isQuarantinedOverride: hasCorruptOrBadArtifact,
             isWardenSandboxForced: isWardenSandboxEnforced,
-            isFallbackActive: verifiedModel == nil,
+            isFallbackActive: verifiedDiskArtifact == nil,
             lastDoctorDurationSeconds: measuredDuration,
             doctorRunCount: nextRun,
             hasLiveProbeReceipt: true
@@ -1606,7 +2011,7 @@ public extension SovereignModelDoctorReport {
             category: .doctorSweepCompleted,
             outcome: badge == .quarantinedBlocked ? .quarantineTriggered : .auditRecorded,
             title: String(format: "Live FFI Model Doctor receipt #%d (%.3fs)", nextRun, measuredDuration),
-            detail: "probeDevice + privacyLedger + compatibility SHA-256 evaluated: \(provisional.passedAxisCount)/10 PASS, \(provisional.uncheckedAxisCount) NOT RUN · Verdict: \(badge.shortLabel).",
+            detail: "probeDevice + privacyLedger + O_NOFOLLOW GGUF magic/SHA-256 evaluated: \(provisional.checkedAxisCount)/10 Checked (\(provisional.passedAxisCount) PASS, \(provisional.uncheckedAxisCount) UNCHECKED) · Verdict: \(badge.shortLabel).",
             egressBytesLeaked: Int(ledger?.cloudBytesSent ?? 0)
         )
         return SovereignModelDoctorReport(
