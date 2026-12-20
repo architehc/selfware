@@ -2969,7 +2969,7 @@ class Slice10ScriptsAndEditorsTests(unittest.TestCase):
         self.assertIn("connect()", limitations_text)
 
         self.assertNotIn("`58,444` lines, `1,973` `theorem`", changelog_text)
-        self.assertIn("`58,530` lines, `1,977` `theorem`", changelog_text)
+        self.assertIn("`61,873` lines, `2,077` public `theorem`", changelog_text)
 
         self.assertIn("while security delete-generic-password -s selfware-api-key >/dev/null 2>&1; do :; done", privacy_text)
         self.assertIn("secret-tool clear service selfware-api-key", privacy_text)

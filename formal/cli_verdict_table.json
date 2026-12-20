@@ -1,0 +1,8 @@
+[
+  {"outcome":"CliVerdictSemantics.RunEnd.completed","exit":0},
+  {"outcome":"CliVerdictSemantics.RunEnd.failed","exit":1},
+  {"outcome":"CliVerdictSemantics.RunEnd.interrupted","exit":130},
+  {"outcome":"CliVerdictSemantics.RunEnd.timedOut","exit":1},
+  {"outcome":"CliVerdictSemantics.RunEnd.budgetError","exit":2},
+  {"outcome":"CliVerdictSemantics.RunEnd.configError","exit":2}
+]

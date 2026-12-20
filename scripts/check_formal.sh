@@ -9,27 +9,27 @@
 #   2. The tables the models print (`#eval exportTable`) are decoded into
 #      JSON and compared with the committed formal/*_table.json, which the
 #      Rust conformance tests check the code against:
-#        TaskFsm.lean              -> task_table.json (src/lifecycle)
-#        ResourceFsm.lean          -> resource_table.json (src/lifecycle)
-#        HarnessLoopBounds.lean    -> agent_state_table.json
-#                                     (src/agent/loop_control.rs)
-#        VerificationGateBounds.lean -> verification_gate_table.json
-#                                     (Agent::check_completion_gate)
-#        WorkflowBounds.lean       -> workflow_table.json
-#                                     (src/orchestration/workflows/test_budget.rs)
-#        SemanticCompressionBounds.lean     -> semantic_compression_table.json
-#        UiLayoutAndContrastBounds.lean     -> ui_layout_contrast_table.json
-#        DeviceCapabilityHonestyBounds.lean -> device_capability_honesty_table.json
-#        BuilderSelfEvolutionBounds.lean    -> builder_self_evolution_table.json
-#        MarkdownCanonicalContextBounds.lean -> markdown_canonical_context_table.json
-#        PqWalletAndPercolatorSafetyBounds.lean -> pq_wallet_percolator_safety_table.json
-#        HardwareSetupAndHumanPqAttestationBounds.lean -> hardware_setup_human_pq_table.json
-#        HeartbeatAndPipelineSoundnessBounds.lean -> heartbeat_pipeline_soundness_table.json
-#        ComponentCompositionLatticeBounds.lean -> component_composition_lattice_table.json
-#        AutomationDataflowGraphBounds.lean -> automation_dataflow_graph_table.json
-#        HardwareExperimentSandboxBounds.lean -> hardware_experiment_sandbox_table.json
-#        QatHawqMoEResidencyBounds.lean -> qat_hawq_moe_residency_table.json
-#        LoopedTransformerBounds.lean -> looped_transformer_bounds_table.json
+#        TaskFsm.lean                       -> task_table.json (src/lifecycle)
+#        ResourceFsm.lean                   -> resource_table.json (src/lifecycle)
+#        HarnessLoopBounds.lean             -> agent_state_table.json (src/agent/loop_control.rs)
+#        VerificationGateBounds.lean        -> verification_gate_table.json (Agent::check_completion_gate)
+#        HarnessAndTwinBounds.lean          -> harness_twin_table.json (src/phi/policy_tests.rs)
+#        SupervisionBounds.lean             -> supervision_table.json (src/supervision)
+#        PhiArenaAndTrustBounds.lean        -> phi_arena_trust_table.json (src/phi/policy_tests.rs)
+#        WorkflowBounds.lean                -> workflow_table.json (src/orchestration/workflows/test_budget.rs)
+#        TaintOfflineTrustPolicyBounds.lean -> taint_offline_trust_policy_table.json (tests/unit/formal_top4_test.rs)
+#        EvidenceHonestyLatticeBounds.lean  -> evidence_honesty_lattice_table.json (tests/unit/formal_top4_test.rs)
+#        ApprovalTranscriptLifecycleBounds.lean -> approval_transcript_lifecycle_table.json (crates/selfware-mobile/tests/formal_top4_mobile.rs)
+#        VaultKeyEpochCrashRecoveryBounds.lean  -> vault_key_epoch_crash_recovery_table.json (crates/selfware-mobile/tests/formal_top4_mobile.rs)
+#        FunctionGemmaRuntimeBounds.lean    -> functiongemma_runtime_table.json (crates/selfware-mobile/tests/formal_functiongemma_runtime.rs)
+#        CliVerdictSemanticsBounds.lean     -> cli_verdict_table.json (tests/unit/errors/errors_test.rs)
+#        FunctionGemmaGrammarMaskBounds.lean -> function_gemma_mask_table.json (tests/unit/formal_top4_test.rs & crates/selfware-mobile/tests/formal_grammar_mask_conformance.rs)
+#        SubstrateHonestyBounds.lean        -> substrate_honesty_table.json (crates/selfware-mobile/tests/formal_substrate_honesty_conformance.rs)
+#        VerificationCreditGateBounds.lean  -> verification_credit_gate_table.json (tests/unit/formal_top4_test.rs)
+#        ReviewBounds.lean                  -> review_{shard,gate,breaker}_table.json (src/agent/review_*)
+#        Mobile formal models (26 specs)    -> formal/*_table.json (crates/selfware-mobile)
+#        Standalone theorem specs (5 specs) -> SafetyBounds, EvolutionBounds, BudgetSemanticsBounds,
+#                                              MeshApprovalTranscriptBounds, VaultKeyEpochBounds
 #
 # Usage: scripts/check_formal.sh [--write]
 #   --write   regenerate the committed tables instead of comparing.
@@ -91,45 +91,74 @@ fi
 
 echo "check_formal: $(lean --version)"
 
+CHECKED_MODELS=()
 # Models without an exported table: every theorem must re-prove.
-for model in SafetyBounds.lean EvolutionBounds.lean; do
+for model in SafetyBounds.lean EvolutionBounds.lean BudgetSemanticsBounds.lean MeshApprovalTranscriptBounds.lean VaultKeyEpochBounds.lean; do
+    CHECKED_MODELS+=("${model}")
     echo "check_formal: lean formal/${model}"
     lean "${FORMAL}/${model}"
 done
 
 # Elaborate one model that ends in `#eval exportTable`, decode the printed
-# table into JSON (one [state, event, next] row per line) and compare it with
-# (or, with --write, write it to) the committed table.
+# table into JSON (list rows such as `[state, event, next]` or structured
+# object rows) and compare its parsed JSON rows with (or, with --write, write
+# them to) the committed table.
 check_model() {
     local model="$1" table="$2"
+    CHECKED_MODELS+=("${model}")
     echo "check_formal: lean formal/${model}"
-    local raw generated
+    local raw generated row_count
     raw="$(lean "${FORMAL}/${model}")"
     generated="$(mktemp)"
     # The #eval prints a Lean string literal (JSON-compatible escaping):
-    # decode it to the JSON array it contains.
+    # decode it to the JSON array it contains, preserving compact formatting
+    # for object-row tables or existing compact tables.
     printf '%s\n' "${raw}" | tail -n 1 | python3 -c '
-import json, sys
+import json, pathlib, sys
+table_path = pathlib.Path(sys.argv[1])
 rows = json.loads(json.loads(sys.stdin.read()))
-assert all(len(r) == 3 for r in rows), "every row is [state, event, next]"
-print("[\n" + ",\n".join("  " + json.dumps(r) for r in rows) + "\n]")
-' > "${generated}"
+assert isinstance(rows, list) and len(rows) > 0, "exported table must be a non-empty JSON list"
+first = rows[0]
+if isinstance(first, list):
+    assert all(isinstance(r, list) and len(r) == 3 for r in rows), "every list row must be [col0, col1, col2]"
+elif isinstance(first, dict):
+    keys = list(first.keys())
+    assert len(keys) >= 2 and all(isinstance(r, dict) and list(r.keys()) == keys for r in rows), "every object row must share the same >=2 keys"
+else:
+    raise AssertionError(f"unsupported row type: {type(first)}")
 
+use_compact = isinstance(first, dict)
+if table_path.is_file():
+    existing_text = table_path.read_text()
+    if "\", \"" not in existing_text and "\": " not in existing_text:
+        use_compact = True
+seps = (",", ":") if use_compact else (", ", ": ")
+print("[\n" + ",\n".join("  " + json.dumps(r, separators=seps) for r in rows) + "\n]")
+' "${table}" > "${generated}"
+
+    row_count="$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))))' "${generated}")"
     if [ "${WRITE}" -eq 1 ]; then
         cp "${generated}" "${table}"
         chmod 644 "${table}"
         rm -f "${generated}"
-        echo "check_formal: wrote ${table} ($(grep -c '^  \[' "${table}") transitions)"
+        echo "check_formal: wrote ${table} (${row_count} transitions)"
         return 0
     fi
-    if ! diff -u "${table}" "${generated}"; then
+    if ! python3 - "${table}" "${generated}" <<'PY'
+import json, pathlib, sys
+committed = json.loads(pathlib.Path(sys.argv[1]).read_text())
+generated = json.loads(pathlib.Path(sys.argv[2]).read_text())
+sys.exit(0 if committed == generated else 1)
+PY
+    then
+        diff -u "${table}" "${generated}" || true
         rm -f "${generated}"
         echo "check_formal: FAILED — ${table#"${REPO_ROOT}/"} differs from ${model}'s export." >&2
         echo "check_formal: if the model changed on purpose, rerun with --write and update the Rust side to match." >&2
         exit 1
     fi
     rm -f "${generated}"
-    echo "check_formal: ${table#"${REPO_ROOT}/"} matches ($(grep -c '^  \[' "${table}") transitions)."
+    echo "check_formal: ${table#"${REPO_ROOT}/"} matches (${row_count} transitions)."
 }
 
 check_model TaskFsm.lean "${FORMAL}/task_table.json"
@@ -140,6 +169,15 @@ check_model HarnessAndTwinBounds.lean "${FORMAL}/harness_twin_table.json"
 check_model SupervisionBounds.lean "${FORMAL}/supervision_table.json"
 check_model PhiArenaAndTrustBounds.lean "${FORMAL}/phi_arena_trust_table.json"
 check_model WorkflowBounds.lean "${FORMAL}/workflow_table.json"
+check_model TaintOfflineTrustPolicyBounds.lean "${FORMAL}/taint_offline_trust_policy_table.json"
+check_model EvidenceHonestyLatticeBounds.lean "${FORMAL}/evidence_honesty_lattice_table.json"
+check_model ApprovalTranscriptLifecycleBounds.lean "${FORMAL}/approval_transcript_lifecycle_table.json"
+check_model VaultKeyEpochCrashRecoveryBounds.lean "${FORMAL}/vault_key_epoch_crash_recovery_table.json"
+check_model FunctionGemmaRuntimeBounds.lean "${FORMAL}/functiongemma_runtime_table.json"
+check_model CliVerdictSemanticsBounds.lean "${FORMAL}/cli_verdict_table.json"
+check_model FunctionGemmaGrammarMaskBounds.lean "${FORMAL}/function_gemma_mask_table.json"
+check_model SubstrateHonestyBounds.lean "${FORMAL}/substrate_honesty_table.json"
+check_model VerificationCreditGateBounds.lean "${FORMAL}/verification_credit_gate_table.json"
 
 # The review pipeline (formal/ReviewBounds.lean): one `#eval` prints the shard
 # state machine, the coverage-gate decision table and the shard circuit
@@ -147,6 +185,7 @@ check_model WorkflowBounds.lean "${FORMAL}/workflow_table.json"
 # is compared with (or, with --write, written to) its committed table, which
 # the Rust conformance tests (review_*_formal_test.rs) check the code against.
 check_review_model() {
+    CHECKED_MODELS+=("ReviewBounds.lean")
     echo "check_formal: lean formal/ReviewBounds.lean"
     local raw out
     raw="$(lean "${FORMAL}/ReviewBounds.lean")"
@@ -186,6 +225,7 @@ check_review_model
 # honesty + Private Singularity Bubble, and 4-Gear builder self-evolution models.
 check_mobile_formal_model() {
     local model="$1" table="$2" width="$3"
+    CHECKED_MODELS+=("${model}")
     echo "check_formal: lean formal/${model}"
     local raw generated
     raw="$(lean "${FORMAL}/${model}")"
@@ -242,6 +282,22 @@ check_mobile_formal_model PhiPolicyMetaAgentSimplexBounds.lean "${FORMAL}/phi_po
 check_mobile_formal_model SovereignLanMeshAndCrdtBounds.lean "${FORMAL}/sovereign_lan_mesh_crdt_table.json" 4
 check_mobile_formal_model MobileSubstrateP0P1SafetyInvariants.lean "${FORMAL}/mobile_substrate_p0p1_safety_table.json" 4
 
+# Ensure every `formal/*.lean` file in the repository was checked above so no
+# newly added model can silently go unwired in CI.
+unwired="$(python3 - "${FORMAL}" "${CHECKED_MODELS[@]}" <<'PY'
+import pathlib, sys
+formal_dir = pathlib.Path(sys.argv[1])
+checked = set(sys.argv[2:])
+missing = sorted(p.name for p in formal_dir.glob("*.lean") if p.name not in checked)
+print("\n".join(missing))
+PY
+)"
+if [ -n "${unwired}" ]; then
+    echo "check_formal: FAILED — unwired formal/*.lean model(s):" >&2
+    echo "${unwired}" >&2
+    exit 1
+fi
+
 if [ "${WRITE}" -eq 0 ]; then
-    echo "check_formal: OK — all models check and every exported table matches."
+    echo "check_formal: OK — all ${#CHECKED_MODELS[@]} models check and every exported table matches."
 fi

@@ -1,0 +1,10 @@
+[
+  {"state":"FunctionGemmaGrammarMask.GState.expectIdent 0","char":"a","mask":true,"parses":true},
+  {"state":"FunctionGemmaGrammarMask.GState.expectIdent 0","char":"(","mask":true,"parses":true},
+  {"state":"FunctionGemmaGrammarMask.GState.expectIdent 0","char":"<","mask":false,"parses":false},
+  {"state":"FunctionGemmaGrammarMask.GState.inArgs 0","char":"(","mask":true,"parses":true},
+  {"state":"FunctionGemmaGrammarMask.GState.inArgs 0","char":")","mask":true,"parses":true},
+  {"state":"FunctionGemmaGrammarMask.GState.inArgs 0","char":"<","mask":false,"parses":false},
+  {"state":"FunctionGemmaGrammarMask.GState.expectClose","char":">","mask":true,"parses":true},
+  {"state":"FunctionGemmaGrammarMask.GState.done","char":"a","mask":false,"parses":false}
+]

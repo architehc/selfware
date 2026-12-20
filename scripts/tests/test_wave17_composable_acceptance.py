@@ -509,8 +509,8 @@ class Wave17ComposableAcceptanceTests(unittest.TestCase):
         self.assertIn("MobileSubstrateP0P1SafetyInvariants.lean", checked_models)
         self.assertEqual(
             len(checked_models),
-            37,
-            f"Expected scripts/check_formal.sh to check exact 37 Lean 4 models, found {len(checked_models)}: {sorted(checked_models)}",
+            49,
+            f"Expected scripts/check_formal.sh to check exact 49 Lean 4 models, found {len(checked_models)}: {sorted(checked_models)}",
         )
 
     def test_02_wave9_and_existing_studio_counts_preserved(self) -> None:

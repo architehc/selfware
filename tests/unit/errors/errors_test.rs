@@ -667,6 +667,65 @@ fn rust_run_end_and_exit_code_match_lean_formal_table() {
     );
 }
 
+/// Conformance for `formal/CliVerdictSemanticsBounds.lean` (C1-C3): the
+/// six-outcome exit-code classification, checked against the real
+/// `RunEnd::classify` + `process_exit_code` path. C2 (timeout exits 1,
+/// never the 130 interrupt code) is the CT-9 fix pinned by the table.
+#[test]
+fn cli_verdict_exit_codes_match_lean_formal_table() {
+    use crate::ShutdownReason;
+
+    #[derive(serde::Deserialize)]
+    struct Row {
+        outcome: String,
+        exit: u8,
+    }
+
+    let raw = include_str!("../../../formal/cli_verdict_table.json");
+    let rows: Vec<Row> =
+        serde_json::from_str(raw).expect("formal/cli_verdict_table.json must parse");
+    assert_eq!(rows.len(), 6, "expected all 6 Lean exit-code rows");
+
+    for row in &rows {
+        let name = row
+            .outcome
+            .strip_prefix("CliVerdictSemantics.RunEnd.")
+            .unwrap_or_else(|| panic!("unexpected outcome name: {}", row.outcome));
+        let (result, shutdown): (anyhow::Result<()>, Option<ShutdownReason>) = match name {
+            "completed" => (Ok(()), None),
+            "failed" => (Err(anyhow::anyhow!("unexpected failure")), None),
+            "interrupted" => (Err(SelfwareError::Interrupted.into()), None),
+            "timedOut" => (Ok(()), Some(ShutdownReason::Timeout)),
+            "budgetError" => (
+                Err(crate::config::BudgetValidationError::new(
+                    "max_budget_tokens",
+                    "explicit zero cap",
+                )
+                .into()),
+                None,
+            ),
+            "configError" => (Err(SelfwareError::Config("bad config".into()).into()), None),
+            other => panic!("unknown outcome in formal table: {other}"),
+        };
+
+        let code = process_exit_code(&result, shutdown);
+        assert_eq!(
+            code, row.exit,
+            "Lean/Rust exit-code mismatch for outcome {name}"
+        );
+
+        // C1: exit 0 happens for exactly one outcome.
+        if name != "completed" {
+            assert_ne!(code, 0, "non-completed outcome {name} exited 0");
+        }
+        // C2: a timeout is never reported as a user interrupt.
+        if name == "timedOut" {
+            assert_eq!(code, EXIT_ERROR, "wall-clock timeout must exit EXIT_ERROR");
+            assert_ne!(code, EXIT_INTERRUPTED, "timeout reported as interrupt");
+        }
+    }
+}
+
 #[test]
 fn wrapped_selfware_api_and_agent_errors_unwrap_through_helpers() {
     let wrapped_overflow = anyhow::Error::from(SelfwareError::Api(ApiError::ContextOverflow(
