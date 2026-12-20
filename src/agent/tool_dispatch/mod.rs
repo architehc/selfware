@@ -4543,6 +4543,7 @@ impl Agent {
                 &vt.args_str,
                 stage.into_post_tool_outcome(effective_success),
             );
+            self.latch_device_tool_observation_taint(&vt.name, &effective_result);
 
             let duration_ms = vt.start_time.elapsed().as_millis() as u64;
             if yolo_consumed {
@@ -5332,6 +5333,7 @@ impl Agent {
             &args_str,
             stage.into_post_tool_outcome(effective_success),
         );
+        self.latch_device_tool_observation_taint(&name, &effective_result);
         let duration_ms = start_time.elapsed().as_millis() as u64;
         let (deferred_result, deferred_truncate) =
             deferred_session_log.unwrap_or_else(|| (effective_result.clone(), true));
@@ -10372,6 +10374,166 @@ impl Agent {
             self.propagate_session_taint_handles();
         }
     }
+
+    /// Latch [`crate::safety::TaintKind::UntrustedExternalIngested`], escalate
+    /// [`crate::agent::TaskVerificationScope::UiFrontend`], and record or invalidate
+    /// [`crate::agent::DeviceVerificationWitness`] whenever a device-loop tool
+    /// (`browserstack_run`, `device_deploy`, `device_dom_inspect`, `device_screen_capture`,
+    /// `device_logs`, `device_visual_diff`) executes (`SPEC.md` §3.1.2, `AGENTS.md` Rule 5).
+    pub(crate) fn latch_device_tool_observation_taint(
+        &mut self,
+        tool_name: &str,
+        result_str: &str,
+    ) {
+        if !matches!(
+            tool_name,
+            "browserstack_run"
+                | "device_deploy"
+                | "device_dom_inspect"
+                | "device_screen_capture"
+                | "device_logs"
+                | "device_visual_diff"
+        ) {
+            return;
+        }
+        // Escalate verification scope monotonically as soon as any UI/device tool runs.
+        self.set_task_verification_scope(crate::agent::TaskVerificationScope::UiFrontend);
+
+        let Ok(parsed) = serde_json::from_str::<serde_json::Value>(result_str) else {
+            self.invalidate_device_verification_witness();
+            return;
+        };
+        let payload = parsed.get("payload").unwrap_or(&parsed);
+        let quarantine = payload.get("ocr_quarantine").or_else(|| {
+            payload
+                .get("visual_observation")
+                .and_then(|vo| vo.get("ocr_quarantine"))
+        });
+
+        let injection_detected = quarantine
+            .and_then(|q| q.get("injection_detected"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let untrusted_ocr = quarantine
+            .and_then(|q| q.get("untrusted_ocr"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let has_ocr_spans = quarantine
+            .and_then(|q| q.get("sanitized_span_count"))
+            .and_then(serde_json::Value::as_u64)
+            .is_some_and(|n| n > 0);
+        let is_browserstack_cloud = parsed
+            .get("verification_plane")
+            .and_then(serde_json::Value::as_str)
+            == Some("browserstack_cloud");
+        let is_deploy_external = tool_name == "device_deploy"
+            && (is_browserstack_cloud
+                || payload
+                    .get("target_url")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty()));
+
+        if injection_detected
+            || (untrusted_ocr && has_ocr_spans)
+            || is_browserstack_cloud
+            || is_deploy_external
+        {
+            let reason = if injection_detected {
+                format!("device_tool:{tool_name}:ocr_injection_detected")
+            } else if is_browserstack_cloud {
+                format!("device_tool:{tool_name}:browserstack_cloud")
+            } else if is_deploy_external {
+                format!("device_tool:{tool_name}:external_deploy")
+            } else {
+                format!("device_tool:{tool_name}:untrusted_ui_ocr")
+            };
+            self.session_taint
+                .mark(crate::safety::TaintKind::UntrustedExternalIngested, reason);
+            self.propagate_session_taint_handles();
+        }
+
+        // Record or invalidate DeviceVerificationWitness from DeviceToolReceipt.
+        let Ok(receipt) =
+            serde_json::from_value::<crate::tools::device_loop::DeviceToolReceipt>(parsed.clone())
+        else {
+            self.invalidate_device_verification_witness();
+            return;
+        };
+
+        if !receipt.passed
+            || !crate::tools::device_loop::is_verified_device_trust_state(&receipt.trust_state)
+            || injection_detected
+        {
+            self.invalidate_device_verification_witness();
+            if self.last_successful_verification_mutation_sequence >= self.mutation_sequence
+                && self.mutation_sequence > 0
+            {
+                self.last_successful_verification_mutation_sequence = self.mutation_sequence - 1;
+            }
+            return;
+        }
+
+        if let Some(verdict_val) = payload.get("verdict").or_else(|| parsed.get("verdict")) {
+            if let Ok(verdict) = serde_json::from_value::<
+                crate::testing::visual_verification::CalibratedVisualVerdict,
+            >(verdict_val.clone())
+            {
+                if !self.record_device_verification_witness_from_verdict(&receipt, &verdict) {
+                    self.invalidate_device_verification_witness();
+                }
+                return;
+            }
+        }
+
+        if let Some(obs_val) = payload.get("visual_observation") {
+            if let Ok(obs) = serde_json::from_value::<
+                crate::testing::visual_observation::VisualObservation,
+            >(obs_val.clone())
+            {
+                let judge =
+                    crate::testing::visual_verification::CalibratedVisualJudge::deterministic_only(
+                    );
+                let grounded_verdict = crate::tools::device_loop::evaluate_receipt_and_observation(
+                    &receipt, &obs, &judge,
+                );
+                if grounded_verdict.grounded && grounded_verdict.verdict.is_verified_pass() {
+                    if !self.record_device_verification_witness_from_verdict(
+                        &receipt,
+                        &grounded_verdict.verdict,
+                    ) {
+                        self.invalidate_device_verification_witness();
+                    }
+                } else if !obs.provenance.screenshot_sha256.trim().is_empty() {
+                    self.invalidate_device_verification_witness();
+                }
+                return;
+            }
+        }
+
+        if tool_name == "browserstack_run"
+            && !receipt.run_id.trim().is_empty()
+            && !receipt.session_id.trim().is_empty()
+            && !receipt.artifact_hashes.is_empty()
+            && payload
+                .get("dom_passed")
+                .and_then(serde_json::Value::as_bool)
+                != Some(false)
+            && payload
+                .get("visual_passed")
+                .and_then(serde_json::Value::as_bool)
+                != Some(false)
+        {
+            self.record_observed_device_receipt(&receipt);
+            self.record_device_verification_witness(crate::agent::DeviceVerificationWitness {
+                receipt_valid: true,
+                dom_passed: true,
+                visual_passed: true,
+                mutation_sequence: self.mutation_sequence,
+                run_id: receipt.run_id.clone(),
+                session_id: receipt.session_id.clone(),
+            });
+        }
+    }
 }
 
 #[cfg(test)]
@@ -13505,5 +13667,149 @@ mod taint_airlock_dispatch_tests {
                 "expected opaque-mutator refusal diagnostic for `{opaque_tool}`, got: {skip_text}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn device_loop_ocr_quarantine_latches_untrusted_external_taint() {
+        let ws = tempfile::tempdir().expect("ws");
+        let cfg = crate::test_support::mock_agent_config("http://127.0.0.1:9/v1");
+        let mut agent = crate::tools::workspace_root::scope(
+            crate::tools::workspace_root::WorkspaceRoot::fixed(ws.path().to_path_buf()),
+            Agent::new(cfg),
+        )
+        .await
+        .unwrap();
+        assert!(!agent.session_taint.untrusted_external_ingested);
+
+        let dom_result = serde_json::json!({
+            "schema_version": "selfware-device-tool-receipt/1.0",
+            "tool_name": "device_dom_inspect",
+            "verification_plane": "local_fixture_dry_run",
+            "passed": false,
+            "payload": {
+                "ocr_quarantine": {
+                    "untrusted_ocr": true,
+                    "injection_detected": true,
+                    "sanitized_span_count": 1
+                }
+            }
+        })
+        .to_string();
+        agent.latch_device_tool_observation_taint("device_dom_inspect", &dom_result);
+        assert_eq!(
+            agent.task_verification_scope(),
+            crate::agent::TaskVerificationScope::UiFrontend
+        );
+        assert!(agent.device_verification_witness().is_none());
+        assert!(agent.session_taint.untrusted_external_ingested);
+        assert!(agent
+            .session_taint
+            .provenance
+            .iter()
+            .any(|p| p.contains("device_dom_inspect:ocr_injection_detected")));
+
+        // C1 #1 / R1 #3: device_deploy with target_url latches UntrustedExternalIngested.
+        let deploy_result = serde_json::json!({
+            "schema_version": "selfware-device-tool-receipt/1.0",
+            "tool_name": "device_deploy",
+            "run_id": "run_dep_1",
+            "session_id": "sess_dep_1",
+            "device_id": "pixel",
+            "platform": "android",
+            "verification_plane": "local_fixture_dry_run",
+            "trust_state": "dry_run_plan_only",
+            "passed": false,
+            "artifact_hashes": [],
+            "log_digests": [],
+            "cloud_egress_bytes": 0,
+            "timestamp_utc": "2026-01-01T00:00:00Z",
+            "violations": [],
+            "payload": { "target_url": "https://example.test/app" }
+        })
+        .to_string();
+        let mut agent2 = crate::tools::workspace_root::scope(
+            crate::tools::workspace_root::WorkspaceRoot::fixed(ws.path().to_path_buf()),
+            Agent::new(crate::test_support::mock_agent_config(
+                "http://127.0.0.1:9/v1",
+            )),
+        )
+        .await
+        .unwrap();
+        agent2.latch_device_tool_observation_taint("device_deploy", &deploy_result);
+        assert!(agent2.session_taint.untrusted_external_ingested);
+        assert!(agent2.device_verification_witness().is_none());
+        assert_eq!(
+            agent2.task_verification_scope(),
+            crate::agent::TaskVerificationScope::UiFrontend
+        );
+
+        // R2 P1: Verified device_screen_capture mints DeviceVerificationWitness, and a
+        // subsequent failed/dry-run device call invalidates it fail-closed.
+        let shot_sha = "b".repeat(64);
+        let obs = crate::testing::visual_observation::VisualObservation::build(
+            crate::testing::visual_observation::DeviceViewportMetadata::default(),
+            vec![crate::testing::visual_observation::ObservedElement {
+                id: "btn_go".to_string(),
+                role: "button".to_string(),
+                x: 20.0,
+                y: 120.0,
+                width: 120.0,
+                height: 48.0,
+                interactive: true,
+                contrast_ratio: Some(7.0),
+                quarantined_text: None,
+            }],
+            true,
+            crate::testing::visual_observation::LayoutAuditMetrics {
+                visual_variance: Some(25.0),
+                status_bar_contrast: Some(6.0),
+                scroll_width_pt: Some(412.0),
+            },
+            None,
+            Vec::new(),
+            crate::testing::visual_observation::VisualProvenance {
+                build_id: "run_cap_ok".to_string(),
+                session_id: "sess_cap_ok".to_string(),
+                screenshot_sha256: shot_sha.clone(),
+                verification_plane:
+                    crate::testing::visual_observation::VerificationPlane::LocalFixtureDryRun,
+            },
+            &[],
+        );
+        let cap_ok_result = serde_json::json!({
+            "schema_version": "selfware-device-tool-receipt/1.0",
+            "tool_name": "device_screen_capture",
+            "run_id": "run_cap_ok",
+            "session_id": "sess_cap_ok",
+            "device_id": "pixel",
+            "platform": "android",
+            "verification_plane": "local_fixture_dry_run",
+            "trust_state": "local_audit_verified",
+            "passed": true,
+            "artifact_hashes": [{
+                "artifact_key": "screenshot",
+                "kind": "screenshot_png",
+                "size_bytes": 128,
+                "sha256": shot_sha
+            }],
+            "log_digests": [],
+            "cloud_egress_bytes": 0,
+            "timestamp_utc": "2026-01-01T00:00:00Z",
+            "violations": [],
+            "payload": {
+                "visual_observation": obs
+            }
+        })
+        .to_string();
+        agent2.latch_device_tool_observation_taint("device_screen_capture", &cap_ok_result);
+        assert!(agent2.device_verification_witness().is_some());
+        assert!(agent2
+            .device_verification_witness()
+            .unwrap()
+            .is_valid_at(agent2.mutation_sequence));
+
+        // Failed / unverified device call invalidates the previously valid witness.
+        agent2.latch_device_tool_observation_taint("device_deploy", &deploy_result);
+        assert!(agent2.device_verification_witness().is_none());
     }
 }

@@ -13,4 +13,5 @@ pub mod qa_profiles;
 pub mod rust_edition;
 pub mod syntax_toolchain;
 pub mod verification;
+pub mod visual_observation;
 pub mod visual_verification;

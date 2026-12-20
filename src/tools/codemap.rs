@@ -984,6 +984,170 @@ fn extract_use_deps(content: &str) -> Vec<String> {
         .collect()
 }
 
+/// Hard ceiling of FunctionGemma 270M's 4k coding context window (`SPEC.md` §3.4.1).
+pub const FUNCTIONGEMMA_CTX_BUDGET_TOKENS: usize = 4096;
+
+/// Maximum token budget allowed for a single `compact_4k` repo-map retrieval payload
+/// so system prompt, tool catalog, and 3-step chain fit inside 4096 tokens.
+pub const FUNCTIONGEMMA_COMPACT_SLICE_MAX_TOKENS: usize = 2048;
+
+/// Token-measured, query-ranked compact repository slice for FunctionGemma 270M.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompactRepoSlice {
+    pub slice_text: String,
+    pub measured_tokens: usize,
+    pub budget_tokens: usize,
+    pub truncated: bool,
+    pub dropped_files_count: usize,
+}
+
+fn tokenize_slice_query(query: &str) -> Vec<String> {
+    query
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .map(|tok| tok.trim().to_ascii_lowercase())
+        .filter(|tok| tok.len() >= 2)
+        .collect()
+}
+
+fn score_codemap_node(node: &CodeMapNode, query_terms: &[String]) -> usize {
+    if query_terms.is_empty() {
+        return 0;
+    }
+    let path_lower = node.path.to_ascii_lowercase();
+    let deps_lower: Vec<String> = node
+        .dependencies
+        .iter()
+        .map(|d| d.to_ascii_lowercase())
+        .collect();
+    let mut score = 0usize;
+    for term in query_terms {
+        if path_lower.contains(term) {
+            score += 10;
+        }
+        if deps_lower.iter().any(|d| d.contains(term)) {
+            score += 3;
+        }
+    }
+    score
+}
+
+/// Build a compact repo-map slice strictly bounded to `<= max_tokens.min(2048)`
+/// measured via [`crate::token_count::estimate_content_tokens`] (`AGENTS.md` Rule 4).
+pub fn build_compact_repo_slice(root: &Path, query: &str, max_tokens: usize) -> CompactRepoSlice {
+    build_compact_repo_slice_with_focus(root, None, query, max_tokens)
+}
+
+fn build_compact_repo_slice_with_focus(
+    root: &Path,
+    resolved_focus: Option<&Path>,
+    query: &str,
+    max_tokens: usize,
+) -> CompactRepoSlice {
+    let budget_tokens = max_tokens.clamp(1, FUNCTIONGEMMA_COMPACT_SLICE_MAX_TOKENS);
+    let map_result = build_code_map_for_resolved_focus(root, resolved_focus, 3);
+    let query_terms = tokenize_slice_query(query);
+
+    let mut file_nodes: Vec<&CodeMapNode> = map_result
+        .nodes
+        .values()
+        .filter(|n| n.kind == "file")
+        .collect();
+    file_nodes.sort_by(|a, b| {
+        let sa = score_codemap_node(a, &query_terms);
+        let sb = score_codemap_node(b, &query_terms);
+        sb.cmp(&sa)
+            .then_with(|| a.token_estimate.cmp(&b.token_estimate))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+
+    let header = if query.trim().is_empty() {
+        format!("RepoMap(compact_4k, budget={budget_tokens}):")
+    } else {
+        format!(
+            "RepoMap(compact_4k, query=\"{}\", budget={budget_tokens}):",
+            query.trim().chars().take(64).collect::<String>()
+        )
+    };
+
+    let mut lines: Vec<String> = Vec::new();
+    if crate::token_count::estimate_content_tokens(&header) <= budget_tokens {
+        lines.push(header);
+    }
+
+    let mut dropped_files_count = 0usize;
+    let mut truncated = map_result.truncated;
+
+    for node in file_nodes {
+        let deps = if node.dependencies.is_empty() {
+            String::new()
+        } else {
+            let preview: Vec<&str> = node
+                .dependencies
+                .iter()
+                .take(4)
+                .map(String::as_str)
+                .collect();
+            let suffix = if node.dependencies.len() > 4 {
+                ",…"
+            } else {
+                ""
+            };
+            format!(" -> [{}{}]", preview.join(","), suffix)
+        };
+        let live_tag = if node.live { " [live]" } else { "" };
+        let line = format!(
+            "{} (~{}t){}{}",
+            node.path, node.token_estimate, deps, live_tag
+        );
+
+        let mut candidate = lines.join("\n");
+        if !candidate.is_empty() {
+            candidate.push('\n');
+        }
+        candidate.push_str(&line);
+
+        if crate::token_count::estimate_content_tokens(&candidate) <= budget_tokens {
+            lines.push(line);
+        } else {
+            dropped_files_count += 1;
+            truncated = true;
+        }
+    }
+
+    if dropped_files_count > 0 {
+        let footer = format!("... +{dropped_files_count} more files omitted");
+        let mut with_footer = lines.join("\n");
+        if !with_footer.is_empty() {
+            with_footer.push('\n');
+        }
+        with_footer.push_str(&footer);
+        if crate::token_count::estimate_content_tokens(&with_footer) <= budget_tokens {
+            lines.push(footer);
+        }
+    }
+
+    let mut slice_text = lines.join("\n");
+    if slice_text.is_empty() {
+        // Tiny budget fallback: fit within budget_tokens strictly.
+        let mut fallback = "RepoMap".to_string();
+        while !fallback.is_empty()
+            && crate::token_count::estimate_content_tokens(&fallback) > budget_tokens
+        {
+            fallback.pop();
+        }
+        slice_text = fallback;
+    }
+    let measured_tokens = crate::token_count::estimate_content_tokens(&slice_text);
+
+    CompactRepoSlice {
+        slice_text,
+        measured_tokens,
+        budget_tokens,
+        truncated,
+        dropped_files_count,
+    }
+}
+
 // ===========================================================================
 // Tool: CodeMapTool
 // ===========================================================================
@@ -1002,7 +1166,7 @@ impl Tool for CodeMapTool {
         "Generate a code graph for src/ or a focused module under src/. Returns graph nodes with \
          measured token cost estimates and dependency edges. Use `focus` to narrow to a module \
          path under src/ (e.g. \"tools::codemap\"), `depth` (1-3) to control recursion, and \
-         `format` (json/summary) to choose output shape. Rust files outside src/ mark \
+         `format` (json/summary/compact_4k) to choose output shape. Rust files outside src/ mark \
          `truncated: true` on unfocused scans."
     }
 
@@ -1023,9 +1187,19 @@ impl Tool for CodeMapTool {
                 },
                 "format": {
                     "type": "string",
-                    "enum": ["json", "summary"],
-                    "description": "Output format. Default \"summary\".",
+                    "enum": ["json", "summary", "compact_4k"],
+                    "description": "Output format (\"json\", \"summary\", or \"compact_4k\"). Default \"summary\".",
                     "default": "summary"
+                },
+                "max_tokens": {
+                    "type": "integer",
+                    "description": "Optional token ceiling for compact_4k slices (clamped <= 2048 inside FunctionGemma's 4096 window).",
+                    "minimum": 1,
+                    "maximum": 2048
+                },
+                "query": {
+                    "type": "string",
+                    "description": "Optional relevance query used to rank files in compact_4k format."
                 }
             },
             "additionalProperties": false
@@ -1059,6 +1233,17 @@ impl CodeMapTool {
             .and_then(|v| v.as_str())
             .unwrap_or("summary")
             .to_string();
+        let max_tokens = args
+            .get("max_tokens")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize)
+            .unwrap_or(FUNCTIONGEMMA_COMPACT_SLICE_MAX_TOKENS);
+        let query = args
+            .get("query")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+            .map(String::from);
 
         // Normalize `focus` ONCE (trim + optional `src/` or `src::` prefix +
         // subpath resolution) and validate the exact resolved candidate paths
@@ -1096,6 +1281,30 @@ impl CodeMapTool {
         } else {
             None
         };
+
+        if format == "compact_4k" {
+            let effective_query = query.or_else(|| focus.clone()).unwrap_or_default();
+            let slice = crate::tools::workspace_root::spawn_blocking(move || {
+                build_compact_repo_slice_with_focus(
+                    &root,
+                    resolved_focus.as_deref(),
+                    &effective_query,
+                    max_tokens,
+                )
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("code_map compact_4k task failed: {e}"))?;
+            return Ok(json!({
+                "format": "compact_4k",
+                "ctx_budget_tokens": FUNCTIONGEMMA_CTX_BUDGET_TOKENS,
+                "slice_text": slice.slice_text,
+                "measured_tokens": slice.measured_tokens,
+                "budget_tokens": slice.budget_tokens,
+                "truncated": slice.truncated,
+                "dropped_files_count": slice.dropped_files_count,
+            }));
+        }
+
         let map_result = crate::tools::workspace_root::spawn_blocking(move || {
             build_code_map_for_resolved_focus(&root, resolved_focus.as_deref(), depth)
         })
@@ -1476,6 +1685,39 @@ mod private_state_walk_tests {
         assert!(exact_status.focus_omitted);
         assert!(exact_status.truncated);
         assert_eq!(exact_status.unreadable_files, 1);
+    }
+
+    #[test]
+    fn compact_4k_repo_slice_clamps_budget_and_reports_honest_truncation() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        for i in 0..30 {
+            let name = if i == 0 {
+                "src/device_loop.rs".to_string()
+            } else {
+                format!("src/module_{i:02}.rs")
+            };
+            let body =
+                format!("use crate::tools::codemap;\npub fn helper_{i}() -> usize {{ {i} + 1 }}\n");
+            write(&temp.path().join(name), &body);
+        }
+
+        // Clamps oversized max_tokens to <= 2048 inside 4096 context window.
+        let wide = build_compact_repo_slice(temp.path(), "device_loop", 9999);
+        assert_eq!(wide.budget_tokens, 2048);
+        assert!(wide.measured_tokens <= 2048);
+        assert!(wide.slice_text.contains("src/device_loop.rs"));
+
+        // Tight budget drops trailing files honestly and sets truncated=true.
+        let tight = build_compact_repo_slice(temp.path(), "device_loop", 40);
+        assert_eq!(tight.budget_tokens, 40);
+        assert!(
+            tight.measured_tokens <= 40,
+            "measured_tokens={} exceeded budget=40:\n{}",
+            tight.measured_tokens,
+            tight.slice_text
+        );
+        assert!(tight.truncated);
+        assert!(tight.dropped_files_count > 0);
     }
 }
 

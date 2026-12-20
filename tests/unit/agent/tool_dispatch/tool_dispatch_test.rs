@@ -9243,9 +9243,11 @@ async fn c24_mock_run_repeated_whole_reads_deliver_content_at_most_twice() {
         ))
         .build()
         .await;
+    // 24k-class mock window sized for measured system + 118-tool catalog overhead
+    // (`23_300 -> 24_150` after adding the 6 `device_loop` / `browserstack_run` tools).
     let mut config = crate::test_support::mock_agent_config_with_limits(
         &format!("{}/v1", server.url()),
-        23_000,
+        24_150,
         8_192,
         20,
         30,

@@ -3214,6 +3214,438 @@ impl Agent {
         verdict
     }
 
+    /// Public coding completion gate seam (compile/test readback + citation grounding + standard gate).
+    pub async fn check_coding_completion_gate(&self) -> Option<String> {
+        self.check_completion_gate().await
+    }
+
+    /// Public UI/frontend completion gate seam (coding gate + live device/DOM/visual witness).
+    pub async fn check_ui_completion_gate(&self) -> Option<String> {
+        if let Some(msg) = self.check_completion_gate().await {
+            return Some(msg);
+        }
+        if (self.has_written_any_file || self.mutation_sequence > 0)
+            && self.has_code_affecting_mutation()
+        {
+            if let Some(msg) = self.check_ui_device_witness_gate() {
+                return Some(msg);
+            }
+        }
+        None
+    }
+
+    /// Synchronous evaluation of the formal verification credit & completion gate
+    /// invariants (`formal/VerificationCreditGateBounds.lean` `G1..G11`).
+    pub fn evaluate_verification_credit_gate(&self) -> Result<(), String> {
+        let code_mutated = (self.has_written_any_file || self.mutation_sequence > 0)
+            && self.has_code_affecting_mutation()
+            && !(self.current_task_is_read_only() && self.mutation_sequence == 0);
+        if code_mutated {
+            if let Some(failed) = self
+                .verification_failures
+                .blocking(&self.verification_task_root(), self.mutation_sequence)
+            {
+                return Err(format!(
+                    "VerificationRequired: unresolved verification failure at current revision: {}",
+                    failed.summary
+                ));
+            }
+            if !((self.has_successful_verification_tool_call()
+                && self.has_fresh_successful_verification())
+                || self.only_unrunnable_verification_at_current_revision()
+                || self.only_preexisting_failures_at_current_revision())
+            {
+                return Err("VerificationRequired: code-affecting mutation lacks a fresh passing verification at the current mutation_sequence".to_string());
+            }
+        }
+        if let Some(msg) = self.check_compile_test_readback_gate() {
+            return Err(msg);
+        }
+        if let Some(msg) = self.check_coding_citation_grounding() {
+            return Err(msg);
+        }
+        if self.task_verification_scope == super::TaskVerificationScope::UiFrontend
+            && (self.has_written_any_file || self.mutation_sequence > 0)
+            && self.has_code_affecting_mutation()
+        {
+            if let Some(msg) = self.check_ui_device_witness_gate() {
+                return Err(msg);
+            }
+        }
+        Ok(())
+    }
+
+    /// Require at least one observed passing compile/test readback after the
+    /// latest code-affecting mutation whenever code was edited.
+    pub(super) fn check_compile_test_readback_gate(&self) -> Option<String> {
+        if !(self.has_written_any_file
+            && self.has_code_affecting_mutation()
+            && !(self.current_task_is_read_only() && self.mutation_sequence == 0))
+        {
+            return None;
+        }
+        if self.only_unrunnable_verification_at_current_revision()
+            || self.only_preexisting_failures_at_current_revision()
+        {
+            return None;
+        }
+        if let Some(failed) = self
+            .verification_failures
+            .blocking(&self.verification_task_root(), self.mutation_sequence)
+        {
+            return Some(format!(
+                "CompileTestReadbackRequired: unresolved verification failure blocks completion: {}",
+                failed.summary
+            ));
+        }
+        let Some(cp) = self.current_checkpoint.as_ref() else {
+            if self.last_successful_verification_mutation_sequence >= self.mutation_sequence
+                && self.mutation_sequence > 0
+            {
+                return None;
+            }
+            return Some(
+                "CompileTestReadbackRequired: no observed compile/test execution readback recorded after code edits."
+                    .to_string(),
+            );
+        };
+
+        let last_mut_idx = cp.tool_calls.iter().rposition(|tc| {
+            let Ok(args) = serde_json::from_str::<serde_json::Value>(&tc.arguments) else {
+                return false;
+            };
+            if !super::tool_dispatch::helpers::tool_call_is_mutating(&tc.tool_name, &args) {
+                return false;
+            }
+            let paths =
+                super::tool_dispatch::helpers::written_paths_for_tool_call(&tc.tool_name, &args);
+            paths.is_empty()
+                || paths
+                    .iter()
+                    .any(|p| !super::citation_check::is_deliverable_path(&p.to_string_lossy()))
+        });
+        let slice = match last_mut_idx {
+            Some(idx) => &cp.tool_calls[idx + 1..],
+            None => &cp.tool_calls[..],
+        };
+
+        let mut saw_valid_readback = false;
+        let mut latest_verification_passed: Option<bool> = None;
+        for tc in slice {
+            if !super::tool_dispatch::helpers::tool_call_is_verification(
+                &tc.tool_name,
+                &tc.arguments,
+            ) {
+                continue;
+            }
+            let mut call_passed = tc.success
+                && !Self::checkpoint_call_is_output_proven_masked_verification(tc)
+                && Self::logged_exit_status_is_zero(tc);
+            if call_passed {
+                call_passed = match tc
+                    .result
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    None => false,
+                    Some(res) => {
+                        let args_val = serde_json::from_str::<serde_json::Value>(&tc.arguments)
+                            .unwrap_or(serde_json::Value::Null);
+                        let command = args_val
+                            .get("command")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let check_id =
+                            super::verification_scope::check_id_for(&tc.tool_name, command);
+                        !super::tool_dispatch::helpers::runner_output_proves_failure(res)
+                            && !super::tool_dispatch::helpers::verification_call_ran_no_tests(
+                                &tc.tool_name,
+                                &args_val,
+                                res,
+                            )
+                            && !super::verification_scope::check_id_skips_requested_tests(&check_id)
+                    }
+                };
+            }
+            if call_passed {
+                saw_valid_readback = true;
+            }
+            latest_verification_passed = Some(call_passed);
+        }
+
+        let failure_cleared_via_outcome = saw_valid_readback
+            && self.mutation_sequence > 0
+            && self.last_failed_verification_mutation_sequence == self.mutation_sequence
+            && self.last_successful_verification_mutation_sequence >= self.mutation_sequence
+            && self
+                .verification_failures
+                .blocking(&self.verification_task_root(), self.mutation_sequence)
+                .is_none();
+
+        match latest_verification_passed {
+            Some(true) => return None,
+            Some(false) if failure_cleared_via_outcome => return None,
+            None if self.last_successful_verification_mutation_sequence
+                >= self.mutation_sequence
+                && self.mutation_sequence > 0 =>
+            {
+                return None;
+            }
+            _ => {}
+        }
+
+        Some(
+            "CompileTestReadbackRequired: code was edited, and the latest verification call after the latest edit did not produce a non-empty passing compile/test readback (exit 0, non-skipped tests, no runner failures)."
+                .to_string(),
+        )
+    }
+
+    /// Enforce live device + DOM + visual witness for `UiFrontend` tasks
+    /// (`formal/VerificationCreditGateBounds.lean` `G7`, `G8`, `G10`).
+    pub(super) fn check_ui_device_witness_gate(&self) -> Option<String> {
+        if self.task_verification_scope != super::TaskVerificationScope::UiFrontend {
+            return None;
+        }
+        if !(self.has_written_any_file || self.mutation_sequence > 0)
+            || !self.has_code_affecting_mutation()
+            || (self.current_task_is_read_only() && self.mutation_sequence == 0)
+        {
+            return None;
+        }
+        if let Some(failed) = self
+            .verification_failures
+            .blocking(&self.verification_task_root(), self.mutation_sequence)
+        {
+            return Some(format!(
+                "UiDeviceVerificationRequired: blocking verification failure at current revision invalidates UI witness: {}",
+                failed.summary
+            ));
+        }
+        match self.device_verification_witness.as_ref() {
+            None => Some(
+                "UiDeviceVerificationRequired: UI/frontend task completed code changes without a live device verification witness (`receipt_valid && dom_passed && visual_passed`) at the current `mutation_sequence` (`dry_run_plan_only` and `UNVERIFIED` passes do not qualify)."
+                    .to_string(),
+            ),
+            Some(witness) if !witness.is_valid_at(self.mutation_sequence) => Some(format!(
+                "UiDeviceVerificationRequired: device verification witness is stale or incomplete (receipt_valid={}, dom_passed={}, visual_passed={}, witness_seq={}, mutation_seq={}); rerun live device/DOM/visual verification at the current revision.",
+                witness.receipt_valid,
+                witness.dom_passed,
+                witness.visual_passed,
+                witness.mutation_sequence,
+                self.mutation_sequence
+            )),
+            Some(_) => None,
+        }
+    }
+
+    fn observed_device_receipt_identifiers(&self) -> Vec<String> {
+        let mut observed = self.observed_device_receipt_ids.clone();
+        if let Some(w) = self.device_verification_witness.as_ref() {
+            if !w.run_id.trim().is_empty() {
+                observed.push(w.run_id.trim().to_string());
+            }
+            if !w.session_id.trim().is_empty() {
+                observed.push(w.session_id.trim().to_string());
+            }
+        }
+        if let Some(cp) = self.current_checkpoint.as_ref() {
+            for tc in &cp.tool_calls {
+                if !tc.success
+                    || !matches!(
+                        tc.tool_name.as_str(),
+                        "browserstack_run"
+                            | "device_deploy"
+                            | "device_screen_capture"
+                            | "device_dom_inspect"
+                            | "device_visual_diff"
+                            | "device_logs"
+                    )
+                {
+                    continue;
+                }
+                let Some(res) = tc.result.as_deref() else {
+                    continue;
+                };
+                if let Ok(receipt) =
+                    serde_json::from_str::<crate::tools::device_loop::DeviceToolReceipt>(res)
+                {
+                    if receipt.passed
+                        && crate::tools::device_loop::is_verified_device_trust_state(
+                            &receipt.trust_state,
+                        )
+                    {
+                        if !receipt.run_id.trim().is_empty() {
+                            observed.push(receipt.run_id);
+                        }
+                        if !receipt.session_id.trim().is_empty() {
+                            observed.push(receipt.session_id);
+                        }
+                        for entry in receipt.artifact_hashes {
+                            if !entry.sha256.trim().is_empty() {
+                                observed.push(entry.sha256);
+                            }
+                        }
+                    }
+                } else if crate::tools::device_loop::VERIFIED_DEVICE_TRUST_STATES
+                    .iter()
+                    .any(|state| res.contains(state))
+                    && !res.to_ascii_lowercase().contains("dry_run_plan_only")
+                    && !res.to_ascii_lowercase().contains("unverified")
+                {
+                    for (_, val) in Self::extract_cited_device_receipt_identifiers(res) {
+                        observed.push(val);
+                    }
+                }
+            }
+        }
+        observed
+    }
+
+    fn extract_cited_device_receipt_identifiers(text: &str) -> Vec<(String, String)> {
+        let mut cited = Vec::new();
+        let lower = text.to_ascii_lowercase();
+        for key in ["run_id", "session_id", "screenshot_sha256"] {
+            let mut search_from = 0usize;
+            while let Some(rel) = lower[search_from..].find(key) {
+                let key_start = search_from + rel;
+                let after_key = key_start + key.len();
+                let boundary_before_ok = key_start == 0
+                    || !(text.as_bytes()[key_start - 1].is_ascii_alphanumeric()
+                        || text.as_bytes()[key_start - 1] == b'_');
+                let boundary_after_ok = text
+                    .get(after_key..)
+                    .and_then(|s| s.bytes().next())
+                    .is_some_and(|b| !(b.is_ascii_alphanumeric() || b == b'_'));
+                search_from = after_key;
+                if !boundary_before_ok || !boundary_after_ok {
+                    continue;
+                }
+                let rest = &text[after_key..];
+                let trimmed = rest.trim_start_matches(|c: char| {
+                    c.is_whitespace() || matches!(c, '"' | '\'' | '`')
+                });
+                let Some(after_sep) = trimmed
+                    .strip_prefix(':')
+                    .or_else(|| trimmed.strip_prefix('='))
+                else {
+                    continue;
+                };
+                let after_sep = after_sep.trim_start_matches(|c: char| {
+                    c.is_whitespace() || matches!(c, '"' | '\'' | '`')
+                });
+                let val: String = after_sep
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                    .collect();
+                if !val.is_empty()
+                    && !matches!(
+                        val.to_ascii_lowercase().as_str(),
+                        "none" | "null" | "pending" | "unverified" | "unknown"
+                    )
+                {
+                    cited.push((key.to_string(), val));
+                }
+            }
+        }
+        cited
+    }
+
+    fn extract_claimed_check_keywords(text: &str) -> Vec<&'static str> {
+        let lower = text.to_ascii_lowercase();
+        let mut claims = Vec::new();
+        for (phrase, kind) in [
+            ("cargo test passed", "test"),
+            ("cargo test passes", "test"),
+            ("pytest passed", "test"),
+            ("npm test passed", "test"),
+            ("all tests passed", "test"),
+            ("all tests pass", "test"),
+            ("tests passed", "test"),
+            ("cargo check passed", "compile"),
+            ("browserstack passed", "device"),
+            ("visual judge passed", "visual"),
+        ] {
+            if lower.contains(phrase) {
+                claims.push(kind);
+            }
+        }
+        claims
+    }
+
+    /// Ground cited files/symbols, `DeviceToolReceipt` identifiers, and explicit
+    /// check-pass claims in the final assistant response against observed logs.
+    pub(super) fn check_coding_citation_grounding(&self) -> Option<String> {
+        let answer = self.citation_candidate_answer();
+        let trimmed = answer.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+
+        // Always validate explicit DeviceToolReceipt identifiers (`run_id`,
+        // `session_id`, `screenshot_sha256`) regardless of task kind.
+        let cited_receipt_ids = Self::extract_cited_device_receipt_identifiers(trimmed);
+        if !cited_receipt_ids.is_empty() {
+            let observed = self.observed_device_receipt_identifiers();
+            for (key, val) in &cited_receipt_ids {
+                if !observed.iter().any(|obs| obs == val) {
+                    return Some(format!(
+                        "CitationGroundingRequired: cited device receipt `{key}={val}` does not match any observed `DeviceToolReceipt` or `DeviceVerificationWitness` in this session."
+                    ));
+                }
+            }
+        }
+
+        let code_or_ui = self.has_code_affecting_mutation()
+            || self.task_verification_scope == super::TaskVerificationScope::UiFrontend;
+        if !code_or_ui {
+            return None;
+        }
+
+        let citations = super::citation_check::parse_citations(trimmed);
+        if !citations.is_empty() {
+            let root = self.tools.workspace_root().path();
+            let mut resolver =
+                super::citation_check::CitationResolver::with_policy(&root, &self.config.safety);
+            let report = resolver.verify_text(trimmed, "final answer");
+            if report.problem_count() > 0 {
+                let details: Vec<String> =
+                    report.problems().take(4).map(|p| p.describe()).collect();
+                return Some(format!(
+                    "CitationGroundingRequired: ungrounded file/symbol citations in final response: {}",
+                    details.join("; ")
+                ));
+            }
+        }
+
+        let check_claims = Self::extract_claimed_check_keywords(trimmed);
+        if !check_claims.is_empty() && (self.has_written_any_file || self.mutation_sequence > 0) {
+            if check_claims
+                .iter()
+                .any(|c| *c == "device" || *c == "visual")
+                && !self
+                    .device_verification_witness
+                    .as_ref()
+                    .is_some_and(|w| w.is_valid_at(self.mutation_sequence))
+            {
+                return Some(
+                    "CitationGroundingRequired: response claims passing device/visual verification, but no valid `DeviceVerificationWitness` exists at the current `mutation_sequence`."
+                        .to_string(),
+                );
+            }
+            if check_claims.iter().any(|c| *c == "test" || *c == "compile")
+                && self.check_compile_test_readback_gate().is_some()
+            {
+                return Some(
+                    "CitationGroundingRequired: response claims compile/tests passed, but no observed passing compile/test readback exists after the latest edit."
+                        .to_string(),
+                );
+            }
+        }
+
+        None
+    }
+
     /// A pending readback is covered by accept-with-proof: on a mixed
     /// task, a fresh authoritative pass ran after the artifact's last write.
     fn readback_proven_by_pass(&self, readback: &NonCodeArtifactReadback) -> bool {
@@ -3516,6 +3948,12 @@ impl Agent {
                     ),
                 ));
             }
+            if let Some(readback_msg) = self.check_compile_test_readback_gate() {
+                return Some(readback_msg);
+            }
+        }
+        if let Some(ui_msg) = self.check_ui_device_witness_gate() {
+            return Some(ui_msg);
         }
 
         // Reject completion when the task requires code changes but no source files
@@ -3733,6 +4171,10 @@ impl Agent {
         // correction rounds, then the run completes with the unverified count
         // reported instead of a clean pass (AGENTS.md rule 3).
         if let Some(directive) = self.citation_gate(is_read_only) {
+            return Some(directive);
+        }
+
+        if let Some(directive) = self.check_coding_citation_grounding() {
             return Some(directive);
         }
 
@@ -4526,6 +4968,7 @@ impl Agent {
                 spinner.stop_error("Verification failed to run");
                 warn!("Verification failed to run: {}", e);
                 let cwd = crate::tools::workspace_root::current_path();
+                self.device_verification_witness = None;
                 self.note_verification_record(super::verification_scope::VerificationRecord {
                     check_id: format!("verification:{}", tool_name),
                     command: format!("{}:{}", tool_name, path),
@@ -4791,6 +5234,7 @@ impl Agent {
             });
             PostEditVerdict::Passed(note)
         } else {
+            self.device_verification_witness = None;
             PostEditVerdict::Failed(format!(
                 "\n\n<verification_failed>\n{}\n</verification_failed>",
                 report
@@ -4876,6 +5320,9 @@ impl Agent {
                 let output: String = check.output.chars().take(300).collect();
                 format!("{kind} failed: {output}")
             };
+            if !check.passed {
+                self.device_verification_witness = None;
+            }
             self.note_verification_record(super::verification_scope::VerificationRecord {
                 check_id: format!("gate:{kind}"),
                 command: format!("{tool_name}:{path}"),
@@ -6421,6 +6868,608 @@ mod g2_5_truncated_leak_scan_tests {
                     .load(std::sync::atomic::Ordering::Relaxed),
                 usize::MAX,
                 "truncated input census must NOT latch leak_check_scanned_mutation_sequence"
+            );
+        })
+        .await;
+    }
+}
+
+#[cfg(test)]
+mod m4_completion_gate_tests {
+    use super::*;
+    use crate::agent::{DeviceVerificationWitness, TaskVerificationScope};
+    use crate::session::ToolCallLog;
+    use crate::testing::visual_observation::{VerificationPlane, VisualProvenance};
+    use crate::testing::visual_verification::{
+        CalibratedVisualVerdict, EvidenceHonestyLevel, JudgeStatus,
+    };
+    use crate::tools::device_loop::{
+        ArtifactHashEntry, DeviceToolReceipt, DEVICE_TOOL_RECEIPT_SCHEMA_VERSION,
+    };
+
+    fn make_receipt(
+        run_id: &str,
+        session_id: &str,
+        trust_state: &str,
+        passed: bool,
+    ) -> DeviceToolReceipt {
+        DeviceToolReceipt {
+            schema_version: DEVICE_TOOL_RECEIPT_SCHEMA_VERSION.into(),
+            tool_name: "browserstack_run".into(),
+            run_id: run_id.into(),
+            session_id: session_id.into(),
+            device_id: "pixel-9".into(),
+            platform: "android".into(),
+            verification_plane: VerificationPlane::BrowserStackCloud,
+            trust_state: trust_state.into(),
+            passed,
+            artifact_hashes: vec![ArtifactHashEntry {
+                artifact_key: "screen.png".into(),
+                kind: "screenshot".into(),
+                size_bytes: 10,
+                sha256: "abc123def".into(),
+            }],
+            log_digests: vec![],
+            cloud_egress_bytes: 0,
+            timestamp_utc: "2026-12-19T00:00:00Z".into(),
+            violations: vec![],
+            payload: None,
+        }
+    }
+
+    fn make_verdict(
+        run_id: &str,
+        session_id: &str,
+        status: JudgeStatus,
+        evidence_level: EvidenceHonestyLevel,
+        dom_passed: bool,
+        visual_passed: bool,
+        confidence: f64,
+    ) -> CalibratedVisualVerdict {
+        CalibratedVisualVerdict {
+            status,
+            evidence_level,
+            calibrated_confidence: confidence,
+            threshold: 0.7,
+            dom_passed,
+            visual_passed,
+            vlm_used: false,
+            injection_blocked: false,
+            reasons: vec![],
+            provenance: VisualProvenance {
+                build_id: run_id.into(),
+                session_id: session_id.into(),
+                screenshot_sha256: "abc123def".into(),
+                verification_plane: VerificationPlane::BrowserStackCloud,
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn compile_test_readback_rejects_empty_and_zero_tests_and_accepts_observed_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(
+            dir.path().join("src/lib.rs"),
+            "pub fn add(a: i32, b: i32) -> i32 { a + b }\n",
+        )
+        .unwrap();
+        let root = crate::tools::workspace_root::WorkspaceRoot::fixed(dir.path().to_path_buf());
+        crate::tools::workspace_root::scope(root, async {
+            let mut config = crate::config::Config::default();
+            config.agent.min_completion_steps = 0;
+            config.agent.require_verification_before_completion = true;
+            let mut agent = Agent::new(config).await.unwrap();
+            agent.task_verification_root = Some(dir.path().to_path_buf());
+            agent.has_written_any_file = true;
+            agent.mutation_sequence = 1;
+
+            // Empty result readback must be rejected with CompileTestReadbackRequired
+            let mut cp_empty = TaskCheckpoint::new("t1".into(), "fix add".into());
+            cp_empty.log_tool_call(ToolCallLog {
+                timestamp: chrono::Utc::now(),
+                tool_name: "file_write".into(),
+                arguments: serde_json::json!({"path": "src/lib.rs", "content": "pub fn add(a: i32, b: i32) -> i32 { a + b }"}).to_string(),
+                result: Some("ok".into()),
+                success: true,
+                duration_ms: Some(1),
+            });
+            cp_empty.log_tool_call(ToolCallLog {
+                timestamp: chrono::Utc::now(),
+                tool_name: "cargo_test".into(),
+                arguments: serde_json::json!({}).to_string(),
+                result: Some("   ".into()),
+                success: true,
+                duration_ms: Some(10),
+            });
+            agent.current_checkpoint = Some(cp_empty);
+            let err = agent.check_compile_test_readback_gate().unwrap();
+            assert!(err.starts_with("CompileTestReadbackRequired:"), "{err}");
+
+            // Zero-tests-ran output must also be rejected
+            let mut cp_zero = TaskCheckpoint::new("t2".into(), "fix add".into());
+            cp_zero.log_tool_call(ToolCallLog {
+                timestamp: chrono::Utc::now(),
+                tool_name: "file_write".into(),
+                arguments: serde_json::json!({"path": "src/lib.rs"}).to_string(),
+                result: Some("ok".into()),
+                success: true,
+                duration_ms: Some(1),
+            });
+            cp_zero.log_tool_call(ToolCallLog {
+                timestamp: chrono::Utc::now(),
+                tool_name: "cargo_test".into(),
+                arguments: serde_json::json!({}).to_string(),
+                result: Some("running 0 tests\ntest result: ok. 0 passed; 0 failed".into()),
+                success: true,
+                duration_ms: Some(10),
+            });
+            agent.current_checkpoint = Some(cp_zero);
+            let err = agent.check_compile_test_readback_gate().unwrap();
+            assert!(err.starts_with("CompileTestReadbackRequired:"), "{err}");
+
+            // Valid non-empty passing readback succeeds
+            let mut cp_ok = TaskCheckpoint::new("t3".into(), "fix add".into());
+            cp_ok.log_tool_call(ToolCallLog {
+                timestamp: chrono::Utc::now(),
+                tool_name: "file_write".into(),
+                arguments: serde_json::json!({"path": "src/lib.rs"}).to_string(),
+                result: Some("ok".into()),
+                success: true,
+                duration_ms: Some(1),
+            });
+            cp_ok.log_tool_call(ToolCallLog {
+                timestamp: chrono::Utc::now(),
+                tool_name: "cargo_test".into(),
+                arguments: serde_json::json!({}).to_string(),
+                result: Some("running 2 tests\ntest result: ok. 2 passed; 0 failed".into()),
+                success: true,
+                duration_ms: Some(25),
+            });
+            agent.current_checkpoint = Some(cp_ok);
+            agent.last_successful_verification_mutation_sequence = 1;
+            assert!(agent.check_compile_test_readback_gate().is_none());
+            assert!(agent.check_coding_completion_gate().await.is_none());
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn citation_grounding_rejects_fabricated_citations_and_receipts() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/lib.rs"), "pub fn real_symbol() {}\n").unwrap();
+        let root = crate::tools::workspace_root::WorkspaceRoot::fixed(dir.path().to_path_buf());
+        crate::tools::workspace_root::scope(root, async {
+            let mut config = crate::config::Config::default();
+            config.agent.min_completion_steps = 0;
+            let mut agent = Agent::new(config).await.unwrap();
+            agent.task_verification_root = Some(dir.path().to_path_buf());
+            agent.has_written_any_file = true;
+            agent.mutation_sequence = 1;
+
+            let mut cp = TaskCheckpoint::new("c1".into(), "edit lib".into());
+            cp.log_tool_call(ToolCallLog {
+                timestamp: chrono::Utc::now(),
+                tool_name: "file_write".into(),
+                arguments: serde_json::json!({"path": "src/lib.rs"}).to_string(),
+                result: Some("ok".into()),
+                success: true,
+                duration_ms: Some(1),
+            });
+            cp.log_tool_call(ToolCallLog {
+                timestamp: chrono::Utc::now(),
+                tool_name: "cargo_test".into(),
+                arguments: serde_json::json!({}).to_string(),
+                result: Some("test result: ok. 1 passed; 0 failed".into()),
+                success: true,
+                duration_ms: Some(5),
+            });
+            agent.current_checkpoint = Some(cp);
+            agent.last_successful_verification_mutation_sequence = 1;
+
+            // Fabricated file/line citation
+            agent.last_assistant_response = "Updated `src/nonexistent.rs:42` (`fake_fn`).".into();
+            let err = agent.check_coding_citation_grounding().unwrap();
+            assert!(err.starts_with("CitationGroundingRequired:"), "{err}");
+
+            // Fabricated run_id citation
+            agent.last_assistant_response = "Verified UI with run_id=bs-run-fake-999.".into();
+            let err = agent.check_coding_citation_grounding().unwrap();
+            assert!(err.starts_with("CitationGroundingRequired:"), "{err}");
+
+            // Valid grounded symbol citation & valid receipt
+            let receipt = make_receipt("bs-run-42", "bs-sess-9", "verified", true);
+            let verdict = make_verdict(
+                "bs-run-42",
+                "bs-sess-9",
+                JudgeStatus::VerifiedPass,
+                EvidenceHonestyLevel::Verified,
+                true,
+                true,
+                0.98,
+            );
+            assert!(agent.record_device_verification_witness_from_verdict(&receipt, &verdict));
+            agent.last_assistant_response =
+                "Verified `src/lib.rs:1` (`real_symbol`), run_id=bs-run-42, cargo test passed."
+                    .into();
+            assert!(agent.check_coding_citation_grounding().is_none());
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn ui_scope_requires_live_witness_rejects_dry_run_and_invalidates_on_mutation() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(
+            dir.path().join("src/App.tsx"),
+            "export function App() { return null; }\n",
+        )
+        .unwrap();
+        let root = crate::tools::workspace_root::WorkspaceRoot::fixed(dir.path().to_path_buf());
+        crate::tools::workspace_root::scope(root, async {
+            let mut config = crate::config::Config::default();
+            config.agent.min_completion_steps = 0;
+            let mut agent = Agent::new(config).await.unwrap();
+            agent.task_verification_root = Some(dir.path().to_path_buf());
+            agent.set_task_verification_scope(TaskVerificationScope::UiFrontend);
+            agent.has_written_any_file = true;
+            agent.mutation_sequence = 1;
+
+            let mut cp = TaskCheckpoint::new("ui1".into(), "fix ui".into());
+            cp.log_tool_call(ToolCallLog {
+                timestamp: chrono::Utc::now(),
+                tool_name: "file_write".into(),
+                arguments: serde_json::json!({"path": "src/App.tsx"}).to_string(),
+                result: Some("ok".into()),
+                success: true,
+                duration_ms: Some(1),
+            });
+            cp.log_tool_call(ToolCallLog {
+                timestamp: chrono::Utc::now(),
+                tool_name: "shell_exec".into(),
+                arguments: serde_json::json!({"command": "npm test"}).to_string(),
+                result: Some("1 passed".into()),
+                success: true,
+                duration_ms: Some(5),
+            });
+            agent.current_checkpoint = Some(cp);
+            agent.last_successful_verification_mutation_sequence = 1;
+
+            // Code-only pass is NOT enough in UiFrontend
+            let blocked = agent.check_ui_completion_gate().await.unwrap();
+            assert!(
+                blocked.starts_with("UiDeviceVerificationRequired:"),
+                "{blocked}"
+            );
+            assert!(agent.evaluate_verification_credit_gate().is_err());
+
+            // dry_run_plan_only must never mint a passing witness
+            let dry_receipt = make_receipt("dry-1", "dry-s1", "dry_run_plan_only", true);
+            let pass_verdict = make_verdict(
+                "dry-1",
+                "dry-s1",
+                JudgeStatus::VerifiedPass,
+                EvidenceHonestyLevel::Verified,
+                true,
+                true,
+                0.99,
+            );
+            assert!(
+                !agent.record_device_verification_witness_from_verdict(&dry_receipt, &pass_verdict)
+            );
+            assert!(agent
+                .device_verification_witness
+                .as_ref()
+                .is_none_or(|w| !w.is_valid_at(1)));
+
+            // CalibratedVisualVerdict::Unverified must not grant visual_passed
+            let unverified_verdict = make_verdict(
+                "live-1",
+                "live-s1",
+                JudgeStatus::Unverified,
+                EvidenceHonestyLevel::Unmeasured,
+                true,
+                false,
+                0.0,
+            );
+            let live_receipt = make_receipt("live-1", "live-s1", "verified", true);
+            assert!(!agent.record_device_verification_witness_from_verdict(
+                &live_receipt,
+                &unverified_verdict,
+            ));
+            assert!(agent.check_ui_completion_gate().await.is_some());
+
+            // VerifiedPass + dom_passed + live receipt satisfies UI gate
+            let pass_live_verdict = make_verdict(
+                "live-1",
+                "live-s1",
+                JudgeStatus::VerifiedPass,
+                EvidenceHonestyLevel::Verified,
+                true,
+                true,
+                0.99,
+            );
+            assert!(agent.record_device_verification_witness_from_verdict(
+                &live_receipt,
+                &pass_live_verdict,
+            ));
+            assert!(agent.check_ui_completion_gate().await.is_none());
+            assert!(agent.evaluate_verification_credit_gate().is_ok());
+
+            // Subsequent mutation invalidates the device witness (Lean G10)
+            agent.note_mutating_tool_call();
+            assert!(agent.device_verification_witness.is_none());
+            assert!(agent.check_ui_completion_gate().await.is_some());
+
+            // Witness fail-closed merge preserves UiFrontend & false visual/dom (Lean G11)
+            let w1 = DeviceVerificationWitness {
+                receipt_valid: true,
+                dom_passed: true,
+                visual_passed: true,
+                mutation_sequence: 1,
+                run_id: "r1".into(),
+                session_id: "s1".into(),
+            };
+            let w2 = DeviceVerificationWitness {
+                receipt_valid: true,
+                dom_passed: true,
+                visual_passed: false,
+                mutation_sequence: 2,
+                run_id: "r2".into(),
+                session_id: "s2".into(),
+            };
+            let merged =
+                DeviceVerificationWitness::merge_fail_closed(Some(&w1), Some(&w2)).unwrap();
+            assert!(!merged.visual_passed);
+            assert_eq!(merged.mutation_sequence, 1);
+            assert!(!merged.is_valid_at(2));
+            assert_eq!(
+                TaskVerificationScope::CodeOnly.escalate(TaskVerificationScope::UiFrontend),
+                TaskVerificationScope::UiFrontend
+            );
+
+            // GuardCounters checkpoint round-trip preserves scope + device witness
+            let snap = agent.guard_counters_snapshot();
+            assert_eq!(
+                snap.task_verification_scope,
+                TaskVerificationScope::UiFrontend
+            );
+            let mut fake_cp = TaskCheckpoint::new("ui1".into(), "fix ui".into());
+            fake_cp.guard_counters = snap;
+            let restored = Agent::hydrate_from_loaded_checkpoint(
+                crate::config::Config::default(),
+                fake_cp,
+                false,
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                restored.task_verification_scope(),
+                TaskVerificationScope::UiFrontend
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn receipt_hash_binding_quoted_citations_trailing_failure_and_unconditional_g11_merge() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/App.tsx"), "export fn app() {}\n").unwrap();
+        let root = crate::tools::workspace_root::WorkspaceRoot::fixed(dir.path().to_path_buf());
+        crate::tools::workspace_root::scope(root, async {
+            let mut config = crate::config::Config::default();
+            config.agent.min_completion_steps = 0;
+            let mut agent = Agent::new(config.clone()).await.unwrap();
+            agent.task_verification_root = Some(dir.path().to_path_buf());
+            agent.set_task_verification_scope(TaskVerificationScope::UiFrontend);
+            agent.has_written_any_file = true;
+            agent.mutation_sequence = 1;
+
+            // 1. Mismatched screenshot_sha256 or unverified trust_state must fail binding,
+            //    reject witness, and NEVER retain a prior passing witness.
+            let receipt = make_receipt("bs-run-7", "bs-sess-7", "live_real_device_verified", true);
+            let mut bad_sha_verdict = make_verdict(
+                "bs-run-7",
+                "bs-sess-7",
+                JudgeStatus::VerifiedPass,
+                EvidenceHonestyLevel::Verified,
+                true,
+                true,
+                0.98,
+            );
+            bad_sha_verdict.provenance.screenshot_sha256 = "wrong-sha-999".into();
+            assert!(
+                !agent.record_device_verification_witness_from_verdict(&receipt, &bad_sha_verdict,)
+            );
+            assert!(agent.device_verification_witness().is_none());
+
+            // 2. Quoted JSON & Markdown backtick receipt citations must be caught, and
+            //    failed/non-device tool logs must never whitelist fabricated IDs.
+            let mut cp = TaskCheckpoint::new("g11".into(), "ui fix".into());
+            cp.log_tool_call(ToolCallLog {
+                timestamp: chrono::Utc::now(),
+                tool_name: "file_write".into(),
+                arguments: serde_json::json!({"path": "src/App.tsx"}).to_string(),
+                result: Some("ok".into()),
+                success: true,
+                duration_ms: Some(1),
+            });
+            cp.log_tool_call(ToolCallLog {
+                timestamp: chrono::Utc::now(),
+                tool_name: "file_read".into(),
+                arguments: serde_json::json!({"path": "README.md"}).to_string(),
+                result: Some(r#"{"run_id": "bs-run-fake-999"}"#.into()),
+                success: true,
+                duration_ms: Some(1),
+            });
+            cp.log_tool_call(ToolCallLog {
+                timestamp: chrono::Utc::now(),
+                tool_name: "browserstack_run".into(),
+                arguments: serde_json::json!({}).to_string(),
+                result: Some(r#"{"run_id": "bs-run-failed-1"}"#.into()),
+                success: false,
+                duration_ms: Some(1),
+            });
+            agent.current_checkpoint = Some(cp);
+
+            agent.last_assistant_response = r#"Receipt {"run_id": "bs-run-fake-999"}."#.into();
+            assert!(agent
+                .check_coding_citation_grounding()
+                .unwrap()
+                .starts_with("CitationGroundingRequired:"));
+
+            agent.last_assistant_response = "Receipt `run_id`: `bs-run-failed-1`.".into();
+            assert!(agent
+                .check_coding_citation_grounding()
+                .unwrap()
+                .starts_with("CitationGroundingRequired:"));
+
+            // Valid hash-bound verdict records untruncated artifact hash into observed_device_receipt_ids
+            // without forging compile/test verification credit!
+            let good_verdict = make_verdict(
+                "bs-run-7",
+                "bs-sess-7",
+                JudgeStatus::VerifiedPass,
+                EvidenceHonestyLevel::Verified,
+                true,
+                true,
+                0.98,
+            );
+            assert!(agent.record_device_verification_witness_from_verdict(&receipt, &good_verdict));
+            assert_eq!(agent.last_successful_verification_mutation_sequence, 0);
+            assert!(agent
+                .check_compile_test_readback_gate()
+                .unwrap()
+                .starts_with("CompileTestReadbackRequired:"));
+            agent.last_assistant_response = "Verified `screenshot_sha256`: `abc123def`.".into();
+            assert!(agent.check_coding_citation_grounding().is_none());
+
+            // 3. Trailing failing verification call after an earlier pass blocks fail-closed
+            let cp_mut = agent.current_checkpoint.as_mut().unwrap();
+            cp_mut.log_tool_call(ToolCallLog {
+                timestamp: chrono::Utc::now(),
+                tool_name: "cargo_test".into(),
+                arguments: serde_json::json!({}).to_string(),
+                result: Some("test result: ok. 1 passed; 0 failed".into()),
+                success: true,
+                duration_ms: Some(5),
+            });
+            cp_mut.log_tool_call(ToolCallLog {
+                timestamp: chrono::Utc::now(),
+                tool_name: "cargo_test".into(),
+                arguments: serde_json::json!({}).to_string(),
+                result: Some("FAILED".into()),
+                success: false,
+                duration_ms: Some(5),
+            });
+            assert!(agent.check_compile_test_readback_gate().is_some());
+
+            // 4. Unconditional G11 merge across restore_resumed_state even when
+            //    self.mutation_sequence <= resumed.mutation_sequence
+            let mut resumed = Agent::new(config).await.unwrap();
+            resumed.current_checkpoint = Some(TaskCheckpoint::new("g11".into(), "ui fix".into()));
+            resumed.mutation_sequence = 2;
+            resumed.last_successful_verification_mutation_sequence = 2;
+            resumed.task_verification_scope = TaskVerificationScope::CodeOnly;
+            resumed.record_device_verification_witness(DeviceVerificationWitness {
+                receipt_valid: true,
+                dom_passed: true,
+                visual_passed: true,
+                mutation_sequence: 2,
+                run_id: "r-resumed".into(),
+                session_id: "s-resumed".into(),
+            });
+
+            agent.mutation_sequence = 1; // <= resumed.mutation_sequence (2)
+            agent.last_successful_verification_mutation_sequence = 0; // unverified on live side!
+            agent.restore_resumed_state(resumed);
+            assert_eq!(agent.mutation_sequence, 2);
+            assert_eq!(agent.last_successful_verification_mutation_sequence, 0);
+            assert_eq!(
+                agent.task_verification_scope(),
+                TaskVerificationScope::UiFrontend
+            );
+            assert!(!agent
+                .device_verification_witness()
+                .unwrap()
+                .is_valid_at(agent.mutation_sequence));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn trust_state_allowlist_and_failing_receipt_witness_invalidation() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::tools::workspace_root::WorkspaceRoot::fixed(dir.path().to_path_buf());
+        crate::tools::workspace_root::scope(root, async {
+            let config = crate::config::Config::default();
+            let mut agent = Agent::new(config).await.unwrap();
+            agent.set_task_verification_scope(TaskVerificationScope::UiFrontend);
+            agent.mutation_sequence = 1;
+
+            // Unverified trust_state variants must all fail closed even when passed == true
+            for bad_trust in [
+                "",
+                "unverified",
+                "DRY_RUN_PLAN_ONLY",
+                "dry_run_plan_only",
+                "receipt_grounded",
+            ] {
+                let bad_receipt = make_receipt("bs-run-bad", "bs-sess-bad", bad_trust, true);
+                let bad_verdict = make_verdict(
+                    "bs-run-bad",
+                    "bs-sess-bad",
+                    JudgeStatus::VerifiedPass,
+                    EvidenceHonestyLevel::Verified,
+                    true,
+                    true,
+                    0.99,
+                );
+                assert!(
+                    !agent.record_device_verification_witness_from_verdict(
+                        &bad_receipt,
+                        &bad_verdict
+                    ),
+                    "trust_state `{bad_trust}` must be rejected"
+                );
+                assert!(agent.device_verification_witness().is_none());
+                agent.record_observed_device_receipt(&bad_receipt);
+                assert!(!agent
+                    .observed_device_receipt_ids
+                    .iter()
+                    .any(|id| id == "bs-run-bad"));
+            }
+
+            // Record a genuine passing witness first
+            let good_receipt =
+                make_receipt("bs-run-ok", "bs-sess-ok", "local_audit_verified", true);
+            let good_verdict = make_verdict(
+                "bs-run-ok",
+                "bs-sess-ok",
+                JudgeStatus::VerifiedPass,
+                EvidenceHonestyLevel::Verified,
+                true,
+                true,
+                0.99,
+            );
+            assert!(
+                agent.record_device_verification_witness_from_verdict(&good_receipt, &good_verdict)
+            );
+            assert!(agent.device_verification_witness().is_some());
+
+            // A subsequent failing receipt or unverified verdict must invalidate the prior passing witness
+            let fail_receipt =
+                make_receipt("bs-run-ok", "bs-sess-ok", "local_audit_verified", false);
+            assert!(!agent
+                .record_device_verification_witness_from_verdict(&fail_receipt, &good_verdict));
+            assert!(
+                agent.device_verification_witness().is_none(),
+                "failing receipt must clear any previously recorded passing witness"
             );
         })
         .await;

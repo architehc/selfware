@@ -7675,10 +7675,21 @@ struct FgGrammarPolicy<'a> {
     allow_abstention: bool,
     allow_tool_calls: bool,
     allow_multiple_calls: bool,
+    max_calls_per_turn: Option<usize>,
     fast_chip_max_tokens: Option<u8>,
 }
 
 impl FgGrammarPolicy<'_> {
+    #[inline]
+    fn can_start_another_call(&self, completed_calls: usize) -> bool {
+        self.allow_multiple_calls
+            && self.allow_tool_calls
+            && !self.allowed_names.is_empty()
+            && self
+                .max_calls_per_turn
+                .is_none_or(|max| completed_calls < max)
+    }
+
     #[inline]
     fn is_exact_allowed(&self, candidate: &[u8]) -> bool {
         !candidate.is_empty()
@@ -7718,6 +7729,7 @@ struct FgCallGrammarState {
     last_was_space: bool,
     recent_lower: [u8; FG_RECENT_TAIL_CAP],
     recent_len: u8,
+    call_count: usize,
 }
 
 impl FgCallGrammarState {
@@ -7734,6 +7746,7 @@ impl FgCallGrammarState {
             last_was_space: false,
             recent_lower: [0u8; FG_RECENT_TAIL_CAP],
             recent_len: 0,
+            call_count: 0,
         }
     }
 
@@ -7773,7 +7786,7 @@ impl FgCallGrammarState {
     #[inline]
     fn should_force_eog_now(&self, policy: &FgGrammarPolicy<'_>) -> bool {
         match self.phase {
-            FgPhase::AfterCallEnd => !policy.allow_multiple_calls,
+            FgPhase::AfterCallEnd => !policy.can_start_another_call(self.call_count),
             FgPhase::FastChip {
                 len,
                 tokens_used,
@@ -7997,6 +8010,7 @@ impl FgCallGrammarState {
                 let next_pos = pos + 1;
                 if (next_pos as usize) == FG_END_TAG.len() {
                     self.recent_len = 0;
+                    self.call_count = self.call_count.saturating_add(1);
                     self.phase = FgPhase::AfterCallEnd;
                 } else {
                     self.phase = FgPhase::InEndTag { pos: next_pos };
@@ -8004,11 +8018,7 @@ impl FgCallGrammarState {
                 true
             }
             FgPhase::AfterCallEnd => {
-                if policy.allow_multiple_calls
-                    && policy.allow_tool_calls
-                    && !policy.allowed_names.is_empty()
-                    && b == FG_CALL_HEADER[0]
-                {
+                if policy.can_start_another_call(self.call_count) && b == FG_CALL_HEADER[0] {
                     if !self.push_recent_and_check(b, false, false) {
                         return false;
                     }
@@ -8591,6 +8601,7 @@ pub struct FunctionGemmaCallGrammarMask {
     allowed_name_bytes: Vec<Vec<u8>>,
     tool_choice: NativeToolChoice,
     allow_multiple_calls: bool,
+    max_calls_per_turn: Option<usize>,
     fast_chip: Option<FastChipConfig>,
     state: FgCallGrammarState,
     allowed_bits: Vec<u64>,
@@ -8640,6 +8651,7 @@ impl FunctionGemmaCallGrammarMask {
             allowed_name_bytes,
             tool_choice,
             allow_multiple_calls: true,
+            max_calls_per_turn: None,
             fast_chip: None,
             state: FgCallGrammarState::new_standard(),
             allowed_bits: vec![0u64; words],
@@ -8681,6 +8693,7 @@ impl FunctionGemmaCallGrammarMask {
             allowed_name_bytes,
             tool_choice: NativeToolChoice::Required,
             allow_multiple_calls: false,
+            max_calls_per_turn: Some(1),
             fast_chip: Some(cfg),
             state: FgCallGrammarState::new_fast_chip(),
             allowed_bits: vec![0u64; words],
@@ -8690,13 +8703,50 @@ impl FunctionGemmaCallGrammarMask {
         }
     }
 
+    /// Create a bounded multi-step FunctionGemma coding/device chain mask (`1..=max_calls`
+    /// tool calls per turn; defaults to at least `1`).
+    pub fn new_bounded_chain(
+        vocab: Arc<FunctionGemmaGrammarVocab>,
+        declared_tools: Vec<String>,
+        tool_choice: NativeToolChoice,
+        max_calls: usize,
+    ) -> Self {
+        Self::new(vocab, declared_tools, tool_choice).with_max_calls_per_turn(max_calls)
+    }
+
     /// Configure whether consecutive `<start_function_call>...<end_function_call>` blocks
     /// may be emitted in a single assistant turn (defaults to `true` in standard mode).
     pub fn with_allow_multiple_calls(mut self, allow: bool) -> Self {
         if self.fast_chip.is_none() {
             self.allow_multiple_calls = allow;
+            if !allow {
+                self.max_calls_per_turn = Some(1);
+            }
         }
         self
+    }
+
+    /// Cap the number of consecutive `<start_function_call>...<end_function_call>` blocks
+    /// permitted in a single assistant turn (`>= 1`).
+    pub fn with_max_calls_per_turn(mut self, max_calls: usize) -> Self {
+        if self.fast_chip.is_none() {
+            let bounded = max_calls.max(1);
+            self.max_calls_per_turn = Some(bounded);
+            self.allow_multiple_calls = bounded > 1;
+        }
+        self
+    }
+
+    /// Number of completed `<start_function_call>...<end_function_call>` blocks observed so far.
+    #[inline]
+    pub fn call_count(&self) -> usize {
+        self.state.call_count
+    }
+
+    /// Maximum calls permitted per turn when bounded (`None` if unbounded).
+    #[inline]
+    pub fn max_calls_per_turn(&self) -> Option<usize> {
+        self.max_calls_per_turn
     }
 
     /// Reset parser state and telemetry counters for a fresh generation.
@@ -8813,6 +8863,7 @@ impl FunctionGemmaCallGrammarMask {
             ),
             allow_tool_calls: !matches!(tool_choice, NativeToolChoice::None),
             allow_multiple_calls: true,
+            max_calls_per_turn: None,
             fast_chip_max_tokens: None,
         };
         let mut state = FgCallGrammarState::new_standard();
@@ -8827,6 +8878,7 @@ impl FunctionGemmaCallGrammarMask {
                 allow_abstention: false,
                 allow_tool_calls: false,
                 allow_multiple_calls: false,
+                max_calls_per_turn: Some(1),
                 fast_chip_max_tokens: Some(chip.max_tokens.clamp(1, FAST_CHIP_MAX_TOKENS) as u8),
             }
         } else {
@@ -8838,6 +8890,7 @@ impl FunctionGemmaCallGrammarMask {
                 ),
                 allow_tool_calls: !matches!(self.tool_choice, NativeToolChoice::None),
                 allow_multiple_calls: self.allow_multiple_calls,
+                max_calls_per_turn: self.max_calls_per_turn,
                 fast_chip_max_tokens: None,
             }
         }
@@ -9207,7 +9260,7 @@ impl FunctionGemmaCallGrammarMask {
             FgPhase::InCallHeader { pos } => FG_CALL_HEADER.get(pos as usize).map(|&b| vec![b]),
             FgPhase::InEndTag { pos } => FG_END_TAG.get(pos as usize).map(|&b| vec![b]),
             FgPhase::AfterCallEnd => {
-                if policy.allow_multiple_calls && policy.allow_tool_calls {
+                if policy.can_start_another_call(self.state.call_count) {
                     Some(vec![FG_CALL_HEADER[0]])
                 } else {
                     Some(Vec::new())
@@ -13015,6 +13068,39 @@ mod tests {
             f32::NEG_INFINITY
         );
         assert_eq!(post_logits[idx["<escape>"] as usize], f32::NEG_INFINITY);
+
+        // 5. Bounded 3-step chain enforces max_calls_per_turn=3 and forces EOG after call 3.
+        let mut chain_mask = FunctionGemmaCallGrammarMask::new_bounded_chain(
+            Arc::clone(&vocab),
+            vec!["file_read".to_string()],
+            NativeToolChoice::Required,
+            3,
+        );
+        assert_eq!(chain_mask.max_calls_per_turn(), Some(3));
+        let single_call = "<start_function_call>call:file_read{path:<escape>./src/main.rs<escape>}<end_function_call>";
+        for step in 1..=3 {
+            assert!(
+                chain_mask.advance_bytes(single_call.as_bytes()),
+                "call {step} should succeed"
+            );
+            assert_eq!(chain_mask.call_count(), step);
+            let mut step_logits = vec![1.0f32; vocab_len];
+            chain_mask.mask_logits_for_current_state(&mut step_logits);
+            assert!(step_logits[eog_id as usize].is_finite());
+            if step < 3 {
+                assert!(
+                    step_logits[idx["<start_function_call>"] as usize].is_finite(),
+                    "step {step} < 3 should still allow starting next call"
+                );
+            } else {
+                assert_eq!(
+                    step_logits[idx["<start_function_call>"] as usize],
+                    f32::NEG_INFINITY,
+                    "step 3 must force EOG and block a 4th call"
+                );
+            }
+        }
+        assert!(!chain_mask.advance_bytes(b"<start_function_call>"));
     }
 
     #[test]

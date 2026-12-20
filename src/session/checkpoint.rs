@@ -185,8 +185,48 @@ struct CheckpointEnvelope {
     payload: serde_json::Value,
 }
 
+#[cfg(test)]
+static TEST_HMAC_ENV_OWNER_THREAD: std::sync::Mutex<Option<std::thread::ThreadId>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+struct ScopedTestHmacKeyEnv;
+
+#[cfg(test)]
+impl ScopedTestHmacKeyEnv {
+    fn claim_current_thread() -> Self {
+        *TEST_HMAC_ENV_OWNER_THREAD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(std::thread::current().id());
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for ScopedTestHmacKeyEnv {
+    fn drop(&mut self) {
+        let mut guard = TEST_HMAC_ENV_OWNER_THREAD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if *guard == Some(std::thread::current().id()) {
+            *guard = None;
+        }
+    }
+}
+
 impl CheckpointEnvelope {
     pub(crate) fn hmac_key_env_override_path() -> Option<PathBuf> {
+        #[cfg(test)]
+        {
+            let owner = *TEST_HMAC_ENV_OWNER_THREAD
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(tid) = owner {
+                if tid != std::thread::current().id() {
+                    return None;
+                }
+            }
+        }
         std::env::var_os("SELFWARE_CHECKPOINT_HMAC_KEY_FILE").and_then(|raw| {
             let trimmed = raw.to_string_lossy();
             if trimmed.trim().is_empty() {
@@ -860,6 +900,20 @@ pub struct GuardCounters {
     /// files it already read. Absent outside reviews.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_coverage: Option<serde_json::Value>,
+    /// Formal verification scope (`CodeOnly` vs `UiFrontend`) carried across
+    /// checkpoint saves and resumes (`formal/VerificationCreditGateBounds.lean`).
+    #[serde(default)]
+    pub task_verification_scope: crate::agent::TaskVerificationScope,
+    /// Fresh device-run verification witness anchored at `mutation_sequence`
+    /// (`formal/VerificationCreditGateBounds.lean` `G7..G11`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_verification_witness: Option<crate::agent::DeviceVerificationWitness>,
+    /// Untruncated receipt IDs (`run_id`, `session_id`, `artifact_hashes[].sha256`)
+    /// observed from live passing device-loop tool calls (`browserstack_run`,
+    /// `device_*`) so citation grounding never rejects full hashes truncated out
+    /// of `ToolCallLog.result`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub observed_device_receipt_ids: Vec<String>,
 }
 
 /// Upper bound on the call shapes a checkpoint carries (see
@@ -9120,6 +9174,7 @@ mod session_taint_checkpoint_tests {
         .unwrap();
         let env_guard =
             crate::test_support::EnvGuard::capture(&["SELFWARE_CHECKPOINT_HMAC_KEY_FILE"]);
+        let _hmac_thread_scope = ScopedTestHmacKeyEnv::claim_current_thread();
         env_guard.set(
             "SELFWARE_CHECKPOINT_HMAC_KEY_FILE",
             exported_key_file.as_os_str(),

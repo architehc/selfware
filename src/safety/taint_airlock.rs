@@ -197,17 +197,39 @@ pub fn classify_all_tool_ingestion_taints(
     let args: Option<Value> = serde_json::from_str(args_str).ok();
     let mut results: Vec<(TaintKind, String)> = Vec::new();
 
+    let is_device_cloud_or_remote = matches!(tool, "browserstack_run" | "device_deploy") && {
+        let opt_in = args
+            .as_ref()
+            .and_then(|v| v.get("browserstack_opt_in"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let dry_run = args
+            .as_ref()
+            .and_then(|v| v.get("dry_run"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let has_target_url = args.as_ref().is_some_and(|v| {
+            v.get("target_url")
+                .or_else(|| v.get("url"))
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+        });
+        opt_in || !dry_run || has_target_url
+    };
+
     let is_external_network_tool = matches!(
         tool,
         "http_request" | "web_search" | "web_fetch" | "page_control"
     ) || tool.starts_with("browser_")
+        || is_device_cloud_or_remote
         || (tool.starts_with("mcp_") && tool_meta.network_access);
 
     if is_external_network_tool {
         let origin = args
             .as_ref()
             .and_then(|v| {
-                v.get("url")
+                v.get("target_url")
+                    .or_else(|| v.get("url"))
                     .or_else(|| v.get("query"))
                     .and_then(Value::as_str)
             })

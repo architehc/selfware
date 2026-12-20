@@ -1225,6 +1225,16 @@ impl Agent {
                 }
             }
         }
+        agent.task_verification_scope = guards.task_verification_scope;
+        agent.device_verification_witness = if credit_revoked {
+            None
+        } else {
+            guards
+                .device_verification_witness
+                .clone()
+                .filter(|w| w.is_valid_at(agent.mutation_sequence))
+        };
+        agent.observed_device_receipt_ids = guards.observed_device_receipt_ids.clone();
         // Turn artifacts are append-only across resume: continue numbering
         // after the highest sequence any earlier segment reserved, so the
         // new process never rewrites turn_0001.json... of the previous one.
@@ -1868,7 +1878,7 @@ impl Agent {
     /// ledger, including the workspace fingerprint the verification credit
     /// rests on. Single source for every checkpoint write
     /// ([`Self::build_checkpoint`], [`Self::refresh_persisted_evidence`]).
-    fn guard_counters_snapshot(&self) -> crate::checkpoint::GuardCounters {
+    pub(super) fn guard_counters_snapshot(&self) -> crate::checkpoint::GuardCounters {
         crate::checkpoint::GuardCounters {
             consecutive_no_action_prompts: self.consecutive_no_action_prompts,
             mutation_gate_rejections: self.mutation_gate_rejections,
@@ -1901,6 +1911,9 @@ impl Agent {
                     .draft_completion_tokens,
             ),
             review_coverage: self.review_snapshot(),
+            task_verification_scope: self.task_verification_scope,
+            device_verification_witness: self.device_verification_witness.clone(),
+            observed_device_receipt_ids: self.observed_device_receipt_ids.clone(),
         }
     }
 
@@ -3164,6 +3177,14 @@ fn merge_hydrated_checkpoint_for_declassification(
         .guard_counters
         .mutation_sequence
         .max(in_mem.guard_counters.mutation_sequence);
+    gc.last_successful_verification_mutation_sequence = on_disk
+        .guard_counters
+        .last_successful_verification_mutation_sequence
+        .min(
+            in_mem
+                .guard_counters
+                .last_successful_verification_mutation_sequence,
+        );
     gc.progress_guard_fire_count = on_disk
         .guard_counters
         .progress_guard_fire_count
@@ -3185,6 +3206,22 @@ fn merge_hydrated_checkpoint_for_declassification(
             .clone()
             .or_else(|| in_mem.guard_counters.review_coverage.clone());
     }
+    gc.task_verification_scope = on_disk
+        .guard_counters
+        .task_verification_scope
+        .escalate(in_mem.guard_counters.task_verification_scope);
+    gc.device_verification_witness =
+        crate::agent::verification_scope::DeviceVerificationWitness::merge_fail_closed(
+            on_disk.guard_counters.device_verification_witness.as_ref(),
+            in_mem.guard_counters.device_verification_witness.as_ref(),
+        );
+    let mut merged_ids = on_disk.guard_counters.observed_device_receipt_ids.clone();
+    for id in &in_mem.guard_counters.observed_device_receipt_ids {
+        if !merged_ids.contains(id) {
+            merged_ids.push(id.clone());
+        }
+    }
+    gc.observed_device_receipt_ids = merged_ids;
     merged.guard_counters = gc;
 
     merged.session_taint = on_disk.session_taint.clone();

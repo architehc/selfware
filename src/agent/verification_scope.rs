@@ -16,6 +16,89 @@
 
 use std::path::{Path, PathBuf};
 
+/// Verification scope governing what evidence satisfies the completion gate
+/// (`formal/VerificationCreditGateBounds.lean`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskVerificationScope {
+    /// Standard code/CLI task: passing in-scope compile/test verification at the
+    /// current mutation tip satisfies the verification credit gate.
+    #[default]
+    CodeOnly,
+    /// UI/frontend task: code-only verification is insufficient; completion credit
+    /// requires a fresh [`DeviceVerificationWitness`] covering the current
+    /// mutation tip with a valid receipt plus passing DOM and visual checks.
+    UiFrontend,
+}
+
+impl TaskVerificationScope {
+    /// Canonical `snake_case` wire identifier matching `formal/verification_credit_gate_table.json`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CodeOnly => "code_only",
+            Self::UiFrontend => "ui_frontend",
+        }
+    }
+
+    /// Escalate scope monotonically (`UiFrontend` always dominates `CodeOnly`).
+    #[must_use]
+    pub fn escalate(self, other: Self) -> Self {
+        if self == Self::UiFrontend || other == Self::UiFrontend {
+            Self::UiFrontend
+        } else {
+            Self::CodeOnly
+        }
+    }
+}
+
+/// Artifact-bound real-device / UI verification witness anchored to a specific
+/// `mutation_sequence` (`formal/VerificationCreditGateBounds.lean`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub struct DeviceVerificationWitness {
+    pub receipt_valid: bool,
+    pub dom_passed: bool,
+    pub visual_passed: bool,
+    pub mutation_sequence: usize,
+    pub run_id: String,
+    pub session_id: String,
+}
+
+impl DeviceVerificationWitness {
+    /// Returns `true` iff this witness has a valid receipt, passing DOM and visual
+    /// checks, non-empty `run_id` and `session_id`, and covers `current_mutation_sequence`.
+    pub fn is_valid_at(&self, current_mutation_sequence: usize) -> bool {
+        self.receipt_valid
+            && self.dom_passed
+            && self.visual_passed
+            && self.mutation_sequence >= current_mutation_sequence
+            && !self.run_id.trim().is_empty()
+            && !self.session_id.trim().is_empty()
+    }
+
+    /// Fail-closed resume merge matching `formal/VerificationCreditGateBounds.lean` (`G11`).
+    pub fn merge_fail_closed(live: Option<&Self>, resumed: Option<&Self>) -> Option<Self> {
+        match (live, resumed) {
+            (Some(a), Some(b)) => Some(Self {
+                receipt_valid: a.receipt_valid && b.receipt_valid,
+                dom_passed: a.dom_passed && b.dom_passed,
+                visual_passed: a.visual_passed && b.visual_passed,
+                mutation_sequence: a.mutation_sequence.min(b.mutation_sequence),
+                run_id: if a.run_id.trim().is_empty() {
+                    b.run_id.clone()
+                } else {
+                    a.run_id.clone()
+                },
+                session_id: if a.session_id.trim().is_empty() {
+                    b.session_id.clone()
+                } else {
+                    a.session_id.clone()
+                },
+            }),
+            _ => None,
+        }
+    }
+}
+
 /// How a verification result relates to the task's own work.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Relevance {

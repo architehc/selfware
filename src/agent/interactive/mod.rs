@@ -4364,8 +4364,6 @@ impl Agent {
                 resumed.total_tool_call_count = resumed
                     .total_tool_call_count
                     .max(self.total_tool_call_count);
-                resumed.last_successful_verification_mutation_sequence =
-                    self.last_successful_verification_mutation_sequence;
                 resumed.last_failed_verification_mutation_sequence =
                     self.last_failed_verification_mutation_sequence;
                 resumed.last_failed_verification_summary =
@@ -4375,6 +4373,26 @@ impl Agent {
                 resumed.verification_failures = self.verification_failures.clone();
                 resumed.consecutive_stale_verification = self.consecutive_stale_verification;
                 resumed.rigor_mode |= self.rigor_mode;
+            }
+            // Formal Lean `G11` fail-closed resume merge (unconditional inside
+            // `continuing_same_task`, never skipped when `self.mutation_sequence <= resumed.mutation_sequence`):
+            // `covered := min s.covered cp.covered`, `scope := scopeJoin`, and
+            // conjunction across device/DOM/visual witness flags.
+            resumed.last_successful_verification_mutation_sequence = resumed
+                .last_successful_verification_mutation_sequence
+                .min(self.last_successful_verification_mutation_sequence);
+            resumed.task_verification_scope = resumed
+                .task_verification_scope
+                .escalate(self.task_verification_scope);
+            resumed.device_verification_witness =
+                crate::agent::verification_scope::DeviceVerificationWitness::merge_fail_closed(
+                    self.device_verification_witness.as_ref(),
+                    resumed.device_verification_witness.as_ref(),
+                );
+            for id in &self.observed_device_receipt_ids {
+                if !resumed.observed_device_receipt_ids.contains(id) {
+                    resumed.observed_device_receipt_ids.push(id.clone());
+                }
             }
             resumed.last_opaque_mutation_sequence = resumed
                 .last_opaque_mutation_sequence

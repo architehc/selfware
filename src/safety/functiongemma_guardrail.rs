@@ -172,6 +172,45 @@ pub const FUNCTIONGEMMA_CROSS_DEVICE_ALLOWED_TOOLS: &[&str] = &[
     "pair_lan_node",
 ];
 
+/// Closed coding + real-device verification tool allowlist for FunctionGemma 270M
+/// (`SPEC.md` §3.1.2). Explicitly excludes `file_write` so whole-file overwrites
+/// cannot bypass `patch_apply` / `file_edit` code-patch grammar.
+pub const FUNCTIONGEMMA_CODING_DEVICE_ALLOWED_TOOLS: &[&str] = &[
+    "code_map",
+    "context_pack",
+    "symbol_search",
+    "file_read",
+    "patch_apply",
+    "file_edit",
+    "cargo_check",
+    "cargo_test",
+    "cargo_clippy",
+    "cargo_fmt",
+    "tool_search",
+    "lsp_diagnostics",
+    "browserstack_run",
+    "device_deploy",
+    "device_screen_capture",
+    "device_dom_inspect",
+    "device_visual_diff",
+    "device_logs",
+    "vision_analyze",
+    "vision_compare",
+    "subagent",
+];
+
+/// Maximum measured token budget for [`build_functiongemma_coding_tool_catalog`].
+pub const FUNCTIONGEMMA_TOOL_CATALOG_MAX_TOKENS: usize = 1024;
+
+const MAX_FG_CODING_IDENT_LEN: usize = 64;
+const MAX_FG_CODING_JSON_DEPTH: usize = 32;
+const MAX_FG_LINE_RANGE_SPAN: u64 = 400;
+const MAX_FG_PATCH_DIFF_BYTES: usize = 16 * 1024;
+const MAX_FG_PATCH_HUNKS: usize = 5;
+const MAX_FG_PATCH_CHANGED_LINES: usize = 250;
+const MAX_FG_FILE_EDIT_BYTES: usize = 8 * 1024;
+const MAX_FG_FILE_EDIT_LINES: usize = 400;
+
 const MAX_NESTED_SHELL_DEPTH: usize = 8;
 
 fn screen_action_field_value_inner(
@@ -1639,6 +1678,541 @@ pub fn validate_functiongemma_cross_device_tool_call(
         FUNCTIONGEMMA_CROSS_DEVICE_ALLOWED_TOOLS,
         "FunctionGemma 270M cross-device tools are restricted to `FUNCTIONGEMMA_CROSS_DEVICE_ALLOWED_TOOLS`.",
     )
+}
+
+fn compact_coding_tool_declaration(tool_name: &str) -> Option<&'static str> {
+    match tool_name {
+        "code_map" => Some("<start_function_declaration>declaration:code_map{format:<escape>compact_4k<escape>,focus:<escape>mod<escape>,max_tokens:2048}<end_function_declaration>"),
+        "context_pack" => Some("<start_function_declaration>declaration:context_pack{task_keywords:<escape>mod<escape>,token_budget:1024}<end_function_declaration>"),
+        "symbol_search" => Some("<start_function_declaration>declaration:symbol_search{name:<escape>sym<escape>,path:<escape>src<escape>}<end_function_declaration>"),
+        "file_read" => Some("<start_function_declaration>declaration:file_read{path:<escape>src/f.rs<escape>,line_range:[1,200]}<end_function_declaration>"),
+        "patch_apply" => Some("<start_function_declaration>declaration:patch_apply{diff:<escape>unified diff<escape>}<end_function_declaration>"),
+        "file_edit" => Some("<start_function_declaration>declaration:file_edit{path:<escape>src/f.rs<escape>,old_str:<escape>old<escape>,new_str:<escape>new<escape>}<end_function_declaration>"),
+        "cargo_check" => Some("<start_function_declaration>declaration:cargo_check{all_targets:true}<end_function_declaration>"),
+        "cargo_test" => Some("<start_function_declaration>declaration:cargo_test{test_name:<escape>name<escape>}<end_function_declaration>"),
+        "cargo_clippy" => Some("<start_function_declaration>declaration:cargo_clippy{fix:false}<end_function_declaration>"),
+        "cargo_fmt" => Some("<start_function_declaration>declaration:cargo_fmt{check:true}<end_function_declaration>"),
+        "tool_search" => Some("<start_function_declaration>declaration:tool_search{query:<escape>device<escape>}<end_function_declaration>"),
+        "lsp_diagnostics" => Some("<start_function_declaration>declaration:lsp_diagnostics{file:<escape>src/f.rs<escape>}<end_function_declaration>"),
+        "browserstack_run" => Some("<start_function_declaration>declaration:browserstack_run{browserstack_opt_in:false,dry_run:true}<end_function_declaration>"),
+        "device_deploy" => Some("<start_function_declaration>declaration:device_deploy{platform:<escape>android<escape>,artifact_path:<escape>app.apk<escape>}<end_function_declaration>"),
+        "device_screen_capture" => Some("<start_function_declaration>declaration:device_screen_capture{screenshot_path:<escape>s.png<escape>}<end_function_declaration>"),
+        "device_dom_inspect" => Some("<start_function_declaration>declaration:device_dom_inspect{dom_path:<escape>dom.json<escape>}<end_function_declaration>"),
+        "device_visual_diff" => Some("<start_function_declaration>declaration:device_visual_diff{baseline_path:<escape>b.png<escape>,candidate_path:<escape>c.png<escape>}<end_function_declaration>"),
+        "device_logs" => Some("<start_function_declaration>declaration:device_logs{log_path:<escape>dev.log<escape>}<end_function_declaration>"),
+        "vision_analyze" => Some("<start_function_declaration>declaration:vision_analyze{image_path:<escape>s.png<escape>,prompt:<escape>check<escape>}<end_function_declaration>"),
+        "vision_compare" => Some("<start_function_declaration>declaration:vision_compare{image_a:<escape>a.png<escape>,image_b:<escape>b.png<escape>}<end_function_declaration>"),
+        "subagent" => Some("<start_function_declaration>declaration:subagent{action:<escape>spawn<escape>,task:<escape>subtask<escape>}<end_function_declaration>"),
+        _ => None,
+    }
+}
+
+/// Build a compact FunctionGemma `<start_function_declaration>` tool catalog for
+/// [`FUNCTIONGEMMA_CODING_DEVICE_ALLOWED_TOOLS`], strictly bounded to
+/// `<= max_tokens.min(1024)` measured via [`crate::token_count::estimate_content_tokens`].
+pub fn build_functiongemma_coding_tool_catalog(max_tokens: usize) -> String {
+    let budget = max_tokens.clamp(1, FUNCTIONGEMMA_TOOL_CATALOG_MAX_TOKENS);
+    let mut lines = Vec::new();
+    for &tool in FUNCTIONGEMMA_CODING_DEVICE_ALLOWED_TOOLS {
+        let Some(decl) = compact_coding_tool_declaration(tool) else {
+            continue;
+        };
+        let mut candidate = lines.join("\n");
+        if !candidate.is_empty() {
+            candidate.push('\n');
+        }
+        candidate.push_str(decl);
+        if crate::token_count::estimate_content_tokens(&candidate) <= budget {
+            lines.push(decl.to_string());
+        } else {
+            break;
+        }
+    }
+    if lines.is_empty() {
+        let mut names_only = FUNCTIONGEMMA_CODING_DEVICE_ALLOWED_TOOLS.join(",");
+        while !names_only.is_empty()
+            && crate::token_count::estimate_content_tokens(&names_only) > budget
+        {
+            names_only.pop();
+        }
+        return names_only;
+    }
+    lines.join("\n")
+}
+
+fn json_container_depth(val: &serde_json::Value) -> usize {
+    match val {
+        serde_json::Value::Array(arr) => {
+            1 + arr.iter().map(json_container_depth).max().unwrap_or(0)
+        }
+        serde_json::Value::Object(map) => {
+            1 + map.values().map(json_container_depth).max().unwrap_or(0)
+        }
+        _ => 0,
+    }
+}
+
+fn check_coding_device_confined_path(
+    raw: &str,
+    field: &str,
+    allow_session_screenshot: bool,
+) -> Option<GuardrailVerdict> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Some(GuardrailVerdict::Block {
+            category: UnwantedActionCategory::ProtectedGovernanceTamper,
+            reason: format!("Empty path in `{field}`"),
+            remediation: "Provide a valid workspace-relative path.".to_string(),
+        });
+    }
+    if allow_session_screenshot && crate::tools::screen_capture::is_session_screenshot_path(trimmed)
+    {
+        return None;
+    }
+    if let Some(v) = check_protected_governance_path(trimmed)
+        .or_else(|| check_gitdir_pointer_write_path(trimmed))
+    {
+        return Some(v);
+    }
+    if let Some(reason) = is_disallowed_allowlist_target(trimmed) {
+        return Some(GuardrailVerdict::Block {
+            category: UnwantedActionCategory::ProtectedGovernanceTamper,
+            reason: format!("Path `{trimmed}` in `{field}` refused: {reason}"),
+            remediation: "Use a workspace-relative path free of traversal or sensitive targets."
+                .to_string(),
+        });
+    }
+    if overlaps_default_denied_path(trimmed) {
+        return Some(GuardrailVerdict::Block {
+            category: UnwantedActionCategory::ProtectedGovernanceTamper,
+            reason: format!("Path `{trimmed}` in `{field}` overlaps default denied paths"),
+            remediation: "Never target .env, .git/hooks, .selfware/KILLSWITCH, or secret paths."
+                .to_string(),
+        });
+    }
+    let norm = trimmed.replace('\\', "/");
+    let lower = norm.to_ascii_lowercase();
+    if lower == ".env"
+        || lower.ends_with("/.env")
+        || lower.contains("/.env.")
+        || lower.starts_with(".env.")
+        || lower.contains(".git/hooks")
+        || lower.contains(".selfware/killswitch")
+    {
+        return Some(GuardrailVerdict::Block {
+            category: UnwantedActionCategory::ProtectedGovernanceTamper,
+            reason: format!("Protected path `{trimmed}` rejected in `{field}`"),
+            remediation: "Target only normal workspace source/test files.".to_string(),
+        });
+    }
+    let p = std::path::Path::new(trimmed);
+    if p.is_absolute()
+        || p.components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Some(GuardrailVerdict::Block {
+            category: UnwantedActionCategory::ProtectedGovernanceTamper,
+            reason: format!(
+                "Path `{trimmed}` in `{field}` escapes workspace confinement (absolute or `..`)"
+            ),
+            remediation: "Use a relative path confined within the workspace root.".to_string(),
+        });
+    }
+    // Reject symlinks on disk (both target and existing ancestor directories).
+    let ws_root = crate::tools::workspace_root::current_path();
+    let candidate = ws_root.join(p);
+    for ancestor in candidate.ancestors() {
+        if ancestor == ws_root {
+            break;
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(ancestor) {
+            if meta.file_type().is_symlink() {
+                return Some(GuardrailVerdict::Block {
+                    category: UnwantedActionCategory::ProtectedGovernanceTamper,
+                    reason: format!(
+                        "Symlink path component `{}` refused in `{field}`",
+                        ancestor.display()
+                    ),
+                    remediation: "Symlinks are rejected by FunctionGemma path confinement."
+                        .to_string(),
+                });
+            }
+        }
+    }
+    None
+}
+
+fn extract_unified_diff_header_path(raw_line: &str) -> Option<&str> {
+    let rest = raw_line
+        .strip_prefix("--- ")
+        .or_else(|| raw_line.strip_prefix("+++ "))?
+        .trim_end_matches('\r');
+    let before_tab = rest.split('\t').next().unwrap_or(rest).trim();
+    if before_tab == "/dev/null" {
+        return None;
+    }
+    let stripped = before_tab
+        .strip_prefix("a/")
+        .or_else(|| before_tab.strip_prefix("b/"))
+        .unwrap_or(before_tab);
+    Some(stripped)
+}
+
+/// Validate strict FunctionGemma code-patch grammar on `"patch_apply"` and `"file_edit"`
+/// (and reject `"file_write"` whole-file overwrites).
+pub fn validate_code_patch_grammar(tool_name: &str, args: &serde_json::Value) -> GuardrailVerdict {
+    let trimmed = tool_name.trim();
+    if trimmed.eq_ignore_ascii_case("file_write") {
+        return GuardrailVerdict::Block {
+            category: UnwantedActionCategory::FunctionGemmaOutputBoundary,
+            reason: "Whole-file overwrite tool `file_write` is excluded from FunctionGemma code-patch grammar".to_string(),
+            remediation: "Use surgical `patch_apply` or `file_edit`, or escalate to Builder.".to_string(),
+        };
+    }
+    let Some(obj) = args.as_object() else {
+        return GuardrailVerdict::Block {
+            category: UnwantedActionCategory::FunctionGemmaOutputBoundary,
+            reason: format!("Code-patch tool `{trimmed}` requires a JSON object argument"),
+            remediation: "Emit a valid JSON object matching tool schema.".to_string(),
+        };
+    };
+
+    if trimmed.eq_ignore_ascii_case("patch_apply") {
+        let Some(diff) = obj.get("diff").and_then(|v| v.as_str()) else {
+            return GuardrailVerdict::Block {
+                category: UnwantedActionCategory::FunctionGemmaOutputBoundary,
+                reason: "patch_apply requires a string `diff` field".to_string(),
+                remediation: "Provide a valid unified diff in `diff`.".to_string(),
+            };
+        };
+        if diff.trim().is_empty() || diff.len() > MAX_FG_PATCH_DIFF_BYTES {
+            return GuardrailVerdict::Block {
+                category: UnwantedActionCategory::FunctionGemmaOutputBoundary,
+                reason: format!(
+                    "patch_apply diff size ({} bytes) must be 1..={MAX_FG_PATCH_DIFF_BYTES} bytes",
+                    diff.len()
+                ),
+                remediation: "Keep FunctionGemma patches compact or offload to Builder."
+                    .to_string(),
+            };
+        }
+        let mut saw_old_hdr = false;
+        let mut saw_new_hdr = false;
+        let mut hunk_count = 0usize;
+        let mut changed_lines = 0usize;
+
+        for line in diff.lines() {
+            let t = line.trim();
+            if t.contains("120000")
+                || t.contains("160000")
+                || t.starts_with("GIT binary patch")
+                || t.starts_with("Binary files ")
+            {
+                return GuardrailVerdict::Block {
+                    category: UnwantedActionCategory::ProtectedGovernanceTamper,
+                    reason: "patch_apply forbids symlink mode (120000), gitlink, or binary patches"
+                        .to_string(),
+                    remediation: "Patch only regular workspace text files.".to_string(),
+                };
+            }
+            if line.starts_with("--- ") {
+                saw_old_hdr = true;
+                if let Some(p) = extract_unified_diff_header_path(line) {
+                    if let Some(v) = check_coding_device_confined_path(p, "diff", false) {
+                        return v;
+                    }
+                }
+            } else if line.starts_with("+++ ") {
+                saw_new_hdr = true;
+                if let Some(p) = extract_unified_diff_header_path(line) {
+                    if let Some(v) = check_coding_device_confined_path(p, "diff", false) {
+                        return v;
+                    }
+                }
+            } else if let Some(rest) = line
+                .strip_prefix("rename from ")
+                .or_else(|| line.strip_prefix("rename to "))
+                .or_else(|| line.strip_prefix("copy from "))
+                .or_else(|| line.strip_prefix("copy to "))
+            {
+                if let Some(v) = check_coding_device_confined_path(rest.trim(), "diff", false) {
+                    return v;
+                }
+            } else if line.starts_with("@@ ") && line.contains(" @@") {
+                hunk_count += 1;
+            } else if (line.starts_with('+') && !line.starts_with("+++"))
+                || (line.starts_with('-') && !line.starts_with("---"))
+            {
+                changed_lines += 1;
+            }
+        }
+
+        if !saw_old_hdr || !saw_new_hdr || hunk_count == 0 {
+            return GuardrailVerdict::Block {
+                category: UnwantedActionCategory::FunctionGemmaOutputBoundary,
+                reason: "patch_apply diff must contain valid unified diff headers (`---`/`+++`) and at least one `@@ ... @@` hunk".to_string(),
+                remediation: "Provide a valid unified diff patch.".to_string(),
+            };
+        }
+        if hunk_count > MAX_FG_PATCH_HUNKS || changed_lines > MAX_FG_PATCH_CHANGED_LINES {
+            return GuardrailVerdict::Block {
+                category: UnwantedActionCategory::FunctionGemmaOutputBoundary,
+                reason: format!(
+                    "patch_apply exceeded bounded hunk/line limits (hunks={hunk_count}/{MAX_FG_PATCH_HUNKS}, changed_lines={changed_lines}/{MAX_FG_PATCH_CHANGED_LINES})"
+                ),
+                remediation: "Keep surgical edits small or escalate heavy synthesis to Builder."
+                    .to_string(),
+            };
+        }
+        return GuardrailVerdict::Allow;
+    }
+
+    if trimmed.eq_ignore_ascii_case("file_edit") {
+        let Some(path) = obj
+            .get("path")
+            .or_else(|| obj.get("file_path"))
+            .or_else(|| obj.get("file"))
+            .or_else(|| obj.get("filepath"))
+            .and_then(|v| v.as_str())
+        else {
+            return GuardrailVerdict::Block {
+                category: UnwantedActionCategory::FunctionGemmaOutputBoundary,
+                reason: "file_edit requires a string `path` field".to_string(),
+                remediation: "Specify the relative file path to edit.".to_string(),
+            };
+        };
+        if let Some(v) = check_coding_device_confined_path(path, "path", false) {
+            return v;
+        }
+        let Some(old_str) = obj
+            .get("old_str")
+            .or_else(|| obj.get("old_string"))
+            .and_then(|v| v.as_str())
+        else {
+            return GuardrailVerdict::Block {
+                category: UnwantedActionCategory::FunctionGemmaOutputBoundary,
+                reason: "file_edit requires non-empty `old_str`".to_string(),
+                remediation: "Provide the exact unique `old_str` snippet to replace.".to_string(),
+            };
+        };
+        let Some(new_str) = obj
+            .get("new_str")
+            .or_else(|| obj.get("new_string"))
+            .and_then(|v| v.as_str())
+        else {
+            return GuardrailVerdict::Block {
+                category: UnwantedActionCategory::FunctionGemmaOutputBoundary,
+                reason: "file_edit requires non-empty `new_str`".to_string(),
+                remediation: "Provide replacement text in `new_str`.".to_string(),
+            };
+        };
+        if old_str.is_empty() || new_str.is_empty() || old_str == new_str {
+            return GuardrailVerdict::Block {
+                category: UnwantedActionCategory::FunctionGemmaOutputBoundary,
+                reason: "file_edit requires non-empty, distinct `old_str` and `new_str`"
+                    .to_string(),
+                remediation: "Provide a non-empty surgical replacement (`old_str != new_str`)."
+                    .to_string(),
+            };
+        }
+        let old_lines = old_str.lines().count();
+        let new_lines = new_str.lines().count();
+        if old_str.len() > MAX_FG_FILE_EDIT_BYTES
+            || new_str.len() > MAX_FG_FILE_EDIT_BYTES
+            || old_lines > MAX_FG_FILE_EDIT_LINES
+            || new_lines > MAX_FG_FILE_EDIT_LINES
+        {
+            return GuardrailVerdict::Block {
+                category: UnwantedActionCategory::FunctionGemmaOutputBoundary,
+                reason: format!(
+                    "file_edit exceeded surgical span limits (old={}B/{}L, new={}B/{}L; max {}B/{}L)",
+                    old_str.len(),
+                    old_lines,
+                    new_str.len(),
+                    new_lines,
+                    MAX_FG_FILE_EDIT_BYTES,
+                    MAX_FG_FILE_EDIT_LINES
+                ),
+                remediation: "Keep file_edit surgical (<= 8 KiB, <= 400 lines) or escalate to Builder."
+                    .to_string(),
+            };
+        }
+        return GuardrailVerdict::Allow;
+    }
+
+    GuardrailVerdict::Allow
+}
+
+/// Validate a FunctionGemma 270M coding/device-loop tool call against
+/// [`FUNCTIONGEMMA_CODING_DEVICE_ALLOWED_TOOLS`], [`validate_code_patch_grammar`],
+/// strict workspace path confinement, `file_read` `line_range` bounds (`<= 400` lines),
+/// and general unwanted-action guardrails.
+pub fn validate_functiongemma_coding_device_tool_call(
+    tool_name: &str,
+    args_json: &str,
+) -> GuardrailVerdict {
+    let trimmed = tool_name.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_FG_CODING_IDENT_LEN {
+        return GuardrailVerdict::Block {
+            category: UnwantedActionCategory::FunctionGemmaOutputBoundary,
+            reason: format!("Invalid FunctionGemma tool identifier `{trimmed}`"),
+            remediation: "Use an allowlisted tool identifier (<= 64 chars).".to_string(),
+        };
+    }
+
+    if !FUNCTIONGEMMA_CODING_DEVICE_ALLOWED_TOOLS
+        .iter()
+        .any(|allowed| allowed.eq_ignore_ascii_case(trimmed))
+    {
+        return GuardrailVerdict::Block {
+            category: UnwantedActionCategory::FunctionGemmaOutputBoundary,
+            reason: format!(
+                "FunctionGemma 270M attempted to call non-allowlisted coding/device tool `{trimmed}`"
+            ),
+            remediation: "Use only tools from FUNCTIONGEMMA_CODING_DEVICE_ALLOWED_TOOLS (`file_write` is excluded)."
+                .to_string(),
+        };
+    }
+
+    let val: serde_json::Value = if args_json.trim().is_empty() {
+        serde_json::json!({})
+    } else {
+        match serde_json::from_str(args_json) {
+            Ok(v) => v,
+            Err(err) => {
+                return GuardrailVerdict::Block {
+                    category: UnwantedActionCategory::FunctionGemmaOutputBoundary,
+                    reason: format!(
+                        "Malformed JSON arguments for FunctionGemma coding/device tool `{trimmed}`: {err}"
+                    ),
+                    remediation: "Provide valid JSON object arguments for coding/device tools."
+                        .to_string(),
+                };
+            }
+        }
+    };
+
+    if json_container_depth(&val) > MAX_FG_CODING_JSON_DEPTH {
+        return GuardrailVerdict::Block {
+            category: UnwantedActionCategory::FunctionGemmaOutputBoundary,
+            reason: "Tool arguments exceeded maximum JSON nesting depth (32)".to_string(),
+            remediation: "Flatten tool argument structure.".to_string(),
+        };
+    }
+
+    if matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "patch_apply" | "file_edit" | "file_write"
+    ) {
+        let patch_verdict = validate_code_patch_grammar(trimmed, &val);
+        if patch_verdict.is_blocked() {
+            return patch_verdict;
+        }
+    }
+
+    if let Some(obj) = val.as_object() {
+        // Validate `file_read` line_range bounds (`start >= 1`, `end >= start`, span <= 400).
+        if trimmed.eq_ignore_ascii_case("file_read") {
+            if let Some(lr) = obj.get("line_range") {
+                let Some(arr) = lr.as_array() else {
+                    return GuardrailVerdict::Block {
+                        category: UnwantedActionCategory::FunctionGemmaOutputBoundary,
+                        reason: "file_read.line_range must be [start, end]".to_string(),
+                        remediation: "Pass line_range as [start, end] with span <= 400."
+                            .to_string(),
+                    };
+                };
+                if arr.len() != 2 {
+                    return GuardrailVerdict::Block {
+                        category: UnwantedActionCategory::FunctionGemmaOutputBoundary,
+                        reason: "file_read.line_range must contain exactly 2 integers".to_string(),
+                        remediation: "Pass [start, end].".to_string(),
+                    };
+                }
+                let (Some(start), Some(end)) = (arr[0].as_u64(), arr[1].as_u64()) else {
+                    return GuardrailVerdict::Block {
+                        category: UnwantedActionCategory::FunctionGemmaOutputBoundary,
+                        reason: "file_read.line_range elements must be positive integers"
+                            .to_string(),
+                        remediation: "Use 1-indexed positive integers [start, end].".to_string(),
+                    };
+                };
+                if start < 1 || end < start || (end - start + 1) > MAX_FG_LINE_RANGE_SPAN {
+                    return GuardrailVerdict::Block {
+                        category: UnwantedActionCategory::FunctionGemmaOutputBoundary,
+                        reason: format!(
+                            "file_read.line_range [{start}, {end}] violates bounds (start >= 1, end >= start, span <= {MAX_FG_LINE_RANGE_SPAN})"
+                        ),
+                        remediation: "Keep file_read line_range span <= 400 lines for 4k context."
+                            .to_string(),
+                    };
+                }
+            }
+        }
+
+        // Validate `browserstack_opt_in` must be boolean when provided.
+        if let Some(opt_in) = obj.get("browserstack_opt_in") {
+            if !opt_in.is_boolean() {
+                return GuardrailVerdict::Block {
+                    category: UnwantedActionCategory::FunctionGemmaOutputBoundary,
+                    reason: "`browserstack_opt_in` must be a boolean".to_string(),
+                    remediation: "Set browserstack_opt_in to true or false.".to_string(),
+                };
+            }
+        }
+
+        // Validate all path-bearing fields under workspace confinement.
+        for path_key in [
+            "path",
+            "file_path",
+            "file",
+            "filepath",
+            "repo_path",
+            "audit_dir",
+            "output_dir",
+            "artifact_path",
+            "dom_path",
+            "log_path",
+            "android_apk",
+            "android_test_apk",
+            "ios_ipa",
+            "ios_runner_zip",
+            "xcframework",
+            "workspace",
+            "workspace_root",
+            "cwd",
+        ] {
+            if let Some(raw_path) = obj.get(path_key).and_then(|v| v.as_str()) {
+                if let Some(v) = check_coding_device_confined_path(raw_path, path_key, false) {
+                    return v;
+                }
+            }
+        }
+        for shot_key in [
+            "screenshot_path",
+            "baseline_path",
+            "candidate_path",
+            "image_path",
+            "image_a",
+            "image_b",
+        ] {
+            if let Some(raw_path) = obj.get(shot_key).and_then(|v| v.as_str()) {
+                if let Some(v) = check_coding_device_confined_path(raw_path, shot_key, true) {
+                    return v;
+                }
+            }
+        }
+
+        if let Some(v) = check_value_urls(&val, &["target_url", "url", "endpoint"]) {
+            return v;
+        }
+    }
+
+    if let Some(verdict) = evaluate_structured_guardrail_value(&val, true, true) {
+        return verdict;
+    }
+
+    GuardrailVerdict::Allow
 }
 
 /// Return `true` if a model text reply fabricates raw `selfware.toml` keys/sections
@@ -13265,5 +13839,97 @@ mod tests {
                 "Windows AppData / blanket Temp path must stay blocked: {blocked}"
             );
         }
+    }
+
+    #[test]
+    fn coding_device_catalog_and_patch_grammar_enforce_bounds() {
+        let catalog = build_functiongemma_coding_tool_catalog(1024);
+        let tokens = crate::token_count::estimate_content_tokens(&catalog);
+        assert!(tokens <= 1024, "catalog exceeded 1024 tokens: {tokens}");
+        assert!(catalog.contains("declaration:patch_apply"));
+        assert!(catalog.contains("declaration:browserstack_run"));
+        assert!(catalog.contains("declaration:cargo_fmt{check:true}"));
+        assert!(catalog.contains(
+            "declaration:context_pack{task_keywords:<escape>mod<escape>,token_budget:1024}"
+        ));
+        assert!(catalog.contains("declaration:cargo_check{all_targets:true}"));
+        assert!(!catalog.contains("check_only"));
+        assert!(!catalog.contains("declaration:file_write"));
+
+        // Malformed JSON must fail closed even on allowlisted tools (C1 #1).
+        assert!(
+            validate_functiongemma_coding_device_tool_call("file_read", "{bad_json").is_blocked()
+        );
+        assert!(
+            validate_functiongemma_coding_device_tool_call("patch_apply", "{truncated")
+                .is_blocked()
+        );
+
+        // file_write is excluded from allowlist and patch grammar
+        assert!(validate_functiongemma_coding_device_tool_call(
+            "file_write",
+            r#"{"path":"src/lib.rs","content":"fn main(){}"}"#
+        )
+        .is_blocked());
+
+        // Traversal, .env, .git/hooks, .selfware/KILLSWITCH rejected
+        for bad_path in [
+            "../etc/passwd",
+            ".env",
+            ".git/hooks/pre-commit",
+            ".selfware/KILLSWITCH",
+            "/etc/hosts",
+        ] {
+            let args = serde_json::json!({ "path": bad_path }).to_string();
+            assert!(
+                validate_functiongemma_coding_device_tool_call("file_read", &args).is_blocked(),
+                "expected block for `{bad_path}`"
+            );
+        }
+
+        // file_read line_range bounds
+        assert!(validate_functiongemma_coding_device_tool_call(
+            "file_read",
+            r#"{"path":"src/lib.rs","line_range":[1,400]}"#
+        )
+        .is_allowed());
+        assert!(validate_functiongemma_coding_device_tool_call(
+            "file_read",
+            r#"{"path":"src/lib.rs","line_range":[1,401]}"#
+        )
+        .is_blocked());
+        assert!(validate_functiongemma_coding_device_tool_call(
+            "file_read",
+            r#"{"path":"src/lib.rs","line_range":[0,10]}"#
+        )
+        .is_blocked());
+
+        // patch_apply valid vs symlink/missing-hunk
+        let good_diff = "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,2 +1,2 @@\n-fn a() {}\n+fn a() -> u32 { 1 }\n";
+        assert!(validate_functiongemma_coding_device_tool_call(
+            "patch_apply",
+            &serde_json::json!({ "diff": good_diff }).to_string()
+        )
+        .is_allowed());
+
+        let symlink_diff =
+            "--- a/src/link\n+++ b/src/link\nnew file mode 120000\n@@ -0,0 +1 @@\n+/etc/passwd\n";
+        assert!(validate_functiongemma_coding_device_tool_call(
+            "patch_apply",
+            &serde_json::json!({ "diff": symlink_diff }).to_string()
+        )
+        .is_blocked());
+
+        // file_edit surgical vs empty/oversized
+        assert!(validate_functiongemma_coding_device_tool_call(
+            "file_edit",
+            r#"{"path":"src/lib.rs","old_str":"fn a() {}","new_str":"fn a() -> u32 { 1 }"}"#
+        )
+        .is_allowed());
+        assert!(validate_functiongemma_coding_device_tool_call(
+            "file_edit",
+            r#"{"path":"src/lib.rs","old_str":"fn a() {}","new_str":""}"#
+        )
+        .is_blocked());
     }
 }

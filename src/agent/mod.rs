@@ -104,6 +104,7 @@ mod context_files;
 mod context_management;
 pub mod context_map;
 pub mod deadline;
+pub mod device_repair;
 mod done_check;
 pub mod evolution_events;
 mod execution;
@@ -156,6 +157,7 @@ pub use review_coverage::{ReviewCoverageReport, ReviewPhase};
 pub use review_shards::ShardRunReport;
 pub use task_runner::{RequirementsAuditStatus, RunBudgets, RunSummary, VerificationSummary};
 pub use tui_events::{AgentEvent, EventEmitter, NoopEmitter};
+pub use verification_scope::{DeviceVerificationWitness, TaskVerificationScope};
 mod verification;
 
 use crate::errors::{is_confirmation_error, is_no_action_error};
@@ -1840,6 +1842,14 @@ pub struct Agent {
     pub(crate) terminal_journal_persisted: Arc<AtomicBool>,
     /// Task ID whose terminal checkpoint journal was durably persisted on disk.
     pub(crate) terminal_journal_task_id: Option<String>,
+    /// Formal verification credit scope (`CodeOnly` vs `UiFrontend`) matching
+    /// `formal/VerificationCreditGateBounds.lean`.
+    pub(crate) task_verification_scope: TaskVerificationScope,
+    /// Fresh device-run verification witness anchored at `mutation_sequence`.
+    pub(crate) device_verification_witness: Option<DeviceVerificationWitness>,
+    /// Untruncated identifiers (`run_id`, `session_id`, `screenshot_sha256`)
+    /// recorded from verified passing `DeviceToolReceipt`s.
+    pub(crate) observed_device_receipt_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -3065,6 +3075,9 @@ impl Agent {
             in_terminal_settlement: Arc::new(AtomicBool::new(false)),
             terminal_journal_persisted: Arc::new(AtomicBool::new(false)),
             terminal_journal_task_id: None,
+            task_verification_scope: TaskVerificationScope::CodeOnly,
+            device_verification_witness: None,
+            observed_device_receipt_ids: Vec::new(),
         };
         agent.rebind_subagent_tool();
 
@@ -8319,6 +8332,9 @@ impl Agent {
         self.pending_native_rejections.clear();
         self.consecutive_empty_responses = 0;
         self.pending_failure_hint = None;
+        self.task_verification_scope = TaskVerificationScope::CodeOnly;
+        self.device_verification_witness = None;
+        self.observed_device_receipt_ids.clear();
     }
 
     // ============================================================
@@ -8402,10 +8418,155 @@ impl Agent {
     pub(super) fn note_mutating_tool_call(&mut self) {
         self.mutating_tool_call_count += 1;
         self.mutation_sequence += 1;
+        // Lean `G10` (`mutate_invalidates_device_witness`): any new mutation
+        // clears stale pre-edit device verification witness flags.
+        self.device_verification_witness = None;
         self.mutation_gate_rejections = 0;
         self.consecutive_stale_verification = 0;
         self.last_failed_verification_summary = None;
         self.post_edit_observational_shell_count = 0;
+    }
+
+    /// Set the task verification scope (`CodeOnly` vs `UiFrontend`).
+    pub fn set_task_verification_scope(&mut self, scope: TaskVerificationScope) {
+        self.task_verification_scope = scope;
+    }
+
+    /// Return the active task verification scope (`CodeOnly` vs `UiFrontend`).
+    pub fn task_verification_scope(&self) -> TaskVerificationScope {
+        self.task_verification_scope
+    }
+
+    /// Return the currently recorded device verification witness, if any.
+    pub fn device_verification_witness(&self) -> Option<&DeviceVerificationWitness> {
+        self.device_verification_witness.as_ref()
+    }
+
+    /// Explicitly invalidate any recorded device verification witness.
+    pub fn invalidate_device_verification_witness(&mut self) {
+        self.device_verification_witness = None;
+    }
+
+    /// Record untruncated identifiers (`run_id`, `session_id`, `artifact_hashes[].sha256`)
+    /// from a verified passing [`crate::tools::device_loop::DeviceToolReceipt`] so
+    /// citation grounding works even when checkpoint `ToolCallLog.result` truncates >1,000 chars.
+    pub fn record_observed_device_receipt(
+        &mut self,
+        receipt: &crate::tools::device_loop::DeviceToolReceipt,
+    ) {
+        if !receipt.passed
+            || !crate::tools::device_loop::is_verified_device_trust_state(&receipt.trust_state)
+        {
+            return;
+        }
+        for candidate in std::iter::once(receipt.run_id.as_str())
+            .chain(std::iter::once(receipt.session_id.as_str()))
+            .chain(receipt.artifact_hashes.iter().map(|e| e.sha256.as_str()))
+        {
+            let trimmed = candidate.trim();
+            if !trimmed.is_empty()
+                && !self
+                    .observed_device_receipt_ids
+                    .iter()
+                    .any(|seen| seen == trimmed)
+            {
+                self.observed_device_receipt_ids.push(trimmed.to_string());
+            }
+        }
+    }
+
+    /// Record a [`DeviceVerificationWitness`] directly (used when device checks complete).
+    ///
+    /// Note: per `formal/VerificationCreditGateBounds.lean` (`G8`) and `SPEC.md` §3.4,
+    /// recording a device witness NEVER manufactures compile/test verification credit
+    /// (`last_successful_verification_mutation_sequence` stays governed by actual
+    /// compile/test checks). A failing or stale device witness still clears UI credit.
+    pub fn record_device_verification_witness(&mut self, witness: DeviceVerificationWitness) {
+        if witness.is_valid_at(self.mutation_sequence) {
+            for candidate in [witness.run_id.trim(), witness.session_id.trim()] {
+                if !candidate.is_empty()
+                    && !self
+                        .observed_device_receipt_ids
+                        .iter()
+                        .any(|seen| seen == candidate)
+                {
+                    self.observed_device_receipt_ids.push(candidate.to_string());
+                }
+            }
+        }
+        self.device_verification_witness = Some(witness);
+    }
+
+    /// Record a device verification witness from a [`crate::tools::device_loop::DeviceToolReceipt`]
+    /// and [`crate::testing::visual_verification::CalibratedVisualVerdict`].
+    ///
+    /// Fails closed per `AGENTS.md` Rule 3: NEVER records a passing witness when
+    /// `receipt.trust_state == "dry_run_plan_only"`, `!receipt.passed`,
+    /// `verdict.status != JudgeStatus::VerifiedPass`, or `verdict.provenance.screenshot_sha256`
+    /// fails to match a non-empty `ArtifactHashEntry.sha256` inside `receipt.artifact_hashes`.
+    /// Returns `true` iff a valid passing witness was recorded.
+    pub fn record_device_verification_witness_from_verdict(
+        &mut self,
+        receipt: &crate::tools::device_loop::DeviceToolReceipt,
+        verdict: &crate::testing::visual_verification::CalibratedVisualVerdict,
+    ) -> bool {
+        let verdict_sha = verdict.provenance.screenshot_sha256.trim();
+        let screenshot_hash_bound = !verdict_sha.is_empty()
+            && receipt.artifact_hashes.iter().any(|entry| {
+                let h = entry.sha256.trim();
+                !h.is_empty() && h == verdict_sha
+            });
+        let receipt_valid = receipt.passed
+            && crate::tools::device_loop::is_verified_device_trust_state(&receipt.trust_state)
+            && !receipt.run_id.trim().is_empty()
+            && !receipt.session_id.trim().is_empty()
+            && receipt.run_id.trim() == verdict.provenance.build_id.trim()
+            && receipt.session_id.trim() == verdict.provenance.session_id.trim()
+            && screenshot_hash_bound;
+
+        let is_verified_pass = verdict.status
+            == crate::testing::visual_verification::JudgeStatus::VerifiedPass
+            && verdict.is_verified_pass();
+
+        if !receipt_valid || !is_verified_pass {
+            self.invalidate_device_verification_witness();
+            return false;
+        }
+
+        self.record_observed_device_receipt(receipt);
+
+        let witness = DeviceVerificationWitness {
+            receipt_valid,
+            dom_passed: verdict.dom_passed,
+            visual_passed: verdict.visual_passed,
+            mutation_sequence: self.mutation_sequence,
+            run_id: receipt.run_id.clone(),
+            session_id: receipt.session_id.clone(),
+        };
+        let accepted = witness.is_valid_at(self.mutation_sequence);
+        if !accepted {
+            self.invalidate_device_verification_witness();
+            return false;
+        }
+        self.record_device_verification_witness(witness);
+        true
+    }
+
+    /// Construct a budgeted [`device_repair::DeviceRepairLoop`] anchored to this
+    /// agent's current workspace root.
+    pub fn device_repair_loop(
+        &self,
+        max_tool_calls: Option<u64>,
+        stage_budget: device_repair::StageBudget,
+        max_repair_attempts: usize,
+    ) -> std::result::Result<device_repair::DeviceRepairLoop, device_repair::RepairBudgetError>
+    {
+        device_repair::CascadeOrchestrator::try_new(
+            self.tools.workspace_root().path(),
+            max_tool_calls,
+            stage_budget,
+            max_repair_attempts,
+        )
     }
 
     /// Append a dispatcher event to the turn-artifact journal, when one is

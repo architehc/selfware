@@ -546,6 +546,13 @@ pub fn classify_tool_metadata(tool_name: &str) -> Option<ToolMetadata> {
         "schedule_remove" => ToolMetadata::custom(false, true, RiskLevel::High, false, false),
         "schedule_run_due" => ToolMetadata::custom(false, false, RiskLevel::High, false, true),
 
+        // Coding & real-device verification loop tools (`SPEC.md` §3.1.2).
+        "browserstack_run" | "device_deploy" => {
+            ToolMetadata::custom(false, false, RiskLevel::High, true, false)
+        }
+        "device_screen_capture" => ToolMetadata::custom(false, false, RiskLevel::Low, false, false),
+        "device_dom_inspect" | "device_visual_diff" | "device_logs" => ToolMetadata::read_only(),
+
         // Unlisted tool: signal that no explicit classification exists.
         _ => return None,
     };

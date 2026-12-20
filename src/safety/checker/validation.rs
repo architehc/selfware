@@ -2206,6 +2206,66 @@ impl SafetyChecker {
                     }
                 }
             }
+            "browserstack_run"
+            | "device_deploy"
+            | "device_screen_capture"
+            | "device_dom_inspect"
+            | "device_visual_diff"
+            | "device_logs" => {
+                let args: serde_json::Value = serde_json::from_str(&call.function.arguments)?;
+                if let Some(opt_in) = args.get("browserstack_opt_in") {
+                    if !opt_in.is_boolean() {
+                        return Err(SelfwareError::Safety(SafetyError::BlockedCommand {
+                            command: tool_name.to_string(),
+                            reason: "`browserstack_opt_in` must be a boolean".to_string(),
+                        }));
+                    }
+                }
+                for shot_key in ["screenshot_path", "baseline_path", "candidate_path"] {
+                    if let Some(p) = args.get(shot_key).and_then(|v| v.as_str()) {
+                        let trimmed = p.trim();
+                        if !trimmed.is_empty()
+                            && !crate::tools::screen_capture::is_session_screenshot_path(trimmed)
+                        {
+                            self.check_path(trimmed)?;
+                        }
+                    }
+                }
+                for path_key in [
+                    "audit_dir",
+                    "output_dir",
+                    "artifact_path",
+                    "dom_path",
+                    "log_path",
+                    "android_apk",
+                    "android_test_apk",
+                    "ios_ipa",
+                    "ios_runner_zip",
+                    "xcframework",
+                ] {
+                    if let Some(p) = args.get(path_key).and_then(|v| v.as_str()) {
+                        let trimmed = p.trim();
+                        if !trimmed.is_empty() {
+                            self.check_path(trimmed)?;
+                        }
+                    }
+                }
+                if let Some(raw_url) = args
+                    .get("target_url")
+                    .or_else(|| args.get("url"))
+                    .and_then(|v| v.as_str())
+                {
+                    let trimmed = raw_url.trim();
+                    if !trimmed.is_empty() {
+                        self.check_browser_url(trimmed)?;
+                    }
+                }
+                for field in ["target_url", "url", "slots", "log_text"] {
+                    if let Some(val) = args.get(field) {
+                        check_outbound_credential_value(val, &format!("{tool_name} {field}"))?;
+                    }
+                }
+            }
             unknown => {
                 // MCP tools are dynamically named `mcp_<server>_<tool>`; they are
                 // registered (user-configured servers), so don't hard-block them.

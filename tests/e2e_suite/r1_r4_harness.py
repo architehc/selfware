@@ -312,7 +312,16 @@ def _extract_subcommand(bin_name: str, argv: list) -> str:
         i += 1
     if len(non_flags) >= 2:
         pair = f"{non_flags[0]} {non_flags[1]}"
-        if pair in ("compose version", "image rm", "builder prune", "system info", "container ls", "volume ls"):
+        if pair in (
+            "compose version",
+            "image inspect",
+            "image rm",
+            "container inspect",
+            "builder prune",
+            "system info",
+            "container ls",
+            "volume ls",
+        ):
             return pair
     return non_flags[0] if non_flags else ""
 
@@ -478,6 +487,8 @@ def _default_container_spec(*, emit_os_matrix_receipt: bool = True) -> Dict[str,
                     "compose": {"exit_code": 0, "stdout": "docker compose ok"},
                     "build": {"exit_code": 0, "stdout": "Successfully built fake-docker-image"},
                     "run": {"exit_code": 0, "stdout": "docker run ok"},
+                    "image inspect": {"exit_code": 0, "stdout": '[{"Id":"sha256:fake-docker-image"}]'},
+                    "container inspect": {"exit_code": 0, "stdout": "none|none,"},
                     "image rm": {"exit_code": 0, "stdout": "Untagged"},
                     "builder prune": {"exit_code": 0, "stdout": "Total reclaimed space: 0B"},
                 },
@@ -495,6 +506,8 @@ def _default_container_spec(*, emit_os_matrix_receipt: bool = True) -> Dict[str,
                     "compose": {"exit_code": 0, "stdout": "podman compose ok"},
                     "build": {"exit_code": 0, "stdout": "Successfully tagged localhost/selfware:fake"},
                     "run": {"exit_code": 0, "stdout": "podman run ok"},
+                    "image inspect": {"exit_code": 0, "stdout": '[{"Id":"sha256:fake-podman-image"}]'},
+                    "container inspect": {"exit_code": 0, "stdout": "none|none,"},
                     "image rm": {"exit_code": 0, "stdout": "Deleted"},
                     "builder prune": {"exit_code": 0, "stdout": "Pruned"},
                 },

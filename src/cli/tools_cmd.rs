@@ -3365,9 +3365,9 @@ mod tests {
             .filter(|t| t.source == "registry")
             .count();
         #[cfg(feature = "hot-reload")]
-        assert_eq!(registry_count, 113);
+        assert_eq!(registry_count, 119);
         #[cfg(not(feature = "hot-reload"))]
-        assert_eq!(registry_count, 112);
+        assert_eq!(registry_count, 118);
 
         let fim_tools: Vec<_> = export.tools.iter().filter(|t| t.source == "fim").collect();
         assert_eq!(fim_tools.len(), 1);
